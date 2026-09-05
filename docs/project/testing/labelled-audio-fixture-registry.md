@@ -378,3 +378,33 @@ Point `LUMEN_RELIABILITY_FIXTURE_DIR` at that generation for the same three
 paid capture legs. `LUMEN_RELIABILITY_LIBRARY=none` skips enrollment; the default
 `heldout` condition enrolls the separate A–D clips. Use matching manifest and
 truth files with `score-speaker-reliability.mjs`.
+
+### Saved decisions over frozen vendor rows
+
+The private `synthetic_saved_speaker_reliability` test reuses the verified
+fixture loader and runs the production saved-attribution algorithm over a
+healthy capture's final rows. Put the exact paid capture bytes in `capture.json`
+inside a fresh directory under the evaluation cache. Set:
+
+- `LUMEN_RELIABILITY_FIXTURE_DIR` to the matching frozen fixture generation;
+- `LUMEN_SAVED_RELIABILITY_DIR` to that fresh capture directory;
+- `LUMEN_SAVED_RELIABILITY_LIBRARY` explicitly to `heldout` or `none`.
+
+The replay library condition is independent of the source capture's condition,
+so the same caption timings can be compared with and without enrollment.
+`none` skips enrollment inference. Installed models must match their pinned
+checksums. The test refuses to overwrite `saved.json`.
+
+```bash
+cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --bin lumen \
+  transcription::live_vendor_session::live_vendor_reliability::saved::synthetic_saved_speaker_reliability \
+  -- --ignored --exact --nocapture
+```
+
+Score it with `score-speaker-reliability.mjs`, supplying `--capture` for the
+original capture, `--saved` for `saved.json`, `--manifest` for the frozen
+manifest, and `--truth` for the matching clean or adverse truth file. The scorer
+checks source bytes, capture health, enrollment, and unchanged ordered row
+identities and timing. It reports saved acoustic decisions only. It provides no
+live latency, dwell, persistence, or native UI evidence; live-only limits fail
+as unmeasured. A passing inference test is not an accuracy pass.

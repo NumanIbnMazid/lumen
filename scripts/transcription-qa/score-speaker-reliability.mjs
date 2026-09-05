@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
 import { optimalClusterMapping } from './score-native-speaker-attribution.mjs';
 
 function requireValue(condition, message) {
@@ -159,6 +160,74 @@ function fixtureTruth(manifest, suppliedTruth) {
   return { known, turns, speakers, bySpeaker };
 }
 
+function normalizeProjection(capturedRows, publicSpeakers, profileTruth, profileDisplayNames) {
+  requireValue(
+    Array.isArray(capturedRows) && Array.isArray(publicSpeakers),
+    'snapshot public rows and roster are required'
+  );
+  const roster = new Map(
+    publicSpeakers.map((speaker) => {
+      requireValue(
+        Number.isInteger(speaker.speaker) &&
+          typeof speaker.match_source === 'string' &&
+          (speaker.display_name === null || typeof speaker.display_name === 'string'),
+        'public speaker state is invalid'
+      );
+      return [speaker.speaker, speaker];
+    })
+  );
+  const rows = capturedRows
+    .map((row) => {
+      requireValue(
+        Number.isFinite(row.start_ms) &&
+          Number.isFinite(row.end_ms) &&
+          row.start_ms >= 0 &&
+          row.end_ms >= row.start_ms,
+        'captured row bounds are invalid'
+      );
+      requireValue(
+        row.speaker === null || Number.isInteger(row.speaker),
+        'captured cluster state is invalid'
+      );
+      const publicSpeaker = roster.get(row.speaker);
+      const visibleCluster =
+        !!publicSpeaker && publicSpeaker.match_source.toLowerCase() !== 'provisional';
+      const named = visibleCluster && !!publicSpeaker.display_name?.trim();
+      const profileAlias =
+        publicSpeaker?.profile_id == null ? null : (profileTruth[publicSpeaker.profile_id] ?? null);
+      const hasProfile = publicSpeaker?.profile_id != null;
+      const displayAlias = publicSpeaker?.display_name?.trim();
+      const nameProfile = Object.keys(profileDisplayNames).find(
+        (profile) => profileDisplayNames[profile] === displayAlias
+      );
+      const nameAlias = named && nameProfile ? (profileTruth[nameProfile] ?? null) : null;
+      return {
+        start: row.start_ms,
+        end: row.end_ms,
+        cluster: row.speaker === null ? null : String(row.speaker),
+        visibleCluster,
+        provisional: publicSpeaker?.match_source.toLowerCase() === 'provisional',
+        named,
+        nameKey: named ? displayAlias : null,
+        nameAlias,
+        profileAlias,
+        hasProfile,
+      };
+    })
+    .filter((row) => row.end > row.start);
+  const unique = new Map(rows.map((row) => [JSON.stringify(row), row]));
+  return {
+    rows: [...unique.values()],
+    duplicateRows: rows.length - unique.size,
+    namedSpeakerCount: [...roster.values()].filter(
+      (speaker) =>
+        speaker.match_source.toLowerCase() !== 'provisional' && speaker.display_name?.trim()
+    ).length,
+    profileSpeakerCount: [...roster.values()].filter((speaker) => speaker.profile_id != null)
+      .length,
+  };
+}
+
 // Capture normalization is kept separate from scoring: an unconfirmed engine
 // name must never enter the fixed-identity evaluation as a public identity.
 function normalizeCapture(capture) {
@@ -193,74 +262,14 @@ function normalizeCapture(capture) {
       'snapshot elapsed times must not decrease'
     );
     previous = snapshot.elapsed_ms;
-    requireValue(
-      Array.isArray(snapshot.rows) && Array.isArray(snapshot.ui_speakers),
-      'snapshot public rows and roster are required'
-    );
-    const roster = new Map(
-      snapshot.ui_speakers.map((speaker) => {
-        requireValue(
-          Number.isInteger(speaker.speaker) &&
-            typeof speaker.match_source === 'string' &&
-            (speaker.display_name === null || typeof speaker.display_name === 'string'),
-          'public speaker state is invalid'
-        );
-        return [speaker.speaker, speaker];
-      })
-    );
-    const rows = snapshot.rows
-      .map((row) => {
-        requireValue(
-          Number.isFinite(row.start_ms) &&
-            Number.isFinite(row.end_ms) &&
-            row.start_ms >= 0 &&
-            row.end_ms >= row.start_ms,
-          'captured row bounds are invalid'
-        );
-        requireValue(
-          row.speaker === null || Number.isInteger(row.speaker),
-          'captured cluster state is invalid'
-        );
-        const publicSpeaker = roster.get(row.speaker);
-        const visibleCluster =
-          !!publicSpeaker && publicSpeaker.match_source.toLowerCase() !== 'provisional';
-        const named = visibleCluster && !!publicSpeaker.display_name?.trim();
-        const profileAlias =
-          publicSpeaker?.profile_id == null
-            ? null
-            : (capture.profile_truth[publicSpeaker.profile_id] ?? null);
-        const hasProfile = publicSpeaker?.profile_id != null;
-        const displayAlias = publicSpeaker?.display_name?.trim();
-        const nameProfile = Object.keys(capture.profile_display_names).find(
-          (profile) => capture.profile_display_names[profile] === displayAlias
-        );
-        const nameAlias =
-          named && nameProfile ? (capture.profile_truth[nameProfile] ?? null) : null;
-        return {
-          start: row.start_ms,
-          end: row.end_ms,
-          cluster: row.speaker === null ? null : String(row.speaker),
-          visibleCluster,
-          provisional: publicSpeaker?.match_source.toLowerCase() === 'provisional',
-          named,
-          nameKey: named ? displayAlias : null,
-          nameAlias,
-          profileAlias,
-          hasProfile,
-        };
-      })
-      .filter((row) => row.end > row.start);
-    const unique = new Map(rows.map((row) => [JSON.stringify(row), row]));
     const normalized = {
+      ...normalizeProjection(
+        snapshot.rows,
+        snapshot.ui_speakers,
+        capture.profile_truth,
+        capture.profile_display_names
+      ),
       elapsed: snapshot.elapsed_ms,
-      rows: [...unique.values()],
-      duplicateRows: rows.length - unique.size,
-      namedSpeakerCount: [...roster.values()].filter(
-        (speaker) =>
-          speaker.match_source.toLowerCase() !== 'provisional' && speaker.display_name?.trim()
-      ).length,
-      profileSpeakerCount: [...roster.values()].filter((speaker) => speaker.profile_id != null)
-        .length,
     };
     if (snapshots.at(-1)?.elapsed === normalized.elapsed) snapshots.pop();
     snapshots.push(normalized);
@@ -671,6 +680,141 @@ export function scoreSpeakerReliability({
   return result;
 }
 
+export function scoreSavedSpeakerReliability({
+  saved,
+  sourceCapture,
+  sourceCaptureBytes,
+  manifest,
+  manifestBytes,
+  truth: suppliedTruth,
+  truthBytes,
+}) {
+  const hash = (bytes) => createHash('sha256').update(bytes).digest('hex');
+  requireValue(
+    typeof sourceCaptureBytes === 'string' || Buffer.isBuffer(sourceCaptureBytes),
+    'exact source capture bytes required'
+  );
+  requireValue(
+    saved?.schema_version === 1 &&
+      saved.lane === 'offline_saved_acoustic_attribution' &&
+      saved.source_capture_sha256 === hash(sourceCaptureBytes) &&
+      JSON.stringify(JSON.parse(sourceCaptureBytes.toString())) === JSON.stringify(sourceCapture),
+    'saved result source binding differs'
+  );
+  const sourceScore = scoreSpeakerReliability({
+    capture: sourceCapture,
+    manifest,
+    manifestBytes,
+    truth: suppliedTruth,
+    truthBytes,
+  });
+  requireValue(sourceScore.captureValidity.valid, 'unhealthy source capture');
+  requireValue(sourceScore.provenance.truthHashChecked, 'saved scoring requires exact truth bytes');
+  requireValue(
+    sourceCapture.vendor !== 'soniox' || sourceScore.captureValidity.wireDeliveryMeasured,
+    'source wire delivery was not measured'
+  );
+  for (const key of ['fixture_id', 'variant', 'manifest_sha256', 'truth_sha256'])
+    requireValue(saved[key] === sourceCapture[key], 'saved fixture generation differs');
+  requireValue(
+    saved.source_vendor === sourceCapture.vendor &&
+      saved.source_library_mode === sourceCapture.library_mode,
+    'source condition differs'
+  );
+  requireValue(['heldout', 'none'].includes(saved.library_mode), 'invalid saved library condition');
+  for (const key of ['embedding_model_sha256', 'segmentation_model_sha256'])
+    requireValue(/^[a-f0-9]{64}$/.test(saved[key]), 'saved model identity required');
+  const enrolled = saved.library_mode === 'heldout' ? manifest.enrollment : [];
+  const expectedEnrollment = enrolled.map((clip) => ({
+    profile_id: clip.speaker,
+    pcm_sha256: clip.pcmSha256,
+    source_start: clip.sourceStart,
+    source_end: clip.sourceEnd,
+    used_start: 0,
+    used_end: Math.floor((clip.sourceEnd - clip.sourceStart) / 2),
+  }));
+  requireValue(
+    isDeepStrictEqual(saved.enrollment, expectedEnrollment) &&
+      JSON.stringify(saved.profiles) === JSON.stringify(enrolled.map((clip) => clip.speaker)),
+    'saved enrollment differs from replay condition'
+  );
+  const original = sourceCapture.final_snapshot.rows;
+  requireValue(
+    Array.isArray(saved.rows) && saved.rows.length === original.length && saved.rows.length <= 1000,
+    'saved rows must preserve source count'
+  );
+  const ids = new Set();
+  const roster = new Map();
+  for (const [index, row] of saved.rows.entries()) {
+    requireValue(
+      Number.isSafeInteger(row.row) && row.row >= 0 && !ids.has(row.row),
+      'saved row identity invalid'
+    );
+    ids.add(row.row);
+    for (const key of ['row', 'start_ms', 'end_ms'])
+      requireValue(
+        Number.isSafeInteger(row[key]) && row[key] === original[index][key],
+        'saved source row changed'
+      );
+    requireValue(
+      (row.cluster === null || (Number.isSafeInteger(row.cluster) && row.cluster >= 0)) &&
+        (row.profile_id === null ||
+          (typeof row.profile_id === 'string' &&
+            row.profile_id.length > 0 &&
+            row.profile_id.length <= 64 &&
+            row.cluster !== null)),
+      'saved decision invalid'
+    );
+    if (row.cluster !== null) {
+      const speaker = {
+        speaker: row.cluster,
+        profile_id: row.profile_id,
+        display_name: row.profile_id === null ? null : `Synthetic ${row.profile_id}`,
+        match_source: 'acoustic',
+      };
+      requireValue(
+        !roster.has(row.cluster) || roster.get(row.cluster).profile_id === row.profile_id,
+        'saved cluster has conflicting profile decisions'
+      );
+      roster.set(row.cluster, speaker);
+    }
+  }
+  const profileTruth = Object.fromEntries(enrolled.map((clip) => [clip.speaker, clip.speaker]));
+  const profileNames = Object.fromEntries(
+    enrolled.map((clip) => [clip.speaker, `Synthetic ${clip.speaker}`])
+  );
+  const projection = normalizeProjection(
+    saved.rows.map((row) => ({ ...row, speaker: row.cluster })),
+    [...roster.values()],
+    profileTruth,
+    profileNames
+  );
+  const truth = fixtureTruth(manifest, suppliedTruth);
+  if (saved.library_mode === 'none') truth.known.clear();
+  return {
+    schemaVersion: 1,
+    lane: 'offline_saved_acoustic_attribution',
+    libraryMode: saved.library_mode,
+    formalDer: false,
+    method: 'source_utterance_interval_coverage',
+    sourceCaptureSha256: saved.source_capture_sha256,
+    sourceVendor: saved.source_vendor,
+    sourceLibraryMode: saved.source_library_mode,
+    provenance: sourceScore.provenance,
+    embeddingModelSha256: saved.embedding_model_sha256,
+    segmentationModelSha256: saved.segmentation_model_sha256,
+    captureValidity: { valid: true, reasons: [], scope: 'frozen_source_and_saved_row_contract' },
+    sourceCaptureValidity: sourceScore.captureValidity,
+    terminal: scoreSnapshot(projection, truth, saved.library_mode),
+    limitations: [
+      'Saved acoustic decisions on frozen caption rows; not persistence, UI, or a new vendor session.',
+      'Model hashes are attested by the pinned producer; the scorer does not read local model files.',
+      'Source utterances include pauses and overlap; this is not formal DER.',
+      'No live latency, dwell, or correction speed is measured.',
+    ],
+  };
+}
+
 export function checkLimits(score, limits = {}) {
   return Object.entries(limits).map(([path, maximum]) => {
     const value = path.split('.').reduce((entry, key) => entry?.[key], score);
@@ -696,9 +840,9 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
     for (let i = 2; i < process.argv.length; i += 2) {
       const flag = process.argv[i];
       requireValue(
-        ['--capture', '--manifest', '--truth', '--limits', '--out'].includes(flag) &&
+        ['--capture', '--manifest', '--truth', '--limits', '--out', '--saved'].includes(flag) &&
           process.argv[i + 1],
-        'usage: score-speaker-reliability.mjs --capture file --manifest file [--truth file] [--limits file] [--out file]'
+        'usage: score-speaker-reliability.mjs --capture file --manifest file [--truth file] [--saved file (requires --truth)] [--limits file] [--out file]'
       );
       args[flag.slice(2)] = process.argv[i + 1];
     }
@@ -706,13 +850,21 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
     const read = (file) => JSON.parse(readFileSync(file, 'utf8'));
     const manifestBytes = readFileSync(args.manifest);
     const truthBytes = args.truth ? readFileSync(args.truth) : undefined;
-    const score = scoreSpeakerReliability({
+    const input = {
       capture: read(args.capture),
       manifest: JSON.parse(manifestBytes.toString()),
       manifestBytes,
       truth: truthBytes ? JSON.parse(truthBytes.toString()) : undefined,
       truthBytes,
-    });
+    };
+    const score = args.saved
+      ? scoreSavedSpeakerReliability({
+          ...input,
+          saved: read(args.saved),
+          sourceCapture: input.capture,
+          sourceCaptureBytes: readFileSync(args.capture),
+        })
+      : scoreSpeakerReliability(input);
     if (args.limits) score.limits = checkLimits(score, read(args.limits));
     const output = `${JSON.stringify(score, null, 2)}\n`;
     if (args.out) writeFileSync(args.out, output);

@@ -15,6 +15,9 @@ const MAX_ROWS: usize = 1_000;
 const MAX_CAPTURED_ROWS: usize = 300_000;
 const SAMPLE_INTERVAL: Duration = Duration::from_millis(100);
 
+#[path = "saved_vendor_reliability.rs"]
+mod saved;
+
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SourceClip {
