@@ -3,7 +3,7 @@
 **Status:** In Progress
 **Issue:** #419
 **Created:** 2026-09-05
-**Updated:** 2026-09-05
+**Updated:** 2026-09-06
 **Landed:**
 **Owner:** Numan Ibn Mazid
 **Track:** desktop-quality
@@ -52,6 +52,13 @@ The incoming library guard, saved local separation constraints, and preservation
 Fresh natural-audio captures completed across all three vendors. Terminal attribution of transcribed rows scored 90.3–96.8% against their dominant reference speaker; this conditional measure excludes missing transcription and is not diarization error rate. A separate saved-output comparison exposed a row-size dependency: word-sized Speechmatics rows produced 127 clusters. Saved attribution is being rebuilt around independent acoustic spans while preserving original transcription rows. Live source-specific correction and anonymous separation remain in progress. The fresh caption replay suite has 12 failures out of 118 tests, including excessive unknown-speaker dwell; final gates have not passed.
 
 The interrupted session preserved committed changes and all six vendor results, but temporary uncommitted worker changes were lost. Remaining workers now use durable worktrees and will rerun verification on reconstructed source. The scoped debugger, implementer and independent reviewer roles are continuing; the previously selected repository verification skill remains applicable at the final gate. Main has not been updated yet.
+
+## Current repair and review — 2026-09-06
+Source-specific caption rendering is integrated after independent review. It preserves an explicitly withdrawn identity, applies a newer correction only to its source fragment, rejects stale snapshots, and keeps repeated words and partial text intact. The final focused frontend suite passed 242 tests across 13 files; desktop typechecking passed. Browser checks covered the changed caption states in Daybreak and Midnight. This does not establish native UI or acoustic accuracy.
+
+The new saved acoustic-span candidate sharply reduces wrong assignments, but rejects too many coarse caption rows. On frozen natural-audio inputs, correctly attributed source intervals changed from 8.2 to 91.5 seconds for Speechmatics, 84.2 to 66.1 for Soniox, and 107.6 to 56.9 for ElevenLabs. The denominator is 139.45 source-speaker seconds, counting overlapping speakers separately. These are failing candidate results. Further diagnostics will separate acoustic support from row-level refusal; the candidate is not approved for release.
+
+Independent review caught an unreachable original-source correction predicate and a short-evidence case that could invent separate speakers from noisy local boundaries. Both are under repair with concrete regression controls. The shared strict frame-support helper is reviewed and integrated. A separate caption replay investigation found one lossless late-boundary repair causing visible line reflow; the existing stability gate remains failed. Final cross-vendor, short/adverse, native, and clean-commit parity checks remain outstanding. Main has not been updated.
 
 ## Working assumptions and capabilities — 2026-09-05
 M1 supervised work, one accountable root with up to three bounded workers. Discovery reviewed available skills, agents, and governed commands. Selected debugger and explorer agents for independent failure mechanisms; reviewer/verifier roles at their phase boundaries. Use repository live testing runbook and fixture registry; add database or provider skills only when those domains are touched. Budget follows repository ceilings, with checkpoints per unit. Perfect accuracy on arbitrary audio cannot be promised; observed failures and coverage gaps remain explicit.
