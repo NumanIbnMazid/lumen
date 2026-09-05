@@ -220,6 +220,17 @@ impl LibraryMatchContext<'_> {
                     }
                     _ => best_profile,
                 };
+                if chosen != best_profile
+                    && self.negatives.get(chosen).is_some_and(|negatives| {
+                        gates::negative_evidence_blocks_match(
+                            centroid,
+                            negatives,
+                            self.match_threshold,
+                        )
+                    })
+                {
+                    return BorrowedLibraryMatch::Unknown;
+                }
                 BorrowedLibraryMatch::Match {
                     profile_id: chosen,
                     cosine: best_cos,

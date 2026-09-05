@@ -1673,6 +1673,42 @@ fn controlled_library_candidates_keep_canonical_duplicate_lookup() {
 }
 
 #[test]
+fn established_duplicate_must_respect_its_own_correction_negative() {
+    for blocks in [false, true] {
+        let e = engine();
+        e.load_profile_embeddings(vec![
+            ("best".into(), voice_a()),
+            ("established".into(), voice_a_take2()),
+        ]);
+        assert!(e.register_manual_cluster("holder", "M1", None, Some("established")));
+        let cluster = e.resolve_label("S1").unwrap().cluster_id;
+        e.observe_turn_embedding("S1", &voice_a()).unwrap();
+        let baseline = e.seeded_acoustic_library_match(&cluster);
+        e.load_profile_negatives(vec![(
+            "established".into(),
+            if blocks { voice_a() } else { voice_b() },
+        )]);
+        let decision = e.seeded_acoustic_library_match(&cluster);
+        if blocks {
+            assert_eq!(decision, LibraryMatchVerdict::Unknown);
+        } else {
+            assert_eq!(decision, baseline);
+            match decision {
+                LibraryMatchVerdict::Match {
+                    profile_id, cosine, ..
+                } => {
+                    assert_eq!(profile_id, "established");
+                    assert!((cosine - 1.0).abs() < 0.00001);
+                }
+                other => {
+                    panic!("unrelated negative must retain the established duplicate: {other:?}")
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn stale_library_refresh_preserves_session_corrections_after_persist_drain() {
     for previously_loaded in [false, true] {
         let e = engine();

@@ -2407,7 +2407,7 @@ impl SpeakerEngine {
             .saturating_mul(8)
             .saturating_add(st.clusters.capacity().saturating_mul(4))
             .saturating_add(references.saturating_mul(4))
-            .saturating_add(64);
+            .saturating_add(96);
         if st.clusters.len() > MAX_SESSION_CLUSTERS
             || st.profile_embeddings.len() > capacity
             || visits.saturating_add(cost) > 800_000
@@ -2546,8 +2546,8 @@ impl SpeakerEngine {
             return Ok(allowed);
         }
         // Capacity includes empty hash buckets. Each exact matcher visits the
-        // library twice, duplicate pairs, reference pairs, a negative bucket
-        // (bounded to 16), and at most two meeting-roster scans. Reserve the
+        // library twice, duplicate pairs, reference pairs, two negative buckets
+        // (bounded to 16 each), and at most two meeting-roster scans. Reserve the
         // worst case before scanning so exhaustion never means "Unknown".
         let per_match = state
             .profile_embeddings
@@ -2555,7 +2555,7 @@ impl SpeakerEngine {
             .saturating_mul(4)
             .saturating_add(references.saturating_mul(2))
             .saturating_add(state.clusters.capacity().saturating_mul(2))
-            .saturating_add(32);
+            .saturating_add(48);
         let cost = per_match
             .saturating_mul(candidates.len().saturating_add(1))
             .saturating_add(candidates.len().saturating_mul(20));
