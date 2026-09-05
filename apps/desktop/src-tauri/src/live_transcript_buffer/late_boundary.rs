@@ -115,7 +115,7 @@ pub struct LateBoundaryRepair {
     pub support_visits: usize,
 }
 
-fn automatic(row: &LiveTranscriptSegment, buffer: &LiveTranscriptBuffer) -> bool {
+pub(super) fn automatic(row: &LiveTranscriptSegment, buffer: &LiveTranscriptBuffer) -> bool {
     let safe_reason = matches!(
         row.speaker_update_reason.as_deref(),
         None | Some(LOCAL_FIRST_WINDOW)
@@ -128,7 +128,8 @@ fn automatic(row: &LiveTranscriptSegment, buffer: &LiveTranscriptBuffer) -> bool
             | Some("elevenlabs_local_timeline")
             | Some(REASON)
     );
-    safe_reason
+    !row.source_attribution_locked
+        && safe_reason
         && row
             .speaker_id
             .as_deref()

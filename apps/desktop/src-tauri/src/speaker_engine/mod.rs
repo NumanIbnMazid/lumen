@@ -222,6 +222,13 @@ pub struct ClusterRowEvidence {
     pub duration_ms: i64,
 }
 
+/// The refusal and its version are captured under the same engine lock.
+#[derive(Debug)]
+pub(crate) struct SourceIdentityConflict {
+    pub(crate) cluster_id: String,
+    pub(crate) revision: (u64, u64),
+}
+
 /// Outcome of feeding a turn embedding to a label (LUM-0055).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TurnEmbeddingOutcome {
@@ -230,6 +237,12 @@ pub struct TurnEmbeddingOutcome {
     /// A fresh cluster was forked: the audio says this label now carries a
     /// different physical voice than the cluster's established centroid.
     pub forked: bool,
+}
+
+pub(crate) enum SourceIdentityDecision {
+    Retain,
+    Assign(String),
+    Withdraw,
 }
 
 /// Verdict of an acoustic voice-library match for a cluster (LUM-0055
@@ -1729,6 +1742,15 @@ impl SpeakerEngine {
         label: &str,
         embedding: &[f32],
     ) -> Option<TurnEmbeddingOutcome> {
+        self.observe_turn_embedding_with_conflict(label, embedding)?
+            .ok()
+    }
+
+    pub(crate) fn observe_turn_embedding_with_conflict(
+        &self,
+        label: &str,
+        embedding: &[f32],
+    ) -> Option<Result<TurnEmbeddingOutcome, SourceIdentityConflict>> {
         if self.legacy_cluster_state_over_capacity() || !is_usable_embedding(embedding) {
             return None;
         }
@@ -1779,12 +1801,15 @@ impl SpeakerEngine {
                     gates::MIN_CONSECUTIVE_DIVERGENT_TURNS_FOR_FORK,
                 );
                 if refused {
-                    return None;
+                    return Some(Err(SourceIdentityConflict {
+                        cluster_id,
+                        revision: (st.next_assignment_epoch?, st.next_library_identity_epoch?),
+                    }));
                 }
-                return Some(TurnEmbeddingOutcome {
+                return Some(Ok(TurnEmbeddingOutcome {
                     cluster_id,
                     forked: false,
-                });
+                }));
             }
             st.fork_divergence_streak.remove(&label_key);
             let fork_label = Self::next_fork_label(&st)?;
@@ -1804,10 +1829,10 @@ impl SpeakerEngine {
                  distinct from the cluster centroid — vendor writing two voices \
                  under one label)",
             );
-            return Some(TurnEmbeddingOutcome {
+            return Some(Ok(TurnEmbeddingOutcome {
                 cluster_id: fork_id,
                 forked: true,
-            });
+            }));
         }
         // Same-voice (or unsure) turn: any divergence streak is broken.
         st.fork_divergence_streak.remove(&label_key);
@@ -1837,10 +1862,10 @@ impl SpeakerEngine {
                 return None;
             }
         }
-        Some(TurnEmbeddingOutcome {
+        Some(Ok(TurnEmbeddingOutcome {
             cluster_id,
             forked: false,
-        })
+        }))
     }
 
     /// Acoustic-first assignment (LUM-0066) for a turn that has NO usable
@@ -2196,6 +2221,132 @@ impl SpeakerEngine {
         }
         cluster.updated_at = Some(now_ms());
         true
+    }
+
+    /// A clean re-extraction is evidence about one source, not a second
+    /// independent observation to add to the meeting centroid.
+    pub(crate) fn source_identity_decision(
+        &self,
+        previous: &str,
+        incoming: &[f32],
+        expected: (u64, u64),
+    ) -> Option<SourceIdentityDecision> {
+        if self.legacy_cluster_state_over_capacity() || !is_usable_embedding(incoming) {
+            return None;
+        }
+        let state = self.read();
+        if (
+            state.acoustic_assignment_epoch,
+            state.library_identity_epoch,
+        ) != expected
+        {
+            return None;
+        }
+        let old = state.clusters.get(previous)?;
+        if matches!(old.identity, Identity::Manual { .. }) {
+            return None;
+        }
+        // A dimension mismatch is malformed evidence, not an unfamiliar voice.
+        // The matcher reports dissimilarity for it, which must not withdraw an
+        // otherwise valid source identity.
+        if old.embedding.as_ref()?.len() != incoming.len() {
+            return None;
+        }
+        // This is the actual naming verdict, including cohort normalization,
+        // negatives and duplicate profiles. The stronger incoming-veto helper
+        // serves a different question and must not add a second raw floor here.
+        let source_match = |embedding: &[f32]| {
+            self.acoustic_library_match_embedding(
+                &state,
+                embedding,
+                1,
+                state
+                    .profile_embeddings
+                    .iter()
+                    .map(|(id, vector)| (id.as_str(), vector.as_slice())),
+                state.profile_embeddings.len(),
+            )
+        };
+        let source_profile = |embedding: &[f32]| match source_match(embedding) {
+            LibraryMatchVerdict::Match { profile_id, .. } => Some(profile_id),
+            _ => None,
+        };
+        let old_profile = old
+            .identity
+            .profile_id()
+            .map(str::to_string)
+            .or_else(|| source_profile(old.embedding.as_deref()?))?;
+        let incoming_profile = match source_match(incoming) {
+            LibraryMatchVerdict::Match { profile_id, .. } => profile_id,
+            LibraryMatchVerdict::Unknown => return Some(SourceIdentityDecision::Withdraw),
+            LibraryMatchVerdict::NoEvidence => return None,
+        };
+        if incoming_profile == old_profile
+            || gates::cosine_similarity(
+                state.profile_embeddings.get(&incoming_profile)?,
+                state.profile_embeddings.get(&old_profile)?,
+            ) >= gates::MIN_COSINE_FOR_DUPLICATE_PROFILES
+        {
+            return Some(SourceIdentityDecision::Retain);
+        }
+        let target = state
+            .clusters
+            .values()
+            .filter_map(|candidate| {
+                if candidate.id == previous {
+                    return None;
+                }
+                let centroid = candidate.embedding.as_deref()?;
+                let profile = candidate
+                    .identity
+                    .profile_id()
+                    .map(str::to_string)
+                    .or_else(|| source_profile(centroid))?;
+                if profile != incoming_profile
+                    || !self.library_allows_cluster_observation(
+                        &state,
+                        candidate,
+                        incoming,
+                        Some(&incoming_profile),
+                    )
+                {
+                    return None;
+                }
+                let cosine = gates::cosine_similarity(centroid, incoming);
+                // The incoming crop already passed the complete single-
+                // observation library matcher. Reuse ordinary existing-cluster
+                // admission here; the naming floor is not a second pairwise
+                // requirement between two different utterances of that voice.
+                (cosine >= self.match_threshold).then_some((candidate.id.as_str(), cosine))
+            })
+            .max_by(|a, b| a.1.total_cmp(&b.1).then_with(|| b.0.cmp(a.0)))
+            .map(|(id, _)| id.to_string());
+        Some(
+            target
+                .map(SourceIdentityDecision::Assign)
+                .unwrap_or(SourceIdentityDecision::Withdraw),
+        )
+    }
+
+    pub(crate) fn with_source_identity_revision<T>(
+        &self,
+        expected: (u64, u64),
+        previous: &str,
+        operation: impl FnOnce() -> T,
+    ) -> Option<T> {
+        let state = self.read();
+        if (
+            state.acoustic_assignment_epoch,
+            state.library_identity_epoch,
+        ) != expected
+            || state
+                .clusters
+                .get(previous)
+                .is_none_or(|cluster| matches!(cluster.identity, Identity::Manual { .. }))
+        {
+            return None;
+        }
+        Some(operation())
     }
 
     /// Reuse an independently resolved same-window sibling for a turn whose

@@ -13,6 +13,8 @@
 //! download, evicted audio, short/quiet turns — all degrade to "no acoustic
 //! evidence", never to a blocked transcript path.
 
+mod source_correction;
+
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::{Arc, OnceLock, Weak};
@@ -1400,6 +1402,7 @@ fn worker_loop(
     // one or two contexts after its first, and this list is what lets the
     // first sighting's rows heal when the voice is finally born.
     let mut pending_first_sightings: Vec<PendingFirstSighting> = Vec::new();
+    let mut source_corrections = source_correction::SourceCorrections::default();
     while let Some(input) =
         receive_next_work_or_plan(&rx, &priority_rx, &boundary_rx, boundary_planner.results())
     {
@@ -1481,6 +1484,7 @@ fn worker_loop(
                 // context, followed by the drain barrier the caller waits on.
                 if let Some(buf) = buffer.upgrade() {
                     drain_pending_first_sightings(&buf, &mut pending_first_sightings);
+                    source_corrections.finish_stop(&buf, &tap, (&embedder, segmenter.as_ref()));
                 }
                 continue;
             }
@@ -1593,6 +1597,10 @@ fn worker_loop(
                     );
                 }
             }
+            if finalize_pending_after_job {
+                drain_pending_first_sightings(&buf, &mut pending_first_sightings);
+                source_corrections.finish_stop(&buf, &tap, (&embedder, segmenter.as_ref()));
+            }
             acknowledge_pending_drains(&mut pending_drain_acks);
             continue;
         };
@@ -1675,6 +1683,7 @@ fn worker_loop(
         let mut label_forked = false;
         let mut had_embedding = false;
         let mut touched_clusters = std::collections::BTreeSet::new();
+        let mut source_candidates = Vec::new();
         // Sub-turns the segmentation model has already put together.
         //
         // `speaker_turn_spans` assigns every run in this window a local speaker,
@@ -1741,6 +1750,10 @@ fn worker_loop(
                 ranges
             };
         let Some(speaker_transition) = buf.begin_speaker_state_transition() else {
+            if finalize_pending_after_job {
+                drain_pending_first_sightings(&buf, &mut pending_first_sightings);
+                source_corrections.finish_stop(&buf, &tap, (&embedder, segmenter.as_ref()));
+            }
             acknowledge_pending_drains(&mut pending_drain_acks);
             continue;
         };
@@ -1963,15 +1976,27 @@ fn worker_loop(
                             decided
                         }
                     } else {
-                        buf.observe_turn_embedding_for_label(&job.label, &embedding)
-                            .map(|o| {
-                                if o.forked {
-                                    label_forked = true;
-                                }
-                                o.cluster_id
-                            })
+                        source_correction::observe_labelled_source(
+                            &buf,
+                            &speaker_transition,
+                            &job,
+                            acoustic_start_ms,
+                            turn,
+                            &embedding,
+                            &mut source_corrections,
+                        )
+                        .map(|o| {
+                            if o.forked {
+                                label_forked = true;
+                            }
+                            o.cluster_id
+                        })
                     };
                     if let Some(cluster_id) = sub_cluster {
+                        if turn.is_padded() && source_candidates.len() < MAX_PENDING_FIRST_SIGHTINGS
+                        {
+                            source_candidates.push((*turn, cluster_id.clone()));
+                        }
                         if job.label.is_empty() {
                             remember_group_identity(
                                 &mut group_cluster,
@@ -2023,6 +2048,15 @@ fn worker_loop(
                         // them here would silently lose attribution that the
                         // pre-batching code had already recorded.
                         flush_spans(&buf, &mut pending_spans);
+                        drop(speaker_transition);
+                        if finalize_pending_after_job {
+                            drain_pending_first_sightings(&buf, &mut pending_first_sightings);
+                            source_corrections.finish_stop(
+                                &buf,
+                                &tap,
+                                (&embedder, segmenter.as_ref()),
+                            );
+                        }
                         acknowledge_pending_drains(&mut pending_drain_acks);
                         return;
                     }
@@ -2034,6 +2068,10 @@ fn worker_loop(
         drop(speaker_transition);
 
         if !had_embedding {
+            if finalize_pending_after_job {
+                drain_pending_first_sightings(&buf, &mut pending_first_sightings);
+                source_corrections.finish_stop(&buf, &tap, (&embedder, segmenter.as_ref()));
+            }
             acknowledge_pending_drains(&mut pending_drain_acks);
             continue;
         }
@@ -2053,8 +2091,16 @@ fn worker_loop(
                 touched_clusters,
             )
             .publish(&buf);
+            source_corrections.finish_context(
+                &buf,
+                &tap,
+                (&embedder, segmenter.as_ref()),
+                acoustic_start_ms,
+                &source_candidates,
+            );
             if finalize_pending_after_job {
                 drain_pending_first_sightings(&buf, &mut pending_first_sightings);
+                source_corrections.finish_stop(&buf, &tap, (&embedder, segmenter.as_ref()));
             }
             acknowledge_pending_drains(&mut pending_drain_acks);
             continue;
@@ -2110,8 +2156,16 @@ fn worker_loop(
             emit_speaker_updated(&buf);
             emit_speaker_heal(&buf);
         }
+        source_corrections.finish_context(
+            &buf,
+            &tap,
+            (&embedder, segmenter.as_ref()),
+            acoustic_start_ms,
+            &source_candidates,
+        );
         if finalize_pending_after_job {
             drain_pending_first_sightings(&buf, &mut pending_first_sightings);
+            source_corrections.finish_stop(&buf, &tap, (&embedder, segmenter.as_ref()));
         }
         acknowledge_pending_drains(&mut pending_drain_acks);
     }
@@ -2122,6 +2176,7 @@ fn worker_loop(
     // already empty by the time the loop ends.
     if let Some(buf) = buffer.upgrade() {
         drain_pending_first_sightings(&buf, &mut pending_first_sightings);
+        source_corrections.finish_stop(&buf, &tap, (&embedder, segmenter.as_ref()));
     }
 }
 

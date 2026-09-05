@@ -7,6 +7,8 @@
 //! is a thin delegate.
 
 mod late_boundary;
+mod source_identity;
+pub(crate) use source_identity::{AcousticSourceReceipt, SourceCorrectionLane};
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -567,6 +569,7 @@ struct LiveTranscriptSegment {
     speaker_update_reason: Option<String>,
     /// Checked attribution revision used by the sealed boundary coordinator.
     speaker_revision: u64,
+    source_attribution_locked: bool,
     created_at: i64,
 }
 
@@ -2559,6 +2562,7 @@ impl LiveTurnLedger {
 
 /// Live-capture transcript held in RAM until recording stop finalizes.
 pub struct LiveTranscriptBuffer {
+    source_session_id: Uuid,
     meeting_id: String,
     ordered_emitter: OnceLock<crate::transcription::live_common::SessionEmitter>,
     engine: SpeakerEngine,
@@ -2768,6 +2772,7 @@ impl LiveTranscriptBuffer {
             channel_provenance: RwLock::new(None),
             cluster_channel_tally: RwLock::new(HashMap::new()),
             local_timeline_content_epoch: AtomicU64::new(0),
+            source_session_id: Uuid::new_v4(),
             unresolved_local_spans: RwLock::new(VecDeque::with_capacity(LOCAL_TIMELINE_CAP)),
             speaker_state_transition_epoch: AtomicU64::new(0),
             local_first: AtomicBool::new(false),
@@ -2856,6 +2861,10 @@ impl LiveTranscriptBuffer {
             next_revision: current.checked_add(1)?,
             publish_revision: false,
         })
+    }
+
+    fn advance_automatic_row_speaker_revision(row: &mut LiveTranscriptSegment) -> bool {
+        !row.source_attribution_locked && Self::advance_row_speaker_revision(row)
     }
 
     fn advance_row_speaker_revision(row: &mut LiveTranscriptSegment) -> bool {
@@ -3778,7 +3787,11 @@ impl LiveTranscriptBuffer {
                 row.speaker_id.is_some(),
                 row.speaker_update_reason.as_deref(),
             );
-            if !repairable || row.end_ms <= job.start_ms || row.start_ms >= job.end_ms {
+            if row.source_attribution_locked
+                || !repairable
+                || row.end_ms <= job.start_ms
+                || row.start_ms >= job.end_ms
+            {
                 continue;
             }
             if rows.len() >= MAX_SONIOX_BOUNDARY_ROW_DELTAS {
@@ -6479,6 +6492,7 @@ impl LiveTranscriptBuffer {
             speaker_updated_at: None,
             speaker_update_reason: None,
             speaker_revision: 0,
+            source_attribution_locked: false,
             created_at: now,
         };
         segments.push_back(row.clone());
@@ -6569,8 +6583,8 @@ impl LiveTranscriptBuffer {
                 .segments_write()
                 .expect("segments content epoch exhausted");
             if let Some(stored) = segments.iter_mut().find(|stored| stored.id == row.id) {
-                if !Self::advance_row_speaker_revision(stored) {
-                    return (self.snapshot_row(&row), new_speaker);
+                if !Self::advance_automatic_row_speaker_revision(stored) {
+                    return (self.snapshot_row(stored), new_speaker);
                 }
                 stored.speaker_id.clone_from(&row.speaker_id);
                 stored.speaker_updated_at = row.speaker_updated_at;
@@ -7121,7 +7135,7 @@ impl LiveTranscriptBuffer {
                 if row.speaker_id.as_deref() == Some(speaker_id) {
                     return false;
                 }
-                if !Self::advance_row_speaker_revision(row) {
+                if !Self::advance_automatic_row_speaker_revision(row) {
                     return false;
                 }
                 row.speaker_id = Some(speaker_id.to_string());
@@ -7295,7 +7309,7 @@ impl LiveTranscriptBuffer {
                 {
                     continue;
                 }
-                if !Self::advance_row_speaker_revision(row) {
+                if !Self::advance_automatic_row_speaker_revision(row) {
                     continue;
                 }
                 #[cfg(test)]
@@ -7501,7 +7515,7 @@ impl LiveTranscriptBuffer {
             if row.speaker_id != expected_current {
                 continue;
             }
-            if !Self::advance_row_speaker_revision(row) {
+            if !Self::advance_automatic_row_speaker_revision(row) {
                 continue;
             }
             row.speaker_id = Some(target_id);
@@ -7577,7 +7591,7 @@ impl LiveTranscriptBuffer {
                 {
                     continue;
                 }
-                if !Self::advance_row_speaker_revision(row) {
+                if !Self::advance_automatic_row_speaker_revision(row) {
                     continue;
                 }
                 row.speaker_id = Some(speaker_id);
@@ -7629,7 +7643,7 @@ impl LiveTranscriptBuffer {
                 ) else {
                     continue;
                 };
-                if !Self::advance_row_speaker_revision(row) {
+                if !Self::advance_automatic_row_speaker_revision(row) {
                     continue;
                 }
                 row.speaker_id = Some(owner);
@@ -7830,7 +7844,7 @@ impl LiveTranscriptBuffer {
                     .filter(|_| run_examined && !acoustically_contradicted && !vendor_contradicted)
                 {
                     for index in run_start..=run_end {
-                        if !Self::advance_row_speaker_revision(&mut segments[index]) {
+                        if !Self::advance_automatic_row_speaker_revision(&mut segments[index]) {
                             continue;
                         }
                         segments[index].speaker_id = Some(speaker_id.clone());
@@ -8108,7 +8122,7 @@ impl LiveTranscriptBuffer {
             if Self::local_speaker_evidence(timeline.iter(), row.start_ms, row.end_ms).is_some() {
                 continue;
             }
-            if !Self::advance_row_speaker_revision(row) {
+            if !Self::advance_automatic_row_speaker_revision(row) {
                 continue;
             }
             row.speaker_id = None;
@@ -8136,7 +8150,7 @@ impl LiveTranscriptBuffer {
         let now = self.next_live_update_ms();
         for row in segments.iter_mut() {
             if row.speaker_id.as_deref() == Some(from_speaker_id) {
-                if !Self::advance_row_speaker_revision(row) {
+                if !Self::advance_automatic_row_speaker_revision(row) {
                     continue;
                 }
                 row.speaker_id = Some(to_speaker_id.to_string());
@@ -8192,6 +8206,7 @@ impl LiveTranscriptBuffer {
             if !Self::advance_row_speaker_revision(row) {
                 continue;
             }
+            row.source_attribution_locked = false;
             row.speaker_id = speaker_id.map(|s| s.to_string());
             row.speaker_updated_at = Some(now);
             row.speaker_update_reason = Some(reason.to_string());
@@ -8225,11 +8240,33 @@ impl LiveTranscriptBuffer {
         let now = self.next_live_update_ms();
         for row in segments.iter_mut() {
             if row.speaker_id.as_deref() == Some(speaker_id) {
-                if !Self::advance_row_speaker_revision(row) {
+                if !Self::advance_automatic_row_speaker_revision(row) {
                     continue;
                 }
                 row.speaker_updated_at = Some(now);
                 row.speaker_update_reason = Some(reason.to_string());
+            }
+        }
+    }
+
+    /// The engine may remove an intermediate survivor before returning its
+    /// batch. Resolve only that engine-issued chain before projecting rows.
+    fn apply_merge_effects(&self, effects: &[MergeEffect]) {
+        for (index, effect) in effects.iter().enumerate() {
+            let mut canonical = effect.canonical_id.as_str();
+            for later in &effects[index + 1..] {
+                if later.orphan_id == canonical {
+                    canonical = &later.canonical_id;
+                }
+            }
+            if canonical == effect.canonical_id {
+                self.apply_merge_effect(effect);
+            } else {
+                self.apply_merge_effect(&MergeEffect {
+                    orphan_id: effect.orphan_id.clone(),
+                    canonical_id: canonical.to_string(),
+                    reason: effect.reason.clone(),
+                });
             }
         }
     }
@@ -8269,6 +8306,7 @@ impl LiveTranscriptBuffer {
             &effect.canonical_id,
             &effect.reason,
         );
+        self.canonicalize_source_rows_after_merge(effect);
         // Local-first attribution owns live speaker assignment (LUM-0073a2).
         // A merge in the engine removes the orphan cluster and re-points labels,
         // but the local timeline lives in this buffer. If it keeps spans for the
@@ -8960,7 +8998,7 @@ impl LiveTranscriptBuffer {
             if supported {
                 continue;
             }
-            if !Self::advance_row_speaker_revision(row) {
+            if !Self::advance_automatic_row_speaker_revision(row) {
                 continue;
             }
             row.speaker_id = None;
@@ -9054,9 +9092,7 @@ impl LiveTranscriptBuffer {
         };
         let row_evidence = self.cluster_row_evidence();
         let effects = self.engine.consolidate_with_row_evidence(&row_evidence);
-        for effect in &effects {
-            self.apply_merge_effect(effect);
-        }
+        self.apply_merge_effects(&effects);
         !effects.is_empty()
     }
 
@@ -9088,9 +9124,7 @@ impl LiveTranscriptBuffer {
             return false;
         };
         let effects = self.engine.consolidate_local_first();
-        for effect in &effects {
-            self.apply_merge_effect(effect);
-        }
+        self.apply_merge_effects(&effects);
         !effects.is_empty()
     }
 
@@ -9260,6 +9294,7 @@ impl LiveTranscriptBuffer {
                     speaker_updated_at: None,
                     speaker_update_reason: None,
                     speaker_revision: 0,
+                    source_attribution_locked: false,
                     created_at: 0,
                 });
             }
