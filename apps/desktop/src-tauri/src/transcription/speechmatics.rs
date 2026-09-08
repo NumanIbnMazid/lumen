@@ -3368,6 +3368,7 @@ mod tests {
         clippy::await_holding_lock,
         reason = "the loopback regression serializes process-global debug auth and environment state"
     )]
+    #[cfg(debug_assertions)]
     async fn every_managed_socket_reconnect_uses_a_new_speechmatics_credential() {
         let env_guard = crate::sync_util::test_env_lock();
         let _session = crate::sync::supabase_auth::test_session_guard();
@@ -3472,6 +3473,7 @@ mod tests {
         clippy::await_holding_lock,
         reason = "the loopback regression serializes process-global debug auth and environment state"
     )]
+    #[cfg(debug_assertions)]
     async fn stop_during_stalled_managed_remint_cancels_http_and_opens_no_next_socket() {
         let env_guard = crate::sync_util::test_env_lock();
         let _session = crate::sync::supabase_auth::test_session_guard();

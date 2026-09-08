@@ -94,7 +94,7 @@ pub fn normalize_term(raw: &str) -> Option<String> {
         return None;
     }
     let chars = collapsed.chars().count();
-    if chars < MIN_TERM_CHARS || chars > MAX_TERM_CHARS {
+    if !(MIN_TERM_CHARS..=MAX_TERM_CHARS).contains(&chars) {
         return None;
     }
     // A term with no letter or digit anywhere biases nothing and is almost

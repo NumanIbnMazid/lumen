@@ -7049,6 +7049,7 @@ impl LiveTranscriptBuffer {
         g.iter().map(|row| self.snapshot_row(row)).collect()
     }
 
+    #[cfg(test)]
     pub(crate) fn snapshot_lexical_evidence(
         &self,
     ) -> HashMap<String, Vec<TranscriptLexicalEvidenceJson>> {
@@ -8910,6 +8911,7 @@ impl LiveTranscriptBuffer {
     /// Feed a turn's acoustic embedding for a diarization label. May fork
     /// the label onto a fresh cluster when the audio says the vendor is
     /// writing two different voices under one label (D-SPK-1 live defense).
+    #[cfg(test)]
     pub fn observe_turn_embedding_for_label(
         &self,
         label: &str,

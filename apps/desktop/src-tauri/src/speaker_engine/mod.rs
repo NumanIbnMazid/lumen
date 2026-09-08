@@ -563,7 +563,7 @@ enum BoundaryEngineOperation {
     },
     Insert {
         id: String,
-        cluster: Cluster,
+        cluster: Box<Option<Cluster>>,
         alias_label: String,
         alias_target: String,
     },
@@ -602,12 +602,14 @@ pub(crate) struct SealedBoundaryEngineCommit<'a> {
 
 pub(crate) struct BoundaryEngineGarbage {
     displaced_pending_voices: Option<Vec<Vec<f32>>>,
+    retired_insert_boxes: [Option<Box<Option<Cluster>>>; 2],
 }
 
 impl BoundaryEngineGarbage {
     fn empty() -> Self {
         Self {
             displaced_pending_voices: None,
+            retired_insert_boxes: std::array::from_fn(|_| None),
         }
     }
 }
@@ -645,8 +647,7 @@ impl SealedBoundaryEngineCommit<'_> {
         }
         let mut garbage = BoundaryEngineGarbage::empty();
         let mut operation_count = 0usize;
-        #[allow(clippy::unused_enumerate_index)]
-        for (_index, operation) in self.plan.operations.iter_mut().enumerate() {
+        for (index, operation) in self.plan.operations.iter_mut().enumerate() {
             let Some(operation) = operation.take() else {
                 continue;
             };
@@ -669,21 +670,27 @@ impl SealedBoundaryEngineCommit<'_> {
                 }
                 BoundaryEngineOperation::Insert {
                     id,
-                    cluster,
+                    mut cluster,
                     alias_label,
                     alias_target,
                 } => {
-                    debug_assert!(self.state.clusters.insert(id, cluster).is_none());
-                    debug_assert!(self
-                        .state
-                        .alias_index
-                        .insert(alias_label, alias_target)
-                        .is_none());
+                    let previous_cluster = self.state.clusters.insert(
+                        id,
+                        cluster
+                            .take()
+                            .expect("sealed insertion cluster prevalidated"),
+                    );
+                    let previous_alias = self.state.alias_index.insert(alias_label, alias_target);
+                    debug_assert!(previous_cluster.is_none());
+                    debug_assert!(previous_alias.is_none());
+                    // The allocation belongs to planning; retire its empty
+                    // owner after the coordinator releases every commit lock.
+                    garbage.retired_insert_boxes[index] = Some(cluster);
                 }
             }
             #[cfg(test)]
             {
-                allocation_marks[_index + 1] =
+                allocation_marks[index + 1] =
                     crate::live_transcript_buffer::boundary_commit_allocations::count();
             }
         }
@@ -1284,12 +1291,13 @@ impl SpeakerEngine {
                 id: id.clone(),
                 alias_label: cluster.label.clone(),
                 alias_target: id,
-                cluster,
+                cluster: Box::new(Some(cluster)),
             });
             operation_index += 1;
         }
         let owned_bytes = projection
             .bytes
+            .saturating_add(insert_count * std::mem::size_of::<Option<Cluster>>())
             .saturating_add(MAX_BOUNDARY_LIBRARY_SCRATCH_BYTES)
             .saturating_add(
                 simulated
@@ -1717,6 +1725,7 @@ impl SpeakerEngine {
     ///
     /// Never creates a cluster for an unseen label: embeddings trail finals,
     /// so a missing label means the turn was already superseded.
+    #[cfg(test)]
     pub fn observe_turn_embedding(
         &self,
         label: &str,
@@ -1880,6 +1889,7 @@ impl SpeakerEngine {
     /// The legacy ungated entry point stays: it is the baseline the offline
     /// sweep and most engine tests are written against. Live paths (the
     /// embedding worker, and the offline legs that model it) use this one.
+    #[cfg(test)]
     pub fn assign_turn_acoustically_corroborated(&self, embedding: &[f32]) -> AcousticAssignment {
         match self.assign_turn_acoustically_inner(embedding, false, false, true) {
             InnerAssignment::Matched(id) => AcousticAssignment::Matched(id),
@@ -4578,6 +4588,59 @@ mod atomic_boundary_contract_tests {
         let mut value = vec![0.0; 256];
         value[index % 256] = 1.0;
         value
+    }
+
+    #[test]
+    fn sealed_boundary_insert_commits_cluster_and_alias_without_debug_assertions() {
+        let engine = SpeakerEngine::new("boundary-insert-release-semantics".into());
+        let cancelled = std::sync::atomic::AtomicBool::new(false);
+        let inputs = [0, 1].map(|axis| {
+            Some(BoundaryEmbeddingInput {
+                embedding: FixedBoundaryEmbedding::from_slice(&basis(axis)).unwrap(),
+                padded: false,
+            })
+        });
+        let plan = engine
+            .plan_local_boundary_assignments(inputs, &cancelled)
+            .unwrap();
+        let expected = plan.result_cluster_ids();
+        let mut commit = engine.prepare_local_boundary_commit(plan).unwrap();
+        let (output, allocation) =
+            crate::live_transcript_buffer::boundary_commit_allocations::measure_detailed(|| {
+                commit.apply_prevalidated()
+            });
+        drop(commit);
+        println!(
+            "boundary-insert probe debug_assertions={}",
+            cfg!(debug_assertions)
+        );
+        assert_eq!(output.operation_count, 2);
+        assert_eq!(
+            engine.boundary_state_counts_for_test().clusters,
+            2,
+            "accepted inserts must mutate the engine in release builds too"
+        );
+        for (axis, id) in expected.into_iter().enumerate() {
+            let id = id.unwrap();
+            assert_eq!(
+                engine
+                    .cluster_id_for_label(&format!("A{}", axis + 1))
+                    .as_deref(),
+                Some(id.as_str())
+            );
+            let (embedding, observations) = engine.embedding_for_cluster(id.as_str()).unwrap();
+            assert_eq!(embedding, basis(axis));
+            assert_eq!(observations, 1);
+        }
+        assert_eq!(
+            allocation.allocations, 0,
+            "commit must allocate nothing under its locks"
+        );
+        assert_eq!(
+            allocation.deallocations, 0,
+            "commit must defer heap cleanup until its locks are released"
+        );
+        drop(output);
     }
 
     #[test]

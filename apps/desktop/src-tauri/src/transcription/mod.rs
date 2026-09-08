@@ -392,7 +392,7 @@ mod kickoff_latch_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, debug_assertions))]
 mod reconnect_injector;
 
 #[cfg(test)]

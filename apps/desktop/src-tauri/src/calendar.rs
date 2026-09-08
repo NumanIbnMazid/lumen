@@ -228,12 +228,10 @@ pub fn parse_ics(text: &str) -> Vec<CalendarEvent> {
             "SUMMARY" => event.title = unescape_text(value.trim()),
             "DTSTART" => event.start_ms = parse_ics_time(&value),
             "DTEND" => event.end_ms = parse_ics_time(&value),
-            "ATTENDEE" => {
-                if event.attendees.len() < MAX_ATTENDEES {
-                    if let Some(name) = attendee_display_name(&params, &value) {
-                        if !event.attendees.contains(&name) {
-                            event.attendees.push(name);
-                        }
+            "ATTENDEE" if event.attendees.len() < MAX_ATTENDEES => {
+                if let Some(name) = attendee_display_name(&params, &value) {
+                    if !event.attendees.contains(&name) {
+                        event.attendees.push(name);
                     }
                 }
             }
