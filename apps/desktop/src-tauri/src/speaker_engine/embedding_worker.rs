@@ -222,13 +222,30 @@ static BOUNDARY_PLANNING_TEST_BARRIER: std::sync::Mutex<Option<BoundaryPlanningT
     std::sync::Mutex::new(None);
 
 #[cfg(test)]
-/// Installs the barrier and hands back the lock that makes it safe to use.
+#[must_use = "keep the scoped owner alive until the planner race assertions finish"]
+struct BoundaryPlanningTestOwner {
+    _owner: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(test)]
+impl Drop for BoundaryPlanningTestOwner {
+    fn drop(&mut self) {
+        // Also retire hooks that were never reached, including panic paths.
+        BOUNDARY_PLANNING_TEST_BARRIER
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
+    }
+}
+
+#[cfg(test)]
+/// Installs the barrier and hands back the owner that makes it safe to use.
 ///
-/// The returned guard is not decorative: `BOUNDARY_PLANNING_TEST_BARRIER` is one
+/// The returned owner is not decorative: `BOUNDARY_PLANNING_TEST_BARRIER` is one
 /// global slot, so a concurrent install overwrites this test's barrier and drops
 /// its `entered` sender — the waiting test then sees `Disconnected`, not a
 /// timeout, which reads as a product deadlock rather than as two tests
-/// colliding. Holding the guard for the test body is what prevents that, and
+/// colliding. Holding the owner for the test body is what prevents that, and
 /// returning it from here is what stops anyone forgetting to.
 fn install_boundary_planning_test_barrier(
     meeting_id: &str,
@@ -236,9 +253,11 @@ fn install_boundary_planning_test_barrier(
 ) -> (
     mpsc::Receiver<()>,
     mpsc::Sender<()>,
-    std::sync::MutexGuard<'static, ()>,
+    BoundaryPlanningTestOwner,
 ) {
-    let guard = crate::sync_util::test_boundary_planner_lock();
+    // Serialize only tests using this one hook. The planner and stop/teardown
+    // threads inside each test remain concurrent, with their original gates.
+    let owner = crate::sync_util::test_boundary_planner_lock();
     let (entered_tx, entered_rx) = mpsc::channel();
     let (release_tx, release_rx) = mpsc::channel();
     *BOUNDARY_PLANNING_TEST_BARRIER
@@ -249,7 +268,11 @@ fn install_boundary_planning_test_barrier(
         entered: entered_tx,
         release: release_rx,
     });
-    (entered_rx, release_tx, guard)
+    (
+        entered_rx,
+        release_tx,
+        BoundaryPlanningTestOwner { _owner: owner },
+    )
 }
 
 #[cfg(test)]
@@ -577,11 +600,12 @@ fn drain_pending_first_sightings(
         total - assigned
     );
     let mut updates = recognize_acoustic_clusters(buf, touched);
-    updates.healed |= reassigned_any
-        || buf
-            .repair_terminal_acoustic_boundaries()
-            .repaired_memberships
-            > 0;
+    // Repair is a required side effect even when a sighting assigned a row.
+    updates.healed |= buf
+        .repair_terminal_acoustic_boundaries()
+        .repaired_memberships
+        > 0;
+    updates.healed |= reassigned_any;
     updates.publish(buf);
 }
 
@@ -2860,7 +2884,7 @@ fn exercise_paused_planner_with_real_worker_for_test(
     drop(metrics_plan);
     let boundary_epoch = request.job.boundary_epoch;
     let generation = request.job.generation;
-    let (entered, release, _planner_guard) =
+    let (entered, release, _barrier_owner) =
         install_boundary_planning_test_barrier(buffer.meeting_id(), stage);
     let (planner, plan_rx) = spawn_boundary_planner(Arc::downgrade(&buffer));
 
@@ -4528,6 +4552,109 @@ mod worker_tests {
     }
 
     #[test]
+    fn terminal_boundary_repair_runs_after_pending_sighting_reassigns_another_row() {
+        use crate::db::TranscriptLexicalEvidenceJson;
+        use crate::live_transcript_buffer::{LocalRangeEvidence, TurnEvidence};
+
+        for pending_reassigns in [false, true] {
+            let buffer = Arc::new(LiveTranscriptBuffer::new(
+                "terminal-repair-after-reassign".into(),
+            ));
+            buffer.set_local_first(true);
+            let epoch = buffer.begin_vendor_epoch("assemblyai");
+            let evidence = TurnEvidence {
+                epoch,
+                provider_token: None,
+                local_evidence: LocalRangeEvidence::None,
+                continues_previous_word: false,
+            };
+            let mixed = buffer
+                .push_final_segment_with_turn_evidence(
+                    0,
+                    4_000,
+                    "Alpha beta.".into(),
+                    None,
+                    None,
+                    None,
+                    vec![
+                        TranscriptLexicalEvidenceJson {
+                            text: "Alpha".into(),
+                            start_ms: 0,
+                            end_ms: 2_000,
+                            score: None,
+                        },
+                        TranscriptLexicalEvidenceJson {
+                            text: "beta".into(),
+                            start_ms: 2_000,
+                            end_ms: 4_000,
+                            score: None,
+                        },
+                    ],
+                    Some(&evidence),
+                )
+                .0;
+            let isolated = buffer
+                .push_final_segment_with_turn_evidence(
+                    5_000,
+                    7_000,
+                    "Another.".into(),
+                    None,
+                    None,
+                    None,
+                    vec![TranscriptLexicalEvidenceJson {
+                        text: "Another".into(),
+                        start_ms: 5_000,
+                        end_ms: 7_000,
+                        score: None,
+                    }],
+                    Some(&evidence),
+                )
+                .0;
+            let mut a = vec![0.0; 256];
+            a[0] = 1.0;
+            let aid = buffer.assign_turn_acoustically(&a).unwrap();
+            let mut b = vec![0.0; 256];
+            b[1] = 1.0;
+            let bid = buffer.originate_pending_voice(&b).unwrap();
+            buffer.record_local_speaker_segment(0, 2_000, aid.clone());
+            buffer.record_local_speaker_segment(2_000, 4_000, bid.clone());
+            let mut pending = if pending_reassigns {
+                vec![PendingFirstSighting {
+                    embedding: a,
+                    start_ms: 5_000,
+                    end_ms: 7_000,
+                }]
+            } else {
+                buffer.record_local_speaker_segment(5_000, 7_000, aid.clone());
+                Vec::new()
+            };
+            assert!(isolated.speaker_id.is_none());
+            buffer.request_soniox_boundary_stop();
+            drain_pending_first_sightings(&buffer, &mut pending);
+            let rows = buffer.snapshot_segments();
+            if pending_reassigns {
+                assert_eq!(
+                    rows.iter()
+                        .find(|row| row.id == isolated.id)
+                        .unwrap()
+                        .speaker_id
+                        .as_deref(),
+                    Some(aid.as_str()),
+                    "the independent pending sighting must assign its own row"
+                );
+            }
+            assert_eq!(rows.len(), 3, "terminal boundary repair must still split the separate mixed row when pending_reassigns={pending_reassigns}");
+            assert_eq!(rows[0].id, mixed.id);
+            assert_eq!(rows[0].speaker_id.as_deref(), Some(aid.as_str()));
+            assert_eq!(rows[1].speaker_id.as_deref(), Some(bid.as_str()));
+            assert_eq!(
+                rows.iter().map(|row| row.text.as_str()).collect::<String>(),
+                "Alpha beta.Another."
+            );
+        }
+    }
+
+    #[test]
     fn pending_sighting_drain_names_a_known_voice_without_transcript_rows() {
         let buffer = Arc::new(LiveTranscriptBuffer::new("drain-recognition".into()));
         buffer.set_local_first(true);
@@ -5452,12 +5579,48 @@ mod worker_tests {
     }
 
     #[test]
+    fn planning_barrier_installations_keep_scoped_exclusive_ownership() {
+        let first = super::install_boundary_planning_test_barrier(
+            "barrier-owner-first",
+            super::BoundaryPlanningPause::AfterEngineProjection,
+        );
+        let (started_tx, started_rx) = mpsc::channel();
+        let (installed_tx, installed_rx) = mpsc::channel();
+        let second = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            let owned = super::install_boundary_planning_test_barrier(
+                "barrier-owner-second",
+                super::BoundaryPlanningPause::AfterEngineProjection,
+            );
+            installed_tx.send(()).unwrap();
+            drop(owned);
+        });
+        started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert!(
+            matches!(
+                installed_rx.recv_timeout(Duration::from_millis(50)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ),
+            "a second test must not replace another test's installed pause hook"
+        );
+        assert!(
+            matches!(first.0.try_recv(), Err(mpsc::TryRecvError::Empty)),
+            "the first test's sender must remain connected until its scoped owner releases it"
+        );
+        drop(first);
+        installed_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("next test installs after the prior scoped owner drops");
+        second.join().unwrap();
+    }
+
+    #[test]
     fn atomic_boundary_one_slot_input_and_result_are_bounded_and_generation_scoped() {
         let buffer = Arc::new(LiveTranscriptBuffer::new("atomic-slots".into()));
         let request = super::boundary_planning_request_fixture(&buffer);
         let second = request.clone();
         let third = request.clone();
-        let (entered, release, _planner_guard) = super::install_boundary_planning_test_barrier(
+        let (entered, release, _barrier_owner) = super::install_boundary_planning_test_barrier(
             buffer.meeting_id(),
             super::BoundaryPlanningPause::AfterEngineProjection,
         );
@@ -5658,7 +5821,7 @@ mod worker_tests {
             let request = super::boundary_planning_request_fixture(&buffer);
             let disconnected_probe = request.clone();
             let weak = Arc::downgrade(&buffer);
-            let (entered, release, _planner_guard) =
+            let (entered, release, _barrier_owner) =
                 super::install_boundary_planning_test_barrier(buffer.meeting_id(), stage);
             let (planner, result_rx) = super::spawn_boundary_planner(weak.clone());
             assert!(planner.try_submit(request));
@@ -5720,7 +5883,7 @@ mod worker_tests {
                 if reconnect { "reconnect" } else { "stop" }
             )));
             let request = super::boundary_planning_request_fixture(&buffer);
-            let (entered, release, _planner_guard) = super::install_boundary_planning_test_barrier(
+            let (entered, release, _barrier_owner) = super::install_boundary_planning_test_barrier(
                 buffer.meeting_id(),
                 super::BoundaryPlanningPause::AfterTimelineChunk,
             );
@@ -6692,7 +6855,7 @@ mod worker_tests {
         let request = super::boundary_planning_request_fixture(&buffer);
         let boundary_epoch = request.job.boundary_epoch;
         let generation = request.job.generation;
-        let (entered, release, _planner_guard) = super::install_boundary_planning_test_barrier(
+        let (entered, release, _barrier_owner) = super::install_boundary_planning_test_barrier(
             buffer.meeting_id(),
             super::BoundaryPlanningPause::AfterEngineProjection,
         );
