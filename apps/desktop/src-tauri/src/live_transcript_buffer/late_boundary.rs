@@ -10,6 +10,7 @@ const MAX_SUPPORT_VISITS: usize = 800_000;
 const MAX_PREPARED_ROWS: usize = 1_024;
 const MAX_SOURCE_BYTES: usize = 64 * 1024;
 const REASON: &str = "late_acoustic_boundary";
+const UNKNOWN_REASON: &str = "late_acoustic_boundary_unknown";
 
 #[derive(Clone, PartialEq)]
 pub(super) struct ReplayReceipt {
@@ -251,13 +252,94 @@ fn distinct(buffer: &LiveTranscriptBuffer, a: &str, b: &str, visits: &mut usize)
     ea.len() == eb.len() && crate::speaker_engine::gates::cosine_similarity(&ea, &eb) < floor
 }
 
+fn protected_unknown(row: &LiveTranscriptSegment) -> bool {
+    row.source_attribution_locked
+        && row.speaker_id.is_none()
+        && row.speaker_update_reason.as_deref() == Some(UNKNOWN_REASON)
+        && !row.lexical_evidence.is_empty()
+}
+
+fn receipted_unknown(
+    row: &LiveTranscriptSegment,
+    ledger: &LiveTurnLedger,
+    rows: &[LiveTranscriptSegment],
+    visits: &mut usize,
+) -> bool {
+    if !protected_unknown(row) {
+        return false;
+    }
+    for receipt in &ledger.boundary_replays {
+        let mut contains_row = false;
+        for id in &receipt.children {
+            if *visits >= MAX_SUPPORT_VISITS {
+                return false;
+            }
+            *visits += 1;
+            contains_row |= id == &row.id;
+        }
+        if !contains_row {
+            continue;
+        }
+        let mut children = Vec::new();
+        for id in &receipt.children {
+            let mut child = None;
+            for current in rows {
+                if *visits >= MAX_SUPPORT_VISITS {
+                    return false;
+                }
+                *visits += 1;
+                if &current.id == id {
+                    child = Some(current);
+                    break;
+                }
+            }
+            let Some(child) = child else {
+                return false;
+            };
+            children.push(child);
+        }
+        if children
+            .first()
+            .is_none_or(|child| child.start_ms != receipt.start_ms)
+            || children
+                .last()
+                .is_none_or(|child| child.end_ms != receipt.end_ms)
+            || children
+                .windows(2)
+                .any(|pair| pair[0].end_ms != pair[1].start_ms)
+            || children.iter().any(|child| {
+                child.turn_epoch != receipt.epoch
+                    || child.provider_turn != receipt.provider
+                    || child.end_ms <= child.start_ms
+                    || child
+                        .lexical_evidence
+                        .iter()
+                        .any(|unit| unit.start_ms < child.start_ms || unit.end_ms > child.end_ms)
+            })
+        {
+            return false;
+        }
+        return children
+            .iter()
+            .map(|child| child.text.as_ref())
+            .collect::<String>()
+            == receipt.text.as_ref()
+            && children
+                .iter()
+                .flat_map(|child| child.lexical_evidence.iter())
+                .eq(receipt.lexical.iter());
+    }
+    false
+}
+
 fn partition(
     buffer: &LiveTranscriptBuffer,
     timeline: &[LocalSpeakerSegment],
     source: &LiveTranscriptSegment,
+    recovery: bool,
     visits: &mut usize,
 ) -> Option<Vec<LiveTranscriptSegment>> {
-    if !automatic(source, buffer) {
+    if !automatic(source, buffer) && !recovery {
         return None;
     }
     if source.lexical_evidence.is_empty() {
@@ -276,7 +358,10 @@ fn partition(
         .lexical_evidence
         .iter()
         .map(|unit| owner(buffer, timeline, unit.start_ms, unit.end_ms, visits))
-        .collect::<Option<_>>()?;
+        .collect();
+    if *visits >= MAX_SUPPORT_VISITS {
+        return None;
+    }
     let mut boundaries = vec![0];
     for index in 1..owners.len() {
         if owners[index] != owners[index - 1] {
@@ -316,13 +401,94 @@ fn partition(
             source.lexical_evidence[last].start_ms
         };
         row.lexical_evidence = source.lexical_evidence[first..last].to_vec();
-        row.speaker_id = Some(owners[first].clone());
+        row.speaker_id = owners[first].clone();
         rows.push(row);
     }
     Some(rows)
 }
 
 impl LiveTranscriptBuffer {
+    /// Synthetic headless captures only: inspect the real predicates without
+    /// applying a plan or exporting acoustic vectors/profile names.
+    #[cfg(test)]
+    pub(crate) fn late_boundary_diagnostic_for_test(&self) -> serde_json::Value {
+        const CAPTURE_ROWS: usize = 32;
+        const CAPTURE_SPANS: usize = 4096;
+        const CAPTURE_WORDS: usize = 512;
+        const CAPTURE_WORD_OVERLAPS: usize = 16;
+        const CAPTURE_DISTINCT_PAIRS: usize = 256;
+        let revisions_before = self.atomic_boundary_revisions_for_test();
+        let engine_before = self.engine.acoustic_assignment_epoch();
+        let timeline = self
+            .local_timeline
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .cloned()
+            .collect::<Vec<_>>();
+        let rows = self
+            .segments
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .rev()
+            .take(CAPTURE_ROWS)
+            .cloned()
+            .collect::<Vec<_>>();
+        let ledger = self
+            .turn_ledger
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let captured_rows = rows.iter().rev().map(|row| {
+            let mut visits = 0;
+            let mut known_owners = Vec::new();
+            let words = row.lexical_evidence.iter().take(CAPTURE_WORDS).map(|word| {
+                let resolved = owner(self, &timeline, word.start_ms, word.end_ms, &mut visits);
+                if let Some(id) = &resolved {
+                    if !known_owners.contains(id) { known_owners.push(id.clone()); }
+                }
+                let overlapping = timeline.iter().filter(|span| span.start_ms < word.end_ms && span.end_ms > word.start_ms)
+                    .take(CAPTURE_WORD_OVERLAPS).map(|span| serde_json::json!({
+                        "startMs":span.start_ms.max(word.start_ms), "endMs":span.end_ms.min(word.end_ms), "clusterId":span.cluster_id
+                    })).collect::<Vec<_>>();
+                let overlaps_truncated = timeline.iter().filter(|span| span.start_ms < word.end_ms && span.end_ms > word.start_ms)
+                    .nth(CAPTURE_WORD_OVERLAPS).is_some();
+                serde_json::json!({"evidence":word, "actualOwner":resolved, "overlappingLocalSpans":overlapping,"overlapsTruncated":overlaps_truncated,
+                    "unresolvedLocalSpeech":self.unresolved_local_speech_at(word.start_ms, word.end_ms)})
+            }).collect::<Vec<_>>();
+            let mut partition_visits = 0;
+            let recovery = receipted_unknown(row,&ledger,&rows,&mut partition_visits);
+            let parts = partition(self, &timeline, row, recovery, &mut partition_visits);
+            let mut distinct_visits = 0;
+            let mut distinct_pairs = Vec::new();
+            'pairs: for (index,a) in known_owners.iter().enumerate() {
+                for b in &known_owners[index+1..] {
+                    if distinct_pairs.len() == CAPTURE_DISTINCT_PAIRS { break 'pairs; }
+                    distinct_pairs.push(serde_json::json!({"from":a,"to":b,"actualDistinct":distinct(self,a,b,&mut distinct_visits)}));
+                }
+            }
+            serde_json::json!({"rowId":row.id,"startMs":row.start_ms,"endMs":row.end_ms,
+                "actualAutomatic":automatic(row,self),"actualLexicalAlignment":align(row).is_some(),
+                "actualPartitionAccepted":parts.is_some(),"partitionRows":parts.as_ref().map(Vec::len),
+                "partitionSupportVisits":partition_visits,"wordSupportVisits":visits,"words":words,
+                "wordsTruncated":row.lexical_evidence.len()>CAPTURE_WORDS,"knownOwnerDistinctPairs":distinct_pairs,
+                "distinctPairsTruncated":known_owners.len()*known_owners.len().saturating_sub(1)/2>CAPTURE_DISTINCT_PAIRS})
+        }).collect::<Vec<_>>();
+        let (plan, outcome) = self.plan_late_boundary_for(true);
+        let revisions_after = self.atomic_boundary_revisions_for_test();
+        let stable = revisions_before.segments == revisions_after.segments
+            && revisions_before.timeline == revisions_after.timeline
+            && revisions_before.transition == revisions_after.transition
+            && engine_before == self.engine.acoustic_assignment_epoch();
+        let result = serde_json::json!({"rows":captured_rows,"rowsTruncated":self.snapshot_segments().len()>CAPTURE_ROWS,
+            "timeline":timeline.iter().take(CAPTURE_SPANS).map(|span| serde_json::json!({"startMs":span.start_ms,"endMs":span.end_ms,"clusterId":span.cluster_id})).collect::<Vec<_>>(),
+            "timelineTruncated":timeline.len()>CAPTURE_SPANS,"terminalPlanAvailable":plan.is_some(),"terminalPlanningOutcome":outcome,
+            "snapshotStable":stable});
+        drop(plan);
+        result
+    }
+
     /// A timestamp cursor shared by creation and later mutation. It also stays
     /// ahead of a correction batch when multiple writes happen in one ms.
     pub(super) fn next_live_update_ms(&self) -> i64 {
@@ -471,14 +637,29 @@ impl LiveTranscriptBuffer {
                 outcome.refused_memberships += 1;
                 continue;
             }
+            let recoveries = source
+                .iter()
+                .map(|row| {
+                    receipted_unknown(row, &expected_ledger, &rows, &mut outcome.support_visits)
+                })
+                .collect::<Vec<_>>();
             let Some(parts) = source
                 .iter()
-                .map(|row| partition(self, &timeline, row, &mut outcome.support_visits))
+                .zip(&recoveries)
+                .map(|(row, recovery)| {
+                    partition(self, &timeline, row, *recovery, &mut outcome.support_visits)
+                })
                 .collect::<Option<Vec<_>>>()
             else {
                 outcome.refused_memberships += 1;
                 continue;
             };
+            if parts.iter().zip(&recoveries).any(|(parts, recovery)| {
+                *recovery && parts.iter().any(|row| row.speaker_id.is_none())
+            }) {
+                outcome.refused_memberships += 1;
+                continue;
+            }
             let mut replacement: Vec<_> = parts.iter().flatten().cloned().collect();
             if prepared_rows + replacement.len() > MAX_PREPARED_ROWS {
                 outcome.refused_memberships += 1;
@@ -489,18 +670,26 @@ impl LiveTranscriptBuffer {
                     replacement[*index].speaker_id != replacement[*index - 1].speaker_id
                 })
                 .collect();
-            if changes.is_empty() {
+            let known_owners = replacement
+                .iter()
+                .filter_map(|row| row.speaker_id.as_deref())
+                .collect::<Vec<_>>();
+            let known_changes = known_owners
+                .windows(2)
+                .filter(|pair| pair[0] != pair[1])
+                .collect::<Vec<_>>();
+            let complete_recovery = recoveries.iter().all(|recovery| *recovery)
+                && replacement.iter().all(|row| row.speaker_id.is_some());
+            if known_changes.is_empty() && !complete_recovery {
+                if replacement.iter().any(|row| row.speaker_id.is_none()) {
+                    outcome.refused_memberships += 1;
+                }
                 continue;
             }
             if changes.len() >= MAX_PARTITIONS
-                || changes.iter().any(|index| {
-                    !distinct(
-                        self,
-                        replacement[*index - 1].speaker_id.as_deref().unwrap(),
-                        replacement[*index].speaker_id.as_deref().unwrap(),
-                        &mut outcome.support_visits,
-                    )
-                })
+                || known_changes
+                    .iter()
+                    .any(|pair| !distinct(self, pair[0], pair[1], &mut outcome.support_visits))
             {
                 outcome.refused_memberships += 1;
                 continue;
@@ -565,7 +754,15 @@ impl LiveTranscriptBuffer {
                 for row in &mut replacement[run_start..run_end] {
                     row.turn_key = run_key.clone();
                     row.turn_assignment_reason = TurnAssignmentReason::LocalStrictCoverage;
-                    row.speaker_update_reason = Some(REASON.into());
+                    row.source_attribution_locked = row.speaker_id.is_none();
+                    row.speaker_update_reason = Some(
+                        if row.source_attribution_locked {
+                            UNKNOWN_REASON
+                        } else {
+                            REASON
+                        }
+                        .into(),
+                    );
                 }
                 run_start = run_end;
             }
@@ -841,6 +1038,546 @@ thread_local! { static BEFORE_MUTATION: std::cell::RefCell<Option<Box<dyn FnOnce
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(unix)]
+    #[ignore = "local synthetic capture replay only; set LUMEN_PARTIAL_BOUNDARY_CAPTURE (no model or vendor call)"]
+    fn partial_unknown_replays_exact_registered_capture_with_controlled_vectors() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = std::path::PathBuf::from(
+            std::env::var_os("LUMEN_PARTIAL_BOUNDARY_CAPTURE").expect("set local capture path"),
+        );
+        let allowed = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../.qa-fixtures/live-sequence")
+            .canonicalize()
+            .unwrap();
+        let path = path.canonicalize().unwrap();
+        assert_eq!(path.parent(), Some(allowed.as_path()));
+        assert!(path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("assemblyai-relay-local-"));
+        let metadata = std::fs::metadata(&path).unwrap();
+        assert!(metadata.is_file() && metadata.len() < 4 * 1024 * 1024);
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+        let capture: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(capture["lane"], "headless_native_core");
+        assert_eq!(capture["fixture"], "librispeech-baseline-32s");
+        assert_eq!(capture["samples"], 512000);
+        let diagnostic = &capture["terminalBoundaryDiagnostic"];
+        assert_eq!(diagnostic["snapshotStable"], true);
+        assert_eq!(diagnostic["timelineTruncated"], false);
+        let selected = diagnostic["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| {
+                row["words"]
+                    .as_array()
+                    .is_some_and(|words| words.len() == 40)
+            })
+            .expect("the observed 40-word source");
+        let final_row = capture["frames"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == selected["rowId"])
+            .unwrap();
+        let buffer = LiveTranscriptBuffer::new("captured-component".into());
+        buffer.set_local_first(true);
+        let epoch = buffer.begin_vendor_epoch("assemblyai");
+        let mut ids = HashMap::new();
+        for span in diagnostic["timeline"].as_array().unwrap() {
+            let original = span["clusterId"].as_str().unwrap();
+            if !ids.contains_key(original) {
+                assert!(ids.len() < 256);
+                // Explicitly controlled orthogonal vectors: this tests captured
+                // partition bounds, not the real model's distinctness verdict.
+                ids.insert(
+                    original.to_string(),
+                    buffer.originate_pending_voice(&voice(ids.len())).unwrap(),
+                );
+            }
+            buffer.record_local_speaker_segment(
+                span["startMs"].as_i64().unwrap(),
+                span["endMs"].as_i64().unwrap(),
+                ids[original].clone(),
+            );
+        }
+        let words = selected["words"].as_array().unwrap();
+        let lexical = words
+            .iter()
+            .map(|word| {
+                serde_json::from_value::<TranscriptLexicalEvidenceJson>(word["evidence"].clone())
+                    .unwrap()
+            })
+            .collect::<Vec<_>>();
+        let evidence = TurnEvidence {
+            epoch,
+            provider_token: None,
+            local_evidence: LocalRangeEvidence::None,
+            continues_previous_word: false,
+        };
+        let source = buffer
+            .push_final_segment_with_turn_evidence(
+                final_row["start_ms"].as_i64().unwrap(),
+                final_row["end_ms"].as_i64().unwrap(),
+                final_row["text"].as_str().unwrap().into(),
+                None,
+                None,
+                None,
+                lexical.clone(),
+                Some(&evidence),
+            )
+            .0;
+        let prior = &ids[final_row["speaker_id"].as_str().unwrap()];
+        buffer.assign_segment_speaker(&source.id, prior, "acoustic_cluster");
+        assert_eq!(
+            buffer
+                .repair_late_acoustic_boundaries()
+                .repaired_memberships,
+            1
+        );
+        let (rows, children) = buffer.snapshot_segments_with_lexical_evidence();
+        assert_eq!(rows.len(), 6);
+        assert_eq!(
+            rows.iter().map(|row| row.text.as_str()).collect::<String>(),
+            source.text
+        );
+        assert_eq!(
+            rows.iter()
+                .flat_map(|row| children[&row.id].clone())
+                .collect::<Vec<_>>(),
+            lexical
+        );
+        for (word, unit) in words.iter().zip(&lexical) {
+            let row = rows
+                .iter()
+                .find(|row| children[&row.id].contains(unit))
+                .unwrap();
+            let expected = word["actualOwner"].as_str().map(|id| ids[id].as_str());
+            assert_eq!(
+                row.speaker_id.as_deref(),
+                expected,
+                "each captured supported or unsupported word retains its exact ownership evidence"
+            );
+        }
+        assert!(buffer.has_lossless_boundary_receipt(&source));
+        println!("exact captured 40-word component: 6 conserved rows; controlled vectors only");
+    }
+
+    fn mixed_gap_fixture() -> (LiveTranscriptBuffer, String, String, TranscriptSegmentRow) {
+        let (buffer, a, b, row) = fixture_with_source(
+            "assemblyai",
+            "Alpha gap 世界 fin.",
+            vec![
+                unit("Alpha", 0, 800),
+                unit("gap", 800, 2000),
+                unit("世界", 2000, 3000),
+                unit("fin.", 3000, 4000),
+            ],
+        );
+        buffer.timeline_write().unwrap().clear();
+        buffer.record_local_speaker_segment(0, 800, a.clone());
+        buffer.record_local_speaker_segment(2000, 4000, b.clone());
+        buffer.assign_segment_speaker(&row.id, &a, "acoustic_cluster");
+        (buffer, a, b, row)
+    }
+
+    #[test]
+    fn mixed_known_owners_keep_unsupported_words_unknown_losslessly() {
+        let (buffer, a, b, source) = mixed_gap_fixture();
+        let before = buffer.snapshot_segments_with_lexical_evidence();
+        let outcome = buffer.repair_late_acoustic_boundaries();
+        assert_eq!(outcome.repaired_memberships, 1);
+        let rows = buffer.snapshot_segments();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(
+            rows.iter()
+                .map(|r| r.speaker_id.as_deref())
+                .collect::<Vec<_>>(),
+            vec![Some(a.as_str()), None, Some(b.as_str())]
+        );
+        assert_eq!(
+            rows.iter().map(|r| r.text.as_str()).collect::<String>(),
+            source.text
+        );
+        assert_eq!(
+            rows.iter()
+                .map(|r| (r.start_ms, r.end_ms))
+                .collect::<Vec<_>>(),
+            vec![(0, 800), (800, 2000), (2000, 4000)]
+        );
+        let (_, lexical) = buffer.snapshot_segments_with_lexical_evidence();
+        assert_eq!(
+            rows.iter()
+                .flat_map(|r| lexical[&r.id].clone())
+                .collect::<Vec<_>>(),
+            before.1[&source.id]
+        );
+        assert!(buffer.has_lossless_boundary_receipt(&source));
+        let mut byte_frontier = 0;
+        for row in &rows {
+            let lineage = row.presentation.as_ref().unwrap();
+            assert_eq!(lineage.source_id, source.id);
+            assert_eq!(lineage.byte_start, byte_frontier);
+            assert_eq!(
+                &source.text[lineage.byte_start as usize..lineage.byte_end as usize],
+                row.text
+            );
+            byte_frontier = lineage.byte_end;
+        }
+        assert_eq!(byte_frontier as usize, source.text.len());
+        assert!(!buffer.assign_segment_speaker(&rows[1].id, &a, "acoustic_cluster"));
+        assert_eq!(
+            buffer
+                .repair_late_acoustic_boundaries()
+                .repaired_memberships,
+            0
+        );
+        assert_eq!(
+            serde_json::to_value(buffer.snapshot_segments()).unwrap(),
+            serde_json::to_value(&rows).unwrap()
+        );
+        buffer.record_local_speaker_segment(800, 2000, b.clone());
+        assert_eq!(
+            buffer.local_speaker_at(800, 2000).as_deref(),
+            Some(b.as_str())
+        );
+        buffer.finalize_adjacent_unattributed_fragments();
+        buffer.attribute_segments_to_local_speakers_in_range(800, 2000);
+        assert!(
+            buffer.snapshot_segments()[1].speaker_id.is_none(),
+            "broad timeline/neighbor writers cannot bypass the precise recovery receipt"
+        );
+        assert_eq!(
+            buffer
+                .repair_late_acoustic_boundaries()
+                .repaired_memberships,
+            1
+        );
+        assert_eq!(
+            buffer.snapshot_segments()[1].speaker_id.as_deref(),
+            Some(b.as_str())
+        );
+        assert!(buffer.has_lossless_boundary_receipt(&source));
+    }
+
+    #[test]
+    fn partial_unknown_requires_two_distinct_known_owners() {
+        for case in ["none", "one", "close", "manual", "source_lock"] {
+            let (buffer, a, _, source) = mixed_gap_fixture();
+            match case {
+                "none" => buffer.timeline_write().unwrap().clear(),
+                "one" => buffer
+                    .timeline_write()
+                    .unwrap()
+                    .retain(|span| span.cluster_id == a),
+                "close" => {
+                    let mut close = voice(0);
+                    close[1] = 0.1;
+                    let b = buffer.originate_pending_voice(&close).unwrap();
+                    buffer
+                        .timeline_write()
+                        .unwrap()
+                        .retain(|span| span.cluster_id == a);
+                    buffer.record_local_speaker_segment(2000, 4000, b);
+                }
+                "manual" => {
+                    buffer.assign_speaker_for_range_restricted(
+                        0,
+                        4000,
+                        Some(&a),
+                        "manual",
+                        RangeOwnerRestriction::AnyOwner,
+                    );
+                }
+                "source_lock" => {
+                    buffer.segments_write().unwrap()[0].source_attribution_locked = true;
+                }
+                _ => unreachable!(),
+            }
+            let before = serde_json::to_value(buffer.snapshot_segments()).unwrap();
+            assert_eq!(
+                buffer
+                    .repair_late_acoustic_boundaries()
+                    .repaired_memberships,
+                0,
+                "{case}"
+            );
+            assert_eq!(
+                serde_json::to_value(buffer.snapshot_segments()).unwrap(),
+                before,
+                "{case}"
+            );
+            assert_eq!(buffer.snapshot_segments()[0].id, source.id);
+        }
+    }
+
+    #[test]
+    fn partial_unknown_keeps_overlapping_word_indivisible() {
+        let (buffer, a, b, source) = mixed_gap_fixture();
+        buffer.record_local_speaker_segment(2500, 3000, a.clone());
+        assert_eq!(
+            buffer
+                .repair_late_acoustic_boundaries()
+                .repaired_memberships,
+            1
+        );
+        let rows = buffer.snapshot_segments();
+        assert_eq!(
+            rows.iter()
+                .map(|row| (row.text.as_str(), row.speaker_id.as_deref()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("Alpha ", Some(a.as_str())),
+                ("gap 世界 ", None),
+                ("fin.", Some(b.as_str()))
+            ]
+        );
+        assert_eq!((rows[1].start_ms, rows[1].end_ms), (800, 3000));
+        assert!(buffer.has_lossless_boundary_receipt(&source));
+    }
+
+    #[test]
+    fn partial_unknown_recovery_waits_for_every_word() {
+        let (buffer, a, b, source) = fixture_with_source(
+            "assemblyai",
+            "Alpha one two three 世界 fin.",
+            vec![
+                unit("Alpha", 0, 500),
+                unit("one", 500, 1000),
+                unit("two", 1000, 1500),
+                unit("three", 1500, 2000),
+                unit("世界", 2000, 3000),
+                unit("fin.", 3000, 4000),
+            ],
+        );
+        buffer.timeline_write().unwrap().clear();
+        buffer.record_local_speaker_segment(0, 500, a.clone());
+        buffer.record_local_speaker_segment(2000, 4000, b.clone());
+        assert_eq!(
+            buffer
+                .repair_late_acoustic_boundaries()
+                .repaired_memberships,
+            1
+        );
+        buffer.record_local_speaker_segment(500, 1000, a.clone());
+        buffer.record_local_speaker_segment(1500, 2000, b.clone());
+        let before = serde_json::to_value(buffer.snapshot_segments()).unwrap();
+        assert_eq!(
+            buffer
+                .repair_late_acoustic_boundaries()
+                .repaired_memberships,
+            0
+        );
+        assert_eq!(
+            serde_json::to_value(buffer.snapshot_segments()).unwrap(),
+            before
+        );
+        buffer.record_local_speaker_segment(1000, 1500, a);
+        assert_eq!(
+            buffer
+                .repair_late_acoustic_boundaries()
+                .repaired_memberships,
+            1
+        );
+        assert!(buffer
+            .snapshot_segments()
+            .iter()
+            .all(|row| row.speaker_id.is_some()));
+        assert!(buffer.has_lossless_boundary_receipt(&source));
+    }
+
+    #[test]
+    fn partial_unknown_commit_remains_preallocated_and_recovery_rechecks_revisions() {
+        for recovering in [false, true] {
+            let (buffer, _, b, _) = mixed_gap_fixture();
+            if recovering {
+                buffer.repair_late_acoustic_boundaries();
+                buffer.record_local_speaker_segment(800, 2000, b);
+            }
+            let (plan, _) = buffer.plan_late_boundary();
+            let (result, allocations) =
+                boundary_commit_allocations::measure(|| buffer.apply_late_boundary(plan.unwrap()));
+            assert!(result.is_some());
+            assert_eq!(allocations, 0);
+        }
+        for change in ["manual", "timeline", "library", "receipt"] {
+            let (buffer, _, b, _) = mixed_gap_fixture();
+            buffer.repair_late_acoustic_boundaries();
+            buffer.record_local_speaker_segment(800, 2000, b.clone());
+            let (plan, _) = buffer.plan_late_boundary();
+            let plan = plan.expect("full support creates a recovery plan");
+            match change {
+                "manual" => {
+                    buffer.assign_speaker_for_range_restricted(
+                        800,
+                        2000,
+                        None,
+                        "manual",
+                        RangeOwnerRestriction::AnyOwner,
+                    );
+                }
+                "timeline" => buffer.record_local_speaker_segment(800, 2000, b),
+                "library" => buffer
+                    .engine
+                    .load_profile_embeddings(vec![("new-profile".into(), voice(2))]),
+                "receipt" => buffer.turn_ledger.write().unwrap().boundary_replays.clear(),
+                _ => unreachable!(),
+            }
+            let before = serde_json::to_value(buffer.snapshot_segments()).unwrap();
+            assert!(buffer.apply_late_boundary(plan).is_none(), "{change}");
+            assert_eq!(
+                serde_json::to_value(buffer.snapshot_segments()).unwrap(),
+                before,
+                "{change}"
+            );
+        }
+    }
+
+    #[test]
+    fn partial_unknown_recovery_requires_exact_shape_and_conserved_receipt() {
+        for case in [
+            "missing_receipt",
+            "changed_text",
+            "changed_lexical",
+            "changed_epoch",
+            "changed_provider",
+            "other_lock",
+            "manual",
+        ] {
+            let (buffer, _, b, _) = mixed_gap_fixture();
+            assert_eq!(
+                buffer
+                    .repair_late_acoustic_boundaries()
+                    .repaired_memberships,
+                1
+            );
+            buffer.record_local_speaker_segment(800, 2000, b.clone());
+            match case {
+                "missing_receipt" => buffer.turn_ledger.write().unwrap().boundary_replays.clear(),
+                "changed_text" => {
+                    buffer.segments_write().unwrap()[1].text = Arc::from("different ")
+                }
+                "changed_lexical" => {
+                    buffer.segments_write().unwrap()[1].lexical_evidence[0].end_ms -= 1
+                }
+                "changed_epoch" => buffer.segments_write().unwrap()[1].turn_epoch.sequence += 1,
+                "changed_provider" => {
+                    buffer.turn_ledger.write().unwrap().boundary_replays[0]
+                        .epoch
+                        .vendor = "different".into()
+                }
+                "other_lock" => {
+                    buffer.segments_write().unwrap()[1].speaker_update_reason =
+                        Some("source_specific_withdrawal".into())
+                }
+                "manual" => {
+                    buffer.assign_speaker_for_range_restricted(
+                        800,
+                        2000,
+                        None,
+                        "manual",
+                        RangeOwnerRestriction::AnyOwner,
+                    );
+                }
+                _ => unreachable!(),
+            }
+            let before = serde_json::to_value(buffer.snapshot_segments()).unwrap();
+            assert_eq!(
+                buffer
+                    .repair_late_acoustic_boundaries()
+                    .repaired_memberships,
+                0,
+                "{case}"
+            );
+            assert_eq!(
+                serde_json::to_value(buffer.snapshot_segments()).unwrap(),
+                before,
+                "{case}"
+            );
+            assert!(buffer.snapshot_segments()[1].speaker_id.is_none(), "{case}");
+        }
+        let (buffer, _, _, _) = mixed_gap_fixture();
+        {
+            let mut rows = buffer.segments_write().unwrap();
+            rows[0].speaker_id = None;
+            rows[0].source_attribution_locked = true;
+            rows[0].speaker_update_reason = Some(UNKNOWN_REASON.into());
+        }
+        assert_eq!(
+            buffer
+                .repair_late_acoustic_boundaries()
+                .repaired_memberships,
+            0,
+            "reason and shape cannot fabricate a receipt"
+        );
+    }
+
+    #[test]
+    fn late_boundary_diagnostic_is_read_only_and_identifies_word_owner_gap() {
+        let (buffer, _, _, _) = fixture("assemblyai");
+        let before_rows =
+            serde_json::to_value(buffer.snapshot_segments_with_lexical_evidence()).unwrap();
+        let before_timeline = buffer.local_timeline_snapshot_for_test();
+        let before_ledger = buffer.turn_ledger.read().unwrap().clone();
+        let before_engine = serde_json::to_value(buffer.snapshot_speakers()).unwrap();
+        let before_clock = buffer.live_update_clock_ms.load(Ordering::Acquire);
+        let initial = buffer.late_boundary_diagnostic_for_test();
+        assert_eq!(initial["snapshotStable"], true);
+        assert_eq!(initial["rows"][0]["actualPartitionAccepted"], true);
+        assert_eq!(initial["terminalPlanAvailable"], true);
+        assert_eq!(
+            serde_json::to_value(buffer.snapshot_segments_with_lexical_evidence()).unwrap(),
+            before_rows
+        );
+        assert_eq!(buffer.local_timeline_snapshot_for_test(), before_timeline);
+        assert!(*buffer.turn_ledger.read().unwrap() == before_ledger);
+        assert_eq!(
+            serde_json::to_value(buffer.snapshot_speakers()).unwrap(),
+            before_engine
+        );
+        assert_eq!(
+            buffer.live_update_clock_ms.load(Ordering::Acquire),
+            before_clock
+        );
+        // Remove all support for the final lexical unit. Alignment remains
+        // valid; the actual owner predicate now vetoes the entire partition.
+        buffer
+            .timeline_write()
+            .unwrap()
+            .retain(|span| span.start_ms < 2_000);
+        let gap = buffer.late_boundary_diagnostic_for_test();
+        assert_eq!(gap["rows"][0]["actualLexicalAlignment"], true);
+        assert_eq!(
+            gap["rows"][0]["words"][2]["actualOwner"],
+            serde_json::Value::Null
+        );
+        // Candidate construction retains None; two-known-owner admission
+        // still refuses this single-known-owner source.
+        assert_eq!(gap["rows"][0]["actualPartitionAccepted"], true);
+        assert_eq!(gap["terminalPlanningOutcome"]["refused_memberships"], 1);
+        assert_eq!(gap["terminalPlanAvailable"], false);
+        let (unaligned, _, _, _) = fixture_with_source(
+            "assemblyai",
+            "Alpha extra 世界",
+            vec![unit("Alpha", 0, 2000), unit("世界", 2000, 4000)],
+        );
+        let diagnostic = unaligned.late_boundary_diagnostic_for_test();
+        assert_eq!(diagnostic["rows"][0]["actualPartitionAccepted"], false);
+        assert_eq!(
+            diagnostic["rows"][0]["knownOwnerDistinctPairs"][0]["actualDistinct"],
+            true
+        );
+        assert_eq!(diagnostic["rows"][0]["distinctPairsTruncated"], false);
+    }
 
     fn fixture(vendor: &str) -> (LiveTranscriptBuffer, String, String, TranscriptSegmentRow) {
         fixture_with_source(

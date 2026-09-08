@@ -3457,6 +3457,7 @@ fn assemblyai_relay_session(local_first: bool) {
         frames.push(live_buffer.snapshot_segments());
         speaker_frames.push(live_buffer.snapshot_speakers_for_ui());
     });
+    let before_stop_diagnostic = live_buffer.late_boundary_diagnostic_for_test();
     handle.stop_and_join();
     let session_elapsed = started.elapsed();
     let acoustic_settled = settle_acoustic(&live_buffer);
@@ -3464,15 +3465,17 @@ fn assemblyai_relay_session(local_first: bool) {
     speaker_frames.push(live_buffer.snapshot_speakers_for_ui());
     let outcome = observe(&live_buffer, session_elapsed, acoustic_settled);
     let evidence = live_buffer.stream_evidence_snapshot();
+    let terminal_diagnostic = live_buffer.late_boundary_diagnostic_for_test();
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../.qa-fixtures/live-sequence");
     let generation = uuid::Uuid::new_v4().simple().to_string();
     let path = dir.join(format!("{name}-{generation}.json"));
-    let capture = serde_json::json!({"schemaVersion":1,"lane":"headless_native_core", "vendor":"assemblyai",
+    let capture = serde_json::json!({"schemaVersion":2,"lane":"headless_native_core", "vendor":"assemblyai",
         "speakerIdentitySource":mode, "fixture":"librispeech-baseline-32s", "sampleRate":RATE,
         "samples":pcm.len(), "truthSpeakers":truth_speakers, "frames":frames, "speakerFrames":speaker_frames,
         "completionState":evidence.completion_state,"sentAudioMs":outcome.sent_audio_ms,
         "wireAudioMs":outcome.uplink_wire_audio_ms,"droppedAudioMs":outcome.dropped_audio_ms,
-        "embedderLoaded":outcome.embedder_loaded,"acousticSettled":outcome.acoustic_settled});
+        "embedderLoaded":outcome.embedder_loaded,"acousticSettled":outcome.acoustic_settled,
+        "beforeStopBoundaryDiagnostic":before_stop_diagnostic,"terminalBoundaryDiagnostic":terminal_diagnostic});
     write_private_new(&path, &serde_json::to_vec(&capture).unwrap())
         .expect("write synthetic relay capture");
     println!(
