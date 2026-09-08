@@ -53,7 +53,7 @@ fn an_overlapping_short_row_cannot_join_a_founder() {
     );
 }
 
-// Synthetic native replay at 62e53718; only timing bounds are retained.
+// Synthetic native replay at commit 62e53718; only timing bounds are retained.
 const SAVED_ROWS: &[(i64, i64)] = &[
     (240, 2520),
     (3180, 4560),

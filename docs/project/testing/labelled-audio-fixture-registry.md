@@ -25,6 +25,8 @@ The implemented live-vendor matrix is:
 1. Speechmatics
 2. Soniox
 3. ElevenLabs
+4. AssemblyAI (managed relay)
+5. Meta Muse (managed relay)
 
 Every release-relevant live-STT claim must identify the vendor, fixture,
 language, direct or managed route, completion semantics, and number of repeated
@@ -299,7 +301,7 @@ For each vendor/fixture/run, retain:
 - reconnect/Stop stability and any typed degradation code;
 - declared coverage gaps.
 
-No result may be labelled “all-vendor” unless all three implemented live
+No result may be labelled “all-vendor” unless all five implemented live
 vendors ran on the same fixture version and scoring boundary.
 
 ## Synthetic held-out speaker recognition

@@ -576,9 +576,9 @@ the flag.
 
 ### 7. Change the managed vendor safely
 
-Implemented realtime vendors are **Speechmatics**, **Soniox**, and
-**ElevenLabs**. AssemblyAI is used for recap/chat and batch-related capability
-routing; it is not a fourth realtime caption adapter.
+Implemented realtime adapters are **Speechmatics**, **Soniox**, **ElevenLabs**,
+**AssemblyAI**, and **Meta Muse**. AssemblyAI and Muse use the managed relay.
+Their presence in the registry is not evidence that their quality matrix passed.
 
 1. Open dashboard **Vendor routing** (`/vendor-routing`).
 2. Record the visible policy version and the current Live transcription
@@ -652,6 +652,31 @@ the shell from the approved local secret environment. Do not inline them in the
 command. Replay activation requires a debug build, `LUMEN_TEST_REPLAY=1`, the
 complete account tuple, a fresh data root, and a WAV path. It cannot compile
 into a release build.
+
+#### Checking independent transcription and speaker diarization (LUM-0288–0290)
+
+The admin control is **Speaker diarization** on Managed config, plan technical
+profiles and per-user overrides. **Local acoustic engine** and **Speech provider**
+share saved voice profiles and confirmed names. Select the live transcription
+service independently under Vendors. These settings apply to new recordings.
+Use a test-account override for comparisons; never change production routing
+for an evaluation.
+
+For each supported provider, run separate local and provider-mode recordings
+from the same registered fixture, with a fresh disposable data root for each
+scored run. Use the registered separate enrollment samples when checking profile
+continuity. Compare saved profile ids, confirmed names, unknown-speaker errors,
+text coverage, stop/drain behavior and speaker corrections after reconnects.
+Changing a connection’s temporary label must not rename a person.
+
+AssemblyAI and Meta Muse use the managed server relay; their permanent API keys
+stay on the server. Configure keys in the ignored local environment, never in
+desktop settings or ticket evidence. AssemblyAI does not support live Bengali.
+Muse supplies approximate turn clocks rather than word timestamps; mixed or
+partly labelled turns must retain uncertainty instead of inventing word timing
+or a person’s name. Record the provider, identity mode and verification lane in
+every result. Missing credentials or native permissions are explicit untested
+conditions, never a pass.
 
 #### Driving record → stop with no Accessibility grant (LUM-0286)
 
@@ -959,6 +984,26 @@ Open **Meetings**, select the saved meeting, then **Transcript**.
 8. Confirm correction success is announced once and focus returns to the
    trigger. Check that unchanged transcript rows retain visual identity rather
    than repainting the whole meeting.
+
+**Stable captions with revised speakers (LUM-0287).** New recordings preserve
+original caption text and position when later acoustic evidence splits ownership.
+The caption may show **Multiple speakers**, with a separate horizontal strip of
+speaker names and times. Each control is named **Correct <speaker> at <time>:
+<text>**. Unknown portions say **Unidentified speaker**; the mixed header does
+not assign the entire caption to one person.
+
+Check the main transcript, Home live captions, Pulse and caption overlay in both
+Daybreak and a dark theme. Capture a caption before and after late ownership
+arrives: text, punctuation, spacing and its document position must stay fixed.
+Check a narrow window, keyboard focus, disabled correction, and a caption with
+both identified and unidentified portions. Use a portion's correction control,
+then confirm overlapping speech by somebody else was not reassigned. After Stop,
+confirm neighbor-based processing has not filled explicitly unknown portions;
+fresh evidence from their own audio or a manual correction may resolve them. Reopen the
+saved meeting and confirm both text and corrected ownership persist. A manual
+text edit deliberately retires the original caption grouping; failed edits must
+leave both text and grouping unchanged. Existing recordings without presentation
+lineage keep their prior display behavior; they do not prove this new flow.
 
 **A saved transcript can be worked out again (LUM-0224).** Above the first line
 of any saved meeting that has rows, both the Transcript and Audio Playback panes
@@ -1456,7 +1501,8 @@ result is design-QA evidence, not native timing.
 ### 6. Minimum all-vendor matrix
 
 Run the same fixture version, reference boundary, route type, and repetitions
-for Speechmatics, Soniox, and ElevenLabs:
+for Speechmatics, Soniox, ElevenLabs, AssemblyAI, and Meta Muse where the
+provider supports the requested language and capability:
 
 1. clean exact English;
 2. mild echo/noise;
@@ -1473,8 +1519,10 @@ for Speechmatics, Soniox, and ElevenLabs:
     required.
 
 Repeat managed direct, managed relay, and BYOK direct where implemented. A
-result may say “all realtime vendors” only after all three vendors ran the same
-fixture/scorer boundary. AssemblyAI belongs in the separate recap/chat matrix.
+result may say “all realtime vendors” only after all five vendors ran the same
+fixture/scorer boundary. Report unsupported languages and missing credentials
+explicitly. The legacy three-vendor probe and native harness below do not include
+AssemblyAI or Muse; their relay legs require separate evidence.
 
 ---
 

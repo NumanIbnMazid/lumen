@@ -6,6 +6,16 @@ This board is a compact status index. Detailed scope, acceptance criteria, and v
 
 **Rule:** Update the ticket, GitHub issue, Project fields, and this board together whenever status changes.
 
+## In Progress — Configurable diarization and new speech providers — 2026-09-08
+
+| Ticket | Status | Priority | Outcome |
+| --- | --- | --- | --- |
+| [LUM-0288](./tickets/cloud-platform/LUM-0288-configurable-diarization-preserves-identities.md) | In Progress | P0 | Local and vendor diarization share permanent speaker identities and corrections. |
+| [LUM-0289](./tickets/cloud-platform/LUM-0289-assemblyai-live-transcription-diarization.md) | In Progress | P0 | AssemblyAI live transcription and diarization through managed routing. |
+| [LUM-0290](./tickets/cloud-platform/LUM-0290-meta-muse-speech-to-text.md) | In Progress | P0 | Meta Muse speech-to-text through its documented API. |
+
+Tracked in #420, #421 and #422. This extends the ongoing reliability repair #419. Provider adapters and identity guards are committed locally. AssemblyAI direct and headless native tests completed, exposing remaining speaker-count and attribution gaps. Muse live testing awaits a key. Caption stability repairs are committed. A driven Soniox desktop recording saved consistent rows and document, with zero word errors but four assigned voices against five references. Admin inheritance and partial-unknown attribution repairs continue; no accuracy acceptance or main merge is claimed.
+
 ## Live speaker reliability across vendors — 2026-09-05
 
 | Ticket | Status | Priority | Outcome |
