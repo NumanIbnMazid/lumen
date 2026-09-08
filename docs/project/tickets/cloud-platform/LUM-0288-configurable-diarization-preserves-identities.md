@@ -48,3 +48,5 @@ Preserve current defaults and existing signed configuration compatibility. Enabl
 2026-09-08 live configuration check: normal admin requests against the existing test-account API verified vendor selection, field-specific clearing, effective local inheritance, and unchanged unrelated overrides. The original test configuration was restored and read back. No global routing change or provider request was made by this check.
 
 2026-09-08 review handoff: [draft PR #423](https://github.com/NumanIbnMazid/lumen/pull/423) is stacked on the existing unmerged speaker-engine PR #418. Status remains In Progress. The branch is published; no merge or full-feature acceptance is claimed.
+
+2026-09-09 integration scope: owner explicitly requests review and merge of PRs #345, #347, #348, #349, #418 and #423 to main, with hosted billing CI bypass. Use their existing tickets for repairs, independent review per area, recorded local verification, sequential dependency-aware squash merges, and synchronized final board evidence. Scope excludes production data changes and permanent protection changes. M1 and existing repository ceilings continue; costs unmetered.

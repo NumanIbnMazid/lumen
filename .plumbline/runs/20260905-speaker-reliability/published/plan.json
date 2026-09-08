@@ -1,0 +1,81 @@
+{
+  "units": [
+    {
+      "slug": "recognition-scheduling",
+      "role": "implementer",
+      "files": [
+        "apps/desktop/src-tauri/src/speaker_engine/embedding_worker.rs"
+      ],
+      "needs": [],
+      "workClass": "implementation",
+      "tier": "standard",
+      "gate": "",
+      "added": "2026-09-05 02:04:27"
+    },
+    {
+      "slug": "speechmatics-boundaries",
+      "role": "implementer",
+      "files": [
+        "apps/desktop/src-tauri/src/transcription/speechmatics.rs"
+      ],
+      "needs": [],
+      "workClass": "implementation",
+      "tier": "standard",
+      "gate": "",
+      "added": "2026-09-05 02:04:27"
+    },
+    {
+      "slug": "held-out-evaluation",
+      "role": "implementer",
+      "files": [
+        "scripts/transcription-qa/build-synthetic-speaker-fixture.mjs",
+        "scripts/transcription-qa/build-synthetic-speaker-fixture.test.mjs",
+        "docs/project/testing/labelled-audio-fixture-registry.md"
+      ],
+      "needs": [],
+      "workClass": "implementation",
+      "tier": "standard",
+      "gate": "",
+      "added": "2026-09-05 02:04:27"
+    },
+    {
+      "slug": "settled-identity-correction",
+      "role": "implementer",
+      "files": [
+        "apps/desktop/src-tauri/src/speaker_engine/mod.rs",
+        "apps/desktop/src-tauri/src/speaker_engine/tests.rs"
+      ],
+      "needs": [],
+      "workClass": "implementation",
+      "tier": "standard",
+      "gate": "",
+      "added": "2026-09-05 02:06:33"
+    },
+    {
+      "slug": "live-reliability-capture",
+      "role": "implementer",
+      "files": [
+        "apps/desktop/src-tauri/src/transcription/live_vendor_session.rs",
+        "apps/desktop/src-tauri/src/transcription/live_vendor_reliability.rs"
+      ],
+      "needs": [],
+      "workClass": "implementation",
+      "tier": "standard",
+      "gate": "",
+      "added": "2026-09-05 02:13:04"
+    },
+    {
+      "slug": "reliability-scoring",
+      "role": "implementer",
+      "files": [
+        "scripts/transcription-qa/score-speaker-reliability.mjs",
+        "scripts/transcription-qa/score-speaker-reliability.test.mjs"
+      ],
+      "needs": [],
+      "workClass": "implementation",
+      "tier": "standard",
+      "gate": "",
+      "added": "2026-09-05 02:14:42"
+    }
+  ]
+}

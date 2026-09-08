@@ -6,6 +6,14 @@ This board is a compact status index. Detailed scope, acceptance criteria, and v
 
 **Rule:** Update the ticket, GitHub issue, Project fields, and this board together whenever status changes.
 
+## In Progress — Review and integration of open PRs — 2026-09-09
+
+| Ticket | Status | Priority | Outcome |
+| --- | --- | --- | --- |
+| [LUM-0291](./tickets/operations/LUM-0291-review-and-integrate-open-pull-requests.md) | In Progress | P0 | Review and repair all six open PRs, verify locally and integrate to main. |
+
+Tracked in #424. Owner authorized billing-blocked CI override. Independent reviews found sync key/cursor, test isolation and saved-speaker issues; repairs precede merges.
+
 ## In Progress — Configurable diarization and new speech providers — 2026-09-08
 
 | Ticket | Status | Priority | Outcome |
@@ -15,13 +23,13 @@ This board is a compact status index. Detailed scope, acceptance criteria, and v
 
 Tracked in #420 and #421; [draft PR #423](https://github.com/NumanIbnMazid/lumen/pull/423) is based on the existing PR #418 branch. This extends reliability repair #419. Provider, identity, caption, admin inheritance and partial-unknown repairs are published. AssemblyAI direct and headless native tests completed, exposing remaining speaker-count and attribution gaps. The final driven Soniox desktop recording saved consistent rows and document, with zero word errors but four assigned voices against five references. Fourteen TypeScript and one Rust assertion still fail; hosted speaker CI is billing-blocked. No accuracy acceptance or main merge is claimed.
 
-## Blocked — Muse live provider verification — 2026-09-08
+## In Progress — Muse live provider verification — 2026-09-09
 
 | Ticket | Status | Priority | Outcome |
 | --- | --- | --- | --- |
-| [LUM-0290](./tickets/cloud-platform/LUM-0290-meta-muse-speech-to-text.md) | Blocked | P0 | Meta Muse speech-to-text through its documented API. |
+| [LUM-0290](./tickets/cloud-platform/LUM-0290-meta-muse-speech-to-text.md) | In Progress | P0 | Meta Muse speech-to-text through its documented API. |
 
-Tracked in #422 and draft PR #423. The adapter and reviewed protocol tests are implemented. Real-service verification awaits the owner configuring LUMEN_META_API_KEY in the ignored local environment; no key should be posted to chat or GitHub.
+Tracked in #422 and draft PR #423. The adapter and reviewed protocol tests are implemented. The owner has configured the key and macOS permissions; both preflights passed and real-service verification resumes. The owner authorized review and merge of all six open PRs using local verification while hosted CI is billing-blocked.
 
 ## Live speaker reliability across vendors — 2026-09-05
 

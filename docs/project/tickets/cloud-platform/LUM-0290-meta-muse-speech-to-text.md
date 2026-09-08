@@ -1,9 +1,9 @@
 # LUM-0290 — Meta Muse speech-to-text provider integration
 
-**Status:** Blocked
+**Status:** In Progress
 **Issue:** #422
 **Created:** 2026-09-08
-**Updated:** 2026-09-08
+**Updated:** 2026-09-09
 **Landed:**
 **Owner:** Numan Ibn Mazid
 **Track:** cloud-platform
@@ -46,3 +46,7 @@ Preserve current defaults and existing signed configuration compatibility. Enabl
 2026-09-08 review handoff: [draft PR #423](https://github.com/NumanIbnMazid/lumen/pull/423) is stacked on the existing unmerged speaker-engine PR #418. Status is Blocked pending live-test access. The branch is published; no merge or full-feature acceptance is claimed.
 
 2026-09-08 blocked verification: implementation and reviewed protocol tests are complete, but the real Muse service cannot be tested until the owner configures LUMEN_META_API_KEY in the ignored local environment. Do not paste the key into chat or GitHub. Resume live provider verification when access is available.
+
+2026-09-09 resumed: owner reports key and macOS access fixed and authorizes review and merge of all six open PRs with hosted billing CI bypass. Local key-presence and Accessibility/Screen Recording preflights pass; real Muse verification resumes. Independent reviewers cover sync, test isolation/documentation, and speech stack before integration; local verification remains explicit.
+
+2026-09-09 real Muse protocol probe: registered synthetic 48.0515-second fixture, all 131 reference words retained, zero normalized word/character errors, five returned labels, fourteen final turns, no unlabelled final rows, 444 ms stop drain. No error frames. This is direct API evidence; label count alone does not prove correct ownership or native desktop behavior.

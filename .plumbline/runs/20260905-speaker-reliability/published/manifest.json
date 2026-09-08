@@ -1,0 +1,23 @@
+{
+  "runId": "20260905-speaker-reliability",
+  "mode": "M1",
+  "ticket": "LUM-0287",
+  "goal": "Stable speaker identity and turn attribution across all live vendors, measured with labeled clean and adverse audio, integrated after local verification",
+  "started": "2026-09-05 01:59:21",
+  "ceilings": {
+    "maxCostUsd": 10000,
+    "maxHours": 10000,
+    "maxIterations": 500
+  },
+  "windDownAtPct": 85,
+  "baseCommit": "30f5be3c28d0cffb87096e8e9a458e10c627b664",
+  "models": {
+    "planningReview": "frontier",
+    "implementation": "mid",
+    "mechanical": "cheap"
+  },
+  "recordKind": "published run snapshot",
+  "snapshotDate": "2026-09-09",
+  "status": "unfinished",
+  "cost": "unmetered"
+}
