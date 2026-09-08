@@ -94,14 +94,42 @@ fn saved_source_uncertainty_withholds_neighbor_fill_and_breaks_turns() {
 }
 
 #[test]
+fn saved_late_boundary_unknown_withholds_unsupported_fill_and_breaks_turns() {
+    for reason in [Reason::Enclosed, Reason::Ambiguous, Reason::NoVoicedAudio] {
+        let mut finals = stored();
+        finals[1].speaker_update_reason = Some("late_acoustic_boundary_unknown".into());
+        let output = project(&finals, reason);
+        assert_eq!(
+            output.len(),
+            2,
+            "unsupported verdict {reason:?} must preserve uncertainty"
+        );
+        assert_eq!(output[0].segment_id, "before");
+        assert_eq!(output[1].segment_id, "after");
+        assert_ne!(output[0].turn_group, output[1].turn_group);
+    }
+}
+
+#[test]
 fn saved_source_uncertainty_accepts_fresh_row_evidence_and_manual_choices() {
+    for source_reason in [
+        "acoustic_source_uncertain",
+        "late_acoustic_boundary_unknown",
+    ] {
+        assert_fresh_row_evidence_and_manual_choices(source_reason);
+    }
+}
+
+fn assert_fresh_row_evidence_and_manual_choices(source_reason: &str) {
+    let mut finals = stored();
+    finals[1].speaker_update_reason = Some(source_reason.into());
     for reason in [
         Reason::Founded,
         Reason::Recognised,
         Reason::Corroborated,
         Reason::LibraryVouched,
     ] {
-        let output = project(&stored(), reason);
+        let output = project(&finals, reason);
         let row = output
             .iter()
             .find(|row| row.segment_id == "uncertain")
@@ -112,7 +140,7 @@ fn saved_source_uncertainty_accepts_fresh_row_evidence_and_manual_choices() {
         );
         assert_eq!(row.recognised_profile_id.as_deref(), Some("profile-a"));
     }
-    let mut corrected = stored();
+    let mut corrected = finals;
     corrected[1].speaker_id = Some("manual-choice".into());
     corrected[1].speaker_update_reason = Some("manual_sentence_assign".into());
     let output = project(&corrected, Reason::Locked);
@@ -133,18 +161,34 @@ fn saved_source_uncertainty_is_row_local_and_does_not_lock_ordinary_unknowns() {
         None,
         Some("local_first_window"),
         Some("acoustic_source_uncertain_suffix"),
+        Some("late_acoustic_boundary_unknown_suffix"),
     ] {
         let mut ordinary = stored();
         ordinary[1].speaker_update_reason = reason.map(str::to_string);
         assert_eq!(project(&ordinary, Reason::Enclosed).len(), 3);
     }
-    let mut renamed = stored();
-    renamed[1].speaker_id = Some("explicit-owner".into());
-    assert_eq!(project(&renamed, Reason::Enclosed).len(), 3);
+    for source_reason in [
+        "acoustic_source_uncertain",
+        "late_acoustic_boundary_unknown",
+    ] {
+        let mut renamed = stored();
+        renamed[1].speaker_update_reason = Some(source_reason.into());
+        renamed[1].speaker_id = Some("explicit-owner".into());
+        assert_eq!(project(&renamed, Reason::Enclosed).len(), 3);
+    }
 }
 
 #[test]
 fn saved_source_uncertainty_survives_repeated_sql_apply_and_document_sync() {
+    assert_repeated_sql_apply_and_document_sync("acoustic_source_uncertain");
+}
+
+#[test]
+fn saved_late_boundary_unknown_survives_repeated_sql_apply_and_document_sync() {
+    assert_repeated_sql_apply_and_document_sync("late_acoustic_boundary_unknown");
+}
+
+fn assert_repeated_sql_apply_and_document_sync(source_reason: &str) {
     use crate::db::{DbHandle, SpeakerRederivationRewrite};
     use crate::speaker_rederivation::{plan_rederivation, REDERIVED_SPEAKER_REASON};
     use rusqlite::params;
@@ -154,6 +198,17 @@ fn saved_source_uncertainty_survives_repeated_sql_apply_and_document_sync() {
     db.insert_meeting(meeting).unwrap();
     let speaker = db.insert_speaker(meeting, "S1").unwrap();
     let mut initial = stored();
+    let uncertain_id = "00000000-0000-0000-0000-000000000001";
+    initial[1].id = uncertain_id.into();
+    initial[1].speaker_update_reason = Some(source_reason.into());
+    initial[1].presentation = Some(crate::db::transcript_document::TranscriptPresentationJson {
+        turn_key: format!("turn-{}", "2".repeat(32)),
+        source_id: uncertain_id.into(),
+        source_order: 1,
+        source_bytes: initial[1].text.len() as u32,
+        byte_start: 0,
+        byte_end: initial[1].text.len() as u32,
+    });
     for row in &mut initial {
         if row.speaker_id.is_some() {
             row.speaker_id = Some(speaker.id.clone());
@@ -161,7 +216,7 @@ fn saved_source_uncertainty_survives_repeated_sql_apply_and_document_sync() {
     }
     db.with_test_conn(|conn| {
         for row in &initial {
-            conn.execute("INSERT INTO transcript_segment (id,meeting_id,start_ms,end_ms,text,language,speaker_id,turn_key,speaker_updated_at,speaker_update_reason,created_at) VALUES (?1,?2,?3,?4,?5,'en',?6,?7,?8,?9,0)",params![row.id,meeting,row.start_ms,row.end_ms,row.text,row.speaker_id,row.turn_key,row.speaker_updated_at,row.speaker_update_reason]).unwrap();
+            conn.execute("INSERT INTO transcript_segment (id,meeting_id,start_ms,end_ms,text,language,speaker_id,turn_key,speaker_updated_at,speaker_update_reason,created_at,presentation) VALUES (?1,?2,?3,?4,?5,'en',?6,?7,?8,?9,0,?10)",params![row.id,meeting,row.start_ms,row.end_ms,row.text,row.speaker_id,row.turn_key,row.speaker_updated_at,row.speaker_update_reason,row.presentation.as_ref().map(|value| serde_json::to_string(value).unwrap())]).unwrap();
         }
     });
     db.sync_transcript_document_snapshot(meeting, "synthetic-fixture")
@@ -169,7 +224,7 @@ fn saved_source_uncertainty_survives_repeated_sql_apply_and_document_sync() {
     let original = db.get_transcript_segments(meeting).unwrap();
     let uncertain_before = original
         .iter()
-        .find(|row| row.id == "uncertain")
+        .find(|row| row.id == uncertain_id)
         .unwrap()
         .clone();
     for pass in 0..2 {
@@ -179,7 +234,7 @@ fn saved_source_uncertainty_survives_repeated_sql_apply_and_document_sync() {
         assert!(plan
             .rewrites
             .iter()
-            .all(|row| row.segment_id != "uncertain"));
+            .all(|row| row.segment_id != uncertain_id));
         if pass == 0 {
             assert!(
                 !plan.rewrites.is_empty(),
@@ -201,7 +256,9 @@ fn saved_source_uncertainty_survives_repeated_sql_apply_and_document_sync() {
         db.sync_transcript_document_snapshot(meeting, REDERIVED_SPEAKER_REASON)
             .unwrap();
         let after = db.get_transcript_segments(meeting).unwrap();
-        let uncertain = after.iter().find(|row| row.id == "uncertain").unwrap();
+        let uncertain = after.iter().find(|row| row.id == uncertain_id).unwrap();
+        assert!(uncertain_before.presentation.is_some());
+        assert_eq!(uncertain.presentation, uncertain_before.presentation);
         assert_eq!(uncertain.speaker_id, uncertain_before.speaker_id);
         assert_eq!(
             uncertain.speaker_update_reason,
@@ -234,14 +291,12 @@ fn saved_source_uncertainty_survives_repeated_sql_apply_and_document_sync() {
         let stored = doc
             .segments
             .iter()
-            .find(|row| row.id == "uncertain")
+            .find(|row| row.id == uncertain_id)
             .unwrap();
-        assert_eq!(
-            stored.speaker_update_reason.as_deref(),
-            Some("acoustic_source_uncertain")
-        );
+        assert_eq!(stored.speaker_update_reason.as_deref(), Some(source_reason));
         assert_eq!(stored.speaker_updated_at, Some(42));
         assert!(stored.speaker_id.is_none());
+        assert_eq!(stored.presentation, uncertain_before.presentation);
     }
     let finals = db.get_transcript_segments(meeting).unwrap();
     let fresh = project(&finals, Reason::Recognised);
@@ -249,7 +304,7 @@ fn saved_source_uncertainty_survives_repeated_sql_apply_and_document_sync() {
     assert!(
         plan.rewrites
             .iter()
-            .any(|row| row.segment_id == "uncertain" && row.speaker_id.is_some()),
+            .any(|row| row.segment_id == uncertain_id && row.speaker_id.is_some()),
         "fresh own-row evidence remains allowed after any number of refusals"
     );
 }

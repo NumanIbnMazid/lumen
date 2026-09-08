@@ -167,7 +167,10 @@ pub(crate) fn project_verdicts(
         .map(|(row, verdict)| {
             stored.get(row.id.as_str()).is_some_and(|source| {
                 source.speaker_id.is_none()
-                    && source.speaker_update_reason.as_deref() == Some("acoustic_source_uncertain")
+                    && matches!(
+                        source.speaker_update_reason.as_deref(),
+                        Some("acoustic_source_uncertain" | "late_acoustic_boundary_unknown")
+                    )
                     && matches!(
                         verdict.reason,
                         Reason::Enclosed | Reason::Ambiguous | Reason::NoVoicedAudio
