@@ -46,3 +46,5 @@ Preserve current defaults and existing signed configuration compatibility. Enabl
 2026-09-08 admin repair: selecting inherit after an explicit mode now removes only that override. Global settings, per-user edits, bulk updates and staged rollouts normalize the explicit clear operation before persistence, so signed runtime configuration never stores null. Rendered form-save and API readback regressions pass; 983 affected tests pass with eight existing database skips, and independent review accepted the change in commit 24ce4786. Other override fields remain unchanged.
 
 2026-09-08 live configuration check: normal admin requests against the existing test-account API verified vendor selection, field-specific clearing, effective local inheritance, and unchanged unrelated overrides. The original test configuration was restored and read back. No global routing change or provider request was made by this check.
+
+2026-09-08 review handoff: [draft PR #423](https://github.com/NumanIbnMazid/lumen/pull/423) is stacked on the existing unmerged speaker-engine PR #418. Status remains In Progress. The branch is published; no merge or full-feature acceptance is claimed.

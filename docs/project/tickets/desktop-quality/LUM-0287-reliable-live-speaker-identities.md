@@ -89,3 +89,7 @@ The owner requested continued reliability repairs plus configurable local/vendor
 2026-09-08 final native gate after the saved-row guard: 1,775 tests passed, one unchanged thin-observation test failed and 71 tests were skipped. Repository privacy validation passes; commit references were labelled explicitly so they cannot be confused with application session identifiers.
 
 2026-09-08 final driven confirmation: the final binary at commit d44681bb completed another fresh Soniox/local recording and post-stop pass. All 22 saved rows retain lineage and agree with the canonical document; normalized WER/CER remain zero. It still assigns four speakers against five references. This fixture produced no protected unknown portions, so the saved-uncertainty guard is established by its database regression rather than this recording. Interactive UI and real Muse verification remain pending access; no acceptance or merge is claimed.
+
+2026-09-08 review handoff: [draft PR #423](https://github.com/NumanIbnMazid/lumen/pull/423) is stacked on the existing unmerged speaker-engine PR #418. Status remains In Progress. The branch is published; no merge or full-feature acceptance is claimed.
+
+2026-09-08 hosted verification: the Speaker harness on draft PR #423 failed before running any steps because of GitHub billing/spending limits. Standard PR Checks only targets main and is not triggered on this stacked base. This infrastructure block is separate from the retained local test failures. No CI, local-parity pass, protection change or merge is claimed.

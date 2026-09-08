@@ -12,9 +12,16 @@ This board is a compact status index. Detailed scope, acceptance criteria, and v
 | --- | --- | --- | --- |
 | [LUM-0288](./tickets/cloud-platform/LUM-0288-configurable-diarization-preserves-identities.md) | In Progress | P0 | Local and vendor diarization share permanent speaker identities and corrections. |
 | [LUM-0289](./tickets/cloud-platform/LUM-0289-assemblyai-live-transcription-diarization.md) | In Progress | P0 | AssemblyAI live transcription and diarization through managed routing. |
-| [LUM-0290](./tickets/cloud-platform/LUM-0290-meta-muse-speech-to-text.md) | In Progress | P0 | Meta Muse speech-to-text through its documented API. |
 
-Tracked in #420, #421 and #422. This extends the ongoing reliability repair #419. Provider adapters and identity guards are committed locally. AssemblyAI direct and headless native tests completed, exposing remaining speaker-count and attribution gaps. Muse live testing awaits a key. Caption stability repairs are committed. A driven Soniox desktop recording saved consistent rows and document, with zero word errors but four assigned voices against five references. Admin inheritance and partial-unknown attribution repairs continue; no accuracy acceptance or main merge is claimed.
+Tracked in #420 and #421; [draft PR #423](https://github.com/NumanIbnMazid/lumen/pull/423) is based on the existing PR #418 branch. This extends reliability repair #419. Provider, identity, caption, admin inheritance and partial-unknown repairs are published. AssemblyAI direct and headless native tests completed, exposing remaining speaker-count and attribution gaps. The final driven Soniox desktop recording saved consistent rows and document, with zero word errors but four assigned voices against five references. Fourteen TypeScript and one Rust assertion still fail; hosted speaker CI is billing-blocked. No accuracy acceptance or main merge is claimed.
+
+## Blocked — Muse live provider verification — 2026-09-08
+
+| Ticket | Status | Priority | Outcome |
+| --- | --- | --- | --- |
+| [LUM-0290](./tickets/cloud-platform/LUM-0290-meta-muse-speech-to-text.md) | Blocked | P0 | Meta Muse speech-to-text through its documented API. |
+
+Tracked in #422 and draft PR #423. The adapter and reviewed protocol tests are implemented. Real-service verification awaits the owner configuring LUMEN_META_API_KEY in the ignored local environment; no key should be posted to chat or GitHub.
 
 ## Live speaker reliability across vendors — 2026-09-05
 

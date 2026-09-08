@@ -1,6 +1,6 @@
 # LUM-0290 — Meta Muse speech-to-text provider integration
 
-**Status:** In Progress
+**Status:** Blocked
 **Issue:** #422
 **Created:** 2026-09-08
 **Updated:** 2026-09-08
@@ -42,3 +42,7 @@ Preserve current defaults and existing signed configuration compatibility. Enabl
 2026-09-08 implementation: Muse realtime adapter uses server-held credentials, ordered turn completion, bounded lossless PCM, approximate speaker spans and explicit stop drain. Fifteen focused tests passed after review corrections for timer jitter, partial speaker coverage, language bias and sanitized error categories. Live Muse testing awaits a key in the ignored local environment; native interactive testing awaits macOS permissions. Other implementation and test work continues.
 
 2026-09-08 implementation: Muse relay, strict signed provisioning, language validation and server-only credentials are committed in commit 9079710e; native source revisions in commit e1340771. Eighteen focused adapter tests and a signed-ticket loopback test passed, with independent review accepted. A live Muse request remains untested because LUMEN_META_API_KEY is absent from the ignored local environment; the owner has been asked to configure it without sharing the key in chat. No paid Muse or native UI acceptance is claimed.
+
+2026-09-08 review handoff: [draft PR #423](https://github.com/NumanIbnMazid/lumen/pull/423) is stacked on the existing unmerged speaker-engine PR #418. Status is Blocked pending live-test access. The branch is published; no merge or full-feature acceptance is claimed.
+
+2026-09-08 blocked verification: implementation and reviewed protocol tests are complete, but the real Muse service cannot be tested until the owner configures LUMEN_META_API_KEY in the ignored local environment. Do not paste the key into chat or GitHub. Resume live provider verification when access is available.
