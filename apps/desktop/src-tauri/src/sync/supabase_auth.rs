@@ -24,14 +24,15 @@ use tokio::time::timeout;
 
 /// Matches [`crate::main::APP_IDENTIFIER`] (`tauri.conf.json` identifier).
 const APP_DATA_SUBDIR: &str = "app.lumen.desktop";
+#[cfg(not(test))]
 const REFRESH_TOKEN_FILENAME: &str = "supabase_refresh_token.json";
 
 /// Service/user identifiers for the OS keychain entry that holds the Supabase refresh token
 /// payload when the `secure_token_storage` feature is enabled. Kept distinct from the file
 /// name so the keychain row is greppable in macOS Keychain Access / Windows Credential Manager.
-#[cfg(feature = "secure_token_storage")]
+#[cfg(all(feature = "secure_token_storage", not(test)))]
 const KEYCHAIN_SERVICE: &str = "app.lumen.desktop";
-#[cfg(feature = "secure_token_storage")]
+#[cfg(all(feature = "secure_token_storage", not(test)))]
 const KEYCHAIN_USER: &str = "supabase_refresh_token";
 
 /// Loopback redirect for OAuth (PKCE). Must be allowed in Supabase → Authentication → URL config.
@@ -51,6 +52,11 @@ static OAUTH_FLOW_MUTEX: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
 static OAUTH_ABORT_TX: OnceLock<Mutex<Option<tokio::sync::oneshot::Sender<()>>>> = OnceLock::new();
 #[cfg(test)]
 static TEST_SESSION_MUTEX: OnceLock<Mutex<()>> = OnceLock::new();
+
+#[cfg(test)]
+thread_local! {
+    static TEST_FORBID_PERSISTED_DELETE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 /// Returned when a newer OAuth attempt replaced this one — UI should ignore.
 pub(crate) const OAUTH_FLOW_SUPERSEDED: &str = "oauth_flow_superseded";
@@ -400,6 +406,7 @@ pub fn seed_debug_api_session_from_env() -> bool {
     true
 }
 
+#[cfg(not(test))]
 fn refresh_token_path() -> Option<PathBuf> {
     dirs::data_local_dir().map(|d| d.join(APP_DATA_SUBDIR).join(REFRESH_TOKEN_FILENAME))
 }
@@ -447,6 +454,7 @@ fn write_file_refresh_payload(
 /// signed out, so the keychain branch must stay symmetric with
 /// [`write_persisted_refresh_payload`] — that asymmetry was the bug where every
 /// app restart looked like an implicit sign-out.
+#[cfg(not(test))]
 fn read_persisted_refresh_payload() -> Option<PersistedRefreshPayload> {
     // Keep a debug replay completely in-process. In particular, never read a
     // real account from the OS keychain and then overwrite the replay bearer.
@@ -475,6 +483,7 @@ fn read_persisted_refresh_payload() -> Option<PersistedRefreshPayload> {
     read_file_refresh_payload(&path)
 }
 
+#[cfg(not(test))]
 fn write_persisted_refresh_payload(payload: &PersistedRefreshPayload) -> Result<(), String> {
     // A harness bearer is deliberately ephemeral. Do not let an accidental
     // sign-in/refresh from the debug UI write any credential for this process.
@@ -520,6 +529,7 @@ fn write_persisted_refresh_payload(payload: &PersistedRefreshPayload) -> Result<
     write_file_refresh_payload(&path, payload)
 }
 
+#[cfg(not(test))]
 fn delete_persisted_refresh_payload() {
     // The debug account is process-local; sign-out only clears the in-memory
     // bearer below. It must never erase a real account's shared keychain entry.
@@ -542,7 +552,46 @@ fn delete_persisted_refresh_payload() {
     }
 }
 
-#[cfg(feature = "secure_token_storage")]
+// Unit tests share only synthetic persistence under the session-test guard.
+// Canonical disk paths and OS keychain helpers are not compiled into tests.
+#[cfg(test)]
+static TEST_REFRESH_TOKEN: Mutex<Option<String>> = Mutex::new(None);
+
+#[cfg(test)]
+fn read_persisted_refresh_payload() -> Option<PersistedRefreshPayload> {
+    #[cfg(debug_assertions)]
+    if debug_replay_requested() {
+        return None;
+    }
+    crate::sync_util::safe_lock(&TEST_REFRESH_TOKEN)
+        .clone()
+        .map(|refresh_token| PersistedRefreshPayload { refresh_token })
+}
+
+#[cfg(test)]
+fn write_persisted_refresh_payload(payload: &PersistedRefreshPayload) -> Result<(), String> {
+    #[cfg(debug_assertions)]
+    if debug_replay_requested() {
+        return Ok(());
+    }
+    *crate::sync_util::safe_lock(&TEST_REFRESH_TOKEN) = Some(payload.refresh_token.clone());
+    Ok(())
+}
+
+#[cfg(test)]
+fn delete_persisted_refresh_payload() {
+    assert!(
+        !TEST_FORBID_PERSISTED_DELETE.get(),
+        "test session reset must not access persisted credentials"
+    );
+    #[cfg(debug_assertions)]
+    if debug_replay_requested() {
+        return;
+    }
+    *crate::sync_util::safe_lock(&TEST_REFRESH_TOKEN) = None;
+}
+
+#[cfg(all(feature = "secure_token_storage", not(test)))]
 fn read_keychain_refresh_payload() -> Result<Option<PersistedRefreshPayload>, String> {
     use keyring::Entry;
     let entry =
@@ -556,7 +605,7 @@ fn read_keychain_refresh_payload() -> Result<Option<PersistedRefreshPayload>, St
     }
 }
 
-#[cfg(feature = "secure_token_storage")]
+#[cfg(all(feature = "secure_token_storage", not(test)))]
 fn write_keychain_refresh_payload(payload: &PersistedRefreshPayload) -> Result<(), String> {
     use keyring::Entry;
     let entry =
@@ -568,7 +617,7 @@ fn write_keychain_refresh_payload(payload: &PersistedRefreshPayload) -> Result<(
         .map_err(|e| format!("keyring set_password: {e}"))
 }
 
-#[cfg(feature = "secure_token_storage")]
+#[cfg(all(feature = "secure_token_storage", not(test)))]
 fn delete_keychain_refresh_payload() -> Result<(), String> {
     use keyring::Entry;
     let entry =
@@ -1336,9 +1385,12 @@ pub fn test_session_guard() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// Clears the synthetic session and test persistence in memory. Unit tests must
+/// never erase the owner's refresh token or keychain entry through `sign_out`.
 #[cfg(test)]
 pub fn test_reset_session_and_disk() {
-    let _ = sign_out();
+    *session_guard_recoverable() = None;
+    *crate::sync_util::safe_lock(&TEST_REFRESH_TOKEN) = None;
 }
 
 /// Seeds an in-memory session for tests that exercise [`crate::sync::turso::remote_credentials`].
@@ -1371,6 +1423,49 @@ pub fn test_seed_session_expiring_in_secs(access_token: &str, secs_left: i64) {
         refresh_token: "test-refresh-token".into(),
         expires_at_unix: now + secs_left,
     });
+}
+
+#[cfg(test)]
+mod test_session_reset_tests {
+    use super::*;
+
+    #[test]
+    fn canonical_test_persistence_round_trips_without_os_storage() {
+        let _env = crate::sync_util::test_env_lock();
+        let _session = test_session_guard();
+        test_reset_session_and_disk();
+        assert!(read_persisted_refresh_payload().is_none());
+        write_persisted_refresh_payload(&PersistedRefreshPayload {
+            refresh_token: "synthetic-persisted-token".into(),
+        })
+        .unwrap();
+        assert_eq!(
+            read_persisted_refresh_payload().unwrap().refresh_token,
+            "synthetic-persisted-token"
+        );
+        delete_persisted_refresh_payload();
+        assert!(read_persisted_refresh_payload().is_none());
+    }
+
+    #[test]
+    fn resetting_test_session_never_accesses_persisted_credentials() {
+        let _env = crate::sync_util::test_env_lock();
+        let _session = test_session_guard();
+        struct RestoreDeletePermission(bool);
+        impl Drop for RestoreDeletePermission {
+            fn drop(&mut self) {
+                TEST_FORBID_PERSISTED_DELETE.set(self.0);
+            }
+        }
+        let _restore = RestoreDeletePermission(TEST_FORBID_PERSISTED_DELETE.replace(true));
+        test_seed_session_with_access_token("synthetic-access-token");
+        *crate::sync_util::safe_lock(&TEST_REFRESH_TOKEN) = Some("synthetic-refresh-token".into());
+        assert!(session_guard_recoverable().is_some());
+        test_reset_session_and_disk();
+        assert!(session_guard_recoverable().is_none());
+        assert!(crate::sync_util::safe_lock(&TEST_REFRESH_TOKEN).is_none());
+        test_reset_session_and_disk();
+    }
 }
 
 #[cfg(test)]

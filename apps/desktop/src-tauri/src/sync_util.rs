@@ -25,6 +25,7 @@ pub fn safe_lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 ///
 /// A module-private lock cannot fix that, because the two tests were in
 /// different modules with different locks. This one is crate-wide on purpose.
+/// When a test also needs `test_session_guard`, acquire this lock first.
 ///
 /// It is not poison-aware by accident: a test that panics while holding it must
 /// not wedge every later env test behind a poisoned mutex, because the panic is
@@ -91,7 +92,16 @@ pub struct TestEnvVars {
 impl TestEnvVars {
     /// Takes the lock, saves the current values, then sets the new ones.
     pub fn set(pairs: &[(&'static str, String)]) -> Self {
-        let guard = test_env_lock();
+        Self::set_with_guard(pairs, test_env_lock())
+    }
+
+    /// Uses an already-held environment lock without acquiring it again.
+    /// Acquire that lock before the session guard in tests that need both;
+    /// construct this scope afterward so values restore before either unlocks.
+    pub fn set_with_guard(
+        pairs: &[(&'static str, String)],
+        guard: MutexGuard<'static, ()>,
+    ) -> Self {
         let saved = pairs
             .iter()
             .map(|(key, value)| {
@@ -116,5 +126,32 @@ impl Drop for TestEnvVars {
                 None => std::env::remove_var(key),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{test_env_lock, TestEnvVars};
+    use std::sync::mpsc;
+
+    #[test]
+    fn existing_env_guard_restores_values_before_next_reader() {
+        const KEY: &str = "LUMEN_TEST_ENV_GUARD_RESTORATION";
+        let guard = test_env_lock();
+        let previous = std::env::var(KEY).ok();
+        let scope = TestEnvVars::set_with_guard(&[(KEY, "temporary".into())], guard);
+        assert_eq!(std::env::var(KEY).as_deref(), Ok("temporary"));
+        let (started_tx, started_rx) = mpsc::channel();
+        let (read_tx, read_rx) = mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            let _guard = test_env_lock();
+            read_tx.send(std::env::var(KEY).ok()).unwrap();
+        });
+        started_rx.recv().unwrap();
+        assert!(matches!(read_rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        drop(scope);
+        assert_eq!(read_rx.recv().unwrap(), previous);
+        reader.join().unwrap();
     }
 }

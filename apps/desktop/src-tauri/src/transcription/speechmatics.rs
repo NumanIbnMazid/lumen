@@ -3292,6 +3292,7 @@ mod tests {
         reason = "the loopback regression serializes process-global debug auth and environment state"
     )]
     async fn every_managed_socket_reconnect_uses_a_new_speechmatics_credential() {
+        let env_guard = crate::sync_util::test_env_lock();
         let _session = crate::sync::supabase_auth::test_session_guard();
         crate::sync::supabase_auth::test_reset_session_and_disk();
         let data_dir = std::env::temp_dir().join(format!(
@@ -3321,14 +3322,17 @@ mod tests {
         let api_hits = Arc::new(TestAtomicUsize::new(0));
         let api = run_reconnect_token_api(api_listener, Arc::clone(&api_hits), vendor_url.clone());
 
-        // Removed again when `_env` drops; see `TestEnvVars`.
-        let _env = crate::sync_util::TestEnvVars::set(&[
-            ("LUMEN_TEST_REPLAY", "1".to_string()),
-            ("LUMEN_TEST_DATA_DIR", data_dir.display().to_string()),
-            ("LUMEN_TEST_API_TOKEN", "synthetic-bearer".to_string()),
-            ("LUMEN_TEST_API_USER_ID", "synthetic-user".to_string()),
-        ]);
-        std::env::set_var("LUMEN_TEST_API_URL", &api_url);
+        // Restored when `_env` drops; see `TestEnvVars`.
+        let _env = crate::sync_util::TestEnvVars::set_with_guard(
+            &[
+                ("LUMEN_TEST_REPLAY", "1".to_string()),
+                ("LUMEN_TEST_DATA_DIR", data_dir.display().to_string()),
+                ("LUMEN_TEST_API_TOKEN", "synthetic-bearer".to_string()),
+                ("LUMEN_TEST_API_USER_ID", "synthetic-user".to_string()),
+                ("LUMEN_TEST_API_URL", api_url),
+            ],
+            env_guard,
+        );
         assert!(crate::sync::supabase_auth::seed_debug_api_session_from_env());
 
         let ring = Arc::new(AudioRingBuffer::new());
@@ -3371,15 +3375,6 @@ mod tests {
         stop.await.unwrap();
         vendor.await.unwrap();
         api.join().unwrap();
-        for key in [
-            "LUMEN_TEST_REPLAY",
-            "LUMEN_TEST_DATA_DIR",
-            "LUMEN_TEST_API_TOKEN",
-            "LUMEN_TEST_API_USER_ID",
-            "LUMEN_TEST_API_URL",
-        ] {
-            std::env::remove_var(key);
-        }
         crate::sync::supabase_auth::test_reset_session_and_disk();
         std::fs::remove_dir_all(&data_dir).ok();
 
@@ -3401,6 +3396,7 @@ mod tests {
         reason = "the loopback regression serializes process-global debug auth and environment state"
     )]
     async fn stop_during_stalled_managed_remint_cancels_http_and_opens_no_next_socket() {
+        let env_guard = crate::sync_util::test_env_lock();
         let _session = crate::sync::supabase_auth::test_session_guard();
         crate::sync::supabase_auth::test_reset_session_and_disk();
         let data_dir = std::env::temp_dir().join(format!(
@@ -3435,14 +3431,17 @@ mod tests {
             disconnected_tx,
         );
 
-        // Removed again when `_env` drops; see `TestEnvVars`.
-        let _env = crate::sync_util::TestEnvVars::set(&[
-            ("LUMEN_TEST_REPLAY", "1".to_string()),
-            ("LUMEN_TEST_DATA_DIR", data_dir.display().to_string()),
-            ("LUMEN_TEST_API_TOKEN", "synthetic-bearer".to_string()),
-            ("LUMEN_TEST_API_USER_ID", "synthetic-user".to_string()),
-        ]);
-        std::env::set_var("LUMEN_TEST_API_URL", &api_url);
+        // Restored when `_env` drops; see `TestEnvVars`.
+        let _env = crate::sync_util::TestEnvVars::set_with_guard(
+            &[
+                ("LUMEN_TEST_REPLAY", "1".to_string()),
+                ("LUMEN_TEST_DATA_DIR", data_dir.display().to_string()),
+                ("LUMEN_TEST_API_TOKEN", "synthetic-bearer".to_string()),
+                ("LUMEN_TEST_API_USER_ID", "synthetic-user".to_string()),
+                ("LUMEN_TEST_API_URL", api_url),
+            ],
+            env_guard,
+        );
         assert!(crate::sync::supabase_auth::seed_debug_api_session_from_env());
 
         let ring = Arc::new(AudioRingBuffer::new());
@@ -3492,15 +3491,6 @@ mod tests {
             .expect("stalled API disconnect report");
         vendor.await.unwrap();
         api.join().unwrap();
-        for key in [
-            "LUMEN_TEST_REPLAY",
-            "LUMEN_TEST_DATA_DIR",
-            "LUMEN_TEST_API_TOKEN",
-            "LUMEN_TEST_API_USER_ID",
-            "LUMEN_TEST_API_URL",
-        ] {
-            std::env::remove_var(key);
-        }
         crate::sync::supabase_auth::test_reset_session_and_disk();
         std::fs::remove_dir_all(&data_dir).ok();
 
