@@ -1,11 +1,13 @@
 # Handoff — 2026-08-29, second session
 
+> Historical handoff from August 29, 2026. PR states, branch names, access limitations and merge instructions below describe that date. Use [the current status board](./status-board.md) and [live-testing runbook](../guides/11-LIVE-DESKTOP-TESTING.md) for current work.
+
 Supersedes `HANDOFF-2026-08-29.md`, which is still correct about the speaker
 engine's history and wrong about what is next. Ordered by what will cost you
 most if you miss it.
 
-`main` is unchanged at commit `0f91fbc`. Everything below is on three branches
-with open PRs, none merged.
+`main` is unchanged at commit `0f91fbc`. Everything below is on the branches listed in this handoff,
+with open PRs at the time, none merged.
 
 ---
 
