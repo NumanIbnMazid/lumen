@@ -1329,6 +1329,7 @@ async fn flush_eos(
 /// Processes incoming Speechmatics messages with no contention from the
 /// send path. Each `AddPartialTranscript` reaches the WebView in the same
 /// tick it arrives on the WebSocket.
+#[allow(clippy::too_many_arguments)]
 async fn recv_messages_loop<R: tauri::Runtime>(
     mut ws_rx: WsSource,
     meeting_id: String,
@@ -1409,6 +1410,7 @@ async fn recv_messages_loop<R: tauri::Runtime>(
                             &db,
                             live_buffer.as_ref(),
                             Some(&app),
+                            vendor_epoch.as_ref(),
                         );
                     }
                     Some("EndOfTranscript") => {
@@ -1635,6 +1637,7 @@ fn persist_speakers_result<R: tauri::Runtime>(
     db: &Arc<DbHandle>,
     live_buffer: Option<&Arc<LiveTranscriptBuffer>>,
     app: Option<&tauri::AppHandle<R>>,
+    vendor_epoch: Option<&VendorEpoch>,
 ) {
     let mut ui_refresh = false;
     let mut healed = false;
@@ -1650,11 +1653,12 @@ fn persist_speakers_result<R: tauri::Runtime>(
         // The engine accumulates every print this session; flush carries them
         // into SQLite inside the transcript document, so no raw-payload
         // replay queue is needed (brief 0024 phase 3).
-        let outcome = apply_speakers_result_to_live_buffer(v, meeting_id, db, buf);
+        let outcome =
+            apply_speakers_result_to_live_buffer_in_epoch(v, meeting_id, db, buf, vendor_epoch);
         ui_refresh |= outcome.changed;
         healed |= outcome.healed;
     } else {
-        ui_refresh |= persist_speakers_result_db(v, meeting_id, db);
+        ui_refresh |= persist_speakers_result_db_in_epoch(v, meeting_id, db, vendor_epoch);
     }
     if ui_refresh {
         if let Some(app) = app {
@@ -1805,11 +1809,22 @@ struct SpeakersApplyOutcome {
     healed: bool,
 }
 
+#[cfg(test)]
 fn apply_speakers_result_to_live_buffer(
+    v: &Value,
+    meeting_id: &str,
+    db: &Arc<DbHandle>,
+    buf: &LiveTranscriptBuffer,
+) -> SpeakersApplyOutcome {
+    apply_speakers_result_to_live_buffer_in_epoch(v, meeting_id, db, buf, None)
+}
+
+fn apply_speakers_result_to_live_buffer_in_epoch(
     v: &Value,
     _meeting_id: &str,
     db: &Arc<DbHandle>,
     buf: &LiveTranscriptBuffer,
+    vendor_epoch: Option<&VendorEpoch>,
 ) -> SpeakersApplyOutcome {
     let Some(items) = v["speakers"].as_array() else {
         return SpeakersApplyOutcome::default();
@@ -1828,18 +1843,25 @@ fn apply_speakers_result_to_live_buffer(
             continue;
         }
 
+        let raw_label = label;
+        let Some(identity_label) =
+            LiveTranscriptBuffer::vendor_identity_label(vendor_epoch, Some(raw_label))
+        else {
+            continue;
+        };
+        let label = identity_label.as_str();
+
         // Stash the per-session voice-prints on this label's cluster so a
         // later `speaker_rename` can promote them to the voice library.
-        // The engine resolves enrollment wire labels (`lumen-{pid}`) through
-        // its alias index and forks a fresh cluster when the prints say the
-        // vendor recycled the label — recognition below then operates on
-        // whatever cluster the label NOW resolves to.
+        // The epoch alias prevents a reconnect from donating a new speaker's
+        // prints to the old socket's person. Within one socket, conflicting
+        // prints can still fork the alias before recognition below.
         let Some(outcome) = buf.observe_prints_for_label(label, &identifiers) else {
             continue;
         };
         changed |= outcome.changed;
 
-        if let Some(pid) = parse_enrollment_wire_label(label) {
+        if let Some(pid) = parse_enrollment_wire_label(raw_label) {
             if let Ok(Some(name)) = db.voice_profile_display_name(pid) {
                 if wire_label_recognition_allowed(db, pid, &identifiers)
                     && buf.apply_voice_profile_recognition_for_label(
@@ -1923,7 +1945,17 @@ fn apply_speakers_result_to_live_buffer(
     SpeakersApplyOutcome { changed, healed }
 }
 
+#[cfg(test)]
 fn persist_speakers_result_db(v: &Value, meeting_id: &str, db: &Arc<DbHandle>) -> bool {
+    persist_speakers_result_db_in_epoch(v, meeting_id, db, None)
+}
+
+fn persist_speakers_result_db_in_epoch(
+    v: &Value,
+    meeting_id: &str,
+    db: &Arc<DbHandle>,
+    vendor_epoch: Option<&VendorEpoch>,
+) -> bool {
     let Some(items) = v["speakers"].as_array() else {
         return false;
     };
@@ -1939,20 +1971,44 @@ fn persist_speakers_result_db(v: &Value, meeting_id: &str, db: &Arc<DbHandle>) -
         if identifiers.is_empty() {
             continue;
         }
-        // Resolve `SpeakersResult.label` to a meeting `speaker` row. For raw
-        // diarization tags (`S1`, `S2`, …) the label IS the row key. For
-        // Speechmatics enrollment wire labels (`lumen-{pid}`) the live buffer
-        // mapped them to a session-local `S{n}` at first sight; by the time
-        // this post-flush replay runs the wire→`S{n}` map is gone, so we fall
-        // back to looking up the meeting speaker by `voice_profile_id`. The
-        // mapping is unambiguous because GUARD 1 + the DB cross-cluster guard
-        // refuse to link two speakers in one meeting to the same profile.
-        let speaker_row_lookup = db.get_speaker_by_label(meeting_id, label);
+        // New records retain the epoch-scoped engine key as either the
+        // speaker's primary label or an alias moved by a verified merge.
+        // Legacy callbacks without an epoch retain the older profile fallback.
+        let Some(identity_label) =
+            LiveTranscriptBuffer::vendor_identity_label(vendor_epoch, Some(label))
+        else {
+            continue;
+        };
+        let speaker_row_lookup = db.get_speaker_by_label(meeting_id, &identity_label);
         let speaker = match speaker_row_lookup {
             Ok(Some(row)) => row,
             Ok(None) | Err(_) => {
                 let mut found: Option<SpeakerRow> = None;
-                if let Some(pid) = parse_enrollment_wire_label(label) {
+                if vendor_epoch.is_some() {
+                    // Never reconstruct identity from the recycled raw label.
+                    // Refuse an ambiguous or unreadable persisted alias index.
+                    found = (|| {
+                        let mut matched = None;
+                        for row in db.get_speakers(meeting_id).ok()? {
+                            let aliases = db.get_speaker_aliases(&row.id).ok()?;
+                            if aliases.iter().any(|alias| alias == &identity_label) {
+                                if matched.is_some() {
+                                    return None;
+                                }
+                                matched = Some(row);
+                            }
+                        }
+                        matched
+                    })();
+                }
+                // Legacy records used a session-local display label for wire
+                // enrollment. An explicit epoch must never fall back to a
+                // different socket's profile when its own alias is missing.
+                if let Some(pid) = vendor_epoch
+                    .is_none()
+                    .then(|| parse_enrollment_wire_label(label))
+                    .flatten()
+                {
                     if let Ok(rows) = db.get_speakers(meeting_id) {
                         found = rows
                             .into_iter()
@@ -2226,7 +2282,8 @@ fn emit_segment_values<R: tauri::Runtime>(
         // A wire-label recognition here can REASSIGN this label's already-committed
         // rows to the enrolled speaker (a merge/heal), distinct from `is_new_speaker`
         // (a brand-new cluster on this final, nothing to heal).
-        let healed = try_apply_wire_label_name_on_final(db, buf, speaker_label.as_deref());
+        let healed =
+            try_apply_wire_label_name_in_epoch(db, buf, speaker_label.as_deref(), vendor_epoch);
         if healed {
             speaker_meta_changed = true;
         }
@@ -2687,10 +2744,20 @@ fn dominant_label_from_word_spans(words: &[WordSpeakerSpan]) -> Option<String> {
 /// the cluster if needed and applying wire-label enrollment naming. Marks the
 /// cluster as the active talker so the speaker row shows it immediately,
 /// before its first final commits.
+#[cfg(test)]
 fn resolve_live_partial_speaker_id(
     db: &DbHandle,
     buf: &LiveTranscriptBuffer,
     raw_label: &str,
+) -> (Option<String>, bool) {
+    resolve_live_partial_speaker_id_in_epoch(db, buf, raw_label, None)
+}
+
+fn resolve_live_partial_speaker_id_in_epoch(
+    db: &DbHandle,
+    buf: &LiveTranscriptBuffer,
+    raw_label: &str,
+    vendor_epoch: Option<&VendorEpoch>,
 ) -> (Option<String>, bool) {
     // In local-first mode the provider is transcription-only authority. A
     // partial arrives before acoustic attribution and must not materialize a
@@ -2700,27 +2767,42 @@ fn resolve_live_partial_speaker_id(
     if buf.local_first() {
         return (None, false);
     }
-    let Some(resolved) = buf.observe_partial_label(raw_label) else {
+    let Some(identity_label) =
+        LiveTranscriptBuffer::vendor_identity_label(vendor_epoch, Some(raw_label))
+    else {
+        return (None, false);
+    };
+    let Some(resolved) = buf.observe_partial_label(&identity_label) else {
         return (None, false);
     };
     let mut meta_changed = resolved.created;
-    if try_apply_wire_label_name_on_final(db, buf, Some(raw_label)) {
+    if try_apply_wire_label_name_in_epoch(db, buf, Some(raw_label), vendor_epoch) {
         meta_changed = true;
     }
     // Re-resolve after recognition: a collision merge may have folded this
     // cluster into the canonical one, and per-line corrections re-point the
     // alias — either way the alias index is authoritative.
     let speaker_id = buf
-        .speaker_id_by_label(raw_label)
+        .speaker_id_by_label(&identity_label)
         .or(Some(resolved.cluster_id));
     (speaker_id, meta_changed)
 }
 
 /// Apply an enrollment wire label to the live cluster when recognition gates pass.
+#[cfg(test)]
 fn try_apply_wire_label_name_on_final(
     db: &DbHandle,
     buf: &LiveTranscriptBuffer,
     raw_speaker_label: Option<&str>,
+) -> bool {
+    try_apply_wire_label_name_in_epoch(db, buf, raw_speaker_label, None)
+}
+
+fn try_apply_wire_label_name_in_epoch(
+    db: &DbHandle,
+    buf: &LiveTranscriptBuffer,
+    raw_speaker_label: Option<&str>,
+    vendor_epoch: Option<&VendorEpoch>,
 ) -> bool {
     let Some(raw) = raw_speaker_label else {
         return false;
@@ -2728,6 +2810,11 @@ fn try_apply_wire_label_name_on_final(
     let Some(profile_id) = parse_enrollment_wire_label(raw) else {
         return false;
     };
+    let Some(identity_label) = LiveTranscriptBuffer::vendor_identity_label(vendor_epoch, Some(raw))
+    else {
+        return false;
+    };
+    let raw = identity_label.as_str();
     // Steady-state fast paths — partials arrive several times per second and
     // must not pay 2-3 DB queries once the outcome is already decided: the
     // cluster is already linked to this profile with no contender (the
@@ -2837,7 +2924,8 @@ fn emit_partial<R: tauri::Runtime>(
     let mut speaker_meta_changed = false;
     let speaker_id = match (partial_label.as_deref(), live_buffer) {
         (Some(label), Some(buf)) => {
-            let (sid, changed) = resolve_live_partial_speaker_id(db, buf, label);
+            let (sid, changed) =
+                resolve_live_partial_speaker_id_in_epoch(db, buf, label, vendor_epoch);
             speaker_meta_changed = changed;
             sid
         }
@@ -3747,6 +3835,153 @@ mod tests {
         LiveTranscriptUplinkSettings::from_settings(&crate::ipc::settings::Settings::default())
     }
 
+    #[test]
+    fn reconnect_partials_and_delayed_prints_keep_their_socket_identity() {
+        let db = Arc::new(DbHandle::open_in_memory().unwrap());
+        let buffer = LiveTranscriptBuffer::new("synthetic-speechmatics-epochs".into());
+        let old_epoch = buffer.begin_vendor_epoch("speechmatics");
+        let old_id = resolve_live_partial_speaker_id_in_epoch(&db, &buffer, "S1", Some(&old_epoch))
+            .0
+            .unwrap();
+        let profile = db
+            .upsert_voice_profile_by_name("Synthetic confirmed voice")
+            .unwrap();
+        assert!(buffer
+            .apply_speaker_name_if_in_buffer(&old_id, "Synthetic confirmed voice")
+            .is_some());
+        assert!(buffer.apply_voice_profile_link_in_buffer(&old_id, &profile));
+
+        let new_epoch = buffer.begin_vendor_epoch("speechmatics");
+        let new_id = resolve_live_partial_speaker_id_in_epoch(&db, &buffer, "S1", Some(&new_epoch))
+            .0
+            .unwrap();
+        assert_ne!(old_id, new_id);
+        for (epoch, print) in [
+            (&new_epoch, "new-socket-print"),
+            (&old_epoch, "old-socket-print"),
+        ] {
+            apply_speakers_result_to_live_buffer_in_epoch(
+                &serde_json::json!({"speakers": [{"label": "S1", "speaker_identifiers": [print]}]}),
+                buffer.meeting_id(),
+                &db,
+                &buffer,
+                Some(epoch),
+            );
+        }
+        assert_eq!(
+            buffer.pending_identifiers_for_speaker(&old_id),
+            vec!["old-socket-print"]
+        );
+        assert_eq!(
+            buffer.pending_identifiers_for_speaker(&new_id),
+            vec!["new-socket-print"]
+        );
+        let new_alias =
+            LiveTranscriptBuffer::vendor_identity_label(Some(&new_epoch), Some("S1")).unwrap();
+        assert!(buffer.voice_profile_id_for_label(&new_alias).is_none());
+        let enrolled = db
+            .get_voice_profiles_with_speechmatics_identifiers()
+            .unwrap();
+        let (_, _, identifiers) = enrolled.iter().find(|(id, _, _)| id == &profile).unwrap();
+        assert!(identifiers.contains(&"old-socket-print".to_string()));
+        assert!(!identifiers.contains(&"new-socket-print".to_string()));
+    }
+
+    #[test]
+    fn scoped_wire_echo_keeps_the_same_profile_after_reconnect() {
+        let db = Arc::new(DbHandle::open_in_memory().unwrap());
+        let profile = db
+            .upsert_voice_profile_by_name("Synthetic enrolled voice")
+            .unwrap();
+        mark_profile_manually_confirmed(&db, &profile);
+        seed_profile_prints(&db, &profile, gates::MIN_STORED_PRINTS_FOR_WIRE_ONLY);
+        let buffer = LiveTranscriptBuffer::new("synthetic-wire-epochs".into());
+        let wire = enrollment_wire_label(&profile);
+        let first_epoch = buffer.begin_vendor_epoch("speechmatics");
+        let first =
+            resolve_live_partial_speaker_id_in_epoch(&db, &buffer, &wire, Some(&first_epoch))
+                .0
+                .unwrap();
+        let second_epoch = buffer.begin_vendor_epoch("speechmatics");
+        let second =
+            resolve_live_partial_speaker_id_in_epoch(&db, &buffer, &wire, Some(&second_epoch))
+                .0
+                .unwrap();
+        assert_eq!(
+            first, second,
+            "verified biometric recognition may join epoch-local aliases"
+        );
+        let alias =
+            LiveTranscriptBuffer::vendor_identity_label(Some(&second_epoch), Some(&wire)).unwrap();
+        assert_eq!(buffer.voice_profile_id_for_label(&alias), Some(profile));
+    }
+
+    #[test]
+    fn persisted_print_callback_follows_an_epoch_alias_after_a_cluster_merge() {
+        let db = Arc::new(DbHandle::open_in_memory().unwrap());
+        let meeting = "synthetic-merged-alias";
+        db.insert_meeting(meeting).unwrap();
+        let buffer = LiveTranscriptBuffer::new(meeting.into());
+        let epoch = buffer.begin_vendor_epoch("speechmatics");
+        let alias = LiveTranscriptBuffer::vendor_identity_label(Some(&epoch), Some("S1")).unwrap();
+        let survivor = db.insert_speaker(meeting, "S4").unwrap();
+        db.with_test_conn(|conn| {
+            conn.execute(
+                "UPDATE speaker SET aliases = ?1 WHERE id = ?2",
+                rusqlite::params![serde_json::to_string(&vec![alias]).unwrap(), survivor.id],
+            )
+            .unwrap();
+        });
+        persist_speakers_result_db_in_epoch(
+            &serde_json::json!({"speakers": [{"label": "S1", "speaker_identifiers": ["merged-epoch-print"]}]}),
+            meeting,
+            &db,
+            Some(&epoch),
+        );
+        assert_eq!(
+            db.get_pending_speechmatics_identifiers_for_speaker(&survivor.id)
+                .unwrap(),
+            vec!["merged-epoch-print"]
+        );
+    }
+
+    #[test]
+    fn persisted_print_callbacks_resolve_only_their_recorded_epoch() {
+        let db = Arc::new(DbHandle::open_in_memory().unwrap());
+        let meeting = "synthetic-persisted-epochs";
+        db.insert_meeting(meeting).unwrap();
+        let buffer = LiveTranscriptBuffer::new(meeting.into());
+        let mut speaker_ids = Vec::new();
+        let mut epochs = Vec::new();
+        for _ in 0..2 {
+            let epoch = buffer.begin_vendor_epoch("speechmatics");
+            let alias =
+                LiveTranscriptBuffer::vendor_identity_label(Some(&epoch), Some("S1")).unwrap();
+            speaker_ids.push(db.insert_speaker(meeting, &alias).unwrap().id);
+            epochs.push(epoch);
+        }
+        let raw_legacy = db.insert_speaker(meeting, "S1").unwrap();
+        for (index, epoch) in epochs.iter().enumerate() {
+            persist_speakers_result_db_in_epoch(
+                &serde_json::json!({"speakers": [{"label": "S1", "speaker_identifiers": [format!("socket-print-{index}")]}]}),
+                meeting,
+                &db,
+                Some(epoch),
+            );
+        }
+        for (index, id) in speaker_ids.iter().enumerate() {
+            assert_eq!(
+                db.get_pending_speechmatics_identifiers_for_speaker(id)
+                    .unwrap(),
+                vec![format!("socket-print-{index}")]
+            );
+        }
+        assert!(db
+            .get_pending_speechmatics_identifiers_for_speaker(&raw_legacy.id)
+            .unwrap()
+            .is_empty());
+    }
+
     fn mark_profile_manually_confirmed(db: &DbHandle, profile_id: &str) {
         let meeting_id = format!("m-confirm-{profile_id}");
         db.insert_meeting(&meeting_id).unwrap();
@@ -3946,6 +4181,7 @@ mod tests {
             &db,
             Some(&buffer),
             None::<&tauri::AppHandle<tauri::test::MockRuntime>>,
+            None,
         );
 
         assert!(

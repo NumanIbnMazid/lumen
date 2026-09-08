@@ -9561,17 +9561,67 @@ impl DbHandle {
     /// Persist a profile's canonical acoustic embedding. Count-weighted merge
     /// with any stored embedding of the SAME model tag; a different model tag
     /// overwrites (spaces are never mixed — LUM-0055 acceptance criterion).
+    /// Returns whether a profile was actually updated; a missing/deleted profile
+    /// or empty evidence must not consume an enrollment reservation.
     pub fn save_voice_profile_acoustic_embedding(
         &self,
         profile_id: &str,
         embedding: &[f32],
         model_tag: &str,
         observation_count: u32,
-    ) -> Result<(), DbError> {
+    ) -> Result<bool, DbError> {
+        self.save_voice_profile_acoustic_embedding_guarded(
+            profile_id,
+            embedding,
+            model_tag,
+            observation_count,
+            None,
+        )
+    }
+
+    pub(crate) fn save_manual_speaker_acoustic_embedding(
+        &self,
+        profile_id: &str,
+        embedding: &[f32],
+        model_tag: &str,
+        observation_count: u32,
+        meeting_id: &str,
+        speaker_id: &str,
+    ) -> Result<bool, DbError> {
+        self.save_voice_profile_acoustic_embedding_guarded(
+            profile_id,
+            embedding,
+            model_tag,
+            observation_count,
+            Some((meeting_id, speaker_id)),
+        )
+    }
+
+    fn save_voice_profile_acoustic_embedding_guarded(
+        &self,
+        profile_id: &str,
+        embedding: &[f32],
+        model_tag: &str,
+        observation_count: u32,
+        manual_source: Option<(&str, &str)>,
+    ) -> Result<bool, DbError> {
         if embedding.is_empty() || observation_count == 0 {
-            return Ok(());
+            return Ok(false);
         }
         let conn = self.conn.lock().unwrap();
+        // The same lock protects the consent check and weighted update. A
+        // concurrent relink/delete must not teach the profile it replaced.
+        if let Some((meeting_id, speaker_id)) = manual_source {
+            let confirmed: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM speaker WHERE id=?1 AND meeting_id=?2 \
+                 AND voice_profile_id=?3 AND match_source='manual')",
+                params![speaker_id, meeting_id, profile_id],
+                |row| row.get(0),
+            )?;
+            if !confirmed {
+                return Ok(false);
+            }
+        }
         let existing: Option<(Vec<u8>, Option<String>, i64)> = conn
             .query_row(
                 "SELECT acoustic_embedding, acoustic_embedding_model, acoustic_embedding_count \
@@ -9587,7 +9637,7 @@ impl DbHandle {
             )
             .optional()?;
         let Some((old_blob, old_model, old_count)) = existing else {
-            return Ok(()); // profile gone — nothing to attach to
+            return Ok(false); // profile gone — nothing to attach to
         };
 
         let mut merged = embedding.to_vec();
@@ -9609,7 +9659,7 @@ impl DbHandle {
                 *x /= norm;
             }
         }
-        conn.execute(
+        let updated = conn.execute(
             "UPDATE voice_profile SET acoustic_embedding = ?1, \
              acoustic_embedding_model = ?2, acoustic_embedding_count = ?3, \
              updated_at = ?4 WHERE id = ?5",
@@ -9621,7 +9671,7 @@ impl DbHandle {
                 profile_id
             ],
         )?;
-        Ok(())
+        Ok(updated > 0)
     }
 
     /// Raw canonical voiceprint blob (f32-LE) + model tag for one profile, or

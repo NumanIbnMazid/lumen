@@ -479,7 +479,8 @@ pub fn stop_recording(
             // prevents stop from discarding already-computed speaker windows and
             // leaving whole spans permanently in "Identifying…".
             const ACOUSTIC_DRAIN_TIMEOUT: Duration = Duration::from_secs(45);
-            if !live_transcript.drain_embedding_pipeline(ACOUSTIC_DRAIN_TIMEOUT) {
+            let acoustic_drained = live_transcript.drain_embedding_pipeline(ACOUSTIC_DRAIN_TIMEOUT);
+            if !acoustic_drained {
                 log::warn!(
                     "Acoustic speaker drain did not complete within {:?} for meeting {meeting_id}; persisting available evidence",
                     ACOUSTIC_DRAIN_TIMEOUT
@@ -496,6 +497,10 @@ pub fn stop_recording(
                 &transcript_source,
             ) {
                 log::warn!("[lumen] flush_live_transcript_buffer failed: {e}");
+            } else if acoustic_drained {
+                crate::ipc::pipeline::retry_confirmed_acoustic_enrollments(
+                    &db_clone, &meeting_id, &live_transcript,
+                );
             }
             let speakers_changed =
                 crate::transcription::speechmatics::finalize_speaker_enrollment_after_flush(

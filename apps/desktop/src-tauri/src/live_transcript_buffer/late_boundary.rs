@@ -139,7 +139,7 @@ pub(super) fn automatic(row: &LiveTranscriptSegment, buffer: &LiveTranscriptBuff
 
 /// Every non-punctuation byte must be accounted for by timed evidence. Greedy
 /// ordered matching admits repeated words only when none are skipped/left over.
-fn align(row: &LiveTranscriptSegment) -> Option<Vec<usize>> {
+pub(super) fn align(row: &LiveTranscriptSegment) -> Option<Vec<usize>> {
     if row.lexical_evidence.is_empty()
         || row.text.len() > MAX_SOURCE_BYTES
         || row.lexical_evidence.len() >= MAX_LEXICAL_EVIDENCE_UNITS_PER_SEGMENT

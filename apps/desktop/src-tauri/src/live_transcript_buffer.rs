@@ -7,7 +7,9 @@
 //! is a thin delegate.
 
 mod late_boundary;
+mod provider_revision;
 mod source_identity;
+pub(crate) use provider_revision::ProviderSpeakerSpan;
 pub(crate) use source_identity::{AcousticSourceReceipt, SourceCorrectionLane};
 
 use std::{
@@ -570,6 +572,8 @@ struct LiveTranscriptSegment {
     /// Checked attribution revision used by the sealed boundary coordinator.
     speaker_revision: u64,
     source_attribution_locked: bool,
+    /// A provider corrected this row after its original embedding was queued.
+    provider_revision_applied: bool,
     created_at: i64,
 }
 
@@ -2563,6 +2567,7 @@ impl LiveTurnLedger {
 /// Live-capture transcript held in RAM until recording stop finalizes.
 pub struct LiveTranscriptBuffer {
     source_session_id: Uuid,
+    provider_revision_sources: Mutex<provider_revision::ProviderRevisionSources>,
     meeting_id: String,
     ordered_emitter: OnceLock<crate::transcription::live_common::SessionEmitter>,
     engine: SpeakerEngine,
@@ -2773,6 +2778,7 @@ impl LiveTranscriptBuffer {
             cluster_channel_tally: RwLock::new(HashMap::new()),
             local_timeline_content_epoch: AtomicU64::new(0),
             source_session_id: Uuid::new_v4(),
+            provider_revision_sources: Mutex::new(Default::default()),
             unresolved_local_spans: RwLock::new(VecDeque::with_capacity(LOCAL_TIMELINE_CAP)),
             speaker_state_transition_epoch: AtomicU64::new(0),
             local_first: AtomicBool::new(false),
@@ -4553,6 +4559,34 @@ impl LiveTranscriptBuffer {
         Self::validated_provider_label_for_vendor(&epoch.vendor, provider_label)
     }
 
+    /// An engine alias for one provider token in one socket. Provider labels
+    /// restart after reconnect and may be reused by another vendor, so they
+    /// cannot identify a person across epochs. Keep the full digest within
+    /// the engine's 64-byte key bound; saved callbacks derive the same key.
+    /// Callers without a socket lifecycle retain the legacy raw-label path.
+    pub(crate) fn vendor_identity_label(
+        epoch: Option<&VendorEpoch>,
+        provider_label: Option<&str>,
+    ) -> Option<String> {
+        use sha2::{Digest, Sha256};
+
+        let Some(epoch) = epoch else {
+            return Self::validated_provider_label_for_vendor("legacy", provider_label)
+                .map(str::to_string);
+        };
+        if epoch.sequence == u64::MAX {
+            return None;
+        }
+        let label = Self::validated_provider_label(epoch, provider_label)?;
+        let mut digest = Sha256::new();
+        digest.update(b"lumen-provider-identity-v1\0");
+        digest.update((epoch.vendor.len() as u64).to_le_bytes());
+        digest.update(epoch.vendor.as_bytes());
+        digest.update(epoch.sequence.to_le_bytes());
+        digest.update(label.as_bytes());
+        Some(format!("{:x}", digest.finalize()))
+    }
+
     pub fn validated_provider_label_for_vendor<'a>(
         vendor: &str,
         provider_label: Option<&'a str>,
@@ -4579,6 +4613,8 @@ impl LiveTranscriptBuffer {
             })
         };
         let valid = match vendor {
+            "assemblyai" => label.len() <= 2 && label.bytes().all(|b| b.is_ascii_uppercase()),
+            "meta" => label.len() <= 3 && label.bytes().all(|b| b.is_ascii_uppercase()),
             "soniox" | "relay" => numeric(),
             "speechmatics" => speechmatics_native() || lumen_wire(),
             "legacy" => label
@@ -6357,6 +6393,10 @@ impl LiveTranscriptBuffer {
         let provider_token = turn_evidence
             .and_then(|evidence| evidence.provider_token.as_deref())
             .or(speaker_label);
+        let identity_label = Self::vendor_identity_label(
+            turn_evidence.map(|evidence| &evidence.epoch),
+            Self::validated_provider_label(epoch, speaker_label),
+        );
 
         // Read the timeline before the ledger lock, for the lock order named
         // below.
@@ -6375,7 +6415,7 @@ impl LiveTranscriptBuffer {
             .write()
             .unwrap_or_else(|error| error.into_inner());
         let provider_turn = ledger.scoped_provider_turn(epoch, provider_token);
-        let speaker_label = Self::validated_provider_label(epoch, speaker_label);
+        let speaker_label = identity_label;
         let mut segments = self
             .segments_write()
             .expect("segments content epoch exhausted");
@@ -6493,6 +6533,7 @@ impl LiveTranscriptBuffer {
             speaker_update_reason: None,
             speaker_revision: 0,
             source_attribution_locked: false,
+            provider_revision_applied: false,
             created_at: now,
         };
         segments.push_back(row.clone());
@@ -6506,7 +6547,9 @@ impl LiveTranscriptBuffer {
         let local_first = self.local_first();
         let mut new_speaker = false;
         if !local_first {
-            if let Some(resolved) = speaker_label.and_then(|label| self.engine.observe_final(label))
+            if let Some(resolved) = speaker_label
+                .as_deref()
+                .and_then(|label| self.engine.observe_final(label))
             {
                 new_speaker = resolved.created;
                 row.speaker_id = Some(resolved.cluster_id);
@@ -6614,12 +6657,11 @@ impl LiveTranscriptBuffer {
                     .unwrap_or_else(|e| e.into_inner())
                     .as_ref()
                 {
-                    // Reached only when `local_first` is false, so the label is
-                    // always the vendor's own diarization label.
+                    // Keep the committed row's epoch-scoped identity alias.
+                    // A queued old-socket job must not resolve a new socket's
+                    // recycled provider token when it eventually runs.
                     sender.enqueue(crate::speaker_engine::embedding_worker::TurnJob {
-                        label: speaker_label
-                            .map(|l| l.trim().to_string())
-                            .unwrap_or_default(),
+                        label: speaker_label.unwrap_or_default(),
                         segment_id: row.id.clone(),
                         start_ms,
                         end_ms,
@@ -7132,6 +7174,9 @@ impl LiveTranscriptBuffer {
         let now = self.next_live_update_ms();
         for row in segments.iter_mut() {
             if row.id == segment_id {
+                if row.provider_revision_applied && reason == "acoustic_cluster" {
+                    return false;
+                }
                 if row.speaker_id.as_deref() == Some(speaker_id) {
                     return false;
                 }
@@ -9047,6 +9092,11 @@ impl LiveTranscriptBuffer {
             .claim_acoustic_enrollment(speaker_id, profile_id)
     }
 
+    pub(crate) fn release_acoustic_enrollment(&self, speaker_id: &str, profile_id: &str) {
+        self.engine
+            .release_acoustic_enrollment(speaker_id, profile_id);
+    }
+
     // ------------------------------------------------------------------
     // Recognition + consolidation (delegates with segment side effects)
     // ------------------------------------------------------------------
@@ -9300,6 +9350,7 @@ impl LiveTranscriptBuffer {
                     speaker_update_reason: None,
                     speaker_revision: 0,
                     source_attribution_locked: false,
+                    provider_revision_applied: false,
                     created_at: 0,
                 });
             }

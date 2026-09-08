@@ -588,8 +588,9 @@ fn drain_pending_first_sightings(
 /// One committed final segment to embed.
 #[derive(Debug, Clone)]
 pub struct TurnJob {
-    /// Vendor diarization label, or empty when the vendor gave none (the turn
-    /// is then clustered acoustically and bound back by `segment_id`).
+    /// Epoch-scoped engine alias for the vendor diarization label, or empty
+    /// when the vendor gave none (the turn is then clustered acoustically and
+    /// bound back by `segment_id`). Legacy callers may use unscoped labels.
     pub label: String,
     /// The committed segment this turn belongs to (for label-less late binding).
     pub segment_id: String,
@@ -1757,6 +1758,15 @@ fn worker_loop(
             acknowledge_pending_drains(&mut pending_drain_acks);
             continue;
         };
+        if !buf.provider_revision_allows_job(&job.segment_id) {
+            drop(speaker_transition);
+            if finalize_pending_after_job {
+                drain_pending_first_sightings(&buf, &mut pending_first_sightings);
+                source_corrections.finish_stop(&buf, &tap, (&embedder, segmenter.as_ref()));
+            }
+            acknowledge_pending_drains(&mut pending_drain_acks);
+            continue;
+        }
         for segmented in &ranges {
             let turn = &segmented.turn;
             let (a, b) = (turn.start, turn.end.min(pcm_16k.len()));

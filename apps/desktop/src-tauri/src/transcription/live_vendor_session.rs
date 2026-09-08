@@ -2955,6 +2955,17 @@ pub(super) fn session_scaffold(
     Arc<LiveTranscriptBuffer>,
     Arc<DbHandle>,
 ) {
+    session_scaffold_with_mode(meeting, true)
+}
+
+fn session_scaffold_with_mode(
+    meeting: &str,
+    local_first: bool,
+) -> (
+    Arc<AudioRingBuffer>,
+    Arc<LiveTranscriptBuffer>,
+    Arc<DbHandle>,
+) {
     install_leg_logger();
     let ring = Arc::new(AudioRingBuffer::new());
     // `LUMEN_ACOUSTIC_MATCH_THRESHOLD` reaches a real recording through
@@ -2973,7 +2984,7 @@ pub(super) fn session_scaffold(
             .unwrap_or(crate::speaker_engine::gates::MIN_ACOUSTIC_COSINE_FOR_MATCH),
         crate::live_transcript_buffer::DEFAULT_LOCAL_CONTEXT_ADVANCE_MS,
     ));
-    live_buffer.set_local_first(true);
+    live_buffer.set_local_first(local_first);
     let tap = Arc::new(crate::speaker_engine::turn_audio::TurnAudioTap::new(
         RATE,
         (SESSION_SECONDS * 2) as u32,
@@ -3327,6 +3338,188 @@ fn the_missing_key_panic_names_the_opt_in_value_it_saw() {
     );
     // The value is quoted back, so a key must never be passed as one.
     assert!(enabled.contains("LUMEN_TEST_KEY"));
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct LiveRelayTicket {
+    ticket: String,
+    wss_url: String,
+    vendor: String,
+    speaker_identity_source: String,
+}
+
+fn read_live_relay_ticket(path: &Path, mode: &str) -> Result<LiveRelayTicket, &'static str> {
+    let metadata = std::fs::symlink_metadata(path).map_err(|_| "relay ticket file unavailable")?;
+    if !metadata.file_type().is_file() || metadata.len() > 16_384 {
+        return Err("relay ticket must be a bounded regular file");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o777 != 0o600 {
+            return Err("relay ticket file requires mode 0600");
+        }
+    }
+    let bytes = std::fs::read(path).map_err(|_| "relay ticket file unreadable")?;
+    let ticket: LiveRelayTicket =
+        serde_json::from_slice(&bytes).map_err(|_| "relay ticket shape invalid")?;
+    let url = reqwest::Url::parse(&ticket.wss_url).map_err(|_| "relay URL invalid")?;
+    let loopback = url
+        .host_str()
+        .and_then(|host| {
+            host.trim_matches(['[', ']'])
+                .parse::<std::net::IpAddr>()
+                .ok()
+        })
+        .is_some_and(|ip| ip.is_loopback());
+    if !loopback
+        || !matches!(url.scheme(), "ws" | "wss")
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(
+            "headless relay ticket requires a local relay URL without embedded credentials",
+        );
+    }
+    if ticket.vendor != "assemblyai"
+        || ticket.speaker_identity_source != mode
+        || ticket.ticket.is_empty()
+        || ticket.ticket.len() > 8192
+    {
+        return Err("relay ticket provider, mode or token invalid");
+    }
+    Ok(ticket)
+}
+
+#[test]
+fn live_relay_ticket_validates_file_provider_mode_and_redacts_errors() {
+    let body = serde_json::json!({"ticket":"synthetic-only", "wssUrl":"ws://127.0.0.1:8790/live-relay",
+        "vendor":"assemblyai", "speakerIdentitySource":"local"});
+    let file = write_dotenv(&body.to_string());
+    assert!(read_live_relay_ticket(file.path(), "local").is_ok());
+    assert!(read_live_relay_ticket(file.path(), "vendor").is_err());
+    let remote = write_dotenv(&body.to_string().replace("127.0.0.1", "example.com"));
+    assert!(read_live_relay_ticket(remote.path(), "local").is_err());
+    let malformed = write_dotenv("synthetic-secret-invalid-json");
+    assert_eq!(
+        read_live_relay_ticket(malformed.path(), "local").err(),
+        Some("relay ticket shape invalid")
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(file.path(), std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(
+            read_live_relay_ticket(file.path(), "local").err(),
+            Some("relay ticket file requires mode 0600")
+        );
+    }
+}
+
+fn assemblyai_relay_session(local_first: bool) {
+    assert_eq!(
+        std::env::var(SPEND_OPT_IN).as_deref(),
+        Ok("1"),
+        "live relay requires explicit spend opt-in"
+    );
+    let mode = if local_first { "local" } else { "vendor" };
+    let name = format!("assemblyai-relay-{mode}");
+    let (pcm, truth_speakers) = fixture();
+    assert!(pcm.iter().any(|sample| *sample != 0), "fixture is silent");
+    let (ring, live_buffer, db) = session_scaffold_with_mode(&name, local_first);
+    let ticket_path =
+        std::env::var_os("LUMEN_LIVE_RELAY_TICKET_FILE").expect("set LUMEN_LIVE_RELAY_TICKET_FILE");
+    let ticket = read_live_relay_ticket(Path::new(&ticket_path), mode)
+        .unwrap_or_else(|reason| panic!("{reason}"));
+    let app = tauri::test::mock_app();
+    let handle = Arc::new(super::TranscriptionHandle::new());
+    handle
+        .start_relay(
+            app.handle().clone(),
+            name.clone(),
+            Arc::clone(&ring),
+            RATE,
+            ticket.wss_url,
+            ticket.ticket,
+            ticket.vendor,
+            uplink(),
+            db,
+            Some(Arc::clone(&live_buffer)),
+        )
+        .expect("relay streamer started");
+    let mut frames = Vec::new();
+    let mut speaker_frames = Vec::new();
+    let started = Instant::now();
+    feed_realtime_observed(&ring, &pcm, |_| {
+        frames.push(live_buffer.snapshot_segments());
+        speaker_frames.push(live_buffer.snapshot_speakers_for_ui());
+    });
+    handle.stop_and_join();
+    let session_elapsed = started.elapsed();
+    let acoustic_settled = settle_acoustic(&live_buffer);
+    frames.push(live_buffer.snapshot_segments());
+    speaker_frames.push(live_buffer.snapshot_speakers_for_ui());
+    let outcome = observe(&live_buffer, session_elapsed, acoustic_settled);
+    let evidence = live_buffer.stream_evidence_snapshot();
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../.qa-fixtures/live-sequence");
+    let generation = uuid::Uuid::new_v4().simple().to_string();
+    let path = dir.join(format!("{name}-{generation}.json"));
+    let capture = serde_json::json!({"schemaVersion":1,"lane":"headless_native_core", "vendor":"assemblyai",
+        "speakerIdentitySource":mode, "fixture":"librispeech-baseline-32s", "sampleRate":RATE,
+        "samples":pcm.len(), "truthSpeakers":truth_speakers, "frames":frames, "speakerFrames":speaker_frames,
+        "completionState":evidence.completion_state,"sentAudioMs":outcome.sent_audio_ms,
+        "wireAudioMs":outcome.uplink_wire_audio_ms,"droppedAudioMs":outcome.dropped_audio_ms,
+        "embedderLoaded":outcome.embedder_loaded,"acousticSettled":outcome.acoustic_settled});
+    write_private_new(&path, &serde_json::to_vec(&capture).unwrap())
+        .expect("write synthetic relay capture");
+    println!(
+        "[live {name}] headless native core capture {}",
+        path.display()
+    );
+    report(&name, &outcome, truth_speakers);
+    assert_acoustic_engine_was_alive(&name, &outcome);
+    assert!(outcome.sent_audio_ms > 0 && outcome.uplink_wire_audio_ms.is_some_and(|ms| ms > 0));
+    assert!(
+        outcome.rows > 0 && outcome.characters > 0,
+        "relay produced no text"
+    );
+    assert_eq!(
+        evidence.completion_state, "complete",
+        "relay did not finish cleanly"
+    );
+    assert_eq!(outcome.dropped_audio_ms, 0, "relay shed fixture audio");
+    // A fresh socket must start without alias bindings from the measured one.
+    // This checks identity isolation only; it makes no claim about DER or WER.
+    let next_epoch = live_buffer.begin_vendor_epoch("assemblyai");
+    for first in b'A'..=b'Z' {
+        let labels = std::iter::once(char::from(first).to_string()).chain(
+            (b'A'..=b'Z').map(|second| format!("{}{}", char::from(first), char::from(second))),
+        );
+        for label in labels {
+            let alias =
+                LiveTranscriptBuffer::vendor_identity_label(Some(&next_epoch), Some(&label))
+                    .unwrap();
+            assert!(
+                live_buffer.speaker_id_by_label(&alias).is_none(),
+                "fresh epoch reused a provider identity"
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "real AssemblyAI relay local mode — requires spend opt-in and a fresh 0600 ticket file"]
+fn assemblyai_relay_live_session_local() {
+    assemblyai_relay_session(true);
+}
+
+#[test]
+#[ignore = "real AssemblyAI relay vendor mode — requires spend opt-in and a fresh 0600 ticket file"]
+fn assemblyai_relay_live_session_vendor() {
+    assemblyai_relay_session(false);
 }
 
 #[test]

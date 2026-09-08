@@ -3358,6 +3358,16 @@ impl SpeakerEngine {
         })
     }
 
+    /// Retry a reservation whose database write failed. Only the caller that
+    /// acquired the claim may release it; successful count-weighted saves keep it.
+    pub(crate) fn release_acoustic_enrollment(&self, cluster_id: &str, profile_id: &str) {
+        if let Some(mut state) = self.write_metadata() {
+            state
+                .acoustic_enrolled
+                .remove(&(cluster_id.trim().to_string(), profile_id.trim().to_string()));
+        }
+    }
+
     fn centroid_evidence(c: &Cluster) -> Option<gates::CentroidEvidence<'_>> {
         c.embedding
             .as_deref()
@@ -4759,6 +4769,9 @@ mod atomic_boundary_contract_tests {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod identity_continuity_tests;
 
 #[cfg(test)]
 mod der_eval;

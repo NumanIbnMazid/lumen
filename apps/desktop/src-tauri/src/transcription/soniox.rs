@@ -2449,6 +2449,7 @@ async fn receive_loop<R: tauri::Runtime>(
                 provider_token,
                 caption.start_ms,
                 caption.end_ms,
+                vendor_epoch.as_ref(),
             );
             let local_evidence = live_buffer
                 .as_ref()
@@ -2691,12 +2692,14 @@ fn resolve_partial_speaker(
     label: Option<&str>,
     start_ms: i64,
     end_ms: i64,
+    vendor_epoch: Option<&VendorEpoch>,
 ) -> Option<String> {
     let buf = live_buffer?;
     if buf.local_first() {
         return buf.local_speaker_at(start_ms, end_ms);
     }
-    label.and_then(|label| buf.observe_partial_label(label).map(|r| r.cluster_id))
+    LiveTranscriptBuffer::vendor_identity_label(vendor_epoch, label)
+        .and_then(|label| buf.observe_partial_label(&label).map(|r| r.cluster_id))
 }
 
 /// Commit the accumulated segment to the live buffer + emit `transcript-segment`.
