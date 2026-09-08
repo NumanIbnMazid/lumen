@@ -64,6 +64,18 @@ describe('resolveBulkOverrideTargets', () => {
 });
 
 describe('applyBulkUserConfigOverride', () => {
+  it.each([false, true])('clears source without persisting null (replace=%s)', async (replace) => {
+    const store = new InMemoryStore();
+    await store.seedOverride('u1', { speakerIdentitySource: 'vendor', maxSpeakers: 7 });
+    await applyBulkUserConfigOverride(store, {
+      userIds: ['u1'],
+      replace,
+      override: { speakerIdentitySource: null, chatModel: 'gpt-5-nano' },
+    });
+    expect(await store.getUserConfigOverride('u1')).toEqual(
+      replace ? { chatModel: 'gpt-5-nano' } : { maxSpeakers: 7, chatModel: 'gpt-5-nano' }
+    );
+  });
   it('merges override fields by default', async () => {
     const store = new InMemoryStore();
     await store.seedOverride('u1', { liveAccuracy: 'enhanced' });
@@ -93,6 +105,14 @@ describe('applyBulkUserConfigOverride', () => {
 });
 
 describe('mergeUserConfigOverridePatch', () => {
+  it('distinguishes omission from explicit inheritance', () => {
+    const existing = { speakerIdentitySource: 'vendor' as const, maxSpeakers: 7 };
+    expect(mergeUserConfigOverridePatch(existing, {})).toEqual(existing);
+    expect(mergeUserConfigOverridePatch(existing, { speakerIdentitySource: null })).toEqual({
+      maxSpeakers: 7,
+    });
+    expect(existing.speakerIdentitySource).toBe('vendor');
+  });
   it('layers patch onto existing override', () => {
     expect(
       mergeUserConfigOverridePatch({ liveAccuracy: 'standard' }, { chatModel: 'gpt-5-nano' })

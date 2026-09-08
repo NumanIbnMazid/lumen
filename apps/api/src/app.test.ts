@@ -3292,6 +3292,67 @@ describe('/admin', () => {
     expect(body.defaults).toBeDefined();
   });
 
+  it('clears only the global speaker source and reads back plan inheritance', async () => {
+    const deps = makeDeps();
+    const otherDefaults = {
+      maxSpeakers: 7,
+      sonioxEndpointing: {
+        enabled: true,
+        latencyAdjustmentLevel: 2,
+        sensitivity: 0.3,
+        maxDelayMs: 1500,
+      },
+    };
+    await deps.store.setGlobalConfigDefaults({ speakerIdentitySource: 'vendor', ...otherDefaults });
+    const app = createApp(deps);
+    const initial = await app.request('/admin/users/pro_user/effective-config', auth('tok-admin'));
+    expect(await initial.json()).toMatchObject({
+      config: { speakerIdentitySource: 'vendor', maxSpeakers: 7 },
+    });
+    const clear = await app.request(
+      '/admin/config',
+      json({ speakerIdentitySource: null }, 'tok-admin', 'PUT')
+    );
+    expect(clear.status).toBe(200);
+    const persisted = await app.request('/admin/config', auth('tok-admin'));
+    expect(await persisted.json()).toEqual({ defaults: otherDefaults });
+    const effective = await app.request(
+      '/admin/users/pro_user/effective-config',
+      auth('tok-admin')
+    );
+    expect(await effective.json()).toMatchObject({
+      config: { speakerIdentitySource: 'local', maxSpeakers: 7 },
+    });
+  });
+
+  it('clears only the user speaker source and reads back the global default', async () => {
+    const deps = makeDeps();
+    await deps.store.setGlobalConfigDefaults({ speakerIdentitySource: 'local' });
+    await deps.store.setUserConfigOverride('pro_user', {
+      speakerIdentitySource: 'vendor',
+      maxSpeakers: 8,
+    });
+    const app = createApp(deps);
+    const initial = await app.request('/admin/users/pro_user/effective-config', auth('tok-admin'));
+    expect(await initial.json()).toMatchObject({
+      config: { speakerIdentitySource: 'vendor', maxSpeakers: 8 },
+    });
+    const clear = await app.request(
+      '/admin/users/pro_user/config-override',
+      json({ speakerIdentitySource: null }, 'tok-admin', 'PUT')
+    );
+    expect(clear.status).toBe(200);
+    const persisted = await app.request('/admin/users/pro_user/config-override', auth('tok-admin'));
+    expect(await persisted.json()).toEqual({ override: { maxSpeakers: 8 } });
+    const effective = await app.request(
+      '/admin/users/pro_user/effective-config',
+      auth('tok-admin')
+    );
+    expect(await effective.json()).toMatchObject({
+      config: { speakerIdentitySource: 'local', maxSpeakers: 8 },
+    });
+  });
+
   it('updates global config', async () => {
     const app = createApp(makeDeps());
     const res = await app.request(

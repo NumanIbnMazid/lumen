@@ -16,6 +16,29 @@ describe('cohortForFraction', () => {
 });
 
 describe('config rollout lifecycle', () => {
+  it.each([false, true])(
+    'applies inherited speaker mode without storing null (replace=%s)',
+    async (replace) => {
+      const store = new InMemoryStore();
+      await store.seedOverride('u_a', { speakerIdentitySource: 'vendor', maxSpeakers: 7 });
+      const now = 1_700_000_000_000;
+      const job = await createConfigRollout(
+        store,
+        {
+          target: { userIds: ['u_a'] },
+          override: { speakerIdentitySource: null, chatModel: 'gpt-5-nano' },
+          replace,
+          canaryFraction: 1,
+        },
+        'admin',
+        now
+      );
+      await advanceConfigRollout(store, job.id, {}, now + 1);
+      expect(await store.getUserConfigOverride('u_a')).toEqual(
+        replace ? { chatModel: 'gpt-5-nano' } : { maxSpeakers: 7, chatModel: 'gpt-5-nano' }
+      );
+    }
+  );
   async function seedCohort(store: InMemoryStore) {
     for (const userId of ['u_a', 'u_b', 'u_c']) {
       await store.seedSubscription({

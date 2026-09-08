@@ -1,4 +1,3 @@
-import type { UserConfigOverride } from '@lumen/billing-core';
 import type {
   AdvanceConfigRolloutRequest,
   ConfigRolloutJob,
@@ -7,7 +6,7 @@ import type {
   UserConfigOverrideRequest,
 } from '@lumen/shared-contracts';
 import type { ControlPlaneStore } from '../db/port.js';
-import { resolveBulkOverrideTargets } from './admin-user-config.js';
+import { mergeUserConfigOverridePatch, resolveBulkOverrideTargets } from './admin-user-config.js';
 
 function stableSort(ids: readonly string[]): string[] {
   return [...ids].sort((a, b) => a.localeCompare(b));
@@ -60,14 +59,9 @@ async function applyToUsers(
   override: UserConfigOverrideRequest,
   replace: boolean
 ): Promise<void> {
-  const patch = override as UserConfigOverride;
   for (const userId of userIds) {
-    if (replace) {
-      await store.setUserConfigOverride(userId, patch);
-      continue;
-    }
-    const existing = (await store.getUserConfigOverride(userId)) ?? {};
-    await store.setUserConfigOverride(userId, { ...existing, ...patch });
+    const existing = replace ? null : await store.getUserConfigOverride(userId);
+    await store.setUserConfigOverride(userId, mergeUserConfigOverridePatch(existing, override));
   }
 }
 

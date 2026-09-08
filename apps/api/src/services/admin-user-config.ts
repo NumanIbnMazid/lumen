@@ -34,15 +34,9 @@ export async function applyBulkUserConfigOverride(
   req: BulkUserConfigOverrideRequest
 ): Promise<{ updatedCount: number; userIds: string[] }> {
   const userIds = await resolveBulkOverrideTargets(store, req);
-  const patch = req.override as UserConfigOverride;
-
   for (const userId of userIds) {
-    if (req.replace) {
-      await store.setUserConfigOverride(userId, patch);
-      continue;
-    }
-    const existing = (await store.getUserConfigOverride(userId)) ?? {};
-    await store.setUserConfigOverride(userId, { ...existing, ...patch });
+    const existing = req.replace ? null : await store.getUserConfigOverride(userId);
+    await store.setUserConfigOverride(userId, mergeUserConfigOverridePatch(existing, req.override));
   }
 
   return { updatedCount: userIds.length, userIds };
@@ -67,11 +61,15 @@ export function mergeUserConfigOverridePatch(
   if (patch.localContextAdvanceMs !== undefined) {
     out.localContextAdvanceMs = patch.localContextAdvanceMs;
   }
-  if (patch.speakerIdentitySource !== undefined) {
+  if (patch.speakerIdentitySource != null) {
     out.speakerIdentitySource = patch.speakerIdentitySource;
   }
   if (patch.postMeetingBatchEnabled !== undefined) {
     out.postMeetingBatchEnabled = patch.postMeetingBatchEnabled;
+  }
+  if (patch.speakerIdentitySource === null) {
+    const { speakerIdentitySource: _removed, ...inherited } = out;
+    return inherited;
   }
   return out;
 }

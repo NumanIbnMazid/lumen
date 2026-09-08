@@ -28,6 +28,7 @@ import type {
   RoutingPolicyChange,
   Subscription,
   TrialGrant,
+  UpdateGlobalConfigRequest,
   UsageAdjustmentTotals,
   UsageRollup,
   UserConfigOverrideRequest,
@@ -311,7 +312,7 @@ export function dismissPricingAlert(id: string) {
   return adminPost<{ ok: true }>(`/admin/pricing-alerts/${id}/dismiss`);
 }
 
-export function updateGlobalConfig(defaults: GlobalConfigDefaults) {
+export function updateGlobalConfig(defaults: UpdateGlobalConfigRequest) {
   return adminPut<{ defaults: GlobalConfigDefaults }>('/admin/config', defaults);
 }
 

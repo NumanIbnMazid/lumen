@@ -2327,7 +2327,7 @@ export function createApp(deps: AppDeps): Hono {
     if (pricingProblem) return c.json(pricingProblem, 409);
     const current = await deps.store.getGlobalConfigDefaults();
     const next = Object.fromEntries(
-      Object.entries({ ...current, ...body.data }).filter(([, value]) => value !== undefined)
+      Object.entries({ ...current, ...body.data }).filter(([, value]) => value != null)
     ) as Awaited<ReturnType<ControlPlaneStore['getGlobalConfigDefaults']>>;
     await deps.store.setGlobalConfigDefaults(next);
     await recordAudit(deps.store, {
