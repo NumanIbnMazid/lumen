@@ -49,7 +49,7 @@
   },
   "overrides": [
     {
-      "include": ["apps/desktop/src/components/RecapTemplatePicker.tsx"],
+      "include": ["**/RecapTemplatePicker.tsx"],
       "linter": {
         "rules": {
           "a11y": {

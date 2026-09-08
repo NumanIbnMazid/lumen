@@ -220,10 +220,23 @@ static BOUNDARY_PLANNING_TEST_BARRIER: std::sync::Mutex<Option<BoundaryPlanningT
     std::sync::Mutex::new(None);
 
 #[cfg(test)]
+/// Installs the barrier and hands back the lock that makes it safe to use.
+///
+/// The returned guard is not decorative: `BOUNDARY_PLANNING_TEST_BARRIER` is one
+/// global slot, so a concurrent install overwrites this test's barrier and drops
+/// its `entered` sender — the waiting test then sees `Disconnected`, not a
+/// timeout, which reads as a product deadlock rather than as two tests
+/// colliding. Holding the guard for the test body is what prevents that, and
+/// returning it from here is what stops anyone forgetting to.
 fn install_boundary_planning_test_barrier(
     meeting_id: &str,
     stage: BoundaryPlanningPause,
-) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+) -> (
+    mpsc::Receiver<()>,
+    mpsc::Sender<()>,
+    std::sync::MutexGuard<'static, ()>,
+) {
+    let guard = crate::sync_util::test_boundary_planner_lock();
     let (entered_tx, entered_rx) = mpsc::channel();
     let (release_tx, release_rx) = mpsc::channel();
     *BOUNDARY_PLANNING_TEST_BARRIER
@@ -234,7 +247,7 @@ fn install_boundary_planning_test_barrier(
         entered: entered_tx,
         release: release_rx,
     });
-    (entered_rx, release_tx)
+    (entered_rx, release_tx, guard)
 }
 
 #[cfg(test)]
@@ -2733,7 +2746,8 @@ fn exercise_paused_planner_with_real_worker_for_test(
     drop(metrics_plan);
     let boundary_epoch = request.job.boundary_epoch;
     let generation = request.job.generation;
-    let (entered, release) = install_boundary_planning_test_barrier(buffer.meeting_id(), stage);
+    let (entered, release, _planner_guard) =
+        install_boundary_planning_test_barrier(buffer.meeting_id(), stage);
     let (planner, plan_rx) = spawn_boundary_planner(Arc::downgrade(&buffer));
 
     let (tx, rx) = mpsc::sync_channel(4);
@@ -4898,7 +4912,7 @@ mod worker_tests {
         let request = super::boundary_planning_request_fixture(&buffer);
         let second = request.clone();
         let third = request.clone();
-        let (entered, release) = super::install_boundary_planning_test_barrier(
+        let (entered, release, _planner_guard) = super::install_boundary_planning_test_barrier(
             buffer.meeting_id(),
             super::BoundaryPlanningPause::AfterEngineProjection,
         );
@@ -5099,7 +5113,7 @@ mod worker_tests {
             let request = super::boundary_planning_request_fixture(&buffer);
             let disconnected_probe = request.clone();
             let weak = Arc::downgrade(&buffer);
-            let (entered, release) =
+            let (entered, release, _planner_guard) =
                 super::install_boundary_planning_test_barrier(buffer.meeting_id(), stage);
             let (planner, result_rx) = super::spawn_boundary_planner(weak.clone());
             assert!(planner.try_submit(request));
@@ -5161,7 +5175,7 @@ mod worker_tests {
                 if reconnect { "reconnect" } else { "stop" }
             )));
             let request = super::boundary_planning_request_fixture(&buffer);
-            let (entered, release) = super::install_boundary_planning_test_barrier(
+            let (entered, release, _planner_guard) = super::install_boundary_planning_test_barrier(
                 buffer.meeting_id(),
                 super::BoundaryPlanningPause::AfterTimelineChunk,
             );
@@ -6133,7 +6147,7 @@ mod worker_tests {
         let request = super::boundary_planning_request_fixture(&buffer);
         let boundary_epoch = request.job.boundary_epoch;
         let generation = request.job.generation;
-        let (entered, release) = super::install_boundary_planning_test_barrier(
+        let (entered, release, _planner_guard) = super::install_boundary_planning_test_barrier(
             buffer.meeting_id(),
             super::BoundaryPlanningPause::AfterEngineProjection,
         );

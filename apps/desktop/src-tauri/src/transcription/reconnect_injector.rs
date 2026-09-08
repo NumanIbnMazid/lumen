@@ -156,6 +156,7 @@ fn run_mock_api(listener: std::net::TcpListener, hits: Arc<AtomicUsize>, vendor_
 )]
 async fn socket_drop_mid_stream_reminfs_once_and_captions_resume() {
     // Serializes the process-global auth session + LUMEN_TEST_* env.
+    let env_guard = crate::sync_util::test_env_lock();
     let _session = crate::sync::supabase_auth::test_session_guard();
     crate::sync::supabase_auth::test_reset_session_and_disk();
 
@@ -176,11 +177,19 @@ async fn socket_drop_mid_stream_reminfs_once_and_captions_resume() {
     run_mock_api(api_listener, Arc::clone(&api_hits), vendor_ws_url.clone());
 
     // Debug-replay auth: static bearer + API base for `mint_session_token`.
-    std::env::set_var("LUMEN_TEST_REPLAY", "1");
-    std::env::set_var("LUMEN_TEST_DATA_DIR", &data_dir);
-    std::env::set_var("LUMEN_TEST_API_TOKEN", "injector-bearer");
-    std::env::set_var("LUMEN_TEST_API_USER_ID", "u-injector");
-    std::env::set_var("LUMEN_TEST_API_URL", format!("http://127.0.0.1:{api_port}"));
+    // Removed again when `_env` drops. Leaving them set put every later test in
+    // this process into replay mode, which is what made an unrelated cloud-sync
+    // status test fail one run in three.
+    let _env = crate::sync_util::TestEnvVars::set_with_guard(
+        &[
+            ("LUMEN_TEST_REPLAY", "1".to_string()),
+            ("LUMEN_TEST_DATA_DIR", data_dir.display().to_string()),
+            ("LUMEN_TEST_API_TOKEN", "injector-bearer".to_string()),
+            ("LUMEN_TEST_API_USER_ID", "u-injector".to_string()),
+            ("LUMEN_TEST_API_URL", format!("http://127.0.0.1:{api_port}")),
+        ],
+        env_guard,
+    );
     assert!(crate::sync::supabase_auth::seed_debug_api_session_from_env());
 
     let ring = Arc::new(AudioRingBuffer::new());
@@ -246,15 +255,9 @@ async fn socket_drop_mid_stream_reminfs_once_and_captions_resume() {
     let captions_resumed = watcher.await.unwrap();
     let _ = vendor.await;
 
-    for key in [
-        "LUMEN_TEST_REPLAY",
-        "LUMEN_TEST_DATA_DIR",
-        "LUMEN_TEST_API_TOKEN",
-        "LUMEN_TEST_API_USER_ID",
-        "LUMEN_TEST_API_URL",
-    ] {
-        std::env::remove_var(key);
-    }
+    // `_env` restores these on drop; the manual loop that used to be here
+    // removed them unconditionally, which is wrong if the process had real
+    // values.
     crate::sync::supabase_auth::test_reset_session_and_disk();
     std::fs::remove_dir_all(&data_dir).ok();
 
