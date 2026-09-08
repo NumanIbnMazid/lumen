@@ -63,6 +63,7 @@ import {
 import { LiveTranscriptPartialLayer } from './LiveTranscriptPartialLayer.js';
 import { SavedTranscriptRederiveAction } from './SavedTranscriptRederiveAction.js';
 import { SessionRecoveryAction } from './SessionRecoveryAction.js';
+import { mixedOwnership } from './TranscriptOwnership.js';
 import type { TranscriptSentenceRowProps } from './TranscriptSentenceRow.js';
 import {
   type SpeakerCorrectionAnchor,
@@ -1158,7 +1159,9 @@ export function LiveTranscript({
       // allocations do not repaint the entire transcript prefix.
       void speakerChromeRevision;
       const s = line.sentence;
-      const speakerName = liveCaptionSpeakerName(s.speakerId);
+      const speakerName = mixedOwnership(s)
+        ? 'Multiple speakers'
+        : liveCaptionSpeakerName(s.speakerId);
       const speakerStatus = s.speakerId
         ? speakerStatusMapRef.current.get(s.speakerId) || 'unknown'
         : 'unknown';
@@ -1170,6 +1173,8 @@ export function LiveTranscript({
       return {
         sentence: s,
         speakerName,
+        speakerNameForId: liveCaptionSpeakerName,
+        speakerLabelRevision: speakerChromeRevision,
         color: liveCaptionColor(s.speakerId),
         voiceTag: transcriptVoiceTag(s.speakerId),
         displayMs: s.startMs,
@@ -1208,7 +1213,9 @@ export function LiveTranscript({
         isLatest;
       const isSpeakingNow = isPlaybackHighlight || isLiveTailHighlight;
       const isJumpFlash = isPlaybackHighlight && !inFilePlaybackSync && showJumpFlash;
-      const speakerName = speakerCaptionName(s.speakerId, speakerMap, order);
+      const speakerName = mixedOwnership(s)
+        ? 'Multiple speakers'
+        : speakerCaptionName(s.speakerId, speakerMap, order);
       const speakerStatus = s.speakerId
         ? speakerStatusMap.get(s.speakerId) || 'unknown'
         : 'unknown';
@@ -1225,6 +1232,7 @@ export function LiveTranscript({
       return {
         sentence: s,
         speakerName,
+        speakerNameForId: (id) => speakerCaptionName(id, speakerMap, order),
         color,
         order,
         voiceTag: transcriptVoiceTag(s.speakerId),

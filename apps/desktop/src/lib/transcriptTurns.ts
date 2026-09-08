@@ -9,9 +9,11 @@
  * moment its final landed. That is the reflow that makes a live transcript hard
  * to read.
  *
- * Current live and persisted data carry an immutable backend `turn_key`; that
- * key is the row boundary. The speaker/neighbour rules below remain only for
- * old documents and explicitly keyless hypotheses.
+ * Current rows carry an acoustic `turn_key`, which late speaker evidence may
+ * revise. New recordings also carry presentation lineage: it preserves caption
+ * text and position while exposing corrected ownership slices. Rows without
+ * lineage use the acoustic key as their boundary. The speaker/neighbour rules
+ * below remain only for old documents and explicitly keyless hypotheses.
  *
  * ---
  *

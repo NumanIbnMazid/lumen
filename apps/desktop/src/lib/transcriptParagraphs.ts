@@ -95,7 +95,9 @@ export function projectTranscriptParagraphsWithWork(
 
   for (const [sourceIndex, sentence] of sentences.entries()) {
     visitedLines += 1;
-    const owner = canonicalSpeakerOwnerKey(sentence.speakerId, identities);
+    const owner = sentence.ownershipSpans
+      ? null
+      : canonicalSpeakerOwnerKey(sentence.speakerId, identities);
     const line = lineViewModel(sentence, sourceIndex);
     const previous = paragraphs.at(-1);
 

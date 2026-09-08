@@ -869,11 +869,9 @@ pub enum LineCorrectionTarget {
 ///
 /// `restrict_to_current_owner` narrows that further, to the rows in the span
 /// that currently belong to `from_speaker_id` (absent = the rows attributed to
-/// nobody). A span covering one row does not need it — the half-open bounds
-/// already spare the touching neighbours. A span covering a whole on-screen
-/// block does: a genuinely overlapping row from another speaker sits inside
-/// those bounds, and moving it would be the exact defect a correction exists
-/// to repair. Absent, it defaults false and the command behaves as before.
+/// nobody). Transcript pickers supply it for both single rows and blocks,
+/// because other speakers may overlap either range. Absent, it defaults false
+/// for callers that intentionally correct every overlapping owner.
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub fn speaker_correct_lines(
@@ -3097,9 +3095,8 @@ mod line_correction_target_tests {
         );
     }
 
-    /// The unrestricted call is what the single-row picker still sends, so its
-    /// behaviour is pinned rather than left to drift: it moves whatever the
-    /// span covers.
+    /// Explicitly unrestricted callers retain the ability to move every row
+    /// the span covers. Transcript pickers use the owner-restricted path.
     #[test]
     fn unrestricted_correction_still_moves_every_row_in_the_span() {
         let db = DbHandle::open_in_memory().expect("open in-memory DB");

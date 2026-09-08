@@ -328,6 +328,16 @@ function keyedActiveTurn(
 ): TailViewState {
   const explicitSpeaker = partialExplicitSpeaker(partial);
   const turnKey = backendTurnKey(last);
+  if (last.ownershipSpans) {
+    return appendedTailRow(
+      { ...partial, text: suffix },
+      explicitSpeaker,
+      Math.max(last.endMs, partial.start_ms),
+      endMs,
+      turnKey,
+      `${last.id}::partial`
+    );
+  }
   return {
     kind: 'append',
     hideTrailingFinal: true,

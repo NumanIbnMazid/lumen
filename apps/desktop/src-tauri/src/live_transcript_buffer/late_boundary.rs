@@ -300,6 +300,10 @@ fn partition(
         } else {
             offsets[last]
         };
+        row.presentation = match &source.presentation {
+            Some(lineage) => Some(lineage.partition(&source.text, byte_start, byte_end)?),
+            None => None,
+        };
         row.text = Arc::from(&source.text[byte_start..byte_end]);
         row.start_ms = if first == 0 {
             source.start_ms
@@ -759,6 +763,7 @@ impl LiveTranscriptBuffer {
 
     /// A capture may accept a changed source only with a conservation receipt,
     /// never merely because a row carries the repair reason string.
+    #[cfg(test)]
     pub fn has_lossless_boundary_receipt(&self, source: &TranscriptSegmentRow) -> bool {
         let ledger = self
             .turn_ledger
@@ -838,6 +843,22 @@ mod tests {
     use super::*;
 
     fn fixture(vendor: &str) -> (LiveTranscriptBuffer, String, String, TranscriptSegmentRow) {
+        fixture_with_source(
+            vendor,
+            "Héllo, héllo! 世界?",
+            vec![
+                unit("Héllo", 0, 1_000),
+                unit("héllo", 1_000, 2_000),
+                unit("世界", 2_000, 4_000),
+            ],
+        )
+    }
+
+    fn fixture_with_source(
+        vendor: &str,
+        text: &str,
+        lexical: Vec<TranscriptLexicalEvidenceJson>,
+    ) -> (LiveTranscriptBuffer, String, String, TranscriptSegmentRow) {
         let buffer = LiveTranscriptBuffer::new("late-boundary-fixture".into());
         buffer.set_local_first(true);
         let epoch = buffer.begin_vendor_epoch(vendor);
@@ -851,15 +872,11 @@ mod tests {
             .push_final_segment_with_turn_evidence(
                 0,
                 4_000,
-                "Héllo, héllo! 世界?".into(),
+                text.into(),
                 Some("en".into()),
                 Some(0.8),
                 None,
-                vec![
-                    unit("Héllo", 0, 1_000),
-                    unit("héllo", 1_000, 2_000),
-                    unit("世界", 2_000, 4_000),
-                ],
+                lexical,
                 Some(&evidence),
             )
             .0;
@@ -943,6 +960,19 @@ mod tests {
             assert_eq!(rows[0].speaker_id.as_ref(), Some(&a));
             assert_eq!(rows[1].speaker_id.as_ref(), Some(&b));
             assert_ne!(rows[0].turn_key, rows[1].turn_key);
+            let lineage = original.presentation.as_ref().unwrap();
+            let mut frontier = 0;
+            for row in &rows {
+                let child = row.presentation.as_ref().unwrap();
+                assert_eq!(child.turn_key, lineage.turn_key);
+                assert_eq!(child.source_id, original.id);
+                assert_eq!(child.source_order, lineage.source_order);
+                assert_eq!(child.source_bytes, original.text.len() as u32);
+                assert_eq!(child.byte_start, frontier);
+                assert_eq!(child.byte_end - child.byte_start, row.text.len() as u32);
+                frontier = child.byte_end;
+            }
+            assert_eq!(frontier, lineage.source_bytes);
             assert_eq!(
                 rows.iter()
                     .flat_map(|row| lexical[&row.id].clone())
@@ -1031,6 +1061,7 @@ mod tests {
         assert_ne!(after[0].turn_key, after[1].turn_key);
         assert_eq!(after[1].turn_key, after[2].turn_key);
         for (old, new) in before.iter().zip(&after) {
+            assert_eq!(old.presentation, new.presentation);
             assert_eq!(
                 (&old.id, &old.text, old.start_ms, old.end_ms),
                 (&new.id, &new.text, new.start_ms, new.end_ms)
@@ -1041,6 +1072,75 @@ mod tests {
                 .repair_late_acoustic_boundaries()
                 .repaired_memberships,
             0
+        );
+    }
+
+    #[test]
+    fn presentation_lineage_composes_repeated_unicode_partition_and_manual_assignment() {
+        let (buffer, a, _, original) = fixture("soniox");
+        assert_eq!(buffer.repair_late_acoustic_boundaries().added_rows, 1);
+        let c = buffer.originate_pending_voice(&voice(2)).unwrap();
+        {
+            let mut timeline = buffer.timeline_write().unwrap();
+            timeline.retain(|span| span.start_ms >= 2_000);
+        }
+        buffer.record_local_speaker_segment(0, 1_000, a);
+        buffer.record_local_speaker_segment(1_000, 2_000, c.clone());
+        assert_eq!(buffer.repair_late_acoustic_boundaries().added_rows, 1);
+        let rows = buffer.snapshot_segments();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(
+            rows.iter().map(|row| row.text.as_str()).collect::<String>(),
+            original.text
+        );
+        let mut frontier = 0;
+        for row in &rows {
+            let lineage = row.presentation.as_ref().unwrap();
+            assert_eq!(lineage.source_id, original.id);
+            assert_eq!(
+                lineage.turn_key,
+                original.presentation.as_ref().unwrap().turn_key
+            );
+            assert_eq!(lineage.byte_start, frontier);
+            assert_eq!(
+                &original.text[lineage.byte_start as usize..lineage.byte_end as usize],
+                row.text
+            );
+            frontier = lineage.byte_end;
+        }
+        assert_eq!(frontier as usize, original.text.len());
+        assert!(buffer.assign_segment_speaker(&rows[0].id, &c, "manual"));
+        assert_eq!(
+            buffer.snapshot_segments()[0].presentation,
+            rows[0].presentation
+        );
+        assert_eq!(
+            buffer
+                .repair_late_acoustic_boundaries()
+                .repaired_memberships,
+            0
+        );
+        buffer.begin_vendor_epoch("assemblyai");
+        let later = buffer
+            .push_final_segment(6_000, 7_000, "next".into(), None, None, None)
+            .0;
+        assert!(
+            later.presentation.as_ref().unwrap().source_order
+                > rows[0].presentation.as_ref().unwrap().source_order
+        );
+        assert_ne!(later.presentation.as_ref().unwrap().source_id, original.id);
+        assert_ne!(
+            later.presentation.as_ref().unwrap().turn_key,
+            original.presentation.as_ref().unwrap().turn_key
+        );
+        let oversized = "界".repeat(22_000);
+        let legacy = buffer
+            .push_final_segment(8_000, 9_000, oversized.clone(), None, None, None)
+            .0;
+        assert_eq!(legacy.text, oversized);
+        assert!(
+            legacy.presentation.is_none(),
+            "oversize sources remain complete legacy rows"
         );
     }
 
@@ -1159,15 +1259,16 @@ mod tests {
 
     #[test]
     fn late_acoustic_boundary_keeps_short_supported_interjection_and_refuses_unknown_gap() {
-        let (buffer, a, b, _) = fixture("elevenlabs");
-        {
-            let mut rows = buffer.segments_write().unwrap();
-            rows[0].text = Arc::from("one yes two");
-            rows[0].lexical_evidence = vec![
+        let (buffer, a, b, _) = fixture_with_source(
+            "elevenlabs",
+            "one yes two",
+            vec![
                 unit("one", 0, 2_000),
                 unit("yes", 2_000, 2_200),
                 unit("two", 2_200, 4_000),
-            ];
+            ],
+        );
+        {
             let mut timeline = buffer.timeline_write().unwrap();
             timeline.clear();
         }

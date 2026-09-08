@@ -386,6 +386,7 @@ CREATE TABLE IF NOT EXISTS transcript_segment (
     confidence              REAL,
     speaker_id              TEXT,
     turn_key                TEXT,
+    presentation            TEXT,
     speaker_updated_at      INTEGER,
     speaker_update_reason   TEXT,
     created_at              INTEGER NOT NULL,
@@ -1794,6 +1795,8 @@ pub struct TranscriptSegmentRow {
     pub confidence: Option<f64>,
     pub speaker_id: Option<String>,
     pub turn_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub presentation: Option<transcript_document::TranscriptPresentationJson>,
     pub speaker_updated_at: Option<i64>,
     pub speaker_update_reason: Option<String>,
     pub created_at: i64,
@@ -2396,6 +2399,7 @@ impl DbHandle {
             // Immutable live-turn membership. Kept nullable so existing v101
             // databases and batch/imported transcript rows remain readable.
             "ALTER TABLE transcript_segment ADD COLUMN turn_key TEXT",
+            "ALTER TABLE transcript_segment ADD COLUMN presentation TEXT",
             // Generic conflict-row key (LUM-0084): scopes sync_conflict rows for
             // tables not keyed by a meeting. Backfilled below to meeting_id.
             "ALTER TABLE sync_conflict ADD COLUMN row_key TEXT",
@@ -7512,6 +7516,7 @@ impl DbHandle {
             self.sync_transcript_document_snapshot(meeting_id, "legacy_streaming_insert")?;
         }
         Ok(TranscriptSegmentRow {
+            presentation: None,
             id,
             meeting_id: meeting_id.to_string(),
             start_ms,
@@ -7651,7 +7656,7 @@ impl DbHandle {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT id, meeting_id, start_ms, end_ms, text, language, confidence, speaker_id,
-                    turn_key, speaker_updated_at, speaker_update_reason, created_at
+                    turn_key, speaker_updated_at, speaker_update_reason, created_at, presentation
              FROM transcript_segment
              WHERE meeting_id = ?1
                AND (created_at > ?2 OR (speaker_updated_at IS NOT NULL AND speaker_updated_at > ?2))
@@ -7659,12 +7664,17 @@ impl DbHandle {
         )?;
         let rows = stmt.query_map(params![meeting_id, cursor_ms], |row| {
             let raw: String = row.get(4)?;
+            let decoded_text = long_text_codec::decode_from_sqlite(&raw);
             Ok(TranscriptSegmentRow {
+                presentation: transcript_document::presentation_from_sql(
+                    row.get(12)?,
+                    &decoded_text,
+                ),
                 id: row.get(0)?,
                 meeting_id: row.get(1)?,
                 start_ms: row.get(2)?,
                 end_ms: row.get(3)?,
-                text: long_text_codec::decode_from_sqlite(&raw),
+                text: decoded_text,
                 language: row.get(5)?,
                 confidence: row.get(6)?,
                 speaker_id: row.get(7)?,
@@ -7771,19 +7781,31 @@ impl DbHandle {
         meeting_id: &str,
     ) -> Result<Vec<TranscriptSegmentRow>, DbError> {
         let conn = self.conn.lock().unwrap();
+        Self::get_transcript_segments_conn(&conn, meeting_id)
+    }
+
+    pub(super) fn get_transcript_segments_conn(
+        conn: &Connection,
+        meeting_id: &str,
+    ) -> Result<Vec<TranscriptSegmentRow>, DbError> {
         let mut stmt = conn.prepare(
             "SELECT id, meeting_id, start_ms, end_ms, text, language, confidence, speaker_id,
-                    turn_key, speaker_updated_at, speaker_update_reason, created_at
+                    turn_key, speaker_updated_at, speaker_update_reason, created_at, presentation
              FROM transcript_segment WHERE meeting_id = ?1 ORDER BY start_ms",
         )?;
         let rows = stmt.query_map(params![meeting_id], |row| {
             let raw: String = row.get(4)?;
+            let decoded_text = long_text_codec::decode_from_sqlite(&raw);
             Ok(TranscriptSegmentRow {
+                presentation: transcript_document::presentation_from_sql(
+                    row.get(12)?,
+                    &decoded_text,
+                ),
                 id: row.get(0)?,
                 meeting_id: row.get(1)?,
                 start_ms: row.get(2)?,
                 end_ms: row.get(3)?,
-                text: long_text_codec::decode_from_sqlite(&raw),
+                text: decoded_text,
                 language: row.get(5)?,
                 confidence: row.get(6)?,
                 speaker_id: row.get(7)?,
@@ -7955,6 +7977,13 @@ impl DbHandle {
 
     pub fn get_speaker(&self, speaker_id: &str) -> Result<Option<SpeakerRow>, DbError> {
         let conn = self.conn.lock().unwrap();
+        Self::get_speaker_conn(&conn, speaker_id)
+    }
+
+    pub(super) fn get_speaker_conn(
+        conn: &Connection,
+        speaker_id: &str,
+    ) -> Result<Option<SpeakerRow>, DbError> {
         let mut stmt = conn.prepare(
             "SELECT id, meeting_id, label, name, voice_profile_id, match_source, created_at, updated_at
              FROM speaker WHERE id = ?1 LIMIT 1",
@@ -8013,8 +8042,15 @@ impl DbHandle {
     }
 
     pub fn get_speakers(&self, meeting_id: &str) -> Result<Vec<SpeakerRow>, DbError> {
+        let conn = self.conn.lock().unwrap();
+        Self::get_speakers_conn(&conn, meeting_id)
+    }
+
+    pub(super) fn get_speakers_conn(
+        conn: &Connection,
+        meeting_id: &str,
+    ) -> Result<Vec<SpeakerRow>, DbError> {
         let mut out = {
-            let conn = self.conn.lock().unwrap();
             let mut stmt = conn.prepare(
                 "SELECT id, meeting_id, label, name, voice_profile_id, match_source, created_at, updated_at
                  FROM speaker WHERE meeting_id = ?1 ORDER BY label",
@@ -8036,7 +8072,7 @@ impl DbHandle {
 
         let mut seen: std::collections::HashSet<String> =
             out.iter().map(|s| s.id.clone()).collect();
-        let segs = self.get_transcript_segments(meeting_id)?;
+        let segs = Self::get_transcript_segments_conn(conn, meeting_id)?;
         let now = now_ms();
         for seg in segs {
             let Some(raw) = seg
@@ -8050,7 +8086,7 @@ impl DbHandle {
             if seen.contains(raw) {
                 continue;
             }
-            if let Some(row) = self.get_speaker(raw)? {
+            if let Some(row) = Self::get_speaker_conn(conn, raw)? {
                 if row.meeting_id == meeting_id {
                     seen.insert(row.id.clone());
                     out.push(row);
@@ -8787,6 +8823,13 @@ impl DbHandle {
         speaker_id: &str,
     ) -> Result<Vec<String>, DbError> {
         let conn = self.conn.lock().unwrap();
+        Self::get_pending_speechmatics_identifiers_for_speaker_conn(&conn, speaker_id)
+    }
+
+    pub(super) fn get_pending_speechmatics_identifiers_for_speaker_conn(
+        conn: &Connection,
+        speaker_id: &str,
+    ) -> Result<Vec<String>, DbError> {
         let existing_json: Option<String> = conn
             .query_row(
                 "SELECT pending_speechmatics_identifiers FROM speaker WHERE id = ?1",
@@ -8804,6 +8847,13 @@ impl DbHandle {
     /// session (schema v2, brief 0024). Empty for pre-v2 rows.
     pub fn get_speaker_aliases(&self, speaker_id: &str) -> Result<Vec<String>, DbError> {
         let conn = self.conn.lock().unwrap();
+        Self::get_speaker_aliases_conn(&conn, speaker_id)
+    }
+
+    pub(super) fn get_speaker_aliases_conn(
+        conn: &Connection,
+        speaker_id: &str,
+    ) -> Result<Vec<String>, DbError> {
         let json: Option<String> = conn
             .query_row(
                 "SELECT aliases FROM speaker WHERE id = ?1",
@@ -9904,8 +9954,17 @@ impl DbHandle {
         text: &str,
     ) -> Result<(), DbError> {
         let now = now_ms();
+        let mut connection = self.conn.lock().unwrap();
+        let tx = connection.transaction()?;
         {
-            let conn = self.conn.lock().unwrap();
+            let conn = &tx;
+            let previous_cursor: i64 = conn.query_row(
+                "SELECT COALESCE(MAX(MAX(created_at, COALESCE(speaker_updated_at, 0))), 0)
+                 FROM transcript_segment WHERE meeting_id = ?1",
+                params![meeting_id],
+                |row| row.get(0),
+            )?;
+            let now = now.max(previous_cursor.saturating_add(1));
             let mut stmt = conn.prepare(
                 "SELECT id FROM transcript_segment
                  WHERE meeting_id = ?1
@@ -9915,19 +9974,35 @@ impl DbHandle {
             let rows = stmt.query_map(params![meeting_id, start_ms, end_ms], |row| row.get(0))?;
             let ids: Vec<String> = rows.collect::<Result<Vec<_>, _>>()?;
             if let Some((first_id, rest)) = ids.split_first() {
+                // Editing changes the presentation itself. Invalidate the whole
+                // affected display turn before changing any source bytes, even
+                // for a same-length edit; surviving children must not claim the
+                // original source layout after an explicit user correction.
                 conn.execute(
-                    "UPDATE transcript_segment SET text = ?1, updated_at = ?2 WHERE id = ?3",
+                    "UPDATE transcript_segment SET presentation = NULL, speaker_updated_at = ?4, updated_at = ?4
+                     WHERE meeting_id = ?1 AND
+                       CASE WHEN json_valid(presentation)
+                         THEN json_extract(presentation, '$.turn_key') END IN (
+                         SELECT CASE WHEN json_valid(presentation)
+                           THEN json_extract(presentation, '$.turn_key') END
+                         FROM transcript_segment WHERE meeting_id = ?1
+                           AND NOT (end_ms <= ?2 OR start_ms >= ?3))",
+                    params![meeting_id, start_ms, end_ms, now],
+                )?;
+                conn.execute(
+                    "UPDATE transcript_segment SET text = ?1, presentation = NULL, speaker_updated_at = ?2, updated_at = ?2 WHERE id = ?3",
                     params![text, now, first_id],
                 )?;
                 for id in rest {
                     conn.execute(
-                        "UPDATE transcript_segment SET text = '', updated_at = ?1 WHERE id = ?2",
+                        "UPDATE transcript_segment SET text = '', presentation = NULL, speaker_updated_at = ?1, updated_at = ?1 WHERE id = ?2",
                         params![now, id],
                     )?;
                 }
             }
         }
-        self.sync_transcript_document_snapshot(meeting_id, "manual_text_edit")?;
+        Self::sync_transcript_document_snapshot_tx(&tx, meeting_id, "manual_text_edit")?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -12603,6 +12678,7 @@ mod overlapping_schema_migration_tests {
             ("speaker", "row_version"),
             ("transcript_segment", "speaker_updated_at"),
             ("transcript_segment", "turn_key"),
+            ("transcript_segment", "presentation"),
             ("summary_section", "end_time_s"),
             ("summary_section", "original_content"),
         ] {
@@ -12659,7 +12735,9 @@ mod overlapping_schema_migration_tests {
 
         {
             let conn = Connection::open(&path).expect("create legacy v101 database");
-            let legacy_schema = SCHEMA.replace("    turn_key                TEXT,\n", "");
+            let legacy_schema = SCHEMA
+                .replace("    turn_key                TEXT,\n", "")
+                .replace("    presentation            TEXT,\n", "");
             conn.execute_batch(&legacy_schema)
                 .expect("apply pre-turn-key v101 schema");
             conn.execute_batch(&format!("PRAGMA user_version = {LUMEN_SCHEMA_VERSION};"))
@@ -12692,7 +12770,18 @@ mod overlapping_schema_migration_tests {
             .expect("legacy segment should survive in-place ALTER");
         assert_eq!(version, LUMEN_SCHEMA_VERSION);
         assert_eq!(turn_key, None);
+        let presentation: Option<String> = conn
+            .query_row(
+                "SELECT presentation FROM transcript_segment WHERE id = 'segment-existing'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("legacy source should gain nullable presentation in place");
+        assert_eq!(presentation, None);
         drop(conn);
+        let rows = db.get_transcript_segments("meeting-existing").unwrap();
+        assert_eq!(rows[0].text, "legacy words");
+        assert!(rows[0].presentation.is_none());
         drop(db);
         std::fs::remove_dir_all(&dir).expect("remove isolated database directory");
     }
@@ -16208,6 +16297,7 @@ mod streaming_insert_tests {
                 aliases: Vec::new(),
             }],
             segments: vec![TranscriptSegmentJson {
+                presentation: None,
                 id: "seg-1".into(),
                 start_ms: 0,
                 end_ms: 500,
@@ -18088,6 +18178,7 @@ mod speaker_pending_speechmatics_identifiers_tests {
                 aliases: Vec::new(),
             }],
             segments: vec![TranscriptSegmentJson {
+                presentation: None,
                 id: "seg-local".into(),
                 start_ms: 0,
                 end_ms: 500,
@@ -18112,6 +18203,7 @@ mod speaker_pending_speechmatics_identifiers_tests {
         };
         let remote_doc = TranscriptJson {
             segments: vec![TranscriptSegmentJson {
+                presentation: None,
                 id: "seg-remote".into(),
                 text: "remote version".into(),
                 ..local_doc.segments[0].clone()
@@ -18218,6 +18310,7 @@ mod speaker_pending_speechmatics_identifiers_tests {
                 aliases: Vec::new(),
             }],
             segments: vec![TranscriptSegmentJson {
+                presentation: None,
                 id: "seg".into(),
                 start_ms: 0,
                 end_ms: 100,
@@ -18301,6 +18394,7 @@ mod speaker_pending_speechmatics_identifiers_tests {
                 aliases: Vec::new(),
             }],
             segments: vec![TranscriptSegmentJson {
+                presentation: None,
                 id: "seg".into(),
                 start_ms: 0,
                 end_ms: 100,
@@ -18391,6 +18485,7 @@ mod speaker_pending_speechmatics_identifiers_tests {
                 aliases: Vec::new(),
             }],
             segments: vec![TranscriptSegmentJson {
+                presentation: None,
                 id: "seg".into(),
                 start_ms: 0,
                 end_ms: 100,

@@ -62,6 +62,12 @@ pub(crate) fn apply_transcript_document_in_transaction(
     meeting_id: &str,
     doc: &TranscriptJson,
 ) -> Result<(), DbError> {
+    let mut checked_document = doc.clone();
+    let presentation = super::transcript_document::validated_document_presentations(&doc.segments);
+    for (segment, lineage) in checked_document.segments.iter_mut().zip(presentation) {
+        segment.presentation = lineage;
+    }
+    let doc = &checked_document;
     purge_transcript_scope_sync_state(tx.deref(), meeting_id)?;
 
     // LUM-0159. The document no longer carries Speechmatics speaker prints — they are stripped
@@ -139,8 +145,8 @@ pub(crate) fn apply_transcript_document_in_transaction(
         let speaker_updated_at = seg.speaker_updated_at;
         tx.execute(
             "INSERT INTO transcript_segment
-             (id, meeting_id, start_ms, end_ms, text, language, confidence, speaker_id, turn_key, speaker_updated_at, speaker_update_reason, created_at, user_id, updated_at, deleted_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, NULL, NULL, NULL)",
+             (id, meeting_id, start_ms, end_ms, text, language, confidence, speaker_id, turn_key, speaker_updated_at, speaker_update_reason, created_at, presentation, user_id, updated_at, deleted_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, NULL, NULL, NULL)",
             params![
                 seg.id,
                 meeting_id,
@@ -154,6 +160,7 @@ pub(crate) fn apply_transcript_document_in_transaction(
                 speaker_updated_at,
                 seg.speaker_update_reason,
                 created_at,
+                seg.presentation.as_ref().map(serde_json::to_string).transpose()?,
             ],
         )?;
     }

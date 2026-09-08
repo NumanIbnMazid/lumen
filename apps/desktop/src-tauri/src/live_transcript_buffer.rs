@@ -566,6 +566,7 @@ struct LiveTranscriptSegment {
     provider_turn: Option<ScopedProviderTurn>,
     speaker_id: Option<String>,
     turn_key: Option<Arc<str>>,
+    presentation: Option<crate::db::transcript_document::TranscriptPresentationJson>,
     turn_assignment_reason: TurnAssignmentReason,
     speaker_updated_at: Option<i64>,
     speaker_update_reason: Option<String>,
@@ -6473,6 +6474,7 @@ impl LiveTranscriptBuffer {
             });
             if let Some(previous) = segments.back_mut().filter(|_| same_session) {
                 let joined = format!("{}{}", previous.text, text);
+                previous.presentation = None;
                 previous.text = Arc::from(joined.as_str());
                 previous.end_ms = previous.end_ms.max(end_ms);
                 // The continuation's lexical evidence belongs to the row that
@@ -6516,8 +6518,13 @@ impl LiveTranscriptBuffer {
                 .as_deref()
                 .expect("accepted final must receive immutable turn membership"),
         );
+        let id = Uuid::new_v4().to_string();
+        let presentation = crate::db::transcript_document::TranscriptPresentationJson::for_source(
+            &turn_key, &id, now, &text,
+        );
         let mut row = LiveTranscriptSegment {
-            id: Uuid::new_v4().to_string(),
+            presentation,
+            id,
             start_ms,
             end_ms,
             text: Arc::from(text),
@@ -8372,6 +8379,7 @@ impl LiveTranscriptBuffer {
 
     fn snapshot_row(&self, row: &LiveTranscriptSegment) -> TranscriptSegmentRow {
         TranscriptSegmentRow {
+            presentation: row.presentation.clone(),
             id: row.id.clone(),
             meeting_id: self.meeting_id.clone(),
             start_ms: row.start_ms,
@@ -9336,6 +9344,7 @@ impl LiveTranscriptBuffer {
             rows.clear();
             for index in 0..row_count {
                 rows.push_back(LiveTranscriptSegment {
+                    presentation: None,
                     id: format!("row-{index}"),
                     start_ms: 3_500,
                     end_ms: 4_500,

@@ -3846,6 +3846,7 @@ fn assert_capture_can_answer_the_question(
 #[cfg(test)]
 fn sequence_row(id: &str, speaker: Option<&str>) -> crate::db::TranscriptSegmentRow {
     crate::db::TranscriptSegmentRow {
+        presentation: None,
         id: id.to_string(),
         meeting_id: "m".to_string(),
         start_ms: 0,

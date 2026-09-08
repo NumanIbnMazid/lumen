@@ -299,6 +299,7 @@ mod tests {
 
     fn segment(id: &str, start_ms: i64, end_ms: i64) -> TranscriptSegmentRow {
         TranscriptSegmentRow {
+            presentation: None,
             id: id.to_string(),
             meeting_id: "m".into(),
             start_ms,
@@ -441,6 +442,7 @@ mod end_to_end {
             pcm.extend_from_slice(&source[from..from + 2 * RATE]);
             let end_ms = (pcm.len() * 1000 / RATE) as i64;
             rows.push(TranscriptSegmentRow {
+                presentation: None,
                 id: format!("row-{index}"),
                 meeting_id: "m".into(),
                 start_ms,

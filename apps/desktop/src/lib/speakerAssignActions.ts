@@ -106,13 +106,10 @@ export async function applyClusterAssignTarget(
 /**
  * The rows in `[startMs, endMs)` a correction is allowed to move.
  *
- * `undefined` moves whatever the span overlaps — right for a one-row span,
- * whose half-open bounds already spare the touching neighbours. A span
- * covering a whole on-screen block passes the owner instead: a genuinely
- * overlapping row from another speaker sits inside those bounds, and moving it
- * would be the exact defect a correction exists to repair. `null` names the
- * rows the engine attributed to nobody, which is a block a reader often does
- * want to name.
+ * `undefined` permits every overlapping owner. Transcript corrections supply
+ * the current owner even for a single row, because another speaker can overlap
+ * the same time range. An explicit `null` restricts the correction to rows the
+ * engine has attributed to nobody.
  */
 export type LineAssignOwnerRestriction = { currentOwnerId: string | null };
 

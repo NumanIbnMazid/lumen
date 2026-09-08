@@ -100,6 +100,7 @@ fn segment(
     reason: Option<&str>,
 ) -> TranscriptSegmentRow {
     TranscriptSegmentRow {
+        presentation: None,
         id: id.to_string(),
         meeting_id: "m-test".to_string(),
         start_ms,

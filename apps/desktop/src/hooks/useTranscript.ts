@@ -13,7 +13,17 @@ import {
 } from '../lib/transcriptCursor.js';
 import { backendTurnKey } from '../lib/transcriptTurns.js';
 
+export interface TranscriptPresentation {
+  turn_key: string;
+  source_id: string;
+  source_order: number;
+  source_bytes: number;
+  byte_start: number;
+  byte_end: number;
+}
+
 export interface TranscriptSegment {
+  presentation?: TranscriptPresentation | null;
   id: string;
   meeting_id: string;
   meetingId?: string;

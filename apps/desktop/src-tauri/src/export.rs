@@ -907,6 +907,7 @@ mod tests {
         speaker_id: Option<&str>,
     ) -> TranscriptSegmentRow {
         TranscriptSegmentRow {
+            presentation: None,
             id: format!("{start_ms}"),
             meeting_id: "m1".to_string(),
             start_ms,

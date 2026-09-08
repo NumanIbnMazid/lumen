@@ -1,0 +1,84 @@
+import type { Sentence } from '../lib/transcript.js';
+import type { TranscriptSpeakerCorrectionUi } from './TranscriptSpeakerAssignMenu.js';
+
+export function mixedOwnership(sentence: Sentence): boolean {
+  const spans = sentence.ownershipSpans;
+  return Boolean(spans?.some((span) => span.speakerId !== spans[0]?.speakerId));
+}
+
+export function TranscriptOwnedText({
+  sentence,
+  speakerName,
+}: {
+  sentence: Sentence;
+  speakerName?: ((id: string | null) => string) | undefined;
+}) {
+  if (!mixedOwnership(sentence)) return <>{sentence.text}</>;
+  return (
+    <>
+      {sentence.ownershipSpans?.map((span) => (
+        <span
+          key={span.id}
+          data-speaker-id={span.speakerId ?? ''}
+          title={speakerName?.(span.speakerId) ?? 'Unidentified speaker'}
+          className="decoration-dotted underline decoration-[var(--lumen-text-muted)] underline-offset-4"
+        >
+          {span.text}
+        </span>
+      ))}
+    </>
+  );
+}
+
+/** Labels sit outside transcript text. Each correction targets its real slice. */
+export function TranscriptOwnershipControls({
+  sentence,
+  speakerName,
+  correction,
+  formatTime,
+}: {
+  sentence: Sentence;
+  speakerName?: ((id: string | null) => string) | undefined;
+  correction?: TranscriptSpeakerCorrectionUi | undefined;
+  formatTime: (ms: number) => string;
+}) {
+  if (!sentence.ownershipSpans) return null;
+  return (
+    <span
+      className="mb-1 flex h-6 flex-nowrap items-center gap-1 overflow-x-auto"
+      aria-label="Speakers in this caption"
+    >
+      {sentence.ownershipSpans?.map((span) => {
+        const label = speakerName?.(span.speakerId) ?? 'Unidentified speaker';
+        return (
+          <button
+            key={span.id}
+            type="button"
+            disabled={!correction}
+            className="lumen-pill lumen-interactive-hover shrink-0 text-[10px]"
+            aria-label={`Correct ${label} at ${formatTime(span.startMs)}: ${span.text.trim()}`}
+            title={span.text.trim()}
+            onClick={(event) =>
+              correction?.onOpen(
+                {
+                  id: span.id,
+                  turnKey: span.turnKey,
+                  speakerId: span.speakerId,
+                  startMs: span.startMs,
+                  endMs: span.endMs,
+                  text: span.text.trim(),
+                  speakerUpdatedAt: sentence.speakerUpdatedAt,
+                  speakerUpdateReason: sentence.speakerUpdateReason,
+                  isComplete: true,
+                },
+                event.currentTarget.getBoundingClientRect()
+              )
+            }
+          >
+            {label} · {formatTime(span.startMs)}
+          </button>
+        );
+      })}
+    </span>
+  );
+}

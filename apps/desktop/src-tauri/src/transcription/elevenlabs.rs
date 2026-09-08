@@ -1536,6 +1536,7 @@ fn commit_segment<R: tauri::Runtime>(
                 language: segment.language.unwrap_or_else(|| "en".to_string()),
                 speaker_id,
                 turn_key: row.turn_key,
+                presentation: row.presentation,
                 owner_id,
                 owner_provenance,
                 assignment_reason,

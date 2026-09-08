@@ -7,6 +7,11 @@ import type { TailViewState } from '../lib/transcriptTailView.js';
 import { SpeakerAvatar } from './SpeakerAvatar.js';
 import { SpeakerVoiceTag } from './SpeakerVoiceTag.js';
 import {
+  TranscriptOwnedText,
+  TranscriptOwnershipControls,
+  mixedOwnership,
+} from './TranscriptOwnership.js';
+import {
   TranscriptSpeakerCorrectionBadge,
   type TranscriptSpeakerCorrectionUi,
 } from './TranscriptSpeakerAssignMenu.js';
@@ -14,6 +19,7 @@ import {
 export interface TranscriptSentenceRowProps {
   sentence: Sentence;
   speakerName: string;
+  speakerNameForId?: ((id: string | null) => string) | undefined;
   color: SpeakerChrome;
   /** Stable speaker ordering — drives the avatar's palette slot. */
   order?: string[];
@@ -48,6 +54,7 @@ export interface TranscriptSentenceRowProps {
 function TranscriptSentenceRowInner({
   sentence,
   speakerName,
+  speakerNameForId,
   color,
   order,
   voiceTag,
@@ -85,25 +92,35 @@ function TranscriptSentenceRowInner({
   // slot — a named row already distinguishes itself and stays untouched.
   const markerVoiceTag = voiceTag && isUnknownSpeakerLabel(speakerName) ? voiceTag : null;
 
-  const speakerControl = speakerCorrection ? (
-    <TranscriptSpeakerCorrectionBadge
-      currentLabel={speakerName}
-      labelStyle={color.labelStyle}
-      isOpen={speakerCorrection.openSentenceId === sentence.id}
-      onOpen={(rect) => speakerCorrection.onOpen(sentence, rect)}
-    />
-  ) : (
-    <span
-      className="lumen-transcript-speaker-name pointer-events-none"
-      style={{ color: accentColor }}
-      title={speakerMetaTitle}
-    >
-      {speakerName}
-    </span>
-  );
+  const speakerControl =
+    speakerCorrection && !mixedOwnership(sentence) ? (
+      <TranscriptSpeakerCorrectionBadge
+        currentLabel={speakerName}
+        labelStyle={color.labelStyle}
+        isOpen={speakerCorrection.openSentenceId === sentence.id}
+        onOpen={(rect) => speakerCorrection.onOpen(sentence, rect)}
+      />
+    ) : (
+      <span
+        className="lumen-transcript-speaker-name pointer-events-none"
+        style={{ color: accentColor }}
+        title={speakerMetaTitle}
+      >
+        {speakerName}
+      </span>
+    );
 
+  const ownershipControls = (
+    <TranscriptOwnershipControls
+      sentence={sentence}
+      speakerName={speakerNameForId}
+      correction={speakerCorrection}
+      formatTime={formatTime}
+    />
+  );
   const textContent = liveTextRef ? (
     <>
+      {ownershipControls}
       <span ref={liveTextRef} />
       {!sentence.isComplete && (
         <span className="transcript-cursor ml-0.5 inline-block align-middle" aria-hidden="true" />
@@ -111,7 +128,8 @@ function TranscriptSentenceRowInner({
     </>
   ) : (
     <>
-      {sentence.text}
+      {ownershipControls}
+      <TranscriptOwnedText sentence={sentence} speakerName={speakerNameForId} />
       {!sentence.isComplete && (
         <span className="transcript-cursor ml-0.5 inline-block align-middle" aria-hidden="true" />
       )}
@@ -332,7 +350,7 @@ export function TranscriptParagraphSpeakerIdentity({
       ? color.labelStyle.color
       : 'var(--lumen-text-secondary)';
   const markerVoiceTag = voiceTag && isUnknownSpeakerLabel(speakerName) ? voiceTag : null;
-  const openBlock = speakerCorrection?.onOpenBlock;
+  const openBlock = !mixedOwnership(sentence) ? speakerCorrection?.onOpenBlock : undefined;
   const lineCount = Math.max(1, blockLineCount ?? 1);
 
   return (
@@ -405,6 +423,7 @@ export function TranscriptParagraphLineFragment({
   displayLine,
   sentence,
   speakerName,
+  speakerNameForId,
   color,
   displayMs,
   formatTime,
@@ -455,6 +474,9 @@ export function TranscriptParagraphLineFragment({
   const showCursor = displayLine.isFinalChunkOfGroup && !lastSentence.isComplete;
   const editable =
     Boolean(onEditText) &&
+    (!sentence.ownershipSpans ||
+      (sentence.ownershipSpans.length === 1 &&
+        sentence.ownershipSpans[0]?.segmentIds.length === 1)) &&
     !isMerged &&
     displayLine.isFirstChunkOfGroup &&
     displayLine.isFinalChunkOfGroup;
@@ -484,7 +506,7 @@ export function TranscriptParagraphLineFragment({
   };
 
   const singleLineCorrectionControl =
-    speakerCorrection && showMeta && !isMerged ? (
+    speakerCorrection && !mixedOwnership(sentence) && showMeta && !isMerged ? (
       <button
         id={`${displayLine.domId}-speaker-correction`}
         type="button"
@@ -527,7 +549,7 @@ export function TranscriptParagraphLineFragment({
   // exactly as inert as an unwired header does, rather than opening a picker
   // that can only reach the first of several turns.
   const mergedLineCorrectionControl =
-    speakerCorrection?.onOpenBlock && showMeta && isMerged ? (
+    !mixedOwnership(sentence) && speakerCorrection?.onOpenBlock && showMeta && isMerged ? (
       <button
         id={`${displayLine.domId}-speaker-correction`}
         type="button"
@@ -723,14 +745,28 @@ export function TranscriptParagraphLineFragment({
           </span>
         </span>
       ) : (
-        <span className={`lumen-transcript-paragraph-line-text ${bodyClass} ${textClass}`}>
-          {liveTextRef ? <span ref={liveTextRef} /> : displayLine.text}
-          {showCursor ? (
-            <span
-              className="transcript-cursor ml-0.5 inline-block align-middle"
-              aria-hidden="true"
-            />
-          ) : null}
+        <span>
+          <TranscriptOwnershipControls
+            sentence={sentence}
+            speakerName={speakerNameForId}
+            correction={speakerCorrection}
+            formatTime={formatTime}
+          />
+          <span className={`lumen-transcript-paragraph-line-text ${bodyClass} ${textClass}`}>
+            {liveTextRef ? (
+              <span ref={liveTextRef} />
+            ) : sentence.ownershipSpans ? (
+              <TranscriptOwnedText sentence={sentence} speakerName={speakerNameForId} />
+            ) : (
+              displayLine.text
+            )}
+            {showCursor ? (
+              <span
+                className="transcript-cursor ml-0.5 inline-block align-middle"
+                aria-hidden="true"
+              />
+            ) : null}
+          </span>
         </span>
       )}
     </span>
@@ -741,6 +777,8 @@ export const TranscriptSentenceRow = memo(TranscriptSentenceRowInner, (prev, nex
   return (
     prev.sentence.id === next.sentence.id &&
     prev.sentence.text === next.sentence.text &&
+    prev.sentence.ownershipSpans === next.sentence.ownershipSpans &&
+    prev.speakerNameForId === next.speakerNameForId &&
     prev.sentence.isComplete === next.sentence.isComplete &&
     prev.sentence.continuesSpeaker === next.sentence.continuesSpeaker &&
     // Re-render when the engine heals this row's speaker so the "corrected"

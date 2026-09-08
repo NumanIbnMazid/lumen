@@ -26,6 +26,7 @@
 
 import type { TranscriptSegment } from '../hooks/useTranscript.js';
 import { sourceSpeakerId } from './sourceAttribution.js';
+import { normalizePresentation, presentationsEqual } from './transcriptPresentation.js';
 import { backendTurnKey } from './transcriptTurns.js';
 
 /**
@@ -73,6 +74,9 @@ export function normalizeSegment(segment: TranscriptSegment): TranscriptSegment 
   const turnKey = backendTurnKey(segment);
   return {
     ...segment,
+    ...(segment.presentation !== undefined
+      ? { presentation: normalizePresentation(segment.presentation, segment.text) }
+      : {}),
     meeting_id: meetingId,
     start_ms: startMs,
     end_ms: endMs,
@@ -211,6 +215,7 @@ export function segmentsEqual(a: TranscriptSegment, b: TranscriptSegment): boole
     a.end_ms === b.end_ms &&
     a.text === b.text &&
     a.language === b.language &&
+    presentationsEqual(a.presentation, b.presentation) &&
     backendTurnKey(a) === backendTurnKey(b) &&
     (a.speaker_id ?? null) === (b.speaker_id ?? null) &&
     (a.speaker_updated_at ?? null) === (b.speaker_updated_at ?? null) &&

@@ -263,6 +263,7 @@ fn stored_rows(rows: &[AttributionRow]) -> Vec<crate::db::TranscriptSegmentRow> 
             confidence: None,
             speaker_id: r.locked_speaker.clone().or_else(|| Some("stored-a".into())),
             turn_key: None,
+            presentation: None,
             speaker_updated_at: None,
             speaker_update_reason: r
                 .locked_speaker

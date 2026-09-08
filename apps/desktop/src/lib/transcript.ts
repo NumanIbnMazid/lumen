@@ -5,6 +5,7 @@ import {
   sourceAttributionKind,
   sourceFragmentKey,
 } from './sourceAttribution.js';
+import { projectPresentationSentences } from './transcriptPresentation.js';
 import { resolveTailViewState, tailPrefixCount } from './transcriptTailView.js';
 import {
   SENTENCE_END,
@@ -13,7 +14,19 @@ import {
   resolveTurnIdentities,
 } from './transcriptTurns.js';
 
+export interface SentenceOwnershipSpan {
+  id: string;
+  segmentIds: string[];
+  turnKey: string | null;
+  speakerId: string | null;
+  startMs: number;
+  endMs: number;
+  text: string;
+}
+
 export interface Sentence {
+  /** Exact source slices inside a stable presentation container. */
+  ownershipSpans?: SentenceOwnershipSpan[];
   /** Stable view identity: backend turn, source fragment, or legacy segment. */
   id: string;
   /** View identity when source evidence divides one backend membership. */
@@ -538,6 +551,11 @@ export function groupIntoSentencesWithSpans(
   establishedMembership?: ReadonlyMap<number, string>,
   speakerBefore?: string | null
 ): GroupedSentences {
+  if (segments.some((segment) => segment.presentation != null)) {
+    return projectPresentationSentences(segments, (legacy) =>
+      groupIntoSentencesWithSpans(legacy, undefined, undefined, speakerBefore)
+    );
+  }
   const sentences: Sentence[] = [];
   const firstSegmentIndex: number[] = [];
   let current: Sentence | null = null;

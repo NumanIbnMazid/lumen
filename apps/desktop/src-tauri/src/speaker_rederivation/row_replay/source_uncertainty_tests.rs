@@ -10,6 +10,7 @@ fn stored() -> Vec<TranscriptSegmentRow> {
     ]
     .into_iter()
     .map(|(id, start_ms, end_ms)| TranscriptSegmentRow {
+        presentation: None,
         id: id.into(),
         meeting_id: "synthetic-meeting".into(),
         start_ms,

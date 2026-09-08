@@ -1,6 +1,7 @@
 import type { TranscriptSegment } from '../hooks/useTranscript.js';
 import { sourceAttributionKind } from './sourceAttribution.js';
 import { type Sentence, groupIntoSentencesWithSpans } from './transcript.js';
+import { normalizePresentation } from './transcriptPresentation.js';
 import { backendTurnKey } from './transcriptTurns.js';
 
 /**
@@ -37,6 +38,9 @@ export function regroupIncrementally(
 ): GroupingCache {
   if (cache.segments === next) return cache;
 
+  if (next.some((row) => row.presentation != null)) {
+    return regroupPresentation(cache, next);
+  }
   const prev = cache.segments;
   let common = 0;
   const minLen = Math.min(prev.length, next.length);
@@ -135,4 +139,95 @@ export function regroupIncrementally(
       ...regrouped.firstSegmentIndex.map((index) => index + resumeAt),
     ],
   };
+}
+
+interface PresentationIndex {
+  sourceTurns: Map<string, string>;
+  turnKeys: Set<string>;
+  maxOrder: number;
+}
+const presentationIndexes = new WeakMap<GroupingCache, PresentationIndex>();
+
+function samePresentationSentence(a: Sentence, b: Sentence): boolean {
+  return (
+    a.id === b.id &&
+    a.text === b.text &&
+    a.turnKey === b.turnKey &&
+    a.displayKey === b.displayKey &&
+    a.speakerId === b.speakerId &&
+    a.startMs === b.startMs &&
+    a.endMs === b.endMs &&
+    a.isComplete === b.isComplete &&
+    a.speakerUpdatedAt === b.speakerUpdatedAt &&
+    a.speakerUpdateReason === b.speakerUpdateReason &&
+    JSON.stringify(a.ownershipSpans) === JSON.stringify(b.ownershipSpans)
+  );
+}
+
+function regroupPresentation(cache: GroupingCache, next: TranscriptSegment[]): GroupingCache {
+  const index = presentationIndexes.get(cache);
+  const previous = cache.segments;
+  let append = Boolean(index) && next.length > previous.length;
+  for (let i = 0; append && i < previous.length; i++) append = previous[i] === next[i];
+  const added = append ? next.slice(previous.length) : [];
+  const last = cache.sentences.at(-1);
+  let resumesLast = false;
+  if (append && index) {
+    for (const row of added) {
+      const p = normalizePresentation(row.presentation, row.text);
+      if (
+        !p ||
+        (index.sourceTurns.has(p.source_id) && index.sourceTurns.get(p.source_id) !== p.turn_key) ||
+        (index.turnKeys.has(p.turn_key) && p.turn_key !== last?.turnKey) ||
+        (!index.sourceTurns.has(p.source_id) && p.source_order <= index.maxOrder)
+      ) {
+        append = false;
+        break;
+      }
+      if (p.turn_key === last?.turnKey) resumesLast = true;
+    }
+  }
+  if (append && resumesLast) {
+    const start = cache.firstSegmentIndex.at(-1) ?? 0;
+    if (previous.slice(start).some((row) => row.presentation?.turn_key !== last?.turnKey))
+      append = false;
+  }
+  const keep = append ? cache.sentences.length - (resumesLast ? 1 : 0) : 0;
+  const resumeAt = append
+    ? resumesLast
+      ? (cache.firstSegmentIndex.at(-1) ?? 0)
+      : previous.length
+    : 0;
+  const grouped = groupIntoSentencesWithSpans(next.slice(resumeAt));
+  const oldById = new Map(cache.sentences.map((sentence) => [sentence.id, sentence]));
+  const rebuilt = grouped.sentences.map((sentence) => {
+    const previousSentence = oldById.get(sentence.id);
+    return previousSentence && samePresentationSentence(previousSentence, sentence)
+      ? previousSentence
+      : sentence;
+  });
+  const result: GroupingCache = {
+    segments: next,
+    sentences: [...cache.sentences.slice(0, keep), ...rebuilt],
+    firstSegmentIndex: [
+      ...cache.firstSegmentIndex.slice(0, keep),
+      ...grouped.firstSegmentIndex.map((i) => i + resumeAt),
+    ],
+  };
+  const sourceTurns = append && index ? new Map(index.sourceTurns) : new Map<string, string>();
+  const turnKeys = append && index ? new Set(index.turnKeys) : new Set<string>();
+  for (const row of append ? added : next) {
+    const p = normalizePresentation(row.presentation, row.text);
+    if (p) {
+      sourceTurns.set(p.source_id, p.turn_key);
+      turnKeys.add(p.turn_key);
+    }
+  }
+  if (result.sentences.every((sentence) => sentence.ownershipSpans)) {
+    let maxOrder = append && index ? index.maxOrder : 0;
+    for (const row of append ? added : next)
+      maxOrder = Math.max(maxOrder, row.presentation?.source_order ?? 0);
+    presentationIndexes.set(result, { sourceTurns, turnKeys, maxOrder });
+  }
+  return result;
 }
