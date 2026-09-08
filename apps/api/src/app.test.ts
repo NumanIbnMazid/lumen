@@ -1,6 +1,6 @@
 import { createHmac } from 'node:crypto';
 import { canaryBucket, defaultRoutingPolicy } from '@lumen/ai-providers';
-import type { Subscription, UsageEvent } from '@lumen/shared-contracts';
+import type { LiveGrant, Subscription, UsageEvent } from '@lumen/shared-contracts';
 import { SignedConfig, SignedEntitlement } from '@lumen/shared-contracts';
 import { describe, expect, it, vi } from 'vitest';
 import { type AppDeps, createApp } from './app.js';
@@ -12,6 +12,7 @@ import type { ApiEnv } from './env.js';
 import type { EventLogEntry } from './observability/event-log.js';
 import { FakeBatchTranscriber } from './providers/batch.js';
 import { FakeLanguageDetector } from './providers/language.js';
+import { verifyRelayTicket } from './providers/live-provisioning.js';
 import { FakeLlmGateway, type LlmChatRequest } from './providers/llm.js';
 import { FakeSpeechmaticsMinter } from './providers/speechmatics.js';
 
@@ -570,6 +571,135 @@ describe('/me/config', () => {
 });
 
 describe('/session/token', () => {
+  it('explains an unsupported vendor diarization choice without reserving a session', async () => {
+    const policy = defaultRoutingPolicy(NOW);
+    const live = policy.routes.find((route) => route.capability === 'stt.live');
+    if (!live) throw new Error('missing live route');
+    live.primaryVendorId = 'elevenlabs';
+    live.selectors = [];
+    const deps: AppDeps = { ...makeDeps(), routingPolicy: policy };
+    await deps.store.setUserConfigOverride('pro_user', { speakerIdentitySource: 'vendor' });
+    const response = await createApp(deps).request(
+      '/session/token',
+      json({ sessionId: 'unsupported-diarization' }, 'tok-pro')
+    );
+    expect(response.status).toBe(422);
+    expect(await response.json()).toMatchObject({ error: 'unsupported_live_diarization' });
+    expect(await deps.store.getActiveSessionCount('pro_user')).toBe(0);
+  });
+
+  it.each(['assemblyai', 'meta'])(
+    'provisions and re-grants %s with the server-owned identity policy',
+    async (vendor) => {
+      const policy = defaultRoutingPolicy(NOW);
+      const live = policy.routes.find((route) => route.capability === 'stt.live');
+      if (!live) throw new Error('default policy must contain stt.live');
+      live.primaryVendorId = vendor;
+      live.selectors = [];
+      const deps: AppDeps = {
+        ...makeDeps(),
+        routingPolicy: policy,
+        env: {
+          ...env(),
+          assemblyAiApiKey: 'assembly-master-fixture',
+          metaApiKey: 'meta-master-fixture',
+        },
+      };
+      await deps.store.setUserConfigOverride('pro_user', { speakerIdentitySource: 'vendor' });
+      const app = createApp(deps);
+      const language = vendor === 'assemblyai' ? 'en' : 'bn';
+      const first = await app.request(
+        '/session/token',
+        json({ sessionId: 'managed-fixture', language }, 'tok-pro')
+      );
+      expect(first.status).toBe(200);
+      const initial = (await first.json()) as { grant: LiveGrant };
+      expect(initial.grant).toMatchObject({ mode: 'relay', vendor });
+      if (initial.grant.mode !== 'relay') throw new Error('expected relay grant');
+      const initialClaims = verifyRelayTicket(initial.grant.relayTicket, deps.signer.publicKey);
+      expect(initialClaims).toMatchObject({
+        sub: 'pro_user',
+        sessionId: 'managed-fixture',
+        vendor,
+        language,
+        speakerIdentitySource: 'vendor',
+      });
+      expect(JSON.stringify(initial)).not.toContain('master-fixture');
+
+      await deps.store.setUserConfigOverride('pro_user', { speakerIdentitySource: 'local' });
+      const renewed = await app.request(
+        '/session/token',
+        json(
+          {
+            sessionId: 'managed-fixture',
+            expectedVendor: vendor,
+            language,
+          },
+          'tok-pro'
+        )
+      );
+      expect(renewed.status).toBe(200);
+      const second = (await renewed.json()) as { grant: LiveGrant };
+      if (second.grant.mode !== 'relay') throw new Error('expected relay grant');
+      const nextClaims = verifyRelayTicket(second.grant.relayTicket, deps.signer.publicKey);
+      expect(nextClaims).toMatchObject({ vendor, language, speakerIdentitySource: 'local' });
+      expect(nextClaims?.jti).not.toBe(initialClaims?.jti);
+      expect(
+        verifyRelayTicket(initial.grant.relayTicket, deps.signer.publicKey)?.speakerIdentitySource
+      ).toBe('vendor');
+      expect(await deps.store.getActiveSessionCount('pro_user')).toBe(1);
+    }
+  );
+
+  it.each(['assemblyai', 'meta'])(
+    'does not reserve a session when %s is unconfigured',
+    async (vendor) => {
+      const policy = defaultRoutingPolicy(NOW);
+      const live = policy.routes.find((route) => route.capability === 'stt.live');
+      if (!live) throw new Error('default policy must contain stt.live');
+      live.primaryVendorId = vendor;
+      live.selectors = [];
+      const deps: AppDeps = { ...makeDeps(), routingPolicy: policy };
+      const res = await createApp(deps).request(
+        '/session/token',
+        json({ sessionId: 'missing-key' }, 'tok-pro')
+      );
+      expect(res.status).toBe(503);
+      expect(await deps.store.getActiveSessionCount('pro_user')).toBe(0);
+      expect(await res.json()).not.toHaveProperty('grant');
+    }
+  );
+
+  it.each([
+    ['assemblyai', 'bn'],
+    ['meta', 'zz'],
+  ])(
+    'rejects unsupported %s language %s before reserving audio access',
+    async (vendor, language) => {
+      const policy = defaultRoutingPolicy(NOW);
+      const live = policy.routes.find((route) => route.capability === 'stt.live');
+      if (!live) throw new Error('default policy must contain stt.live');
+      live.primaryVendorId = vendor;
+      live.selectors = [];
+      const deps: AppDeps = {
+        ...makeDeps(),
+        routingPolicy: policy,
+        env: {
+          ...env(),
+          assemblyAiApiKey: 'assembly-master-fixture',
+          metaApiKey: 'meta-master-fixture',
+        },
+      };
+      const res = await createApp(deps).request(
+        '/session/token',
+        json({ sessionId: 'unsupported-language', language }, 'tok-pro')
+      );
+      expect(res.status).toBe(422);
+      expect(await deps.store.getActiveSessionCount('pro_user')).toBe(0);
+      expect(await res.json()).toMatchObject({ error: 'unsupported_live_language' });
+    }
+  );
+
   it('mints a token for an entitled user', async () => {
     const res = await createApp(makeDeps()).request(
       '/session/token',
@@ -2412,6 +2542,18 @@ describe('PUT /admin/routing-policy', () => {
 });
 
 describe('POST /admin/routing-policy/preview', () => {
+  it.each(['assemblyai', 'meta'])('accepts %s as an implemented live canary', async (vendorId) => {
+    const candidate = defaultRoutingPolicy(NOW);
+    const live = candidate.routes.find((route) => route.capability === 'stt.live');
+    if (!live) throw new Error('default policy must contain stt.live');
+    live.canary = { vendorId, percent: 100 };
+    const res = await createApp(makeDeps()).request(
+      '/admin/routing-policy/preview',
+      json({ expectedVersion: 0, mode: 'update', policy: candidate }, 'tok-admin')
+    );
+    expect(res.status).toBe(200);
+  });
+
   it('rejects repeated fallbacks with descriptive problems', async () => {
     const invalid = defaultRoutingPolicy(NOW);
     const route = invalid.routes[0];
@@ -2429,9 +2571,9 @@ describe('POST /admin/routing-policy/preview', () => {
 
   it('rejects a canary that does not implement the routed capability', async () => {
     const invalid = defaultRoutingPolicy(NOW);
-    const live = invalid.routes.find((route) => route.capability === 'stt.live');
-    if (!live) throw new Error('default policy must contain stt.live');
-    live.canary = { vendorId: 'assemblyai', percent: 100 };
+    const batch = invalid.routes.find((route) => route.capability === 'stt.batch');
+    if (!batch) throw new Error('default policy must contain stt.batch');
+    batch.canary = { vendorId: 'meta', percent: 100 };
 
     const res = await createApp(makeDeps()).request(
       '/admin/routing-policy/preview',
@@ -2440,7 +2582,7 @@ describe('POST /admin/routing-policy/preview', () => {
 
     expect(res.status).toBe(422);
     expect(((await res.json()) as { problems: string[] }).problems).toContain(
-      "stt.live canary: vendor 'assemblyai' does not advertise 'stt.live'"
+      "stt.batch canary: vendor 'meta' does not advertise 'stt.batch'"
     );
   });
 

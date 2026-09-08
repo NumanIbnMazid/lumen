@@ -84,11 +84,11 @@ export const EffectiveManagedConfig = z.object({
    */
   localContextAdvanceMs: z.number().int().min(2_000).max(8_000).default(4_000),
   /**
-   * Source of speaker identity (LUM-0073a). `vendor` attributes each
+   * Source of speaker separation (LUM-0073a). `vendor` attributes each
    * transcript final to the cloud ASR vendor's diarization label; `local`
-   * attributes to the on-device acoustic pipeline (pyannote-seg + ResNet34),
-   * making identity vendor-independent by construction. `local` is the default
-   * after the LUM-0074 real-vendor DER gate; `vendor` remains the instant rollback.
+   * attributes to the on-device acoustic pipeline (pyannote-seg + ResNet34).
+   * Both modes share persisted acoustic profiles and manual identities; vendor
+   * labels are connection-scoped evidence. Resolved once per new recording.
    */
   speakerIdentitySource: z.enum(['vendor', 'local']).default('local'),
   /**

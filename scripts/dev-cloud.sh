@@ -125,6 +125,7 @@ fi
 [[ -n "${LUMEN_SONIOX_API_KEY:-}" ]] && export LUMEN_SONIOX_API_KEY
 [[ -n "${LUMEN_ELEVENLABS_API_KEY:-}" ]] && export LUMEN_ELEVENLABS_API_KEY
 [[ -n "${LUMEN_ASSEMBLYAI_API_KEY:-}" ]] && export LUMEN_ASSEMBLYAI_API_KEY
+[[ -n "${LUMEN_META_API_KEY:-}" ]] && export LUMEN_META_API_KEY
 
 # Paddle (checkout + webhooks) — must be on the API process, not landing/dashboard .env alone.
 [[ -n "${LUMEN_PADDLE_CLIENT_TOKEN:-}" ]] && export LUMEN_PADDLE_CLIENT_TOKEN

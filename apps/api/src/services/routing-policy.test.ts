@@ -40,6 +40,25 @@ describe('readRoutingPolicyState', () => {
     ).toEqual([]);
   });
 
+  it.each(['assemblyai', 'meta'])(
+    'accepts the deployed %s live adapter in each routing position',
+    async (vendorId) => {
+      for (const position of ['primary', 'fallback', 'selector', 'canary']) {
+        const candidate = defaultRoutingPolicy(1_800_000_000_000);
+        const live = candidate.routes.find((route) => route.capability === 'stt.live');
+        if (!live) throw new Error('default policy must contain stt.live');
+        if (position === 'primary') live.primaryVendorId = vendorId;
+        if (position === 'fallback') live.fallbackVendorIds = [vendorId];
+        if (position === 'selector') live.selectors = [{ kind: 'language', match: 'en', vendorId }];
+        if (position === 'canary') live.canary = { vendorId, percent: 50 };
+        expect(validateOperationalRoutingPolicy(candidate)).toEqual([]);
+        expect(
+          await readRoutingPolicyState(new InMemoryStore(), candidate, 1_800_000_000_001)
+        ).toMatchObject({ state: 'valid', source: 'configured' });
+      }
+    }
+  );
+
   it('rejects unsupported fallbacks and selector kinds execution cannot evaluate', () => {
     const candidate = defaultRoutingPolicy(1_800_000_000_000);
     const batch = candidate.routes.find((route) => route.capability === 'stt.batch');

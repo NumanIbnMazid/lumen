@@ -100,6 +100,8 @@ import type { LlmChatRequest, LlmGateway, LlmMessage } from './providers/llm.js'
 import { SpeechmaticsBatchAdapter } from './providers/registry.js';
 import type { SpeechmaticsTokenMinter } from './providers/speechmatics.js';
 import { createRateLimiter } from './rate-limit.js';
+import { isAssemblyAiStreamingLanguage } from './relay/assemblyai-upstream.js';
+import { isMetaStreamingLanguage } from './relay/meta-upstream.js';
 import { RETENTION_POLICY, retentionCutoffMs } from './retention.js';
 import { buildAccountSummary, createBillingPortalUrl } from './services/account.js';
 import {
@@ -215,6 +217,8 @@ const ASSEMBLYAI_UNCONFIGURED_BODY = {
 
 function liveVendorConfigurationError(env: ApiEnv, vendor: string): string | null {
   if (process.env.VITEST === 'true') return null;
+  if (vendor === 'assemblyai') return env.assemblyAiApiKey ? null : 'assemblyai_unconfigured';
+  if (vendor === 'meta') return env.metaApiKey ? null : 'meta_unconfigured';
   if (vendor === 'soniox') {
     return env.sonioxApiKey ? null : 'soniox_unconfigured';
   }
@@ -962,10 +966,29 @@ export function createApp(deps: AppDeps): Hono {
         ? speechmaticsChannel('live', config.liveAccuracy.value)
         : `stt.live.${selectedLiveVendor}`;
     let attemptedVendorCount = 0;
+    let unsupportedLanguageCount = 0;
+    let unsupportedDiarizationCount = 0;
+    const selectedLanguage = body.data.language?.trim().toLowerCase();
     for (const candidateVendor of provisioningVendors) {
-      if (liveVendorConfigurationError(deps.env, candidateVendor)) continue;
       const candidate = routeSeed.find((vendor) => vendor.id === candidateVendor);
       if (!candidate) continue;
+      if (
+        selectedLanguage &&
+        selectedLanguage !== 'auto' &&
+        ((candidateVendor === 'assemblyai' && !isAssemblyAiStreamingLanguage(selectedLanguage)) ||
+          (candidateVendor === 'meta' && !isMetaStreamingLanguage(selectedLanguage)))
+      ) {
+        unsupportedLanguageCount += 1;
+        continue;
+      }
+      if (
+        config.speakerIdentitySource === 'vendor' &&
+        !candidate.capabilities.includes('diarization')
+      ) {
+        unsupportedDiarizationCount += 1;
+        continue;
+      }
+      if (liveVendorConfigurationError(deps.env, candidateVendor)) continue;
       attemptedVendorCount += 1;
       try {
         const candidateGrant = await provisionLive(
@@ -973,6 +996,8 @@ export function createApp(deps: AppDeps): Hono {
             speechmatics: deps.speechmatics,
             elevenLabsApiKey: deps.env.elevenLabsApiKey,
             sonioxApiKey: deps.env.sonioxApiKey,
+            assemblyAiApiKey: deps.env.assemblyAiApiKey,
+            metaApiKey: deps.env.metaApiKey ?? null,
             relayWssBaseUrl: deps.env.relayWssBaseUrl,
             signingPrivateKey: deps.signer.privateKey,
           },
@@ -983,6 +1008,8 @@ export function createApp(deps: AppDeps): Hono {
             userId: user.userId,
             sessionId: body.data.sessionId,
             sonioxEndpointing: config.sonioxEndpointing,
+            speakerIdentitySource: config.speakerIdentitySource,
+            language: body.data.language,
           }
         );
         if (candidateGrant.vendor !== candidateVendor) {
@@ -1003,6 +1030,25 @@ export function createApp(deps: AppDeps): Hono {
     if (!grant) {
       if (isNewSession) {
         await closeReservedLifecycle();
+      }
+      if (
+        unsupportedLanguageCount === provisioningVendors.length ||
+        unsupportedDiarizationCount === provisioningVendors.length
+      ) {
+        const languageUnsupported = unsupportedLanguageCount === provisioningVendors.length;
+        const error = languageUnsupported
+          ? 'unsupported_live_language'
+          : 'unsupported_live_diarization';
+        await recordLiveFailure(error, 422);
+        return c.json(
+          {
+            error,
+            message: languageUnsupported
+              ? 'The selected speech provider does not support this language. Choose another language or ask an administrator to change the provider.'
+              : 'The selected speech provider does not support live speaker diarization. Ask an administrator to choose local diarization or another provider.',
+          },
+          422
+        );
       }
       await finishApiCall(apiCalls, apiCtx, {
         provider: 'routing-policy',
