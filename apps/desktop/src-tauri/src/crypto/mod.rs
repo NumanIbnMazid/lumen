@@ -3,6 +3,15 @@
 /// DB/sync/keychain wiring lands in later slices.
 pub mod voiceprint;
 
+/// Sealed transcript bodies for cloud sync (LUM-0269): the versioned envelope
+/// that lets a transcript leave the device without the sync service being able
+/// to read it.
+pub mod transcript_seal;
+
+/// The account-scoped transcript library key (LUM-0269): one DEK per account,
+/// recovered on a new device rather than minted there.
+pub mod transcript_key;
+
 /// Device-DEK persistence + the voiceprint-sync feature gate (LUM-0076).
 pub mod voiceprint_key;
 

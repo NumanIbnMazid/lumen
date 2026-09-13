@@ -11,13 +11,14 @@ use crate::sync::SyncPushTable;
 
 mod blob_storage;
 pub use blob_storage::active_blob_backend;
-mod document_codec;
+pub(crate) mod document_codec;
 pub(crate) use document_codec::transcript_blobs_semantically_equal;
 pub(crate) use document_codec::transcript_content_fingerprint;
 mod long_text_backfill;
 mod long_text_codec;
 mod materialised_view;
 mod organisation;
+pub(crate) mod transcript_backup_backfill;
 pub use organisation::{FolderRow, TagRow};
 mod summary_custom_template;
 pub(crate) mod transcript_document;
@@ -3231,6 +3232,65 @@ impl DbHandle {
         Ok(())
     }
 
+    /// Acquire the database before the session, matching ordinary local writes.
+    /// The callback must use this connection and captured actor, never re-enter
+    /// DbHandle methods or ambient auth. Authority remains held through commit.
+    pub(crate) fn with_current_transcript_actor<T>(
+        &self,
+        actor: &crate::sync::supabase_auth::TranscriptActorSnapshot,
+        action: impl FnOnce(&mut Connection) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| "database lock is unavailable")?;
+        actor.with_current(|| action(&mut conn))
+    }
+
+    /// Bind admitted legacy ownership before materialization can consult ambient
+    /// auth. Caller holds the actor guard and transaction; foreign owners fail
+    /// closed, and purged/missing meetings remain untouched.
+    pub(crate) fn bind_transcript_pull_owner_conn(
+        conn: &Connection,
+        meeting_id: &str,
+        actor_user_id: &str,
+    ) -> Result<bool, DbError> {
+        if meeting_locally_purged_conn(conn, meeting_id)?
+            || !meeting_row_exists_conn(conn, meeting_id)?
+        {
+            return Ok(false);
+        }
+        let meeting_owner: Option<String> = conn.query_row(
+            "SELECT user_id FROM meeting WHERE id = ?1",
+            [meeting_id],
+            |r| r.get(0),
+        )?;
+        let document_owner: Option<String> = conn
+            .query_row(
+                "SELECT user_id FROM transcript_document WHERE meeting_id = ?1",
+                [meeting_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        if actor_user_id.trim().is_empty()
+            || [meeting_owner, document_owner]
+                .iter()
+                .flatten()
+                .any(|owner| !owner.trim().is_empty() && owner.trim() != actor_user_id)
+        {
+            return Err(DbError::PullApply(
+                "Transcript account does not own the local meeting or document.".into(),
+            ));
+        }
+        conn.execute(
+            "UPDATE meeting SET user_id = ?1 WHERE id = ?2
+             AND (user_id IS NULL OR TRIM(user_id) = '')",
+            params![actor_user_id, meeting_id],
+        )?;
+        Ok(true)
+    }
+
     /// Runs `f` inside one SQLite transaction (audit F1 pull batching). Used by `sync/pull_tick`.
     pub(crate) fn run_pull_apply_transaction(
         &self,
@@ -3729,6 +3789,47 @@ impl DbHandle {
             crate::db::now_ms(),
         )?;
         Ok(())
+    }
+
+    /// Legacy plaintext is never authority to replace an existing local body.
+    /// Identical/absent local content can be recovered and queued for sealing;
+    /// different local content stays pending with the existing conflict UI.
+    pub(crate) fn reconcile_legacy_transcript_push_conflict(
+        &self,
+        actor: &crate::sync::supabase_auth::TranscriptActorSnapshot,
+        remote: &crate::sync::TranscriptDocumentPushRow,
+    ) -> Result<(), String> {
+        self.with_current_transcript_actor(actor, |conn| {
+            let mut apply = || -> Result<(), DbError> {
+                let tx = conn.transaction()?;
+                if remote.user_id.as_deref().is_some_and(|owner| !owner.trim().is_empty() && owner != actor.user_id) {
+                    return Err(DbError::PullApply("Transcript account does not own the remote document.".into()));
+                }
+                if !Self::bind_transcript_pull_owner_conn(&tx, &remote.meeting_id, &actor.user_id)? {
+                    return Ok(());
+                }
+                let local: Option<(i64, Vec<u8>)> = tx.query_row(
+                    "SELECT row_version, content FROM transcript_document WHERE meeting_id=?1 AND deleted_at IS NULL AND LENGTH(content)>0",
+                    [&remote.meeting_id], |r| Ok((r.get(0)?, r.get(1)?)),
+                ).optional()?;
+                let differs = local.as_ref().is_some_and(|(_, body)| !document_codec::transcript_blobs_semantically_equal(body, &remote.content));
+                if differs {
+                    let (version, body) = local.as_ref().expect("different local body exists");
+                    crate::sync::conflict::record_transcript_conflict(&tx, &remote.meeting_id, *version, remote.row_version, body, &remote.content, now_ms())?;
+                } else {
+                    transcript_document::fill_transcript_document_if_absent_pull_tx(&tx, remote)?;
+                    let next_version = remote.row_version.checked_add(1).ok_or_else(|| DbError::PullApply("Transcript version limit reached.".into()))?;
+                    tx.execute("UPDATE transcript_document SET row_version=MAX(row_version, ?1), updated_at=?2 WHERE meeting_id=?3", params![next_version, now_ms(), remote.meeting_id])?;
+                }
+                Self::sync_force_enqueue_row_push_conn(&tx, SyncPushTable::TranscriptDocument, &remote.meeting_id)?;
+                if differs {
+                    tx.execute("UPDATE sync_state SET last_error=?1 WHERE table_name='transcript_document' AND row_id=?2", params!["Legacy backup differs from this device. Review in session details; local transcript was preserved.", remote.meeting_id])?;
+                }
+                tx.commit()?;
+                Ok(())
+            };
+            apply().map_err(|e| e.to_string())
+        })
     }
 
     /// Remote is newer than what this device tried to push — stale-device case (e.g.
@@ -11322,6 +11423,11 @@ pub const APP_META_SELF_VOICE_PROFILE: &str = "self_voice_profile_id";
 /// last pushed for this device's DEK (LUM-0079). Cleared on withdrawal.
 pub const APP_META_VOICEPRINT_ESCROW_SET_AT: &str = "voiceprint_escrow_set_at";
 
+/// `app_meta` key stamped (ms epoch) when the transcript library key's recovery
+/// escrow was last pushed (LUM-0269). Its presence is what lets the UI say
+/// "another device can restore this" rather than guessing.
+pub const APP_META_TRANSCRIPT_ESCROW_SET_AT: &str = "transcript_escrow_set_at";
+
 /// Local acoustic state consumed by the LUM-0078 pull-time merge.
 #[derive(Debug, Clone, PartialEq)]
 pub struct VoiceProfileAcousticState {
@@ -18666,6 +18772,144 @@ mod voiceprint_consent_tests {
                 .unwrap()
                 .as_deref(),
             Some("vp-me")
+        );
+    }
+}
+
+/// LUM-0269 — the chain the owner actually felt.
+///
+/// A reinstall restored 367 meetings, 128 voice profiles and zero transcripts,
+/// and the Voices Library then reported "0 sessions" for every one of those
+/// profiles. That was not a second bug. `speaker` rows are materialised from the
+/// transcript document, and `sessions_attended` counts distinct meetings over
+/// `speaker` — so a missing document empties the library by arithmetic.
+///
+/// These tests pin the whole chain, because fixing the sync without the chain
+/// working end to end would have looked identical to the owner.
+#[cfg(test)]
+mod transcript_pull_rebuilds_the_library_tests {
+    use super::DbHandle;
+    use crate::sync::supabase_auth;
+
+    fn pull_row(meeting_id: &str, doc_json: &str) -> crate::sync::TranscriptDocumentPushRow {
+        let gz = crate::db::document_codec::gzip_json_bytes(doc_json.as_bytes()).unwrap();
+        crate::sync::TranscriptDocumentPushRow {
+            meeting_id: meeting_id.to_string(),
+            content_size: gz.len() as i64,
+            content: std::sync::Arc::<[u8]>::from(gz),
+            segment_count: 1,
+            doc_schema: 1,
+            row_version: 1,
+            user_id: None,
+            updated_at: 1_790_000_000_000,
+            deleted_at: None,
+            created_at: 1_790_000_000_000,
+            model: None,
+        }
+    }
+
+    fn doc_with_speaker(profile_id: &str, text: &str) -> String {
+        format!(
+            r#"{{"schema":1,
+                "speakers":[{{"id":"sp-1","label":"S1","name":"Alice",
+                              "voice_profile_id":"{profile_id}",
+                              "match_source":"voice_library",
+                              "created_at":1,"updated_at":1}}],
+                "segments":[{{"id":"seg-1","start_ms":0,"end_ms":4000,
+                              "text":"{text}","speaker_id":"sp-1"}}],
+                "metadata":{{"source":"live_speechmatics"}}}}"#
+        )
+    }
+
+    #[test]
+    fn pulling_a_transcript_restores_the_segments_speakers_and_session_count() {
+        let _session = supabase_auth::test_session_guard();
+        supabase_auth::test_reset_session_and_disk();
+        let db = DbHandle::open_in_memory().unwrap();
+        db.insert_meeting("m-1").unwrap();
+        let alice = db.upsert_voice_profile_by_name("Alice").unwrap();
+
+        // Exactly the reinstalled machine: the meeting and the voice profile
+        // came down, the transcript did not.
+        let before = db.list_voice_library_profiles().unwrap();
+        let alice_before = before.iter().find(|r| r.id == alice).unwrap();
+        assert_eq!(
+            alice_before.sessions_attended, 0,
+            "precondition: this is the state the owner reported"
+        );
+        assert!(db.get_transcript_segments("m-1").unwrap().is_empty());
+
+        let row = pull_row("m-1", &doc_with_speaker(&alice, "hello from the cloud"));
+        db.run_pull_apply_transaction(|tx| {
+            crate::db::transcript_document::apply_transcript_document_from_remote_pull_tx(tx, &row)
+        })
+        .unwrap();
+
+        let segments = db.get_transcript_segments("m-1").unwrap();
+        assert_eq!(segments.len(), 1, "the transcript itself came back");
+        assert_eq!(segments[0].text, "hello from the cloud");
+
+        let after = db.list_voice_library_profiles().unwrap();
+        let alice_after = after.iter().find(|r| r.id == alice).unwrap();
+        assert_eq!(
+            alice_after.sessions_attended, 1,
+            "the Voices Library counts the meeting again — this is the '0 sessions' report"
+        );
+        assert_eq!(alice_after.total_segments, 1);
+        assert!(
+            alice_after.total_speaking_ms >= 4000,
+            "speaking time is derived from the restored segments"
+        );
+    }
+
+    #[test]
+    fn a_legacy_unsealed_body_fills_an_empty_meeting() {
+        let _session = supabase_auth::test_session_guard();
+        supabase_auth::test_reset_session_and_disk();
+        let db = DbHandle::open_in_memory().unwrap();
+        db.insert_meeting("m-1").unwrap();
+        let alice = db.upsert_voice_profile_by_name("Alice").unwrap();
+
+        let row = pull_row("m-1", &doc_with_speaker(&alice, "recovered from before"));
+        db.run_pull_apply_transaction(|tx| {
+            crate::db::transcript_document::fill_transcript_document_if_absent_pull_tx(tx, &row)
+        })
+        .unwrap();
+
+        let segments = db.get_transcript_segments("m-1").unwrap();
+        assert_eq!(segments.len(), 1);
+        assert_eq!(segments[0].text, "recovered from before");
+    }
+
+    #[test]
+    fn a_legacy_unsealed_body_never_displaces_a_transcript_this_device_already_has() {
+        // The fill-only rule. A pre-containment body is plaintext on a server
+        // and possibly years stale; it may fill a hole and nothing else.
+        let _session = supabase_auth::test_session_guard();
+        supabase_auth::test_reset_session_and_disk();
+        let db = DbHandle::open_in_memory().unwrap();
+        db.insert_meeting("m-1").unwrap();
+        let alice = db.upsert_voice_profile_by_name("Alice").unwrap();
+
+        let current = pull_row("m-1", &doc_with_speaker(&alice, "what this device knows"));
+        db.run_pull_apply_transaction(|tx| {
+            crate::db::transcript_document::apply_transcript_document_from_remote_pull_tx(
+                tx, &current,
+            )
+        })
+        .unwrap();
+
+        let stale = pull_row("m-1", &doc_with_speaker(&alice, "an old server copy"));
+        db.run_pull_apply_transaction(|tx| {
+            crate::db::transcript_document::fill_transcript_document_if_absent_pull_tx(tx, &stale)
+        })
+        .unwrap();
+
+        let segments = db.get_transcript_segments("m-1").unwrap();
+        assert_eq!(segments.len(), 1);
+        assert_eq!(
+            segments[0].text, "what this device knows",
+            "a legacy body must never overwrite a transcript that is already here"
         );
     }
 }

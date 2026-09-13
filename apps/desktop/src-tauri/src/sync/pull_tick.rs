@@ -770,18 +770,35 @@ async fn pull_transcript_documents(
     db: &std::sync::Arc<crate::db::DbHandle>,
     user_id: &str,
 ) -> Result<(), String> {
-    // LUM-0160: remote transcript bodies use the legacy unsealed gzip format.
-    // Do not ingest that format while body push is denied; otherwise a remote
-    // row could overwrite a newer local-only transcript. Metadata tables keep
-    // syncing independently.
-    log::debug!("cloud sync pull: unsealed transcript documents are disabled");
     if !super::TRANSCRIPT_BODY_SYNC_ENABLED {
+        return Ok(());
+    }
+
+    let actor = super::supabase_auth::TranscriptActorSnapshot::capture()?;
+    if actor.user_id != user_id {
+        return Err("Transcript account changed.".into());
+    }
+    let _operation = crate::ipc::transcript_backup::TRANSCRIPT_KEY_OPERATION
+        .lock()
+        .await;
+    actor.ensure_current()?;
+    // LUM-0269: without the account's transcript key this device cannot read a
+    // single remote body, so it must not touch the cursor. Returning here
+    // leaves the whole backlog exactly where it is; the moment the owner
+    // restores the key, the next tick pulls it all down. Advancing past rows we
+    // could not read would silently consume the very transcripts the owner
+    // reinstalled to get back.
+    if crate::crypto::transcript_key::load_library_dek(user_id).is_none() {
+        log::info!(
+            "cloud sync pull: transcript backup is locked on this device; \
+             leaving the transcript cursor untouched until the key is restored"
+        );
         return Ok(());
     }
 
     let table = SyncPushTable::TranscriptDocument.as_str();
     let (since, since_last_id) = read_pull_cursor(db, user_id, table).await?;
-    let rows = super::turso::fetch_transcript_documents_changed_since_remote(
+    let batch = super::turso::fetch_transcript_documents_changed_since_remote(
         remote_conn,
         user_id,
         since,
@@ -789,42 +806,77 @@ async fn pull_transcript_documents(
         PULL_BATCH_LIMIT,
     )
     .await?;
-    if rows.is_empty() {
-        return Ok(());
+    if batch.locked > 0 {
+        log::warn!(
+            "cloud sync pull: {} transcript document(s) were sealed with a key this device \
+             does not hold; skipping them",
+            batch.locked
+        );
     }
-    let meeting_ids: Vec<String> = rows.iter().map(|r| r.meeting_id.clone()).collect();
-    hydrate_meetings_for_pull(remote_conn, db, user_id, &meeting_ids).await?;
-    let batch_max = rows
-        .iter()
-        .map(super::turso::transcript_document_pull_watermark)
-        .max()
-        .unwrap_or(since);
+    let meeting_ids: Vec<String> = batch.rows.iter().map(|r| r.meeting_id.clone()).collect();
+    if !meeting_ids.is_empty() {
+        hydrate_meetings_for_pull(remote_conn, db, user_id, &meeting_ids).await?;
+    }
     let db_apply = db.clone();
-    let uid = user_id.to_string();
-    let t = table.to_string();
-    tokio::task::spawn_blocking(move || {
-        db_apply.run_pull_apply_transaction(|tx| {
-            for r in &rows {
-                crate::db::transcript_document::apply_transcript_document_from_remote_pull_tx(
-                    tx, r,
-                )?;
-            }
-            crate::db::DbHandle::sync_pull_cursor_set_pulled_through_conn(
-                tx,
-                &uid,
-                &t,
-                batch_max,
-                &since_last_id,
-                crate::db::now_ms(),
-            )?;
-            Ok(())
-        })
-    })
-    .await
-    .map_err(|e| format!("pull transcript_document apply join: {e}"))?
-    .map_err(|e| format!("pull transcript_document apply: {e}"))?;
+    tokio::task::spawn_blocking(move || apply_transcript_pull_batch(&db_apply, &actor, &batch))
+        .await
+        .map_err(|e| format!("pull transcript_document apply join: {e}"))?
+        .map_err(|e| format!("pull transcript_document apply: {e}"))?;
     super::emit_transcript_documents_updated(&meeting_ids);
     Ok(())
+}
+
+fn apply_transcript_pull_batch(
+    db: &crate::db::DbHandle,
+    actor: &super::supabase_auth::TranscriptActorSnapshot,
+    batch: &super::turso::TranscriptPullBatch,
+) -> Result<(), String> {
+    let Some((batch_max, batch_last_id)) = &batch.max_watermark else {
+        return Ok(());
+    };
+    db.with_current_transcript_actor(actor, |conn| {
+        let mut apply = || -> Result<(), crate::db::DbError> {
+            let tx = conn.transaction()?;
+            for row in &batch.rows {
+                if row
+                    .user_id
+                    .as_deref()
+                    .is_some_and(|owner| !owner.trim().is_empty() && owner != actor.user_id)
+                {
+                    return Err(crate::db::DbError::PullApply(
+                        "Transcript account does not own the remote document.".into(),
+                    ));
+                }
+                if !crate::db::DbHandle::bind_transcript_pull_owner_conn(
+                    &tx,
+                    &row.meeting_id,
+                    &actor.user_id,
+                )? {
+                    continue;
+                }
+                if batch.legacy_meeting_ids.contains(&row.meeting_id) {
+                    // Old plaintext is fill-only, regardless of remote version.
+                    crate::db::transcript_document::fill_transcript_document_if_absent_pull_tx(
+                        &tx, row,
+                    )?;
+                } else {
+                    crate::db::transcript_document::apply_transcript_document_from_remote_pull_tx(
+                        &tx, row,
+                    )?;
+                }
+            }
+            crate::db::DbHandle::sync_pull_cursor_set_pulled_through_conn(
+                &tx,
+                &actor.user_id,
+                SyncPushTable::TranscriptDocument.as_str(),
+                *batch_max,
+                batch_last_id,
+                crate::db::now_ms(),
+            )?;
+            tx.commit().map_err(crate::db::DbError::from)
+        };
+        apply().map_err(|e| e.to_string())
+    })
 }
 
 async fn pull_summaries(
@@ -1250,5 +1302,13 @@ mod advance_cursor_tests {
         assert_eq!(batch_max, 30);
     }
 
-    const _: () = assert!(!crate::sync::TRANSCRIPT_BODY_SYNC_ENABLED);
+    /// LUM-0269 replaced LUM-0160's "pinned false" assertion with this one.
+    /// Body sync is on again, and what must now stay true is that it is only
+    /// ever reachable through the sealing wire boundary — never by binding a
+    /// raw local blob. `seal_body_for_wire` is the single place that turns a
+    /// body into wire bytes, and it fails closed without a key.
+    const _: () = assert!(crate::sync::TRANSCRIPT_BODY_SYNC_ENABLED);
 }
+
+#[cfg(test)]
+mod transcript_lock_tests;
