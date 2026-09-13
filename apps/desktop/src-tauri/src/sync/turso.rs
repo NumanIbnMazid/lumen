@@ -491,9 +491,23 @@ pub async fn upsert_meeting_remote(
     remote_execute(
         "meeting upsert",
         conn,
-        "INSERT OR REPLACE INTO meeting (id, title, status, created_at, started_at, ended_at, \
-         duration_ms, title_regen_after_stop, deleted_at, user_id, updated_at) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        "INSERT INTO meeting (id, title, status, created_at, started_at, ended_at, \
+         duration_ms, title_regen_after_stop, deleted_at, user_id, updated_at, \
+         folder_id, calendar_attendees, folder_updated_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+         ON CONFLICT(id) DO UPDATE SET
+             title=CASE WHEN COALESCE(excluded.updated_at,0) >= COALESCE(meeting.updated_at,0) THEN excluded.title ELSE meeting.title END,
+             status=CASE WHEN COALESCE(excluded.updated_at,0) >= COALESCE(meeting.updated_at,0) THEN excluded.status ELSE meeting.status END,
+             started_at=CASE WHEN COALESCE(excluded.updated_at,0) >= COALESCE(meeting.updated_at,0) THEN excluded.started_at ELSE meeting.started_at END,
+             ended_at=CASE WHEN COALESCE(excluded.updated_at,0) >= COALESCE(meeting.updated_at,0) THEN excluded.ended_at ELSE meeting.ended_at END,
+             duration_ms=CASE WHEN COALESCE(excluded.updated_at,0) >= COALESCE(meeting.updated_at,0) THEN excluded.duration_ms ELSE meeting.duration_ms END,
+             title_regen_after_stop=CASE WHEN COALESCE(excluded.updated_at,0) >= COALESCE(meeting.updated_at,0) THEN excluded.title_regen_after_stop ELSE meeting.title_regen_after_stop END,
+             deleted_at=CASE WHEN COALESCE(excluded.updated_at,0) >= COALESCE(meeting.updated_at,0) THEN excluded.deleted_at ELSE meeting.deleted_at END,
+             calendar_attendees=CASE WHEN COALESCE(excluded.updated_at,0) >= COALESCE(meeting.updated_at,0) THEN excluded.calendar_attendees ELSE meeting.calendar_attendees END,
+             updated_at=CASE WHEN COALESCE(excluded.updated_at,0) >= COALESCE(meeting.updated_at,0) THEN excluded.updated_at ELSE meeting.updated_at END,
+             folder_id=CASE WHEN ((excluded.folder_updated_at IS NOT NULL AND (meeting.folder_updated_at IS NULL OR excluded.folder_updated_at > meeting.folder_updated_at OR (excluded.folder_updated_at = meeting.folder_updated_at AND COALESCE(excluded.folder_id,'') <= COALESCE(meeting.folder_id,'')))) OR (excluded.folder_updated_at IS NULL AND meeting.folder_updated_at IS NULL AND COALESCE(excluded.updated_at,0) >= COALESCE(meeting.updated_at,0))) THEN excluded.folder_id ELSE meeting.folder_id END,
+             folder_updated_at=CASE WHEN ((excluded.folder_updated_at IS NOT NULL AND (meeting.folder_updated_at IS NULL OR excluded.folder_updated_at > meeting.folder_updated_at OR (excluded.folder_updated_at = meeting.folder_updated_at AND COALESCE(excluded.folder_id,'') <= COALESCE(meeting.folder_id,'')))) OR (excluded.folder_updated_at IS NULL AND meeting.folder_updated_at IS NULL AND COALESCE(excluded.updated_at,0) >= COALESCE(meeting.updated_at,0))) THEN excluded.folder_updated_at ELSE meeting.folder_updated_at END
+         WHERE COALESCE(excluded.user_id,'')=COALESCE(meeting.user_id,'')",
         (
             row.id.clone(),
             row.title.clone(),
@@ -506,6 +520,9 @@ pub async fn upsert_meeting_remote(
             row.deleted_at,
             row.user_id.clone(),
             row.updated_at,
+            row.folder_id.clone(),
+            row.calendar_attendees.clone(),
+            row.folder_updated_at,
         ),
     )
     .await?;
@@ -880,6 +897,292 @@ pub async fn fetch_voiceprint_escrow_remote(
         row.get(0).map_err(|e| format!("{e}"))?,
         row.get(1).map_err(|e| format!("{e}"))?,
     )))
+}
+
+/// Library organisation push and pull (LUM-0264).
+///
+/// Last-write-wins on `updated_at`, matching how `folder` and `tag` are edited:
+/// renaming a folder on two devices is a genuine conflict with no better answer
+/// than "the later edit", and neither carries content worth a merge dialog.
+/// `meeting_tag` cannot conflict in content at all — it exists or it is
+/// tombstoned — so the same rule resolves it exactly.
+const FOLDER_UPSERT_SQL: &str =
+    "INSERT INTO folder (id, name, user_id, created_at, updated_at, deleted_at, row_version) \
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
+     ON CONFLICT(id) DO UPDATE SET name = excluded.name, user_id = excluded.user_id, \
+       updated_at = excluded.updated_at, deleted_at = excluded.deleted_at, \
+       row_version = excluded.row_version \
+     WHERE excluded.updated_at >= folder.updated_at AND COALESCE(excluded.user_id, '') = COALESCE(folder.user_id, '')";
+
+const TAG_UPSERT_SQL: &str =
+    "INSERT INTO tag (id, name, color, user_id, created_at, updated_at, deleted_at, row_version) \
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) \
+     ON CONFLICT(id) DO UPDATE SET name = excluded.name, color = excluded.color, \
+       user_id = excluded.user_id, updated_at = excluded.updated_at, \
+       deleted_at = excluded.deleted_at, row_version = excluded.row_version \
+     WHERE excluded.updated_at >= tag.updated_at AND COALESCE(excluded.user_id, '') = COALESCE(tag.user_id, '')";
+
+const MEETING_TAG_UPSERT_SQL: &str =
+    "INSERT INTO meeting_tag (meeting_id, tag_id, user_id, created_at, updated_at, deleted_at, \
+       row_version) \
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
+     ON CONFLICT(meeting_id, tag_id) DO UPDATE SET user_id = excluded.user_id, \
+       updated_at = excluded.updated_at, deleted_at = excluded.deleted_at, \
+       row_version = excluded.row_version \
+     WHERE excluded.updated_at >= meeting_tag.updated_at AND COALESCE(excluded.user_id, '') = COALESCE(meeting_tag.user_id, '')";
+
+pub async fn upsert_folder_remote(
+    conn: &libsql::Connection,
+    row: &super::FolderPushRow,
+) -> Result<(), String> {
+    remote_execute(
+        "folder upsert",
+        conn,
+        FOLDER_UPSERT_SQL,
+        libsql::params![
+            row.id.clone(),
+            row.name.clone(),
+            row.user_id.clone(),
+            row.created_at,
+            row.updated_at,
+            row.deleted_at,
+            row.row_version
+        ],
+    )
+    .await?;
+    Ok(())
+}
+
+pub async fn upsert_tag_remote(
+    conn: &libsql::Connection,
+    row: &super::TagPushRow,
+) -> Result<(), String> {
+    remote_execute(
+        "tag upsert",
+        conn,
+        TAG_UPSERT_SQL,
+        libsql::params![
+            row.id.clone(),
+            row.name.clone(),
+            row.color.clone(),
+            row.user_id.clone(),
+            row.created_at,
+            row.updated_at,
+            row.deleted_at,
+            row.row_version
+        ],
+    )
+    .await?;
+    Ok(())
+}
+
+pub async fn upsert_meeting_tag_remote(
+    conn: &libsql::Connection,
+    row: &super::MeetingTagPushRow,
+) -> Result<(), String> {
+    remote_execute(
+        "meeting_tag upsert",
+        conn,
+        MEETING_TAG_UPSERT_SQL,
+        libsql::params![
+            row.meeting_id.clone(),
+            row.tag_id.clone(),
+            row.user_id.clone(),
+            row.created_at,
+            row.updated_at,
+            row.deleted_at,
+            row.row_version
+        ],
+    )
+    .await?;
+    Ok(())
+}
+
+/// Remote receipt order is independent of the client edit timestamp.
+pub struct OrganisationPullRow<T> {
+    pub sequence: i64,
+    pub row: T,
+}
+impl<T> std::ops::Deref for OrganisationPullRow<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.row
+    }
+}
+
+pub async fn fetch_folders_changed_since_remote(
+    conn: &libsql::Connection,
+    scope_user_id: &str,
+    since_exclusive: i64,
+    _since_last_id: &str,
+    limit: i64,
+) -> Result<Vec<OrganisationPullRow<super::FolderPushRow>>, String> {
+    let mut rows = conn.query(
+            "SELECT source.id, source.name, source.user_id, source.created_at, source.updated_at, source.deleted_at, source.row_version, change.sequence
+             FROM folder source JOIN organisation_change change
+               ON change.table_name='folder' AND change.row_id=source.id
+             WHERE change.sequence > ?1
+               AND (?2 = '' OR source.user_id = ?2 OR TRIM(COALESCE(source.user_id, '')) = '')
+             ORDER BY change.sequence ASC LIMIT ?3",
+            libsql::params![since_exclusive, scope_user_id, limit],
+        )
+        .await
+        .map_err(|e| format!("libsql folder pull: {e}"))?;
+    let mut out = Vec::new();
+    while let Some(row) = rows
+        .next()
+        .await
+        .map_err(|e| format!("libsql folder pull row: {e}"))?
+    {
+        out.push(OrganisationPullRow {
+            sequence: row.get(7).map_err(|e| e.to_string())?,
+            row: folder_pull_row(row)?,
+        });
+    }
+    Ok(out)
+}
+
+fn folder_pull_row(row: libsql::Row) -> Result<super::FolderPushRow, String> {
+    Ok(super::FolderPushRow {
+        id: row.get(0).map_err(|e| format!("{e}"))?,
+        name: row.get(1).map_err(|e| format!("{e}"))?,
+        user_id: row.get(2).map_err(|e| format!("{e}"))?,
+        created_at: row.get(3).map_err(|e| format!("{e}"))?,
+        updated_at: row.get(4).map_err(|e| format!("{e}"))?,
+        deleted_at: row.get(5).map_err(|e| format!("{e}"))?,
+        row_version: row.get(6).map_err(|e| format!("{e}"))?,
+    })
+}
+
+pub async fn fetch_folder_by_id_remote(
+    conn: &libsql::Connection,
+    scope_user_id: &str,
+    id: &str,
+) -> Result<Option<super::FolderPushRow>, String> {
+    with_remote_timeout("folder hydration", async {
+        let mut rows = conn
+            .query(
+                "SELECT id, name, user_id, created_at, updated_at, deleted_at, row_version FROM folder \
+                 WHERE id = ?1 AND (?2 = '' OR user_id = ?2 OR TRIM(COALESCE(user_id, '')) = '')",
+                libsql::params![id, scope_user_id],
+            )
+            .await
+            .map_err(|e| format!("libsql folder hydration: {e}"))?;
+        rows.next()
+            .await
+            .map_err(|e| format!("libsql folder hydration row: {e}"))?
+            .map(folder_pull_row)
+            .transpose()
+    })
+    .await
+}
+
+pub async fn fetch_tags_changed_since_remote(
+    conn: &libsql::Connection,
+    scope_user_id: &str,
+    since_exclusive: i64,
+    _since_last_id: &str,
+    limit: i64,
+) -> Result<Vec<OrganisationPullRow<super::TagPushRow>>, String> {
+    let mut rows = conn.query(
+            "SELECT source.id, source.name, source.color, source.user_id, source.created_at, source.updated_at, source.deleted_at, source.row_version, change.sequence
+             FROM tag source JOIN organisation_change change
+               ON change.table_name='tag' AND change.row_id=source.id
+             WHERE change.sequence > ?1
+               AND (?2 = '' OR source.user_id = ?2 OR TRIM(COALESCE(source.user_id, '')) = '')
+             ORDER BY change.sequence ASC LIMIT ?3",
+            libsql::params![since_exclusive, scope_user_id, limit],
+        )
+        .await
+        .map_err(|e| format!("libsql tag pull: {e}"))?;
+    let mut out = Vec::new();
+    while let Some(row) = rows
+        .next()
+        .await
+        .map_err(|e| format!("libsql tag pull row: {e}"))?
+    {
+        out.push(OrganisationPullRow {
+            sequence: row.get(8).map_err(|e| e.to_string())?,
+            row: tag_pull_row(row)?,
+        });
+    }
+    Ok(out)
+}
+
+fn tag_pull_row(row: libsql::Row) -> Result<super::TagPushRow, String> {
+    Ok(super::TagPushRow {
+        id: row.get(0).map_err(|e| format!("{e}"))?,
+        name: row.get(1).map_err(|e| format!("{e}"))?,
+        color: row.get(2).map_err(|e| format!("{e}"))?,
+        user_id: row.get(3).map_err(|e| format!("{e}"))?,
+        created_at: row.get(4).map_err(|e| format!("{e}"))?,
+        updated_at: row.get(5).map_err(|e| format!("{e}"))?,
+        deleted_at: row.get(6).map_err(|e| format!("{e}"))?,
+        row_version: row.get(7).map_err(|e| format!("{e}"))?,
+    })
+}
+
+pub async fn fetch_tag_by_id_remote(
+    conn: &libsql::Connection,
+    scope_user_id: &str,
+    id: &str,
+) -> Result<Option<super::TagPushRow>, String> {
+    with_remote_timeout("tag hydration", async {
+        let mut rows = conn
+            .query(
+                "SELECT id, name, color, user_id, created_at, updated_at, deleted_at, row_version FROM tag \
+                 WHERE id = ?1 AND (?2 = '' OR user_id = ?2 OR TRIM(COALESCE(user_id, '')) = '')",
+                libsql::params![id, scope_user_id],
+            )
+            .await
+            .map_err(|e| format!("libsql tag hydration: {e}"))?;
+        rows.next()
+            .await
+            .map_err(|e| format!("libsql tag hydration row: {e}"))?
+            .map(tag_pull_row)
+            .transpose()
+    })
+    .await
+}
+
+pub async fn fetch_meeting_tags_changed_since_remote(
+    conn: &libsql::Connection,
+    scope_user_id: &str,
+    since_exclusive: i64,
+    _since_last_id: &str,
+    limit: i64,
+) -> Result<Vec<OrganisationPullRow<super::MeetingTagPushRow>>, String> {
+    let mut rows = conn.query(
+            "SELECT source.meeting_id, source.tag_id, source.user_id, source.created_at, source.updated_at, source.deleted_at, source.row_version, change.sequence
+             FROM meeting_tag source JOIN organisation_change change
+               ON change.table_name='meeting_tag' AND change.row_id=source.meeting_id || '|' || source.tag_id
+             WHERE change.sequence > ?1
+               AND (?2 = '' OR source.user_id = ?2 OR TRIM(COALESCE(source.user_id, '')) = '')
+             ORDER BY change.sequence ASC LIMIT ?3",
+            libsql::params![since_exclusive, scope_user_id, limit],
+        )
+        .await
+        .map_err(|e| format!("libsql meeting_tag pull: {e}"))?;
+    let mut out = Vec::new();
+    while let Some(row) = rows
+        .next()
+        .await
+        .map_err(|e| format!("libsql meeting_tag pull row: {e}"))?
+    {
+        out.push(OrganisationPullRow {
+            sequence: row.get(7).map_err(|e| e.to_string())?,
+            row: super::MeetingTagPushRow {
+                meeting_id: row.get(0).map_err(|e| format!("{e}"))?,
+                tag_id: row.get(1).map_err(|e| format!("{e}"))?,
+                user_id: row.get(2).map_err(|e| format!("{e}"))?,
+                created_at: row.get(3).map_err(|e| format!("{e}"))?,
+                updated_at: row.get(4).map_err(|e| format!("{e}"))?,
+                deleted_at: row.get(5).map_err(|e| format!("{e}"))?,
+                row_version: row.get(6).map_err(|e| format!("{e}"))?,
+            },
+        });
+    }
+    Ok(out)
 }
 
 /// LUM-0269: server escrow of the passphrase-wrapped transcript library DEK.
@@ -1895,7 +2198,7 @@ const REMOTE_MEETING_TITLE_PROJECTION: &str = "substr(title, 1, 160) AS title";
 fn changed_meetings_pull_sql() -> String {
     format!(
         "SELECT id, {REMOTE_MEETING_TITLE_PROJECTION}, status, created_at, started_at, ended_at, duration_ms, \
-         title_regen_after_stop, deleted_at, user_id, updated_at \
+         title_regen_after_stop, deleted_at, user_id, updated_at, folder_id, calendar_attendees, folder_updated_at \
          FROM meeting \
          WHERE (
            COALESCE(updated_at, started_at, created_at) > ?1
@@ -1903,7 +2206,7 @@ fn changed_meetings_pull_sql() -> String {
              COALESCE(updated_at, started_at, created_at) = ?1
              AND id > ?2
            )
-         ) AND {USER_SCOPE} \
+         ) AND (?3 = '' OR user_id = ?4 OR TRIM(COALESCE(user_id, '')) = '') \
          ORDER BY COALESCE(updated_at, started_at, created_at) ASC, id ASC \
          LIMIT ?5"
     )
@@ -1912,11 +2215,50 @@ fn changed_meetings_pull_sql() -> String {
 fn meeting_by_id_pull_sql() -> String {
     format!(
         "SELECT id, {REMOTE_MEETING_TITLE_PROJECTION}, status, created_at, started_at, ended_at, duration_ms, \
-         title_regen_after_stop, deleted_at, user_id, updated_at \
+         title_regen_after_stop, deleted_at, user_id, updated_at, folder_id, calendar_attendees, folder_updated_at \
          FROM meeting \
          WHERE id = ?1 \
            AND ({USER_SCOPE})"
     )
+}
+
+pub(crate) async fn fetch_meeting_changes_by_receipt_remote(
+    conn: &libsql::Connection,
+    user: &str,
+    since: i64,
+    limit: i64,
+) -> Result<Vec<OrganisationPullRow<super::MeetingPushRow>>, String> {
+    let mut rows=conn.query("SELECT m.id,substr(m.title,1,160),m.status,m.created_at,m.started_at,m.ended_at,m.duration_ms,
+        m.title_regen_after_stop,m.deleted_at,m.user_id,m.updated_at,m.folder_id,m.calendar_attendees,m.folder_updated_at,c.sequence
+        FROM meeting m JOIN organisation_change c ON c.table_name='meeting' AND c.row_id=m.id
+        WHERE c.sequence>?1 AND (?2='' OR m.user_id=?2 OR TRIM(COALESCE(m.user_id,''))='') ORDER BY c.sequence LIMIT ?3",libsql::params![since,user,limit]).await.map_err(|e|format!("meeting change pull: {e}"))?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next().await.map_err(|e| e.to_string())? {
+        out.push(OrganisationPullRow {
+            sequence: row.get(14).map_err(|e| e.to_string())?,
+            row: meeting_pull_row(row)?,
+        });
+    }
+    Ok(out)
+}
+
+fn meeting_pull_row(row: libsql::Row) -> Result<super::MeetingPushRow, String> {
+    Ok(super::MeetingPushRow {
+        id: row.get(0).map_err(|e| e.to_string())?,
+        title: row.get(1).map_err(|e| e.to_string())?,
+        status: row.get(2).map_err(|e| e.to_string())?,
+        created_at: row.get(3).map_err(|e| e.to_string())?,
+        started_at: row.get(4).map_err(|e| e.to_string())?,
+        ended_at: row.get(5).map_err(|e| e.to_string())?,
+        duration_ms: row.get(6).map_err(|e| e.to_string())?,
+        title_regen_after_stop: row.get(7).map_err(|e| e.to_string())?,
+        deleted_at: row.get(8).map_err(|e| e.to_string())?,
+        user_id: row.get(9).map_err(|e| e.to_string())?,
+        updated_at: row.get(10).map_err(|e| e.to_string())?,
+        folder_id: row.get(11).map_err(|e| e.to_string())?,
+        calendar_attendees: row.get(12).map_err(|e| e.to_string())?,
+        folder_updated_at: row.get(13).map_err(|e| e.to_string())?,
+    })
 }
 
 pub async fn fetch_meetings_changed_since_remote(
@@ -1947,19 +2289,7 @@ pub async fn fetch_meetings_changed_since_remote(
         .await
         .map_err(|e| format!("libsql meeting pull row: {e}"))?
     {
-        out.push(super::MeetingPushRow {
-            id: row.get(0).map_err(|e| format!("{e}"))?,
-            title: row.get(1).map_err(|e| format!("{e}"))?,
-            status: row.get(2).map_err(|e| format!("{e}"))?,
-            created_at: row.get(3).map_err(|e| format!("{e}"))?,
-            started_at: row.get(4).map_err(|e| format!("{e}"))?,
-            ended_at: row.get(5).map_err(|e| format!("{e}"))?,
-            duration_ms: row.get(6).map_err(|e| format!("{e}"))?,
-            title_regen_after_stop: row.get(7).map_err(|e| format!("{e}"))?,
-            deleted_at: row.get(8).map_err(|e| format!("{e}"))?,
-            user_id: row.get(9).map_err(|e| format!("{e}"))?,
-            updated_at: row.get(10).map_err(|e| format!("{e}"))?,
-        });
+        out.push(meeting_pull_row(row)?);
     }
     Ok(out)
 }
@@ -1985,19 +2315,7 @@ pub async fn fetch_meeting_by_id_remote(
     else {
         return Ok(None);
     };
-    Ok(Some(super::MeetingPushRow {
-        id: row.get(0).map_err(|e| format!("{e}"))?,
-        title: row.get(1).map_err(|e| format!("{e}"))?,
-        status: row.get(2).map_err(|e| format!("{e}"))?,
-        created_at: row.get(3).map_err(|e| format!("{e}"))?,
-        started_at: row.get(4).map_err(|e| format!("{e}"))?,
-        ended_at: row.get(5).map_err(|e| format!("{e}"))?,
-        duration_ms: row.get(6).map_err(|e| format!("{e}"))?,
-        title_regen_after_stop: row.get(7).map_err(|e| format!("{e}"))?,
-        deleted_at: row.get(8).map_err(|e| format!("{e}"))?,
-        user_id: row.get(9).map_err(|e| format!("{e}"))?,
-        updated_at: row.get(10).map_err(|e| format!("{e}"))?,
-    }))
+    Ok(Some(meeting_pull_row(row)?))
 }
 
 pub async fn fetch_summary_by_id_remote(
@@ -2950,6 +3268,10 @@ const MEETING_SCOPED_REMOTE_TABLES: &[&str] = &[
     "private_notes_document",
     "transcript_document",
     "recording",
+    // LUM-0264. Permanently deleting a meeting has to take its tag links with
+    // it: the tag itself outlives the meeting, but a join pointing at a
+    // meeting that no longer exists is a row nothing can ever read or clean up.
+    "meeting_tag",
 ];
 
 /// Deletes replicated Turso rows for `meeting_id` in FK-safe order (mirrors local

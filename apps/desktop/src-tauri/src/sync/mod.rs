@@ -131,6 +131,30 @@ pub enum SyncPushTable {
     SummaryActionItem,
     SummaryTimestamp,
     SessionChatMessage,
+    Folder,
+    Tag,
+    MeetingTag,
+}
+
+/// `sync_state.row_id` for a `meeting_tag`, whose primary key is a pair
+/// (LUM-0264).
+///
+/// The queue keys rows by a single string, so the pair is encoded into one.
+/// `|` is safe as the separator because both halves are UUIDs; a delimiter
+/// that could appear inside an id would make the split ambiguous, which is
+/// how a tag ends up attached to the wrong meeting on the other device.
+#[must_use]
+pub fn meeting_tag_row_id(meeting_id: &str, tag_id: &str) -> String {
+    format!("{meeting_id}|{tag_id}")
+}
+
+/// Inverse of [`meeting_tag_row_id`]. `None` when the key is not a pair, which
+/// means a queue row written by a different (older or newer) build — the caller
+/// drops it rather than guessing.
+#[must_use]
+pub fn split_meeting_tag_row_id(row_id: &str) -> Option<(&str, &str)> {
+    let (meeting_id, tag_id) = row_id.split_once('|')?;
+    (!meeting_id.is_empty() && !tag_id.is_empty()).then_some((meeting_id, tag_id))
 }
 
 /// Transcript bodies may leave this device (LUM-0269).
@@ -167,6 +191,9 @@ impl SyncPushTable {
             Self::SummaryActionItem => "summary_action_item",
             Self::SummaryTimestamp => "summary_timestamp",
             Self::SessionChatMessage => "session_chat_message",
+            Self::Folder => "folder",
+            Self::Tag => "tag",
+            Self::MeetingTag => "meeting_tag",
         }
     }
 }
@@ -175,21 +202,30 @@ impl SyncPushTable {
 /// claims rows in the same dependency order as [`crate::sync::push_tick`] upserts — **not**
 /// lexicographic `table_name` (which would pull `device` before `meeting` and break Turso FK
 /// inserts).
+///
+/// LUM-0264 put `folder` and `tag` at the front, ahead of `meeting`. A meeting
+/// carries `folder_id`, and a `meeting_tag` names both a meeting and a tag, so
+/// pushing either before the row it points at gives the other device a
+/// reference to something that does not exist there yet — a dangling filing
+/// that is harder to diagnose than the missing feature was.
 pub const SYNC_STATE_CLAIM_ORDER_BY: &str = "CASE table_name \
-  WHEN 'meeting' THEN 0 \
-  WHEN 'device' THEN 1 \
-  WHEN 'user_preferences' THEN 2 \
-  WHEN 'summary_custom_template' THEN 3 \
-  WHEN 'voice_profile' THEN 4 \
-  WHEN 'voice_profile_identifier' THEN 5 \
-  WHEN 'recording' THEN 6 \
-  WHEN 'transcript_document' THEN 7 \
-  WHEN 'summary' THEN 8 \
-  WHEN 'summary_section' THEN 9 \
-  WHEN 'summary_action_item' THEN 10 \
-  WHEN 'summary_timestamp' THEN 11 \
-  WHEN 'private_note' THEN 12 \
-  WHEN 'session_chat_message' THEN 13 \
+  WHEN 'folder' THEN 0 \
+  WHEN 'tag' THEN 1 \
+  WHEN 'meeting' THEN 2 \
+  WHEN 'meeting_tag' THEN 3 \
+  WHEN 'device' THEN 4 \
+  WHEN 'user_preferences' THEN 5 \
+  WHEN 'summary_custom_template' THEN 6 \
+  WHEN 'voice_profile' THEN 7 \
+  WHEN 'voice_profile_identifier' THEN 8 \
+  WHEN 'recording' THEN 9 \
+  WHEN 'transcript_document' THEN 10 \
+  WHEN 'summary' THEN 11 \
+  WHEN 'summary_section' THEN 12 \
+  WHEN 'summary_action_item' THEN 13 \
+  WHEN 'summary_timestamp' THEN 14 \
+  WHEN 'private_note' THEN 15 \
+  WHEN 'session_chat_message' THEN 16 \
   ELSE 99 END, row_id";
 
 /// One row from `sync_state` for debugging / a future push worker.
@@ -380,6 +416,59 @@ pub struct MeetingPushRow {
     pub deleted_at: Option<i64>,
     pub user_id: Option<String>,
     pub updated_at: Option<i64>,
+    /// LUM-0264. Nullable, and a reference to a `folder` row — which is why
+    /// `folder` is pushed before `meeting` in [`SYNC_STATE_CLAIM_ORDER_BY`].
+    pub folder_id: Option<String>,
+    /// Filing edits have their own clock; title edits are not filing decisions.
+    pub folder_updated_at: Option<i64>,
+    /// LUM-0261/LUM-0264: a JSON array of invitee names. No foreign key, so it
+    /// travels with the meeting row and needs no ordering of its own.
+    pub calendar_attendees: Option<String>,
+}
+
+/// An explicit filing clock wins independently of metadata. Equal-clock
+/// operations choose the lexically smaller folder ID (unfiled wins a tie).
+/// Legacy snapshots can initialise filing only while neither side has a clock.
+pub(crate) const FILING_ACCEPT_LOCAL_SQL: &str = "((?3 IS NOT NULL AND (folder_updated_at IS NULL OR ?3 > folder_updated_at OR (?3 = folder_updated_at AND COALESCE(?2,'') <= COALESCE(folder_id,'')))) OR (?3 IS NULL AND folder_updated_at IS NULL AND COALESCE(?4,0) >= COALESCE(updated_at,0)))";
+
+/// Columns read from local `folder` for the remote upsert (LUM-0264).
+#[derive(Debug, Clone)]
+pub struct FolderPushRow {
+    pub id: String,
+    pub name: String,
+    pub user_id: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub deleted_at: Option<i64>,
+    pub row_version: i64,
+}
+
+/// Columns read from local `tag` for the remote upsert (LUM-0264).
+#[derive(Debug, Clone)]
+pub struct TagPushRow {
+    pub id: String,
+    pub name: String,
+    pub color: Option<String>,
+    pub user_id: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub deleted_at: Option<i64>,
+    pub row_version: i64,
+}
+
+/// Columns read from local `meeting_tag` for the remote upsert (LUM-0264).
+///
+/// `deleted_at` is the whole reason this row has sync columns at all: untagging
+/// has to travel, and a hard delete is invisible to the other device.
+#[derive(Debug, Clone)]
+pub struct MeetingTagPushRow {
+    pub meeting_id: String,
+    pub tag_id: String,
+    pub user_id: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub deleted_at: Option<i64>,
+    pub row_version: i64,
 }
 
 /// Columns read from local `recording` for `INSERT OR REPLACE` into a remote libSQL DB.

@@ -353,6 +353,7 @@ CREATE TABLE IF NOT EXISTS meeting (
     -- every post-v101 column has arrived. Both are needed: CREATE TABLE IF NOT
     -- EXISTS does not alter a table that already exists.
     folder_id               TEXT,
+    folder_updated_at       INTEGER,
     -- Who the invite said would be here (LUM-0261). JSON array of display
     -- names. Stored on the meeting rather than looked up later because a
     -- calendar entry can change or vanish after the meeting happens.
@@ -558,6 +559,7 @@ CREATE TABLE IF NOT EXISTS summary_timestamp (
 CREATE TABLE IF NOT EXISTS folder (
     id                  TEXT PRIMARY KEY,
     name                TEXT NOT NULL,
+    sync_name           TEXT,
     -- Nullable so a signed-out library still works; matches how the rest of
     -- this schema scopes rows.
     user_id             TEXT,
@@ -571,6 +573,7 @@ CREATE TABLE IF NOT EXISTS folder (
 CREATE TABLE IF NOT EXISTS tag (
     id                  TEXT PRIMARY KEY,
     name                TEXT NOT NULL,
+    sync_name           TEXT,
     color               TEXT,
     user_id             TEXT,
     created_at          INTEGER NOT NULL,
@@ -580,10 +583,19 @@ CREATE TABLE IF NOT EXISTS tag (
     row_version         INTEGER NOT NULL DEFAULT 1
 );
 
+-- LUM-0264: the join carries the same sync columns as the two tables it
+-- joins, because removing a tag has to travel. A hard DELETE is invisible to
+-- the other device — it sees a row that never changed and keeps the tag
+-- forever — so untagging soft-deletes and the tombstone is what syncs.
 CREATE TABLE IF NOT EXISTS meeting_tag (
     meeting_id          TEXT NOT NULL REFERENCES meeting(id) ON DELETE CASCADE,
     tag_id              TEXT NOT NULL REFERENCES tag(id) ON DELETE CASCADE,
     created_at          INTEGER NOT NULL DEFAULT 0,
+    user_id             TEXT,
+    updated_at          INTEGER NOT NULL DEFAULT 0,
+    deleted_at          INTEGER,
+    origin_device_id    TEXT,
+    row_version         INTEGER NOT NULL DEFAULT 1,
     PRIMARY KEY (meeting_id, tag_id)
 );
 
@@ -1570,7 +1582,8 @@ const MEETING_PAGE_SEARCH_BASE_CTE: &str = "WITH scored AS (
           AND (?7 = '' OR TRIM(COALESCE(m.user_id, '')) = '' OR m.user_id = ?7)
           AND (?11 IS NULL OR m.folder_id = ?11)
           AND (?12 IS NULL OR EXISTS (
-                SELECT 1 FROM meeting_tag mt WHERE mt.meeting_id = m.id AND mt.tag_id = ?12))
+                SELECT 1 FROM meeting_tag mt WHERE mt.meeting_id = m.id AND mt.tag_id = ?12
+                  AND mt.deleted_at IS NULL))
      )";
 
 // The ordinary Home/Sessions path deliberately has no scored/ranked/FTS
@@ -1591,7 +1604,8 @@ const MEETING_PAGE_LIST_BASE_CTE: &str = "WITH filtered AS (
           AND (?7 = '' OR TRIM(COALESCE(m.user_id, '')) = '' OR m.user_id = ?7)
           AND (?11 IS NULL OR m.folder_id = ?11)
           AND (?12 IS NULL OR EXISTS (
-                SELECT 1 FROM meeting_tag mt WHERE mt.meeting_id = m.id AND mt.tag_id = ?12))
+                SELECT 1 FROM meeting_tag mt WHERE mt.meeting_id = m.id AND mt.tag_id = ?12
+                  AND mt.deleted_at IS NULL))
      )";
 
 const MEETING_PAGE_LANGUAGE_FILTER: &str = "(?8 IS NULL
@@ -2346,8 +2360,19 @@ impl DbHandle {
             // model column added to summary and transcript_document (brief 0022).
             // Library organisation (LUM-0258): the folder a meeting sits in.
             "ALTER TABLE meeting ADD COLUMN folder_id TEXT",
+            "ALTER TABLE meeting ADD COLUMN folder_updated_at INTEGER",
+            "ALTER TABLE folder ADD COLUMN sync_name TEXT",
+            "ALTER TABLE tag ADD COLUMN sync_name TEXT",
             // Calendar roster (LUM-0261).
             "ALTER TABLE meeting ADD COLUMN calendar_attendees TEXT",
+            // LUM-0264: meeting_tag shipped as a pure join table with no sync
+            // columns, so an untag could never propagate. Additive, so an
+            // existing library keeps every tag it has.
+            "ALTER TABLE meeting_tag ADD COLUMN user_id TEXT",
+            "ALTER TABLE meeting_tag ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE meeting_tag ADD COLUMN deleted_at INTEGER",
+            "ALTER TABLE meeting_tag ADD COLUMN origin_device_id TEXT",
+            "ALTER TABLE meeting_tag ADD COLUMN row_version INTEGER NOT NULL DEFAULT 1",
             "ALTER TABLE summary ADD COLUMN model TEXT",
             "ALTER TABLE transcript_document ADD COLUMN model TEXT",
             // speaker table v2 (brief 0024): aliases the speaker engine
@@ -3099,7 +3124,8 @@ impl DbHandle {
               OR (table_name = '{}' AND row_id IN (SELECT id FROM summary WHERE meeting_id = ?1))
               OR (table_name = '{}' AND row_id IN (SELECT ss.id FROM summary_section ss INNER JOIN summary s ON ss.summary_id = s.id WHERE s.meeting_id = ?1))
               OR (table_name = '{}' AND row_id IN (SELECT sai.id FROM summary_action_item sai INNER JOIN summary s ON sai.summary_id = s.id WHERE s.meeting_id = ?1))
-              OR (table_name = '{}' AND row_id IN (SELECT st.id FROM summary_timestamp st INNER JOIN summary s ON st.summary_id = s.id WHERE s.meeting_id = ?1))",
+              OR (table_name = '{}' AND row_id IN (SELECT st.id FROM summary_timestamp st INNER JOIN summary s ON st.summary_id = s.id WHERE s.meeting_id = ?1))
+              OR (table_name = '{}' AND row_id LIKE ?2 ESCAPE '\\')",
             T::Meeting.as_str(),
             T::Recording.as_str(),
             T::TranscriptDocument.as_str(),
@@ -3109,8 +3135,13 @@ impl DbHandle {
             T::SummarySection.as_str(),
             T::SummaryActionItem.as_str(),
             T::SummaryTimestamp.as_str(),
+            // LUM-0264: meeting_tag queue rows are keyed `<meeting_id>|<tag_id>`,
+            // so the meeting's own rows are the ones with that prefix. The
+            // meeting id is a UUID and carries no LIKE metacharacters, but the
+            // escape clause is set anyway rather than relying on that.
+            T::MeetingTag.as_str(),
         );
-        conn.execute(&sql, params![meeting_id])?;
+        conn.execute(&sql, params![meeting_id, format!("{meeting_id}|%")])?;
         Ok(())
     }
 
@@ -3338,6 +3369,8 @@ impl DbHandle {
             )?;
             Self::sync_enqueue_row_push_conn(&tx, T::Meeting, id)?;
         }
+
+        Self::backfill_organisation_for_account_conn(&tx, uid)?;
 
         let recording_rows: Vec<(String, String)> = {
             let mut stmt = tx.prepare(&format!(
@@ -3605,6 +3638,9 @@ impl DbHandle {
         Self::sync_enqueue_row_push_conn(&tx, T::UserPreferences, uid)?;
 
         for table in [
+            T::Folder,
+            T::Tag,
+            T::MeetingTag,
             T::Meeting,
             T::Device,
             T::UserPreferences,
@@ -4588,7 +4624,8 @@ impl DbHandle {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT id, substr(title, 1, 160), status, created_at, started_at, ended_at, duration_ms,
-                    title_regen_after_stop, deleted_at, user_id, updated_at
+                    title_regen_after_stop, deleted_at, user_id, updated_at,
+                    folder_id, calendar_attendees, folder_updated_at
              FROM meeting WHERE id = ?1",
         )?;
         let row = stmt
@@ -4605,10 +4642,96 @@ impl DbHandle {
                     deleted_at: r.get(8)?,
                     user_id: r.get(9)?,
                     updated_at: r.get(10)?,
+                    folder_id: r.get(11)?,
+                    calendar_attendees: r.get(12)?,
+                    folder_updated_at: r.get(13)?,
                 })
             })
             .optional()?;
         Ok(row)
+    }
+
+    /// Reads one `folder` row for the remote upsert (LUM-0264).
+    pub fn folder_row_for_cloud_push(
+        &self,
+        folder_id: &str,
+    ) -> Result<Option<crate::sync::FolderPushRow>, DbError> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT id, COALESCE(sync_name, name), user_id, created_at, updated_at, deleted_at, row_version
+             FROM folder WHERE id = ?1",
+            params![folder_id],
+            |r| {
+                Ok(crate::sync::FolderPushRow {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    user_id: r.get(2)?,
+                    created_at: r.get(3)?,
+                    updated_at: r.get(4)?,
+                    deleted_at: r.get(5)?,
+                    row_version: r.get(6)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(DbError::from)
+    }
+
+    /// Reads one `tag` row for the remote upsert (LUM-0264).
+    pub fn tag_row_for_cloud_push(
+        &self,
+        tag_id: &str,
+    ) -> Result<Option<crate::sync::TagPushRow>, DbError> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT id, COALESCE(sync_name, name), color, user_id, created_at, updated_at, deleted_at, row_version
+             FROM tag WHERE id = ?1",
+            params![tag_id],
+            |r| {
+                Ok(crate::sync::TagPushRow {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    color: r.get(2)?,
+                    user_id: r.get(3)?,
+                    created_at: r.get(4)?,
+                    updated_at: r.get(5)?,
+                    deleted_at: r.get(6)?,
+                    row_version: r.get(7)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(DbError::from)
+    }
+
+    /// Reads one `meeting_tag` row for the remote upsert (LUM-0264).
+    ///
+    /// Tombstoned rows are returned deliberately: the tombstone is the thing
+    /// that has to travel, and filtering it here would make untagging local.
+    pub fn meeting_tag_row_for_cloud_push(
+        &self,
+        meeting_id: &str,
+        tag_id: &str,
+    ) -> Result<Option<crate::sync::MeetingTagPushRow>, DbError> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT meeting_id, tag_id, user_id, created_at, updated_at, deleted_at, row_version
+             FROM meeting_tag WHERE meeting_id = ?1 AND tag_id = ?2",
+            params![meeting_id, tag_id],
+            |r| {
+                Ok(crate::sync::MeetingTagPushRow {
+                    meeting_id: r.get(0)?,
+                    tag_id: r.get(1)?,
+                    user_id: r.get(2)?,
+                    created_at: r.get(3)?,
+                    updated_at: r.get(4)?,
+                    deleted_at: r.get(5)?,
+                    row_version: r.get(6)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(DbError::from)
     }
 
     /// Reads one `recording` row for upsert into a Turso / libSQL remote that mirrors local DDL.
@@ -5067,6 +5190,218 @@ impl DbHandle {
 
     /// Applies a `meeting` row from Turso into the local DB without touching `sync_state`
     /// (brief 0014 D.2 pull path).
+    /// Applies one remote `folder` row (LUM-0264). Last-write-wins on
+    /// `updated_at`, like every other non-document table.
+    pub(crate) fn apply_folder_from_remote_pull_conn(
+        conn: &Connection,
+        row: &crate::sync::FolderPushRow,
+    ) -> Result<(), DbError> {
+        let Some(name) = Self::prepare_organisation_pull_conn(
+            conn,
+            "folder",
+            &row.id,
+            &row.name,
+            row.user_id.as_deref(),
+            row.updated_at,
+        )?
+        else {
+            return Ok(());
+        };
+        let name = if row.deleted_at.is_some() {
+            row.name.clone()
+        } else {
+            name
+        };
+        conn.execute(
+            "INSERT OR IGNORE INTO folder
+                 (id, name, user_id, created_at, updated_at, deleted_at, row_version)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                row.id,
+                name,
+                row.user_id,
+                row.created_at,
+                row.updated_at,
+                row.deleted_at,
+                row.row_version
+            ],
+        )?;
+        conn.execute(
+            "UPDATE folder SET name = ?2, user_id = COALESCE(?3, user_id), updated_at = ?5,
+                               deleted_at = ?6, row_version = ?7
+             WHERE id = ?1 AND COALESCE(updated_at, 0) <= ?5",
+            params![
+                row.id,
+                name,
+                row.user_id,
+                row.created_at,
+                row.updated_at,
+                row.deleted_at,
+                row.row_version
+            ],
+        )?;
+        conn.execute(
+            "UPDATE folder SET sync_name = ?2 WHERE id = ?1",
+            params![row.id, row.name],
+        )?;
+        Self::reconcile_organisation_names_conn(conn, "folder", row.user_id.as_deref())?;
+        Ok(())
+    }
+
+    /// Applies one remote `tag` row (LUM-0264).
+    pub(crate) fn apply_tag_from_remote_pull_conn(
+        conn: &Connection,
+        row: &crate::sync::TagPushRow,
+    ) -> Result<(), DbError> {
+        let Some(name) = Self::prepare_organisation_pull_conn(
+            conn,
+            "tag",
+            &row.id,
+            &row.name,
+            row.user_id.as_deref(),
+            row.updated_at,
+        )?
+        else {
+            return Ok(());
+        };
+        let name = if row.deleted_at.is_some() {
+            row.name.clone()
+        } else {
+            name
+        };
+        conn.execute(
+            "INSERT OR IGNORE INTO tag
+                 (id, name, color, user_id, created_at, updated_at, deleted_at, row_version)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                row.id,
+                name,
+                row.color,
+                row.user_id,
+                row.created_at,
+                row.updated_at,
+                row.deleted_at,
+                row.row_version
+            ],
+        )?;
+        conn.execute(
+            "UPDATE tag SET name = ?2, color = ?3, user_id = COALESCE(?4, user_id),
+                            updated_at = ?6, deleted_at = ?7, row_version = ?8
+             WHERE id = ?1 AND COALESCE(updated_at, 0) <= ?6",
+            params![
+                row.id,
+                name,
+                row.color,
+                row.user_id,
+                row.created_at,
+                row.updated_at,
+                row.deleted_at,
+                row.row_version
+            ],
+        )?;
+        conn.execute(
+            "UPDATE tag SET sync_name = ?2 WHERE id = ?1",
+            params![row.id, row.name],
+        )?;
+        Self::reconcile_organisation_names_conn(conn, "tag", row.user_id.as_deref())?;
+        Ok(())
+    }
+
+    /// Applies one remote `meeting_tag` row (LUM-0264).
+    ///
+    /// A missing live parent fails the batch so its cursor cannot consume the
+    /// relationship. Parent hydration can retry it on the next bounded tick.
+    /// Locally purged meetings and absent tombstoned joins remain absent.
+    pub(crate) fn apply_meeting_tag_from_remote_pull_conn(
+        conn: &Connection,
+        row: &crate::sync::MeetingTagPushRow,
+    ) -> Result<(), DbError> {
+        if meeting_locally_purged_conn(conn, &row.meeting_id)? {
+            return Ok(());
+        }
+        if !meeting_row_exists_conn(conn, &row.meeting_id)? {
+            return if row.deleted_at.is_some() {
+                Ok(())
+            } else {
+                Err(DbError::PullApply(
+                    "meeting_tag requires its meeting parent".into(),
+                ))
+            };
+        }
+        let tag_exists: bool = conn
+            .query_row(
+                "SELECT 1 FROM tag WHERE id = ?1",
+                params![row.tag_id],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false);
+        if !tag_exists {
+            return if row.deleted_at.is_some() {
+                Ok(())
+            } else {
+                Err(DbError::PullApply(
+                    "meeting_tag requires its tag parent".into(),
+                ))
+            };
+        }
+        for (table, id) in [("meeting", &row.meeting_id), ("tag", &row.tag_id)] {
+            let owner: Option<String> = conn.query_row(
+                &format!("SELECT user_id FROM {table} WHERE id=?1"),
+                params![id],
+                |r| r.get(0),
+            )?;
+            if owner.as_deref().unwrap_or("") != row.user_id.as_deref().unwrap_or("") {
+                return Err(DbError::PullApply(
+                    "meeting tag parent belongs to a different or unclaimed account".into(),
+                ));
+            }
+        }
+        let existing_owner: Option<Option<String>> = conn
+            .query_row(
+                "SELECT user_id FROM meeting_tag WHERE meeting_id=?1 AND tag_id=?2",
+                params![row.meeting_id, row.tag_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if existing_owner.as_ref().is_some_and(|owner| {
+            owner.as_deref().unwrap_or("") != row.user_id.as_deref().unwrap_or("")
+        }) {
+            return Err(DbError::PullApply(
+                "meeting tag belongs to a different or unclaimed account".into(),
+            ));
+        }
+        conn.execute(
+            "INSERT OR IGNORE INTO meeting_tag
+                 (meeting_id, tag_id, created_at, user_id, updated_at, deleted_at, row_version)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                row.meeting_id,
+                row.tag_id,
+                row.created_at,
+                row.user_id,
+                row.updated_at,
+                row.deleted_at,
+                row.row_version
+            ],
+        )?;
+        conn.execute(
+            "UPDATE meeting_tag SET user_id = COALESCE(?4, user_id), updated_at = ?5,
+                                    deleted_at = ?6, row_version = ?7
+             WHERE meeting_id = ?1 AND tag_id = ?2 AND COALESCE(updated_at, 0) <= ?5",
+            params![
+                row.meeting_id,
+                row.tag_id,
+                row.created_at,
+                row.user_id,
+                row.updated_at,
+                row.deleted_at,
+                row.row_version
+            ],
+        )?;
+        Ok(())
+    }
+
     pub(crate) fn apply_meeting_from_remote_pull_conn(
         conn: &Connection,
         row: &crate::sync::MeetingPushRow,
@@ -5074,6 +5409,49 @@ impl DbHandle {
         if meeting_locally_purged_conn(conn, &row.id)? {
             return Ok(());
         }
+        let existing_owner: Option<Option<String>> = conn
+            .query_row(
+                "SELECT user_id FROM meeting WHERE id=?1",
+                params![row.id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if existing_owner.as_ref().is_some_and(|owner| {
+            owner.as_deref().unwrap_or("") != row.user_id.as_deref().unwrap_or("")
+        }) {
+            return Err(DbError::PullApply(
+                "meeting belongs to a different or unclaimed account".into(),
+            ));
+        }
+        let folder_id = if row.deleted_at.is_some() {
+            None
+        } else if let Some(id) = row.folder_id.as_deref() {
+            let parent: Option<(Option<i64>, Option<String>)> = conn
+                .query_row(
+                    "SELECT deleted_at,user_id FROM folder WHERE id = ?1",
+                    params![id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            match parent {
+                None => {
+                    return Err(DbError::PullApply(
+                        "meeting requires its folder parent".into(),
+                    ))
+                }
+                Some((_, owner))
+                    if owner.as_deref().unwrap_or("") != row.user_id.as_deref().unwrap_or("") =>
+                {
+                    return Err(DbError::PullApply(
+                        "meeting folder belongs to a different or unclaimed account".into(),
+                    ));
+                }
+                Some((None, _)) => Some(id),
+                Some((Some(_), _)) => None,
+            }
+        } else {
+            None
+        };
         // Insert new rows unconditionally; update existing rows only when the remote
         // version is at least as recent as what we have locally (last-write-wins).
         // This prevents a stale pull from clobbering local changes that haven't been
@@ -5085,8 +5463,9 @@ impl DbHandle {
         conn.execute(
             "INSERT OR IGNORE INTO meeting (
                  id, title, status, created_at, started_at, ended_at, duration_ms,
-                 title_regen_after_stop, deleted_at, user_id, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                 title_regen_after_stop, deleted_at, user_id, updated_at,
+                 folder_id, calendar_attendees, folder_updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
             params![
                 row.id,
                 bounded_title,
@@ -5099,13 +5478,25 @@ impl DbHandle {
                 row.deleted_at,
                 row.user_id,
                 row.updated_at,
+                folder_id,
+                row.calendar_attendees,
+                row.folder_updated_at,
             ],
+        )?;
+        let filing_sql = format!(
+            "UPDATE meeting SET folder_id=?2, folder_updated_at=?3 WHERE id=?1 AND {}",
+            crate::sync::FILING_ACCEPT_LOCAL_SQL
+        );
+        conn.execute(
+            &filing_sql,
+            params![row.id, folder_id, row.folder_updated_at, row.updated_at],
         )?;
         conn.execute(
             "UPDATE meeting SET
                  title = ?2, status = ?3, started_at = ?5, ended_at = ?6,
                  duration_ms = ?7, title_regen_after_stop = ?8, deleted_at = ?9,
-                 user_id = COALESCE(?10, user_id), updated_at = ?11
+                 user_id = COALESCE(?10, user_id), updated_at = ?11,
+                 calendar_attendees = ?13
              WHERE id = ?1
                AND COALESCE(updated_at, 0) <= COALESCE(?11, 0)",
             params![
@@ -5120,6 +5511,8 @@ impl DbHandle {
                 row.deleted_at,
                 row.user_id,
                 row.updated_at,
+                folder_id,
+                row.calendar_attendees,
             ],
         )?;
         refresh_meeting_search_row(conn, &row.id)?;
@@ -5142,6 +5535,40 @@ impl DbHandle {
                 continue;
             }
             if !meeting_row_exists_conn(&conn, id)? {
+                missing.push(id.clone());
+            }
+        }
+        Ok(missing)
+    }
+
+    pub(crate) fn organisation_ids_missing_locally(
+        &self,
+        table: SyncPushTable,
+        references: &[(String, String)],
+    ) -> Result<Vec<String>, DbError> {
+        let table = match table {
+            SyncPushTable::Folder => "folder",
+            SyncPushTable::Tag => "tag",
+            _ => {
+                return Err(DbError::PullApply(
+                    "invalid organisation parent table".into(),
+                ))
+            }
+        };
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn.prepare(&format!("SELECT 1 FROM {table} WHERE id = ?1"))?;
+        let mut missing = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for (meeting_id, id) in references {
+            if meeting_locally_purged_conn(&conn, meeting_id)? {
+                continue;
+            }
+            if seen.insert(id)
+                && stmt
+                    .query_row(params![id], |_| Ok(()))
+                    .optional()?
+                    .is_none()
+            {
                 missing.push(id.clone());
             }
         }
@@ -12378,7 +12805,7 @@ mod overlapping_schema_migration_tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(cursors, 14); // 13 original tables + session_chat_message added in brief 0020
+        assert_eq!(cursors, 17); // Original tables, chat messages, and three organisation tables.
     }
 
     #[test]
@@ -12888,6 +13315,7 @@ mod overlapping_schema_migration_tests {
             .unwrap()
             .expect("meeting");
         let remote = MeetingPushRow {
+            folder_updated_at: None,
             title: Some("From Turso".to_string()),
             updated_at: Some(base.created_at.saturating_add(60)),
             ..base
@@ -14495,6 +14923,7 @@ mod overlapping_schema_migration_tests {
         assert_eq!(purged, 1);
 
         let remote = MeetingPushRow {
+            folder_updated_at: None,
             id: "m-purged-block".into(),
             title: Some("Ghost".into()),
             status: "done".into(),
@@ -14506,6 +14935,8 @@ mod overlapping_schema_migration_tests {
             deleted_at: None,
             user_id: None,
             updated_at: Some(999),
+            folder_id: None,
+            calendar_attendees: None,
         };
         db.apply_meeting_from_remote_pull(&remote).unwrap();
 
@@ -14690,6 +15121,72 @@ mod overlapping_schema_migration_tests {
         assert_eq!(claimed.len(), 1);
         assert_eq!(claimed[0].table_name, "meeting");
         assert_eq!(claimed[0].row_id, "m-ord");
+    }
+
+    /// LUM-0264: the ordering that keeps a pulled meeting from pointing at a
+    /// folder the other device has never seen.
+    ///
+    /// `folder` and `tag` must be claimed before `meeting`, and `meeting_tag`
+    /// after it. Lexicographic order would give `folder`, `meeting`,
+    /// `meeting_tag`, `tag` — which pushes a join before the tag it names.
+    #[test]
+    fn sync_claim_puts_folders_and_tags_ahead_of_the_rows_that_reference_them() {
+        use super::DbHandle;
+        use crate::sync::SyncPushTable as T;
+        let db = DbHandle::open_in_memory().unwrap();
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute("DELETE FROM sync_state", []).unwrap();
+            // Enqueued in the wrong order on purpose.
+            for (table, row) in [
+                (T::MeetingTag, "m-1|t-1"),
+                (T::Meeting, "m-1"),
+                (T::Tag, "t-1"),
+                (T::Folder, "f-1"),
+            ] {
+                DbHandle::sync_enqueue_row_push_conn(&conn, table, row).unwrap();
+            }
+        }
+        let claimed = db.sync_claim_pending_push_batch(10).unwrap();
+        let order: Vec<&str> = claimed.iter().map(|r| r.table_name.as_str()).collect();
+        assert_eq!(
+            order,
+            vec!["folder", "tag", "meeting", "meeting_tag"],
+            "a join pushed before the tag it names is a dangling reference on \
+             the other device, which is harder to diagnose than the missing feature"
+        );
+    }
+
+    /// A pulled meeting must not adopt a folder this device does not have.
+    #[test]
+    fn a_pulled_meeting_stays_unfiled_until_its_folder_arrives() {
+        use super::DbHandle;
+        let db = DbHandle::open_in_memory().unwrap();
+        db.insert_meeting("m-1").unwrap();
+        let base = db
+            .meeting_row_for_cloud_push("m-1")
+            .unwrap()
+            .expect("meeting");
+        let filed = crate::sync::MeetingPushRow {
+            folder_updated_at: None,
+            folder_id: Some("f-not-here".into()),
+            updated_at: Some(base.created_at.saturating_add(60)),
+            ..base
+        };
+        db.apply_meeting_from_remote_pull(&filed)
+            .expect_err("missing folder must defer the pull batch");
+        let folder_id: Option<String> = {
+            let conn = db.conn.lock().unwrap();
+            conn.query_row("SELECT folder_id FROM meeting WHERE id = 'm-1'", [], |r| {
+                r.get(0)
+            })
+            .unwrap()
+        };
+        assert_eq!(
+            folder_id, None,
+            "filing into a folder that never arrived is a filing the reader \
+             cannot see or undo"
+        );
     }
 
     #[test]
@@ -15611,6 +16108,7 @@ mod streaming_insert_tests {
             .is_err());
 
         let remote = MeetingPushRow {
+            folder_updated_at: None,
             id: meeting_id.clone(),
             title: Some(oversized_title),
             status: "done".to_string(),
@@ -15622,6 +16120,8 @@ mod streaming_insert_tests {
             deleted_at: None,
             user_id: None,
             updated_at: Some(i64::MAX),
+            folder_id: None,
+            calendar_attendees: None,
         };
         db.apply_meeting_from_remote_pull(&remote)
             .expect("bounded remote title apply");

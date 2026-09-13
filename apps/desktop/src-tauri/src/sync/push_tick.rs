@@ -926,6 +926,9 @@ async fn push_once_after_ping(db: &std::sync::Arc<crate::db::DbHandle>) -> Resul
     let voice_profile_identifier_table = super::SyncPushTable::VoiceProfileIdentifier.as_str();
     let recording_table = super::SyncPushTable::Recording.as_str();
     let transcript_document_table = super::SyncPushTable::TranscriptDocument.as_str();
+    let folder_table = super::SyncPushTable::Folder.as_str();
+    let tag_table = super::SyncPushTable::Tag.as_str();
+    let meeting_tag_table = super::SyncPushTable::MeetingTag.as_str();
     let summary_table = super::SyncPushTable::Summary.as_str();
     let summary_section_table = super::SyncPushTable::SummarySection.as_str();
     let summary_action_item_table = super::SyncPushTable::SummaryActionItem.as_str();
@@ -954,6 +957,9 @@ async fn push_once_after_ping(db: &std::sync::Arc<crate::db::DbHandle>) -> Resul
     let mut summary_timestamp_ids: Vec<String> = Vec::new();
     let mut private_note_ids: Vec<String> = Vec::new();
     let mut session_chat_message_ids: Vec<String> = Vec::new();
+    let mut folder_ids: Vec<String> = Vec::new();
+    let mut tag_ids: Vec<String> = Vec::new();
+    let mut meeting_tag_keys: Vec<String> = Vec::new();
     for row in &claimed {
         match row.table_name.as_str() {
             t if t == meeting_table => meeting_ids.push(row.row_id.clone()),
@@ -988,6 +994,9 @@ async fn push_once_after_ping(db: &std::sync::Arc<crate::db::DbHandle>) -> Resul
             t if t == session_chat_message_table => {
                 session_chat_message_ids.push(row.row_id.clone())
             }
+            t if t == folder_table => folder_ids.push(row.row_id.clone()),
+            t if t == tag_table => tag_ids.push(row.row_id.clone()),
+            t if t == meeting_tag_table => meeting_tag_keys.push(row.row_id.clone()),
             _ => unsupported.push((row.table_name.clone(), row.row_id.clone())),
         }
     }
@@ -1042,6 +1051,73 @@ async fn push_once_after_ping(db: &std::sync::Arc<crate::db::DbHandle>) -> Resul
     let mut failed_summary_ids: HashSet<String> = HashSet::new();
     let mut failed_voice_profile_ids: HashSet<String> = HashSet::new();
 
+    // LUM-0264. Folders and tags go first: a meeting carries `folder_id`, so a
+    // meeting pushed ahead of its folder gives the other device a reference to
+    // a row that is not there yet.
+    for folder_id in folder_ids {
+        let id = folder_id.clone();
+        let db_read = db.clone();
+        let snapshot = tokio::task::spawn_blocking(move || db_read.folder_row_for_cloud_push(&id))
+            .await
+            .map_err(|e| format!("folder read join: {e}"))?
+            .map_err(|e| format!("folder read: {e}"))?;
+        let Some(snap) = snapshot else {
+            let dbf = db.clone();
+            let key = vec![(folder_table.to_string(), folder_id)];
+            tokio::task::spawn_blocking(move || dbf.sync_drop_in_flight_rows(&key))
+                .await
+                .map_err(|e| format!("drop missing folder join: {e}"))?
+                .map_err(|e| format!("drop missing folder: {e}"))?;
+            continue;
+        };
+        match super::turso::upsert_folder_remote(&remote_conn, &snap).await {
+            Ok(()) => succeeded.push((folder_table.to_string(), snap.id.clone())),
+            Err(e) => {
+                log::warn!("cloud sync push folder {}: {}", snap.id, e);
+                let dbf = db.clone();
+                let key = vec![(folder_table.to_string(), snap.id.clone())];
+                let err = clip_push_error_message(&e);
+                tokio::task::spawn_blocking(move || {
+                    dbf.sync_revert_in_flight_to_pending_push(&key, &err)
+                })
+                .await
+                .ok();
+            }
+        }
+    }
+
+    for tag_id in tag_ids {
+        let id = tag_id.clone();
+        let db_read = db.clone();
+        let snapshot = tokio::task::spawn_blocking(move || db_read.tag_row_for_cloud_push(&id))
+            .await
+            .map_err(|e| format!("tag read join: {e}"))?
+            .map_err(|e| format!("tag read: {e}"))?;
+        let Some(snap) = snapshot else {
+            let dbf = db.clone();
+            let key = vec![(tag_table.to_string(), tag_id)];
+            tokio::task::spawn_blocking(move || dbf.sync_drop_in_flight_rows(&key))
+                .await
+                .map_err(|e| format!("drop missing tag join: {e}"))?
+                .map_err(|e| format!("drop missing tag: {e}"))?;
+            continue;
+        };
+        match super::turso::upsert_tag_remote(&remote_conn, &snap).await {
+            Ok(()) => succeeded.push((tag_table.to_string(), snap.id.clone())),
+            Err(e) => {
+                log::warn!("cloud sync push tag {}: {}", snap.id, e);
+                let dbf = db.clone();
+                let key = vec![(tag_table.to_string(), snap.id.clone())];
+                let err = clip_push_error_message(&e);
+                tokio::task::spawn_blocking(move || {
+                    dbf.sync_revert_in_flight_to_pending_push(&key, &err)
+                })
+                .await
+                .ok();
+            }
+        }
+    }
+
     for mid in meeting_ids {
         let meeting_id = mid.clone();
         let db_read = db.clone();
@@ -1082,6 +1158,63 @@ async fn push_once_after_ping(db: &std::sync::Arc<crate::db::DbHandle>) -> Resul
                 .await
                 .map_err(|e2| format!("revert after upsert join: {e2}"))?
                 .map_err(|e2| format!("revert after upsert: {e2}"))?;
+            }
+        }
+    }
+
+    // After the meeting loop: a `meeting_tag` names a meeting and a tag, and
+    // both must already be on the remote.
+    for key_str in meeting_tag_keys {
+        let Some((meeting_id, tag_id)) = super::split_meeting_tag_row_id(&key_str) else {
+            // A queue row from a build that keyed this table differently. Drop
+            // it rather than guess which half is which.
+            log::warn!("cloud sync push: unparseable meeting_tag queue key; dropping");
+            let dbf = db.clone();
+            let key = vec![(meeting_tag_table.to_string(), key_str.clone())];
+            tokio::task::spawn_blocking(move || dbf.sync_drop_in_flight_rows(&key))
+                .await
+                .ok();
+            continue;
+        };
+        let (mid, tid) = (meeting_id.to_string(), tag_id.to_string());
+        let db_read = db.clone();
+        let snapshot =
+            tokio::task::spawn_blocking(move || db_read.meeting_tag_row_for_cloud_push(&mid, &tid))
+                .await
+                .map_err(|e| format!("meeting_tag read join: {e}"))?
+                .map_err(|e| format!("meeting_tag read: {e}"))?;
+        let Some(snap) = snapshot else {
+            let dbf = db.clone();
+            let key = vec![(meeting_tag_table.to_string(), key_str.clone())];
+            tokio::task::spawn_blocking(move || dbf.sync_drop_in_flight_rows(&key))
+                .await
+                .map_err(|e| format!("drop missing meeting_tag join: {e}"))?
+                .map_err(|e| format!("drop missing meeting_tag: {e}"))?;
+            continue;
+        };
+        if failed_meeting_ids.contains(&snap.meeting_id) {
+            revert_child_blocked_by_parent(
+                db,
+                meeting_tag_table,
+                key_str.clone(),
+                meeting_table,
+                &snap.meeting_id,
+            )
+            .await?;
+            continue;
+        }
+        match super::turso::upsert_meeting_tag_remote(&remote_conn, &snap).await {
+            Ok(()) => succeeded.push((meeting_tag_table.to_string(), key_str.clone())),
+            Err(e) => {
+                log::warn!("cloud sync push meeting_tag {key_str}: {e}");
+                let dbf = db.clone();
+                let key = vec![(meeting_tag_table.to_string(), key_str.clone())];
+                let err = clip_push_error_message(&e);
+                tokio::task::spawn_blocking(move || {
+                    dbf.sync_revert_in_flight_to_pending_push(&key, &err)
+                })
+                .await
+                .ok();
             }
         }
     }
