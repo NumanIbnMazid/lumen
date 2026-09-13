@@ -2852,6 +2852,99 @@ fn install_leg_logger() {
     });
 }
 
+/// Which vendor a shared leg should open. LUM-0286.
+pub(super) enum VendorStart {
+    Soniox,
+    Speechmatics,
+    ElevenLabs,
+}
+
+/// Stream `pcm` to a real vendor and hand back the buffer holding the rows it
+/// emitted (LUM-0286).
+///
+/// The existing legs in this module and in `live_vendor_conditions` each build
+/// their own scaffold and then summarise into `SessionOutcome`, which is the
+/// right shape for the absence-gates they assert. Row-anchored attribution
+/// needs the rows themselves — their bounds are its whole input — so this
+/// returns the buffer rather than a summary.
+///
+/// The acoustic pipeline is drained before returning. A leg that read the rows
+/// while the embedder was still behind would be measuring a race.
+pub(super) fn run_vendor_for_row_attribution(
+    meeting: &str,
+    api_key: String,
+    pcm: &[i16],
+    vendor: VendorStart,
+) -> Arc<LiveTranscriptBuffer> {
+    let (ring, live_buffer, db) = session_scaffold(meeting);
+    let app = tauri::test::mock_app();
+    let handle = Arc::new(super::TranscriptionHandle::new());
+    let started = match vendor {
+        VendorStart::Soniox => handle.start_soniox(
+            app.handle().clone(),
+            meeting.to_string(),
+            Arc::clone(&ring),
+            RATE,
+            Some("en".to_string()),
+            api_key,
+            None,
+            uplink(),
+            None,
+            LiveCredentialRenewal::Reusable,
+            Arc::clone(&db),
+            Some(Arc::clone(&live_buffer)),
+        ),
+        // Each vendor's own start signature, copied from the existing legs in
+        // `live_vendor_conditions` rather than re-derived: the tuning arguments
+        // in the middle of the Speechmatics call are the shipped defaults, and
+        // a leg that quietly passed different ones would be measuring a
+        // configuration nobody runs.
+        VendorStart::Speechmatics => handle.start_speechmatics(
+            app.handle().clone(),
+            meeting.to_string(),
+            Arc::clone(&ring),
+            RATE,
+            Some("en".to_string()),
+            api_key,
+            None,
+            String::new(),
+            "enhanced".to_string(),
+            0.7,
+            "speed".to_string(),
+            0.5,
+            8,
+            uplink(),
+            Arc::clone(&db),
+            Some(Arc::clone(&live_buffer)),
+        ),
+        VendorStart::ElevenLabs => handle.start_elevenlabs(
+            app.handle().clone(),
+            meeting.to_string(),
+            Arc::clone(&ring),
+            RATE,
+            Some("en".to_string()),
+            super::elevenlabs::ElevenLabsAuth::ApiKey(api_key),
+            None,
+            uplink(),
+            LiveCredentialRenewal::Reusable,
+            Arc::clone(&db),
+            Some(Arc::clone(&live_buffer)),
+        ),
+    };
+    started.expect("vendor streamer started");
+    feed_realtime(&ring, pcm);
+    handle.stop_and_join();
+    if !settle_acoustic(&live_buffer) {
+        // Said out loud rather than swallowed: rows read while the embedder is
+        // still behind are a race, and a leg that scored them would be
+        // measuring timing rather than attribution.
+        println!(
+            "[row-attribution] acoustic pipeline did not settle — rows below are a lower bound"
+        );
+    }
+    live_buffer
+}
+
 pub(super) fn session_scaffold(
     meeting: &str,
 ) -> (

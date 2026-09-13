@@ -207,6 +207,7 @@ this queue true at once.
 
 | Ticket | Title | Track | Priority | Issue |
 | --- | --- | --- | --- | --- |
+| [LUM-0286](./tickets/desktop-quality/LUM-0286-speaker-attribution-goes-through-a-grid-instead-of-the-row.md) | Saved row attribution: PR418 integration is repairing negative-evidence and cancellation gaps; historical shape scores do not establish current native acceptance | desktop-quality | P0 | #417 |
 | [LUM-0285](./tickets/desktop-quality/LUM-0285-a-host-led-call-absorbs-a-participant.md) | Two brief speakers merge on a degraded host-led call (located: the dominant speaker is not the attractor — two low-observation clusters collapse into each other) | desktop-quality | P1 | #403 |
 | [LUM-0264](./tickets/cloud/LUM-0264-folders-and-tags-never-leave-this-device.md) | Folders and tags never leave this device (2026-09-14: PR #347 convergence repairs independently accepted; integrating onto current main; exact parity and real two-device QA pending) | cloud-platform | P1 | #334 |
 | [LUM-0269](./tickets/cloud-platform/LUM-0269-a-reinstall-loses-every-transcript.md) | A reinstall loses every transcript, and the voice library forgets everyone (root cause measured: transcript bodies have never synced since the LUM-0160 containment) | cloud-platform | P0 | #344 |

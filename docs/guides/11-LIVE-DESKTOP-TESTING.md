@@ -12,6 +12,33 @@ tickets and
 [`core-feature-hardening-handoff.md`](../project/testing/core-feature-hardening-handoff.md).
 This document is the stable **how to operate the app** reference.
 
+## Test-account credentials — read this before asking for them
+
+**Every credential this runbook needs is already on the machine, in
+`.env.replay.local` at the repository root.** It is mode 0600 and gitignored.
+Nothing here requires the owner to hand over a password, and no operator or
+agent should ever ask for one.
+
+```bash
+set -a && . ./.env.replay.local && set +a
+export LUMEN_DEV_LIVE_TEST_USER_ID="$LUMEN_TEST_API_USER_ID"   # the API side wants the same uuid
+```
+
+It holds `LUMEN_TEST_API_TOKEN`, `LUMEN_TEST_API_USER_ID`, and
+`LUMEN_TEST_API_URL`. `pnpm dev:cloud` must already be running, and it needs
+`LUMEN_DEV_LIVE_TEST_USER_ID` in *its own* environment or the replay bearer
+resolves to nobody.
+
+This is stated at the top because sessions have repeatedly reported the native
+lane as "blocked on credentials" after looking in `.env.local` and `.env.test`
+and never trying this filename — and have then asked the owner for something
+they already had. The fuller notes are in Part IV §5; the file is the same one.
+
+**The boundary this does not move:** these are the *test account's* credentials
+for the local replay stack. A real vendor key, a production account, or
+anything belonging to a person is still entered by the owner and never by an
+agent (see the safety boundary below).
+
 ## What counts as evidence
 
 Always name the execution lane in the result. The lanes answer different
@@ -23,6 +50,7 @@ questions and are not interchangeable.
 | Browser design QA | Real React desktop UI in Vite with the dev-only Tauri bridge and synthetic live simulator | Layout, keyboard/focus, accessibility tree, responsive states, live rendering cadence | Native IPC, macOS capture, vendor quality, persistence |
 | Headless native core | Real Rust streamer, ring buffer, acoustic tap, speaker engine, and real vendor endpoint under `tauri::test::mock_app()` | The production live pipeline below the Record button, including paced delivery, terminal transcript rows, and speaker output | First-row latency, pointer navigation, OS permission prompts, native WebView behavior |
 | Direct protocol probe | API probe against one vendor with sample-clock audio | Vendor protocol, partial/final timing, completion, normalized WER/CER | Desktop mixer, local speaker engine, recording UI, persisted session |
+| Driven native core (LUM-0286) | The real desktop binary, driven headlessly by `LUMEN_TEST_DRIVE_MS` — no clicks, no Accessibility grant | The Rust chain in the shipped binary: start → capture → stop → finalize → post-stop speaker pass | The Record button, the Pulse window, the webview post-meeting follow-up. **UI screenshots are not evidence in this lane** — the app sits on the first-run wizard and React has mounted nothing |
 
 Never shorten “headless native core passed” to “the desktop UI passed.” Never
 call a direct probe an end-to-end desktop run. A release claim needs the lanes
@@ -449,6 +477,59 @@ in non-production and only when the server mapping is a syntactically valid
 existing UUID. Normal signed entitlement, route, quota, provisioning, and
 usage enforcement still run.
 
+### 4b. Check and top up the test account without the dashboard
+
+The dashboard is the supported surface, and §5 below is its procedure. But the
+same two actions are one `curl` each against the admin API, which is what an
+automated lane can use — and being able to check the allowance before a run is
+worth more than being able to grant one after it fails.
+
+The dev admin bearer is `tok-admin` (override with `LUMEN_DEV_ADMIN_TOKEN`). It
+is a local non-production token, exactly like `tok-live-test`.
+
+**Read the account's current allowance:**
+
+```bash
+set -a && . ./.env.replay.local && set +a
+curl -s -H "Authorization: Bearer ${LUMEN_DEV_ADMIN_TOKEN:-tok-admin}" \
+  "$LUMEN_TEST_API_URL/admin/users?limit=200" |
+  python3 -c "import json,sys,os
+u=os.environ['LUMEN_TEST_API_USER_ID']
+r=[x for x in json.load(sys.stdin)['users'] if x['userId']==u][0]
+print('status', r['status'], '| plan', r['plan']['planSlug'],
+      '| included', r['plan']['includedMinutes'],
+      '| bonus', r['usageAdjustments']['bonusMinutes'],
+      '| used', r['usage']['minutesUsed'])"
+```
+
+**Grant bonus minutes and credits** (audited as `user.usage_adjustment`; the
+direction is `bonus`, *not* `grant`):
+
+```bash
+curl -s -X POST \
+  -H "Authorization: Bearer ${LUMEN_DEV_ADMIN_TOKEN:-tok-admin}" \
+  -H "Content-Type: application/json" \
+  -d '{"direction":"bonus","minutes":600,"aiCredits":600}' \
+  "$LUMEN_TEST_API_URL/admin/users/$LUMEN_TEST_API_USER_ID/usage-adjustment"
+```
+
+**Confirm the desktop will accept it** — this is the check that actually
+matters, because it exercises the signature the app verifies:
+
+```bash
+curl -s -H "Authorization: Bearer $LUMEN_TEST_API_TOKEN" \
+  "$LUMEN_TEST_API_URL/me/entitlements" |
+  python3 -c "import json,sys;d=json.load(sys.stdin)['payload']
+print(d['status'], d['minutesRemaining'], 'minutes remaining')"
+```
+
+**What a bonus cannot do.** It adds allowance; it does not activate a
+no-plan or suspended account, and it does not extend a subscription period.
+There is **no admin route to extend a period** — the writable user routes are
+`status`, `byok`, `usage-adjustment` and the config overrides. If the account
+needs a period rather than minutes, that is a dashboard/Paddle action, not one
+this lane can take.
+
 ### 5. Grant bonus minutes or AI credits
 
 Bonus usage is the supported way to increase a test account's allowance. It is
@@ -571,6 +652,91 @@ the shell from the approved local secret environment. Do not inline them in the
 command. Replay activation requires a debug build, `LUMEN_TEST_REPLAY=1`, the
 complete account tuple, a fresh data root, and a WAV path. It cannot compile
 into a release build.
+
+#### Driving record → stop with no Accessibility grant (LUM-0286)
+
+Pressing Record needed `ax-press.swift`, which needs macOS Accessibility — a
+permission the machine's owner grants and an agent must not arrange for itself.
+That made the one lane that can prove the post-stop speaker pass fires in the
+real binary unreachable for exactly that job.
+
+`LUMEN_TEST_DRIVE_MS` closes it. Added to the replay environment, the app starts
+a recording once it has settled, records for that long, and stops — through the
+same two functions the buttons call, so entitlement, quota, device selection,
+the voice-library seed and the whole finalize sequence run unchanged.
+
+```bash
+export LUMEN_TEST_DRIVE_MS=78000        # how long to record
+export LUMEN_TEST_DRIVE_SETTLE_MS=6000  # optional; default 4000
+```
+
+It is inert unless **all** of these hold, and it says which one failed rather
+than doing nothing quietly: the full replay tuple is active, `LUMEN_TEST_AUDIO_FILE`
+names a fixture (without one it would record the operator's real room), no
+capture is already running, and `LUMEN_TEST_DRIVE_MS` is a positive integer.
+It is not compiled into a release build, and `dev_replay_drive.rs` carries a
+`compile_error!` that fails the release workflow if that gate is ever removed.
+
+**Set the duration from the fixture's real length.** The file-as-mic plays the
+clip once and then parks with no signal while the mixer emits silence, so a
+longer drive appends a silent tail the speaker pass will decode and a shorter
+one truncates mid-utterance. Record both numbers in the evidence.
+
+**Wait for the pass's own line, not for `recording-finalized`.** The post-stop
+speaker pass runs *after* that event and has no wall-clock budget; a harness
+that stops at `recording-finalized` truncates the thing under test, and the
+truncation looks exactly like a pass:
+
+```bash
+grep -E "\[drive\] (ARMED|STARTED|STOPPED|FAILED)|post-stop speaker pass" <log>
+```
+
+Note the pass's failure line is `log::info!`, not warn — a severity filter will
+hide it.
+
+**Check for a blocked capture before scoring anything.** `subscription_inactive`
+or `not_signed_in` yields a recording with no transcript rows, and the pass then
+logs `did not run (no_transcript)` — which is correct behaviour and is *not*
+evidence that attribution works:
+
+```bash
+grep -E "live captions blocked" <log>   # must be empty
+```
+
+A test account with no active plan on the local stack produces exactly this.
+
+**Before blaming the account, check the API.** `subscription_inactive` in a
+replay run almost always means the desktop never got a *verifiable* entitlement
+snapshot — not that the account lacks a plan. `verified_cached_entitlement()`
+returning nothing reports as `subscription_inactive`, so three unrelated causes
+share one message:
+
+1. **The API is running without `LUMEN_DEV_LIVE_TEST_USER_ID`.** The replay
+   bearer then resolves to nobody and every call 401s. Check it directly:
+
+   ```bash
+   set -a && . ./.env.replay.local && set +a
+   curl -s -H "Authorization: Bearer $LUMEN_TEST_API_TOKEN" \
+     "$LUMEN_TEST_API_URL/me/entitlements" | head -c 200
+   ```
+
+   `{"error":"unauthorized"}` means the mapping is missing from the **API
+   process**, not that the token is wrong.
+
+2. **The API is signing with an ephemeral key.** `dev-cloud.sh` generates a key
+   pair into `.dev/cloud/`, exports the private half, and writes the public half
+   into `apps/desktop/.env` as `LUMEN_ENTITLEMENT_PUBLIC_KEY`. A hand-started
+   `tsx src/server.ts` skips all of that, signs with a fresh random key, and the
+   desktop correctly refuses the snapshot. Start the stack through
+   `pnpm dev:cloud`, or pass `LUMEN_SIGNING_PRIVATE_KEY="$(cat
+   .dev/cloud/signing-private.pem)"` and `LUMEN_SIGNING_KEY_ID=dev` yourself.
+
+3. **The account really is out of allowance** — the only case a grant fixes.
+   §5 below is the procedure.
+
+A whole session was once spent concluding the test account had no plan and
+routing around it with BYOK. It had a plan the entire time; the API simply had
+no replay mapping. Check the curl above first.
 
 #### Background replay variant (LUM-0237)
 
@@ -1230,8 +1396,8 @@ The simulator uses synthetic content and 12 synthetic speaker IDs. Use it for:
 
 #### Where the replay credentials actually live
 
-The replay tuple is in **`.env.replay.local`** at the repository root — mode 0600 and gitignored,
-exactly as §II.4 prescribes. Source it rather than passing values on a command line:
+Same file the top of this runbook names: **`.env.replay.local`** at the repository root — mode 0600
+and gitignored, exactly as §II.4 prescribes. Source it rather than passing values on a command line:
 
 ```bash
 set -a && . ./.env.replay.local && set +a
