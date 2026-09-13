@@ -1,6 +1,6 @@
 # Lumen ticket status board
 
-**Updated:** 2026-09-09
+**Updated:** 2026-09-14
 
 This board is a compact status index. Detailed scope, acceptance criteria, and verification evidence live in each ticket. Repository evidence must use registered public-labelled or fully synthetic fixtures; private runtime data and raw agent handoffs are prohibited.
 
@@ -10,9 +10,15 @@ This board is a compact status index. Detailed scope, acceptance criteria, and v
 
 | Ticket | Status | Priority | Outcome |
 | --- | --- | --- | --- |
-| [LUM-0291](./tickets/operations/LUM-0291-review-and-integrate-open-pull-requests.md) | In Progress | P0 | PRs #348 and #349 landed with complete local parity; four PRs remain in progress. |
+| [LUM-0291](./tickets/operations/LUM-0291-review-and-integrate-open-pull-requests.md) | In Progress | P0 | PRs #345, #348 and #349 landed with complete local parity; three PRs remain in progress. |
 
 Tracked in #424. Owner authorized billing-blocked CI override. Independent reviews found sync key/cursor, test isolation and saved-speaker issues; repairs precede merges.
+
+## In Review — Encrypted transcript recovery — 2026-09-14
+
+| Ticket | Status | Priority | Outcome |
+| --- | --- | --- | --- |
+| [LUM-0269](./tickets/cloud-platform/LUM-0269-a-reinstall-loses-every-transcript.md) | In Review | P0 | Encrypted transcript recovery landed in #345; real two-device restoration awaits QA. |
 
 ## In Progress — Configurable diarization and new speech providers — 2026-09-08
 

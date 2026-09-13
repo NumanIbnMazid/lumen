@@ -1,6 +1,6 @@
 # LUM-0269 — A reinstall loses every transcript, and the voice library forgets everyone
 
-**Status:** In Progress
+**Status:** In Review
 **Track:** cloud-platform
 **Priority:** P0
 **Type:** bug
@@ -8,7 +8,7 @@
 **Created:** 2026-08-29
 **Updated:** 2026-09-14
 **Issue:** #344
-**Landed:**
+**Landed:** a78e25effe9ffc28199a2856c681f26dfcebb687
 **Related:** LUM-0160 (the containment that caused this), LUM-0159, LUM-0264
 (folders/tags have the same class of gap), LUM-0033
 
@@ -117,7 +117,7 @@ service still cannot read them.
 
 ## Acceptance criteria
 
-- [x] A transcript body written on device A is readable on device B after a
+- [ ] A transcript body written on device A is readable on device B after a
       clean install, given the recovery passphrase. *(Unit-level: the envelope
       round-trips under a recovered key, and `restore_transcript_key` installs
       the account key from the escrow. The two-device walk itself is listed
@@ -295,3 +295,7 @@ parity remain required before the broader feature is considered verified.
 ## Recovered candidate review — 2026-09-14
 
 All four additional review findings are repaired and independently accepted for integration: database-before-session locking without recursive lookup; legacy plaintext conflict preservation; account/key-scoped, atomic requeue of existing backups; and first-time Set up backup with existing remote escrow protection. Independent verification passed 295 transcript tests and 24 frontend/theme tests. No source or private account data was changed by the reviewer. Complete clean-commit parity and real two-device restoration remain outstanding; the previous older candidate's parity does not verify these repairs. Seven older-base Clippy diagnostics are recorded, not called passing. Status remains In Progress until integration and the required acceptance.
+
+## Landed implementation; native recovery QA remains — 2026-09-14
+
+PR #345 merged as commit SHA `a78e25effe9ffc28199a2856c681f26dfcebb687`. Its tree exactly matches independently reviewed candidate `1988f4f3280fe88352ff5b5165f4534a042452c2`. Complete clean-commit local parity passed all applicable jobs: 2651 TypeScript tests passed with84 skipped;1639 Rust tests passed with51 skipped. Python jobs were inapplicable because no sidecar exists. Hosted jobs could not start because of billing; the existing owner authorization and exact report are recorded in the PR, with hosted rerun follow-up #390. Linux, hosted workflow mechanics, service/secret-dependent steps, Linux Tauri bindings and Node20 remain outside local coverage. Real two-device cloud/native-key-store restoration has not been exercised, so the ticket is In Review and its end-to-end acceptance remains unchecked. Earlier pending-review/parity notes are historical.

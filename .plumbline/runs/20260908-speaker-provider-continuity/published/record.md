@@ -33,7 +33,7 @@ PR #349 merged to main as `2c2f712fbc556ff8c38890ad94a259674b82ff0d`. The squash
 
 PR #348 merged to main as `f44ffbb8a1a2571a870f1a41001ff0c6845f1edd` after independent review and complete local parity at9371f57d6b8a85853644788f792d68a796853d10. TypeScript2639/Rust1591 passed; documented skips and host coverage gaps remain. Four PRs remain:345,347,418,423. Evidence: https://github.com/NumanIbnMazid/lumen/pull/348#issuecomment-5590221742.
 
-## September 14 repair checkpoint
+## September 14 earlier repair checkpoint
 
 Two of the six original PRs are merged (#348 and #349). Four remain open (#345, #347, #418 and draft #423); none of the following branch changes is a main-branch release claim.
 
@@ -51,3 +51,13 @@ Verification: current speaker/live-buffer/saved-attribution selection passed644 
 Native interactive observations: a fresh bundled app used an empty disposable store, normal test-account trial/plan flow, English and system audio off. A 15-second Muse diagnostic produced transcript rows while Pulse falsely claimed exhausted minutes; that display error was reproduced and repaired. A rebuilt full-fixture attempt visibly showed the correct Live state, but its controls were changed during playback. It is an interrupted run, not an accuracy pass. No full current vendor/local portability matrix has passed.
 
 Remaining: resolve current backend/presentation quality against frozen source receipts; complete uninterrupted native/live/saved acceptance; repair PR345's guarded materialization deadlock, legacy overwrite risk, missing backup reconciliation and first-use setup; review/integrate PR347; provide audited admin creation of verified live rate cards; run exact clean-commit parity and independent review before the four remaining authorized merges. Historical zero-Unknown assertions must not be satisfied by guessing neighboring identities. Raw recordings, snapshots, runtime logs and machine paths stay local and ignored.
+
+## September 14 integration and pricing update
+
+Three original PRs are now merged: #345, #348 and #349. PR #345 landed as commit SHA `a78e25effe9ffc28199a2856c681f26dfcebb687`, with a tree identical to reviewed candidate `1988f4f3280fe88352ff5b5165f4534a042452c2`. All applicable clean-commit local parity jobs passed: TypeScript2651 passed/84 skipped and Rust1639 passed/51 skipped. The absent Python sidecar jobs skipped just as they do in the hosted workflow. Current hosted run34775306873 executed zero steps because of billing. The PR records the full report, owner authorization and coverage gaps, with rerun follow-up #390. Real two-device restoration remains untested; LUM-0269 and both board status fields are In Review.
+
+Commit SHA `f1bddd9b` adds audited admin creation of verified hourly live speech rates, transactional rate/audit persistence, duplicate protection shared with startup seeds, and clear stored-price details. After review repairs the API/dashboard/shared package selection passed1015 tests with8 existing database skips. A separate disposable browser test verified synthetic price creation, one audit record, stored-price readback, and duplicate rejection without changing the existing rate. No actual vendor price was invented or entered into production; native usage delivery and real PostgreSQL concurrency remain unverified.
+
+PR #347 independent review confirmed two remaining blockers: same-account duplicate folder/tag names can cause endless child hydration retries, and client timestamp cursors miss older offline writes or accepted equal-time updates. Repairs are active. PRs #418 and #423 also remain open; the overall integration ticket stays In Progress.
+
+A free headless replay reconstructed267 original Speechmatics finals and502 frames from immutable registered evidence. Its current terminal output still has17 unknown-owner rows and a provisional roster entry. Independent review required stronger insertion bindings, ignored destination safety and bounded WAV ingestion. It is diagnostic evidence under repair, not an accuracy or native pass. Frozen quality tests and source artifacts are unchanged. Native capture was interrupted by control changes and is unscored; automated input remains paused pending coordination.
