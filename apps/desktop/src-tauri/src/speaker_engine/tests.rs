@@ -1321,13 +1321,10 @@ fn single_observation_names_immediately_but_stays_revisable_below_authority() {
 }
 
 #[test]
-fn thin_single_observation_match_is_corrected_by_contradicting_second_turn() {
-    // LUM-0231, part 1's whole point: a first utterance that thinly (but
-    // confidently enough to clear the 0.60 single-obs bar) matches the WRONG
-    // enrolled voice must not stick. A second observation that pulls the
-    // cluster's centroid toward a different enrolled voice — the kind of
-    // contradiction real conversation produces — corrects the name instead
-    // of leaving the first guess printed for the rest of the meeting.
+fn thin_single_observation_match_survives_later_voice_reusing_vendor_label() {
+    // A later voice under S1 is not evidence about the original audio. Keep
+    // the original thin match revisable, but do not fold another person into
+    // it. Exact original-source repair is covered by the worker crop tests.
     let e = engine();
     e.load_profile_embeddings(vec![
         ("vp-alice".into(), voice_a()),
@@ -1353,21 +1350,39 @@ fn thin_single_observation_match_is_corrected_by_contradicting_second_turn() {
         "named below authority — must stay revisable"
     );
 
-    // Contradicting second observation: Bob's own voiceprint. The folded
-    // centroid now sits far closer to Bob than to Alice.
-    let _ = e.observe_turn_embedding("S1", &voice_b());
-    let rec = e
-        .apply_acoustic_recognition(&s1)
-        .expect("re-evaluated at authority and matched Bob");
+    let original_embedding = e.embedding_for_cluster(&s1).unwrap();
+    let conflict = e
+        .observe_turn_embedding_with_conflict("S1", &voice_b())
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(conflict.cluster_id, s1);
+    assert_eq!(e.embedding_for_cluster(&s1).unwrap(), original_embedding);
     assert_eq!(
-        rec.name, "Bob",
-        "contradicting evidence must correct the name, not keep the first guess"
+        e.row_for_cluster(&s1).unwrap().name.as_deref(),
+        Some("Alice")
     );
-    assert!(
-        !e.acoustic_match_is_below_authority(&s1),
-        "confirmed at authority — no longer revisable"
+    assert!(e.acoustic_match_is_below_authority(&s1));
+
+    // Sustained later Bob evidence can establish a new owner for S1. It still
+    // cannot rename the earlier cluster or increase its observation count.
+    let later = e
+        .observe_turn_embedding_with_conflict("S1", &voice_b())
+        .unwrap()
+        .unwrap();
+    assert!(later.forked);
+    assert_ne!(later.cluster_id, s1);
+    assert_eq!(
+        e.apply_acoustic_recognition(&later.cluster_id)
+            .unwrap()
+            .name,
+        "Bob"
     );
-    assert_eq!(e.row_for_cluster(&s1).unwrap().name.as_deref(), Some("Bob"));
+    assert_eq!(
+        e.row_for_cluster(&s1).unwrap().name.as_deref(),
+        Some("Alice")
+    );
+    assert_eq!(e.embedding_for_cluster(&s1).unwrap(), original_embedding);
+    assert!(e.acoustic_match_is_below_authority(&s1));
 }
 
 #[test]

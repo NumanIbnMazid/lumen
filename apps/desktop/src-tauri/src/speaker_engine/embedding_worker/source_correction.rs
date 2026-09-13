@@ -649,6 +649,116 @@ mod tests {
     }
 
     #[test]
+    fn thin_observation_requires_original_pcm_to_repair_only_original_source() {
+        // Identical thin first observation and later Bob evidence are
+        // compatible with both a correct A source and a misattributed B
+        // source. Only the original owned crop distinguishes those cases.
+        for original_is_b in [false, true] {
+            let f = crop_fixture(&[0.75, 0.30, 0.30, 0.5074446]);
+            let before = f.buffer.snapshot_segments();
+            let counts = (
+                f.buffer.embedding_for_speaker(&f.a_id).unwrap(),
+                f.buffer.embedding_for_speaker(&f.b_id).unwrap(),
+            );
+            assert_eq!(counts.0 .1, 1);
+            let current = f
+                .buffer
+                .push_final_segment(
+                    8000,
+                    10000,
+                    "later reused label".into(),
+                    None,
+                    None,
+                    Some("S1"),
+                )
+                .0;
+            let job = TurnJob {
+                label: "S1".into(),
+                segment_id: current.id,
+                start_ms: 8000,
+                end_ms: 10000,
+            };
+            let turn = SpeakerTurn {
+                start: 0,
+                end: 32000,
+                embed_start: 0,
+                embed_end: 32000,
+                embed_crossed_speaker: false,
+            };
+            let mut sources = SourceCorrections::default();
+            let transition = f.buffer.begin_speaker_state_transition().unwrap();
+            assert!(observe_labelled_source(
+                &f.buffer,
+                &transition,
+                &job,
+                8000,
+                &turn,
+                &[0.0, 1.0, 0.0, 0.0],
+                &mut sources,
+            )
+            .is_none());
+            drop(transition);
+            f.buffer.try_acoustic_recognition_for_label("S1");
+            let conflicted = f.buffer.snapshot_segments();
+            assert_eq!(conflicted[0].speaker_id, before[0].speaker_id);
+            assert_eq!(conflicted[1].speaker_id, before[1].speaker_id);
+            assert!(conflicted[3].speaker_id.is_none());
+            assert_eq!(
+                conflicted[3].speaker_update_reason.as_deref(),
+                Some("acoustic_source_uncertain")
+            );
+            assert_eq!(f.buffer.embedding_for_speaker(&f.a_id).unwrap(), counts.0);
+
+            let mut inferred = false;
+            let repaired = reembed_original_with(&f.buffer, &f.tap, &f.source, &mut |pcm| {
+                inferred = true;
+                assert_eq!(pcm.len(), 12800);
+                assert!(pcm
+                    .iter()
+                    .all(|sample| (*sample - 7000.0 / 32768.0).abs() < 0.00001));
+                Some(if original_is_b {
+                    vec![0.0, 1.0, 0.0, 0.0]
+                } else {
+                    vec![1.0, 0.0, 0.0, 0.0]
+                })
+            });
+            assert!(inferred);
+            assert_eq!(repaired, original_is_b);
+            let after = f.buffer.snapshot_segments();
+            assert_eq!(
+                after[1].speaker_id.as_deref(),
+                Some(if original_is_b {
+                    f.b_id.as_str()
+                } else {
+                    f.a_id.as_str()
+                })
+            );
+            if repaired {
+                assert_eq!(
+                    after[1].speaker_update_reason.as_deref(),
+                    Some("acoustic_source_corrected")
+                );
+                assert!(after[1].speaker_updated_at > before[1].speaker_updated_at);
+            }
+            for index in [0, 2, 3] {
+                assert_eq!(
+                    serde_json::to_value(&after[index]).unwrap(),
+                    serde_json::to_value(&conflicted[index]).unwrap()
+                );
+            }
+            assert_eq!(after[1].text, before[1].text);
+            assert_eq!(after[1].turn_key, before[1].turn_key);
+            assert_eq!(
+                (
+                    f.buffer.embedding_for_speaker(&f.a_id).unwrap(),
+                    f.buffer.embedding_for_speaker(&f.b_id).unwrap()
+                ),
+                counts
+            );
+        }
+    }
+
+    #[test]
     fn source_crop_retains_correct_source_corrects_wrong_source_and_withdraws_unseen_source() {
         for first in [vec![1.0, 0.0, 0.0, 0.0], vec![0.75, 0.30, 0.30, 0.5074446]] {
             for clean in 0..3 {
