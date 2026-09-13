@@ -3070,6 +3070,147 @@ describe('/usage/ingest', () => {
   });
 });
 
+describe('/admin/rate-cards creation', () => {
+  const request = {
+    provider: 'meta',
+    sku: 'rt_standard',
+    unit: 'hour',
+    unitCostUsd: 0.72,
+    source: 'synthetic-price-reference',
+    verified: true,
+  };
+
+  it.each(['meta', 'assemblyai'])(
+    'creates and reads back a verified %s live card without changing existing rates',
+    async (provider) => {
+      const deps = makeDeps();
+      const app = createApp(deps);
+      const before = await deps.store.listRateCards();
+      const result = await app.request(
+        '/admin/rate-cards',
+        json({ ...request, provider }, 'tok-admin')
+      );
+      expect(result.status).toBe(201);
+      const { card } = (await result.json()) as {
+        card: import('@lumen/shared-contracts').ProviderRateCard;
+      };
+      expect(card).toMatchObject({
+        provider,
+        sku: 'rt_standard',
+        unit: 'hour',
+        unitCostUsd: 0.72,
+        source: request.source,
+        effectiveFrom: NOW,
+        verifiedAt: NOW,
+      });
+      const readback = await app.request('/admin/rate-cards', auth('tok-admin'));
+      expect(await readback.json()).toEqual({ rateCards: [...before, card] });
+      expect(await deps.store.listAuditLog()).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            action: 'rate_card.create',
+            target: card.id,
+            detail: expect.objectContaining({ provider, sku: 'rt_standard', unitCostUsd: 0.72 }),
+          }),
+        ])
+      );
+      const duplicate = await app.request(
+        '/admin/rate-cards',
+        json({ ...request, provider, unitCostUsd: 5 }, 'tok-admin')
+      );
+      expect(duplicate.status).toBe(409);
+      expect(await deps.store.listRateCards()).toEqual([...before, card]);
+    }
+  );
+
+  it('allows retry after the atomic store operation fails without publishing a rate', async () => {
+    const deps = makeDeps();
+    const before = await deps.store.listRateCards();
+    const create = vi
+      .spyOn(deps.store, 'createLiveRateCard')
+      .mockRejectedValueOnce(new Error('synthetic transaction failure'));
+    const app = createApp(deps);
+    expect((await app.request('/admin/rate-cards', json(request, 'tok-admin'))).status).toBe(500);
+    expect(await deps.store.listRateCards()).toEqual(before);
+    expect(await deps.store.listAuditLog()).toEqual([]);
+    expect((await app.request('/admin/rate-cards', json(request, 'tok-admin'))).status).toBe(201);
+    expect(create).toHaveBeenLastCalledWith(
+      expect.objectContaining({ provider: 'meta' }),
+      expect.objectContaining({ action: 'rate_card.create', actorUserId: null })
+    );
+    expect(await deps.store.listAuditLog()).toHaveLength(1);
+  });
+
+  it.each(['tok-pro', 'not-a-token'])('does not provision prices for %s', async (token) => {
+    const deps = makeDeps();
+    const before = await deps.store.listRateCards();
+    const result = await createApp(deps).request('/admin/rate-cards', json(request, token));
+    expect([401, 403]).toContain(result.status);
+    expect(await deps.store.listRateCards()).toEqual(before);
+  });
+
+  it.each([
+    { verified: false },
+    { unitCostUsd: -1 },
+    { source: '  ' },
+    { sku: 'batch_standard' },
+    { unit: 'mtok_in' },
+    { effectiveFrom: 0 },
+    { verifiedAt: 0 },
+  ])('rejects invalid or unverified creation %j', async (override) => {
+    const deps = makeDeps();
+    const result = await createApp(deps).request(
+      '/admin/rate-cards',
+      json({ ...request, ...override }, 'tok-admin')
+    );
+    expect(result.status).toBe(400);
+    expect((await deps.store.listRateCards()).some((card) => card.provider === 'meta')).toBe(false);
+  });
+
+  it('rejects an unregistered provider through the capability guard', async () => {
+    const deps = makeDeps();
+    const result = await createApp(deps).request(
+      '/admin/rate-cards',
+      json({ ...request, provider: 'not-a-vendor' }, 'tok-admin')
+    );
+    expect(result.status).toBe(422);
+    expect(await result.json()).toEqual({ error: 'live_provider_unsupported' });
+    expect(
+      (await deps.store.listRateCards()).some((card) => card.provider === 'not-a-vendor')
+    ).toBe(false);
+  });
+
+  it('makes deferred Muse usage payable through an explicit administrator operation', async () => {
+    const deps = makeDeps();
+    const app = createApp(deps);
+    const events: UsageEvent[] = [
+      {
+        clientEventId: '22222222-2222-4222-8222-222222222229',
+        userId: 'pro_user',
+        kind: 'stt.stream.tick',
+        meetingId: 'synthetic',
+        billableSeconds: 120,
+        estCostUsd: 0,
+        createdAt: NOW,
+        metadata: { vendorId: 'meta' },
+      },
+    ];
+    expect((await app.request('/usage/ingest', json({ events }, 'tok-pro'))).status).toBe(503);
+    expect(
+      (
+        await app.request(
+          '/admin/rate-cards',
+          json({ ...request, sku: 'rt_enhanced' }, 'tok-admin')
+        )
+      ).status
+    ).toBe(201);
+    const retry = await app.request('/usage/ingest', json({ events }, 'tok-pro'));
+    expect(retry.status).toBe(200);
+    expect(await retry.json()).toMatchObject({ accepted: 1, duplicates: 0 });
+    expect((await deps.store.getUsageRollup('pro_user')).minutesUsed).toBe(2);
+  });
+});
+
 describe('/billing/webhook', () => {
   it('rejects a bad signature', async () => {
     const res = await createApp(makeDeps()).request('/billing/webhook', {

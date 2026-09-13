@@ -17,6 +17,7 @@ import type {
   Capability,
   ConfigRolloutJob,
   CreateConfigRolloutRequest,
+  CreateLiveRateCardRequest,
   EffectiveManagedConfig,
   ManualSpeechmaticsPortalSnapshotRequest,
   ManualVendorSnapshotRequest,
@@ -712,6 +713,10 @@ export function deletePlanRevision(id: string) {
 
 export function deleteRateCard(id: string) {
   return adminDelete(`/admin/rate-cards/${encodeURIComponent(id)}`);
+}
+
+export function createLiveRateCard(body: CreateLiveRateCardRequest) {
+  return adminPost<{ card: ProviderRateCard }>('/admin/rate-cards', body);
 }
 
 export function deletePricingAlert(id: string) {

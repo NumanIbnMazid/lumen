@@ -606,6 +606,36 @@ and inactive** and all runtime routing must fail closed until an administrator
 uses **Review safe repair**, previews, and explicitly saves a valid
 replacement. Never hide or hand-edit around this state.
 
+### 7b. Add a missing live speech rate
+
+Missing realtime pricing leaves usage pending with `usage_rate_card_missing`;
+no zero-cost substitute is applied. Use the administrator flow only with a
+verified provider price, or an explicitly synthetic rate in an isolated
+in-memory test store.
+
+1. Open **Rate cards** (`/rate-cards`), then **Add live speech rate**.
+2. Select **Speech provider** and **Live SKU** (Realtime standard or Realtime
+   enhanced). Verify which SKU the affected plan actually uses.
+3. Enter **USD per audio hour** and **Pricing source or invoice reference**.
+   Convert the unit deliberately against the source; leave private invoice
+   details, credentials and account identifiers out of the reference.
+4. Select **I verified this rate and its per-hour unit against the source.**
+   **Create rate card** stays disabled until the required fields are valid.
+5. Select **Create rate card** once. The form disables while saving. A duplicate
+   provider/SKU shows an error and preserves the existing rate. A storage or
+   audit failure must leave no newly active rate and allow a later retry.
+6. After success, inspect the new card's provider, SKU, hourly cost and source;
+   reload the page and verify the same values. Confirm `rate_card.create` in
+   **Audit log**. Creating a card must never overwrite another provider's rate.
+7. Allow the native usage queue to retry; verify the formerly pending batch is
+   accepted exactly once. A successful form submission alone does not prove
+   outbox recovery. Do not restart an API serving somebody's active recording
+   merely to accelerate this check.
+
+Check keyboard focus, invalid/blank input, saving, duplicate and failure states.
+Prices are operator-entered data; the provider's presence in the selector does
+not establish its price or successful live acceptance.
+
 ### 8. Dashboard areas used during a run
 
 | Area | Purpose |
@@ -1681,6 +1711,8 @@ Use these paths to check the procedure when the app changes:
   `apps/dashboard/src/App.tsx`
 - Bonus usage UI: `apps/dashboard/src/pages/UsersPage.tsx`
 - Vendor routing UI: `apps/dashboard/src/pages/VendorRoutingPage.tsx`
+- Live rate creation: `apps/dashboard/src/pages/RateCardsPage.tsx`,
+  `apps/dashboard/src/components/config/CreateLiveRateCardModal.tsx`
 - Desktop routes/sidebar: `apps/desktop/src/App.tsx`,
   `apps/desktop/src/components/Sidebar.tsx`
 - Main-window live captions: `apps/desktop/src/components/HomeLiveCaptions.tsx`

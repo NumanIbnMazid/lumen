@@ -39,6 +39,7 @@ import { parsePostgresPoolConfig } from './connection-url.js';
 import {
   type ControlPlaneStore,
   type LiveSessionReservation,
+  type RateCardAuditInput,
   type RoutingPolicyApplyResult,
   type RoutingPolicySnapshot,
   STALE_LIVE_SESSION_TTL_MS,
@@ -55,9 +56,64 @@ type MonitorMeta = {
   intervalMs: number;
 };
 
-type CatalogSeedPool = {
-  query: (statement: string, values?: unknown[]) => Promise<{ rows: { n?: number }[] }>;
-};
+type CatalogSeedPool = Pick<pg.Pool, 'query' | 'connect'>;
+
+async function insertMissingRateCard(
+  pool: CatalogSeedPool,
+  card: ProviderRateCard,
+  audit?: RateCardAuditInput
+): Promise<boolean> {
+  const client = await pool.connect();
+  try {
+    await client.query('begin');
+    const live = card.unit === 'hour' && (card.sku === 'rt_standard' || card.sku === 'rt_enhanced');
+    // Live creation shares a provider/SKU lock with seeds. Other default cards
+    // retain their fixed-ID keys: input/output token rates can share a SKU.
+    await client.query('select pg_advisory_xact_lock(hashtextextended($1, 0))', [
+      live
+        ? `live_rate_card:${JSON.stringify([card.provider, card.sku])}`
+        : `seed_rate_card:${card.id}`,
+    ]);
+    const existing = live
+      ? await client.query('select id from provider_rate_card where provider=$1 and sku=$2', [
+          card.provider,
+          card.sku,
+        ])
+      : await client.query('select id from provider_rate_card where id=$1', [card.id]);
+    if (existing.rows.length > 0) {
+      await client.query('commit');
+      return false;
+    }
+    const inserted = await client.query(
+      `insert into provider_rate_card (id,provider,sku,unit,unit_cost_usd,effective_from,source,verified_at)
+       values ($1,$2,$3,$4,$5,to_timestamp($6/1000.0),$7,to_timestamp($8/1000.0))
+       on conflict (id) do nothing returning id`,
+      [
+        card.id,
+        card.provider,
+        card.sku,
+        card.unit,
+        card.unitCostUsd,
+        card.effectiveFrom,
+        card.source,
+        card.verifiedAt,
+      ]
+    );
+    if (inserted.rows.length > 0 && audit) {
+      await client.query(
+        'insert into audit_log (actor_user_id, action, target, detail) values ($1,$2,$3,$4::jsonb)',
+        [audit.actorUserId, audit.action, audit.target, JSON.stringify(audit.detail)]
+      );
+    }
+    await client.query('commit');
+    return inserted.rows.length > 0;
+  } catch (error) {
+    await client.query('rollback').catch(() => {});
+    throw error;
+  } finally {
+    client.release();
+  }
+}
 
 /**
  * Seed cards independently from plans. New vendors can add a required card
@@ -72,21 +128,7 @@ export async function seedDefaultCatalog(
   if ((rows[0]?.n ?? 0) === 0) await seedPlans();
 
   for (const card of SEED_RATE_CARDS) {
-    await pool.query(
-      `insert into provider_rate_card (id, provider, sku, unit, unit_cost_usd, effective_from, source, verified_at)
-       values ($1,$2,$3,$4,$5,to_timestamp($6/1000.0),$7,to_timestamp($8/1000.0))
-       on conflict (id) do nothing`,
-      [
-        card.id,
-        card.provider,
-        card.sku,
-        card.unit,
-        card.unitCostUsd,
-        card.effectiveFrom,
-        card.source,
-        card.verifiedAt,
-      ]
-    );
+    await insertMissingRateCard(pool, card);
   }
 }
 
@@ -1570,6 +1612,10 @@ export class PostgresStore implements ControlPlaneStore {
        where id = $1`,
       [card.id, card.unitCostUsd, card.source, card.verifiedAt]
     );
+  }
+
+  async createLiveRateCard(card: ProviderRateCard, audit: RateCardAuditInput): Promise<boolean> {
+    return insertMissingRateCard(this.pool, card, audit);
   }
 
   async deleteRateCard(id: string): Promise<boolean> {

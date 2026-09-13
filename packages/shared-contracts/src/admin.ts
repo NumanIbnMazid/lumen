@@ -9,8 +9,23 @@ import {
   TranscriptLatencyMode,
   UsdAmount,
 } from './primitives.js';
+import { ProviderRateCard } from './providers.js';
 import { UsageRollup } from './usage.js';
 import { VendorId } from './vendor-routing.js';
+
+/** Create a missing live price; existing cards are never overwritten by this request. */
+export const CreateLiveRateCardRequest = ProviderRateCard.pick({
+  provider: true,
+  unitCostUsd: true,
+})
+  .extend({
+    sku: z.enum(['rt_standard', 'rt_enhanced']),
+    unit: z.literal('hour'),
+    source: z.string().trim().min(1).max(2048),
+    verified: z.literal(true),
+  })
+  .strict();
+export type CreateLiveRateCardRequest = z.infer<typeof CreateLiveRateCardRequest>;
 
 /** Partial update for a managed field policy (value, lock, allowed set). */
 function managedFieldUpdate<T extends z.ZodTypeAny>(schema: T) {

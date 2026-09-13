@@ -42,6 +42,7 @@ import {
   AdvanceConfigRolloutRequest,
   BulkUserConfigOverrideRequest,
   CreateConfigRolloutRequest,
+  CreateLiveRateCardRequest,
   CreatePlanRevisionRequest,
   ManualSpeechmaticsPortalSnapshotRequest,
   ManualVendorSnapshotRequest,
@@ -1851,6 +1852,44 @@ export function createApp(deps: AppDeps): Hono {
     const denied = adminDenied(c, auth);
     if (denied) return denied;
     return c.json({ rateCards: await deps.store.listRateCards() });
+  });
+
+  app.post('/admin/rate-cards', async (c) => {
+    const auth = await adminUser(c.req.header('authorization'), deps);
+    const denied = adminDenied(c, auth);
+    if (denied) return denied;
+    const body = CreateLiveRateCardRequest.safeParse(await safeJson(c));
+    if (!body.success) return c.json({ error: 'bad_request' }, 400);
+    const at = now();
+    const vendor = defaultVendorSeed(at).find((entry) => entry.id === body.data.provider);
+    if (!vendor?.capabilities.includes('stt.live')) {
+      return c.json({ error: 'live_provider_unsupported' }, 422);
+    }
+    const { verified: _verified, ...pricing } = body.data;
+    const card: ProviderRateCard = {
+      ...pricing,
+      id: randomUUID(),
+      effectiveFrom: at,
+      verifiedAt: at,
+    };
+    const created = await deps.store.createLiveRateCard(card, {
+      actorUserId:
+        typeof auth === 'object' && isPersistableUserId(auth.userId) ? auth.userId : null,
+      action: 'rate_card.create',
+      target: card.id,
+      detail: {
+        provider: card.provider,
+        sku: card.sku,
+        unit: card.unit,
+        unitCostUsd: card.unitCostUsd,
+        source: card.source,
+        verifiedAt: card.verifiedAt,
+      },
+    });
+    if (!created) {
+      return c.json({ error: 'rate_card_exists', provider: card.provider, sku: card.sku }, 409);
+    }
+    return c.json({ card }, 201);
   });
 
   // Vendor registry + effective routing for the operator console (LUM-0037/LUM-0043).

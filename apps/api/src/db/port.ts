@@ -34,6 +34,13 @@ export interface RoutingPolicySnapshot {
   policy: unknown | null;
 }
 
+export interface RateCardAuditInput {
+  actorUserId: string | null;
+  action: 'rate_card.create';
+  target: string;
+  detail: Record<string, unknown>;
+}
+
 export interface RoutingPolicyAuditInput {
   actorUserId: string | null;
   action: 'routing_policy.update' | 'routing_policy.repair';
@@ -244,6 +251,8 @@ export interface ControlPlaneStore {
 
   // Provider rate cards
   listRateCards(): Promise<ProviderRateCard[]>;
+  /** Create only; false when this live provider/SKU already exists. */
+  createLiveRateCard(card: ProviderRateCard, audit: RateCardAuditInput): Promise<boolean>;
   updateRateCard(card: ProviderRateCard): Promise<void>;
   deleteRateCard(id: string): Promise<boolean>;
 
