@@ -640,6 +640,22 @@ defaults**, **Capture system audio**, and the meeting-mute privacy option before
 starting. Microphone and spoken language lock during recording; system audio
 can be toggled during a live session.
 
+#### Transcript backup setup and reinstall
+
+In **Settings → Cloud & sync → Transcript backup**, a device without a local
+key offers **Unlock** and **Set up backup**. For a synthetic account that has
+never configured backup, choose **Set up backup**, enter and repeat the recovery
+passphrase, then **Save recovery passphrase**. For a reinstall, choose **Unlock**
+and enter the passphrase set on the previous device. Setup checks the remote
+account before creating a key; a failed lookup or existing backup must leave
+the device locked. Do not use **I have lost my passphrase** or acknowledge
+permanent loss merely to initialize a new account.
+
+Verify both routes in daybreak and a dark theme, including keyboard focus,
+short or mismatched passphrases, saving/disabled controls, and failure feedback.
+Use only a disposable synthetic account and data root; native IPC and cloud
+round trips require the native lane, not browser mock evidence.
+
 ### 4. Audio-source matrix
 
 Run sources independently before mixing them:

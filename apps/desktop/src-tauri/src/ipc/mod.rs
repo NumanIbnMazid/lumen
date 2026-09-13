@@ -20,5 +20,6 @@ pub mod session_chat;
 pub mod settings;
 pub mod supabase_auth;
 pub mod sync_queue;
+pub mod transcript_backup;
 pub mod transcription;
 pub mod vocabulary;

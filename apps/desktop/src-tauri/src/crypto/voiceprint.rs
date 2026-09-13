@@ -76,7 +76,7 @@ impl Dek {
         &self.0
     }
 
-    fn cipher(&self) -> Result<LessSafeKey, VoiceprintCryptoError> {
+    pub(crate) fn cipher(&self) -> Result<LessSafeKey, VoiceprintCryptoError> {
         UnboundKey::new(&AES_256_GCM, &self.0)
             .map(LessSafeKey::new)
             .map_err(|_| VoiceprintCryptoError::Kdf)
@@ -96,7 +96,11 @@ fn aad_for(profile_id: &str, model_tag: &str) -> Vec<u8> {
 }
 
 /// `[nonce(12) ‖ ciphertext ‖ tag(16)]`.
-fn seal(key: &LessSafeKey, aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, VoiceprintCryptoError> {
+pub(crate) fn seal(
+    key: &LessSafeKey,
+    aad: &[u8],
+    plaintext: &[u8],
+) -> Result<Vec<u8>, VoiceprintCryptoError> {
     let mut nonce_bytes = [0u8; NONCE_LEN];
     OsRng.fill_bytes(&mut nonce_bytes);
     let nonce = Nonce::assume_unique_for_key(nonce_bytes);
@@ -109,7 +113,11 @@ fn seal(key: &LessSafeKey, aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, Voic
     Ok(out)
 }
 
-fn open(key: &LessSafeKey, aad: &[u8], sealed: &[u8]) -> Result<Vec<u8>, VoiceprintCryptoError> {
+pub(crate) fn open(
+    key: &LessSafeKey,
+    aad: &[u8],
+    sealed: &[u8],
+) -> Result<Vec<u8>, VoiceprintCryptoError> {
     if sealed.len() < NONCE_LEN + TAG_LEN {
         return Err(VoiceprintCryptoError::Truncated);
     }

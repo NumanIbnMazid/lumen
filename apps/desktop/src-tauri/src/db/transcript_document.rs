@@ -768,6 +768,45 @@ pub(crate) fn apply_transcript_document_from_remote_pull_tx(
 
 /// Materialises relational transcript tables from remote JSON, then stores the **remote gzip
 /// bytes verbatim** so local `content` matches Turso (avoids re-gzip OCC loops at equal version).
+/// Adopts a remote transcript body only where this device has none (LUM-0269).
+///
+/// Used for pre-containment unsealed bodies. Those rows are the one chance an
+/// owner who reinstalled has of seeing an old meeting again, but they are also
+/// plaintext on a server and possibly years stale, so they are allowed to fill
+/// a hole and never to fill anything else. A meeting that already has a
+/// transcript here — sealed, newer, or edited — keeps it untouched, and no
+/// conflict is recorded, because there is no disagreement to resolve: this
+/// device simply already knows better.
+pub(crate) fn fill_transcript_document_if_absent_pull_tx(
+    tx: &Transaction<'_>,
+    row: &crate::sync::TranscriptDocumentPushRow,
+) -> Result<(), DbError> {
+    if meeting_locally_purged_conn(tx, &row.meeting_id)? {
+        return Ok(());
+    }
+    if !meeting_row_exists_conn(tx.deref(), &row.meeting_id)? {
+        return Ok(());
+    }
+    let local_has_body: bool = tx
+        .query_row(
+            "SELECT 1 FROM transcript_document
+             WHERE meeting_id = ?1 AND deleted_at IS NULL AND LENGTH(content) > 0",
+            params![row.meeting_id],
+            |_| Ok(true),
+        )
+        .optional()?
+        .unwrap_or(false);
+    if local_has_body {
+        return Ok(());
+    }
+    log::info!(
+        "transcript_document pull: recovering a pre-containment body for {} \
+         (no local transcript existed)",
+        row.meeting_id
+    );
+    adopt_transcript_document_from_remote_pull_tx(tx, row)
+}
+
 fn adopt_transcript_document_from_remote_pull_tx(
     tx: &Transaction<'_>,
     row: &crate::sync::TranscriptDocumentPushRow,
