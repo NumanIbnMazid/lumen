@@ -208,6 +208,7 @@ this queue true at once.
 | Ticket | Title | Track | Priority | Issue |
 | --- | --- | --- | --- | --- |
 | [LUM-0285](./tickets/desktop-quality/LUM-0285-a-host-led-call-absorbs-a-participant.md) | Two brief speakers merge on a degraded host-led call (located: the dominant speaker is not the attractor — two low-observation clusters collapse into each other) | desktop-quality | P1 | #403 |
+| [LUM-0264](./tickets/cloud/LUM-0264-folders-and-tags-never-leave-this-device.md) | Folders and tags never leave this device (2026-09-14: PR #347 convergence repairs independently accepted; integrating onto current main; exact parity and real two-device QA pending) | cloud-platform | P1 | #334 |
 | [LUM-0269](./tickets/cloud-platform/LUM-0269-a-reinstall-loses-every-transcript.md) | A reinstall loses every transcript, and the voice library forgets everyone (root cause measured: transcript bodies have never synced since the LUM-0160 containment) | cloud-platform | P0 | #344 |
 | [LUM-0224](./tickets/desktop-quality/LUM-0224-a-saved-meeting-never-benefits-from-a-later-speaker-fix.md) | A saved meeting never benefits from a later speaker fix (option B landed in branch: the saved transcript now says so; option A still the owner's call) | desktop-quality | P1 | #286 |
 | [LUM-0227](./tickets/desktop-quality/LUM-0227-copied-transcript-text-is-corrupted-by-the-display-layer.md) | Copied transcript text is corrupted by the display layer (clipboard half landed in branch; the ingest half is blocked on capturing a raw token stream per vendor) | desktop-quality | P1 | #289 |

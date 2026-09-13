@@ -241,6 +241,41 @@ CREATE TABLE IF NOT EXISTS voiceprint_key_escrow (
     row_version     INTEGER NOT NULL DEFAULT 1
 );
 
+CREATE TABLE IF NOT EXISTS folder (
+    id                  TEXT PRIMARY KEY,
+    name                TEXT NOT NULL,
+    user_id             TEXT,
+    created_at          INTEGER NOT NULL,
+    updated_at          INTEGER NOT NULL DEFAULT 0,
+    deleted_at          INTEGER,
+    origin_device_id    TEXT,
+    row_version         INTEGER NOT NULL DEFAULT 1
+);
+
+CREATE TABLE IF NOT EXISTS tag (
+    id                  TEXT PRIMARY KEY,
+    name                TEXT NOT NULL,
+    color               TEXT,
+    user_id             TEXT,
+    created_at          INTEGER NOT NULL,
+    updated_at          INTEGER NOT NULL DEFAULT 0,
+    deleted_at          INTEGER,
+    origin_device_id    TEXT,
+    row_version         INTEGER NOT NULL DEFAULT 1
+);
+
+CREATE TABLE IF NOT EXISTS meeting_tag (
+    meeting_id          TEXT NOT NULL,
+    tag_id              TEXT NOT NULL,
+    created_at          INTEGER NOT NULL DEFAULT 0,
+    user_id             TEXT,
+    updated_at          INTEGER NOT NULL DEFAULT 0,
+    deleted_at          INTEGER,
+    origin_device_id    TEXT,
+    row_version         INTEGER NOT NULL DEFAULT 1,
+    PRIMARY KEY (meeting_id, tag_id)
+);
+
 CREATE TABLE IF NOT EXISTS transcript_key_escrow (
     user_id         TEXT PRIMARY KEY,
     escrow_blob     BLOB NOT NULL,
@@ -304,7 +339,7 @@ const LEGACY_REMOTE_TABLE_DROPS: &[&str] = &["summary_document"];
 /// ADD COLUMN migrations for columns added after a table was first deployed.
 /// Errors are silently ignored — libSQL returns an error when the column
 /// already exists, which is the normal case after the first successful run.
-const REMOTE_COLUMN_MIGRATIONS: &[&str] = &[
+pub(crate) const REMOTE_COLUMN_MIGRATIONS: &[&str] = &[
     "ALTER TABLE summary ADD COLUMN model TEXT",
     "ALTER TABLE transcript_document ADD COLUMN model TEXT",
     "ALTER TABLE session_chat_message ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0",
@@ -318,7 +353,60 @@ const REMOTE_COLUMN_MIGRATIONS: &[&str] = &[
     "ALTER TABLE voice_profile ADD COLUMN encrypted_acoustic_embedding BLOB",
     "ALTER TABLE voice_profile ADD COLUMN acoustic_embedding_model TEXT",
     "ALTER TABLE voice_profile ADD COLUMN dek_key_id TEXT",
+    // Library organisation (LUM-0264) for remotes created before folders and
+    // tags existed. The two tables above are new CREATEs and need no ALTER;
+    // these two columns live on a `meeting` table that already exists.
+    "ALTER TABLE meeting ADD COLUMN folder_id TEXT",
+    "ALTER TABLE meeting ADD COLUMN folder_updated_at INTEGER",
+    "ALTER TABLE meeting ADD COLUMN calendar_attendees TEXT",
 ];
+
+/// An accepted write receives its sequence inside the same SQLite transaction
+/// as the row change. AUTOINCREMENT never reuses a consumed receipt, including
+/// after deletion. Keeping one receipt per physical row bounds ledger storage.
+/// Separate bootstrap avoids feeding trigger bodies through the DDL splitter.
+pub(crate) async fn ensure_organisation_change_log(
+    conn: &libsql::Connection,
+) -> Result<(), String> {
+    let tx = conn
+        .transaction_with_behavior(libsql::TransactionBehavior::Immediate)
+        .await
+        .map_err(|e| format!("organisation change migration begin: {e}"))?;
+    let result = async {
+        tx.execute("CREATE TABLE IF NOT EXISTS organisation_change (sequence INTEGER PRIMARY KEY AUTOINCREMENT, table_name TEXT NOT NULL, row_id TEXT NOT NULL, UNIQUE(table_name,row_id))", ()).await.map_err(|e|e.to_string())?;
+        for (table, new_key, old_key, key) in [
+            ("folder", "NEW.id", "OLD.id", "id"),
+            ("tag", "NEW.id", "OLD.id", "id"),
+            ("meeting_tag", "NEW.meeting_id || '|' || NEW.tag_id", "OLD.meeting_id || '|' || OLD.tag_id", "meeting_id || '|' || tag_id"),
+        ] {
+            for (event, key_expr) in [("INSERT",new_key),("UPDATE",new_key)] {
+                tx.execute(&format!("CREATE TRIGGER IF NOT EXISTS {table}_change_{} AFTER {event} ON {table} BEGIN
+                    DELETE FROM organisation_change WHERE table_name='{table}' AND row_id={key_expr};
+                    INSERT INTO organisation_change(table_name,row_id) VALUES ('{table}',{key_expr}); END",event.to_ascii_lowercase()),()).await.map_err(|e| e.to_string())?;
+            }
+            tx.execute(&format!("CREATE TRIGGER IF NOT EXISTS {table}_change_delete AFTER DELETE ON {table} BEGIN DELETE FROM organisation_change WHERE table_name='{table}' AND row_id={old_key}; END"),()).await.map_err(|e| e.to_string())?;
+            tx.execute(&format!("INSERT OR IGNORE INTO organisation_change(table_name,row_id) SELECT '{table}',{key} FROM {table} ORDER BY {key}"),()).await.map_err(|e|e.to_string())?;
+        }
+        tx.execute("CREATE TRIGGER IF NOT EXISTS meeting_change_insert AFTER INSERT ON meeting BEGIN
+            INSERT INTO organisation_change(table_name,row_id) VALUES ('meeting',NEW.id); END",()).await.map_err(|e|e.to_string())?;
+        tx.execute("CREATE TRIGGER IF NOT EXISTS meeting_change_update AFTER UPDATE ON meeting BEGIN
+            DELETE FROM organisation_change WHERE table_name='meeting' AND row_id=NEW.id;
+            INSERT INTO organisation_change(table_name,row_id) VALUES ('meeting',NEW.id); END",()).await.map_err(|e|e.to_string())?;
+        tx.execute("CREATE TRIGGER IF NOT EXISTS meeting_change_delete AFTER DELETE ON meeting BEGIN DELETE FROM organisation_change WHERE table_name='meeting' AND row_id=OLD.id; END",()).await.map_err(|e|e.to_string())?;
+        tx.execute("INSERT OR IGNORE INTO organisation_change(table_name,row_id) SELECT 'meeting',id FROM meeting ORDER BY id",()).await.map_err(|e|e.to_string())?;
+        Ok::<_,String>(())
+    }.await;
+    match result {
+        Ok(()) => tx
+            .commit()
+            .await
+            .map_err(|e| format!("organisation change migration commit: {e}")),
+        Err(error) => {
+            let _ = tx.rollback().await;
+            Err(format!("organisation change migration: {error}"))
+        }
+    }
+}
 
 /// Clears the in-process schema cache so the next [`ensure_schema`] re-applies DDL.
 /// Used when pull/push surfaces `no such table` for a table that should exist.
@@ -362,6 +450,7 @@ pub async fn ensure_schema() -> Result<(), String> {
         // which is the expected state after the first successful migration.
         let _ = conn.execute(stmt, ()).await;
     }
+    ensure_organisation_change_log(&conn).await?;
     SCHEMA_APPLIED.store(true, Ordering::Relaxed);
     log::info!("[lumen] cloud sync: Turso schema bootstrap complete");
     Ok(())
@@ -553,6 +642,20 @@ mod tests {
         assert!(TURSO_SCHEMA.contains("dek_key_id                   TEXT"));
         assert!(TURSO_SCHEMA.contains("CREATE TABLE IF NOT EXISTS voiceprint_key_escrow"));
         assert!(TURSO_SCHEMA.contains("CREATE TABLE IF NOT EXISTS transcript_key_escrow"));
+        for table in ["folder", "tag", "meeting_tag"] {
+            assert!(
+                TURSO_SCHEMA.contains(&format!("CREATE TABLE IF NOT EXISTS {table} (")),
+                "LUM-0264: {table} must exist remotely or its push fails on every tick"
+            );
+        }
+        for column in ["folder_id", "calendar_attendees"] {
+            assert!(
+                REMOTE_COLUMN_MIGRATIONS
+                    .iter()
+                    .any(|sql| sql.contains(&format!("meeting ADD COLUMN {column}"))),
+                "LUM-0264: an existing remote needs {column} added by ALTER"
+            );
+        }
         assert!(TURSO_SCHEMA.contains("escrow_blob     BLOB NOT NULL"));
         for col in [
             "encrypted_acoustic_embedding",
