@@ -899,6 +899,13 @@ async fn push_once_after_ping(db: &std::sync::Arc<crate::db::DbHandle>) -> Resul
     })
     .await;
 
+    let db_backlog = db.clone();
+    tokio::task::spawn_blocking(move || {
+        crate::ipc::transcript_backup::reconcile_installed_transcript_backup(&db_backlog)
+    })
+    .await
+    .map_err(|e| format!("transcript backlog join: {e}"))??;
+
     let db_claim = db.clone();
     let claimed = tokio::task::spawn_blocking(move || {
         db_claim.sync_claim_pending_push_batch(PUSH_BATCH_SIZE)
@@ -926,7 +933,13 @@ async fn push_once_after_ping(db: &std::sync::Arc<crate::db::DbHandle>) -> Resul
     let private_note_table = super::SyncPushTable::PrivateNote.as_str();
     let session_chat_message_table = super::SyncPushTable::SessionChatMessage.as_str();
     let mut unsupported: Vec<(String, String)> = Vec::new();
-    let mut suppressed_sensitive: Vec<(String, String)> = Vec::new();
+    let mut deferred_locked: Vec<(String, String)> = Vec::new();
+    // LUM-0269: transcripts can only be sealed by a device that holds the
+    // account key. Resolved once per tick rather than per row — it reads the OS
+    // keychain, and the answer cannot change mid-batch in any way that matters.
+    let transcript_key_present = super::supabase_auth::TranscriptActorSnapshot::capture()
+        .ok()
+        .is_some_and(|a| crate::crypto::transcript_key::load_library_dek(&a.user_id).is_some());
     let mut meeting_ids: Vec<String> = Vec::new();
     let mut device_ids: Vec<String> = Vec::new();
     let mut user_preferences_ids: Vec<String> = Vec::new();
@@ -955,14 +968,16 @@ async fn push_once_after_ping(db: &std::sync::Arc<crate::db::DbHandle>) -> Resul
             }
             t if t == recording_table => recording_ids.push(row.row_id.clone()),
             t if t == transcript_document_table => {
-                // LUM-0160: transcript bodies are gzip, not end-to-end sealed.
-                // A queue ACK is deliberate: retrying an egress-denied row
-                // forever would wedge every later sync item. Local edits will
-                // enqueue it again after a future sealed format is available.
-                if super::TRANSCRIPT_BODY_SYNC_ENABLED {
-                    transcript_document_meeting_ids.push(row.row_id.clone());
+                // LUM-0269 replaced LUM-0160's drop-on-the-floor with a defer.
+                // The old code ACKed the queue entry, which meant a transcript
+                // that could not be pushed was never pushed again — the reason a
+                // reinstall found nothing to restore. A locked device now leaves
+                // the row pending instead, so the backlog drains the moment the
+                // owner enters their recovery passphrase.
+                if !super::TRANSCRIPT_BODY_SYNC_ENABLED || !transcript_key_present {
+                    deferred_locked.push((row.table_name.clone(), row.row_id.clone()));
                 } else {
-                    suppressed_sensitive.push((row.table_name.clone(), row.row_id.clone()));
+                    transcript_document_meeting_ids.push(row.row_id.clone());
                 }
             }
             t if t == summary_table => summary_ids.push(row.row_id.clone()),
@@ -990,16 +1005,22 @@ async fn push_once_after_ping(db: &std::sync::Arc<crate::db::DbHandle>) -> Resul
         );
     }
 
-    if !suppressed_sensitive.is_empty() {
-        let count = suppressed_sensitive.len();
+    if !deferred_locked.is_empty() {
+        let count = deferred_locked.len();
         let dbu = db.clone();
-        let keys = suppressed_sensitive;
-        tokio::task::spawn_blocking(move || dbu.sync_drop_in_flight_rows(&keys))
-            .await
-            .map_err(|e| format!("drop egress-denied join: {e}"))?
-            .map_err(|e| format!("drop egress-denied: {e}"))?;
+        let keys = deferred_locked;
+        tokio::task::spawn_blocking(move || {
+            dbu.sync_revert_in_flight_to_pending_push(
+                &keys,
+                "transcript backup is locked on this device",
+            )
+        })
+        .await
+        .map_err(|e| format!("defer locked transcripts join: {e}"))?
+        .map_err(|e| format!("defer locked transcripts: {e}"))?;
         log::warn!(
-            "cloud sync push: withheld {count} unsealed transcript document(s); metadata sync continues"
+            "cloud sync push: {count} transcript document(s) are waiting for this device's \
+             recovery passphrase; everything else keeps syncing"
         );
     }
 
@@ -1814,6 +1835,19 @@ async fn push_once_after_ping(db: &std::sync::Arc<crate::db::DbHandle>) -> Resul
                     .ok();
                     continue;
                 };
+                if remote_row.was_legacy {
+                    let dbf = db.clone();
+                    tokio::task::spawn_blocking(move || {
+                        dbf.reconcile_legacy_transcript_push_conflict(
+                            &remote_row.actor,
+                            &remote_row.row,
+                        )
+                    })
+                    .await
+                    .map_err(|e| format!("legacy transcript conflict join: {e}"))??;
+                    continue;
+                }
+                let remote_row = remote_row.row;
                 let remote_version = remote_row.row_version;
                 let remote_blob = remote_row.content.to_vec();
                 if crate::db::transcript_blobs_semantically_equal(
@@ -2662,3 +2696,6 @@ mod last_successful_sync_persistence_tests {
         assert_eq!(last_successful_sync_at_unix_ms(), Some(1_700_000_000_000));
     }
 }
+
+#[cfg(test)]
+mod legacy_transcript_tests;

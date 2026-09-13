@@ -882,6 +882,92 @@ pub async fn fetch_voiceprint_escrow_remote(
     )))
 }
 
+/// LUM-0269: server escrow of the passphrase-wrapped transcript library DEK.
+/// Same shape and same guarantee as the voiceprint escrow above — one row per
+/// user, opaque to the service — but a separate row and a separate key, because
+/// transcript bodies and biometric templates must not share a compromise.
+pub(crate) const TRANSCRIPT_ESCROW_INSERT_SQL: &str =
+    "INSERT INTO transcript_key_escrow (user_id, escrow_blob, dek_key_id, created_at, updated_at) \
+     VALUES (?1, ?2, ?3, ?4, ?4) ON CONFLICT(user_id) DO NOTHING";
+pub(crate) const TRANSCRIPT_ESCROW_CAS_SQL: &str =
+    "UPDATE transcript_key_escrow SET escrow_blob = ?2, dek_key_id = ?3, updated_at = ?4, \
+     row_version = row_version + 1 WHERE user_id = ?1 AND dek_key_id = ?5 \
+     AND row_version = ?6 AND deleted_at IS NULL";
+const TRANSCRIPT_ESCROW_FETCH_SQL: &str =
+    "SELECT escrow_blob, dek_key_id, row_version FROM transcript_key_escrow \
+     WHERE user_id = ?1 AND deleted_at IS NULL";
+
+pub(crate) async fn publish_transcript_escrow_remote(
+    conn: &libsql::Connection,
+    user_id: &str,
+    escrow_blob: &[u8],
+    dek_key_id: &str,
+    expected: Option<(&str, i64)>,
+) -> Result<(), String> {
+    let changed = match expected {
+        None => {
+            remote_execute(
+                "transcript escrow initialize",
+                conn,
+                TRANSCRIPT_ESCROW_INSERT_SQL,
+                libsql::params![
+                    user_id,
+                    escrow_blob.to_vec(),
+                    dek_key_id,
+                    crate::db::now_ms()
+                ],
+            )
+            .await?
+        }
+        Some((key_id, version)) => {
+            remote_execute(
+                "transcript escrow compare and swap",
+                conn,
+                TRANSCRIPT_ESCROW_CAS_SQL,
+                libsql::params![
+                    user_id,
+                    escrow_blob.to_vec(),
+                    dek_key_id,
+                    crate::db::now_ms(),
+                    key_id,
+                    version
+                ],
+            )
+            .await?
+        }
+    };
+    if changed != 1 {
+        return Err("Transcript recovery changed on another device. Unlock with the current passphrase and retry.".into());
+    }
+    Ok(())
+}
+
+pub async fn fetch_transcript_escrow_remote(
+    conn: &libsql::Connection,
+    user_id: &str,
+) -> Result<Option<(Vec<u8>, String, i64)>, String> {
+    let mut rows = with_remote_timeout(
+        "transcript escrow fetch",
+        conn.query(
+            TRANSCRIPT_ESCROW_FETCH_SQL,
+            libsql::params![user_id.to_string()],
+        ),
+    )
+    .await?;
+    let Some(row) = rows
+        .next()
+        .await
+        .map_err(|e| format!("transcript escrow fetch row: {e}"))?
+    else {
+        return Ok(None);
+    };
+    Ok(Some((
+        row.get(0).map_err(|e| format!("{e}"))?,
+        row.get(1).map_err(|e| format!("{e}"))?,
+        row.get(2).map_err(|e| format!("{e}"))?,
+    )))
+}
+
 /// LUM-0078: writes the sealed voiceprint envelope for ONE profile — called by
 /// the push tick strictly for the `voiceprint_egress_scope` profile, after the
 /// base row upsert. Never called with `None` fields: absence of ciphertext
@@ -1185,31 +1271,123 @@ pub async fn upsert_recording_remote(
     Ok(())
 }
 
+/// The wire boundary for transcript bodies (LUM-0269).
+///
+/// One invariant, enforced here and nowhere else: **`TranscriptDocumentPushRow.content`
+/// is always plaintext gzip while it is in this process, and always sealed once
+/// it is on the wire.** Push seals in the bind, pull opens in the fetch, and
+/// every caller above — the OCC comparator, the conflict recorder, the healers,
+/// the materialiser — keeps working on gzip exactly as it did when body sync was
+/// disabled. Sealing further up would have meant teaching each of those about
+/// ciphertext; sealing further down is not possible.
+fn transcript_owner_for_wire(owner: Option<&str>, account: &str) -> Result<Option<String>, String> {
+    if account.is_empty() || owner.is_some_and(|owner| !owner.trim().is_empty() && owner != account)
+    {
+        return Err("Transcript belongs to a different account.".into());
+    }
+    Ok(Some(account.to_string()))
+}
+fn seal_body_for_wire(
+    meeting_id: &str,
+    body: &[u8],
+    account: &str,
+) -> Result<(Vec<u8>, String), String> {
+    seal_loaded_body(
+        meeting_id,
+        body,
+        crate::crypto::transcript_key::load_library_dek(account),
+    )
+}
+fn seal_loaded_body(
+    meeting_id: &str,
+    body: &[u8],
+    key: Option<(crate::crypto::voiceprint::Dek, String)>,
+) -> Result<(Vec<u8>, String), String> {
+    let Some((dek, id)) = key else {
+        return Err(
+            "transcript backup is locked on this device: set or restore a recovery passphrase \
+             before transcripts can sync"
+                .to_string(),
+        );
+    };
+    crate::crypto::transcript_seal::seal_transcript_body(&dek, meeting_id, body)
+        .map(|wire| (wire, id))
+        .map_err(|e| format!("transcript seal: {e}"))
+}
+
+/// Outcome of reading one body off the wire.
+pub(crate) enum WireBody {
+    /// Opened with this device's key, or a pre-containment unsealed body.
+    Plain { body: Vec<u8>, was_legacy: bool },
+    /// Sealed under a key this device does not hold. Local state must be kept.
+    Locked,
+}
+
+/// Opens a body that came off the wire.
+///
+/// A legacy pre-LUM-0160 gzip body is returned as-is and flagged. Those are
+/// bodies pushed before transcript sync was contained, and they are the only
+/// reason an owner who reinstalls today might get anything back at all. The
+/// caller decides what to do with the flag; this function does not silently
+/// treat unsealed remote bytes as equivalent to sealed ones.
+pub(crate) fn open_body_from_wire(meeting_id: &str, wire: &[u8], account: &str) -> WireBody {
+    use crate::crypto::transcript_seal as seal;
+    if seal::is_legacy_unsealed(wire) {
+        return WireBody::Plain {
+            body: wire.to_vec(),
+            was_legacy: true,
+        };
+    }
+    let Some((dek, _id)) = crate::crypto::transcript_key::load_library_dek(account) else {
+        return WireBody::Locked;
+    };
+    match seal::open_transcript_body(&dek, meeting_id, wire) {
+        Ok(body) => WireBody::Plain {
+            body,
+            was_legacy: false,
+        },
+        Err(e) => {
+            log::warn!("transcript body for {meeting_id} could not be opened: {e}");
+            WireBody::Locked
+        }
+    }
+}
+
 /// Upserts one `transcript_document` row (brief 0015 phase 4). `meeting_id` is the logical primary key.
+const TRANSCRIPT_FORCE_SQL: &str = "INSERT OR REPLACE INTO transcript_document (meeting_id, content, content_size, segment_count, \
+             doc_schema, row_version, user_id, updated_at, deleted_at, created_at, model) \
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11 \
+         WHERE EXISTS (SELECT 1 FROM transcript_key_escrow WHERE user_id = ?7 \
+         AND dek_key_id = ?12 AND deleted_at IS NULL)";
+const TRANSCRIPT_UPDATE_SQL: &str = "UPDATE transcript_document SET content = ?1, content_size = ?2, segment_count = ?3, \
+         doc_schema = ?4, row_version = ?5, user_id = ?6, updated_at = ?7, deleted_at = ?8, model = ?9 \
+         WHERE meeting_id = ?10 AND row_version < ?11 \
+         AND EXISTS (SELECT 1 FROM transcript_key_escrow WHERE user_id = ?6 \
+         AND dek_key_id = ?12 AND deleted_at IS NULL)";
+const TRANSCRIPT_INSERT_SQL: &str =
+    "INSERT OR IGNORE INTO transcript_document (meeting_id, content, content_size, segment_count, \
+         doc_schema, row_version, user_id, updated_at, deleted_at, created_at, model) \
+         SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11 \
+         WHERE EXISTS (SELECT 1 FROM transcript_key_escrow WHERE user_id = ?7 \
+         AND dek_key_id = ?12 AND deleted_at IS NULL)";
+
 pub async fn upsert_transcript_document_remote(
     conn: &libsql::Connection,
     row: &super::TranscriptDocumentPushRow,
 ) -> Result<super::UpsertOutcome, String> {
-    let user_id = row
-        .user_id
-        .clone()
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| {
-            let actor = crate::sync::cloud_sync_actor_user_id();
-            if actor.trim().is_empty() {
-                None
-            } else {
-                Some(actor)
-            }
-        });
-    let content: Vec<u8> = row.content.to_vec();
+    let _operation = crate::ipc::transcript_backup::TRANSCRIPT_KEY_OPERATION
+        .lock()
+        .await;
+    let actor = super::supabase_auth::TranscriptActorSnapshot::capture()?;
+    let user_id = transcript_owner_for_wire(row.user_id.as_deref(), &actor.user_id)?;
+    let (content, key_id) = actor.with_current(|| {
+        seal_body_for_wire(&row.meeting_id, row.content.as_ref(), &actor.user_id)
+    })?;
     if !occ_enabled() {
-        remote_execute(
+        let changed = remote_execute(
             "transcript_document upsert",
             conn,
-            "INSERT OR REPLACE INTO transcript_document (meeting_id, content, content_size, segment_count, \
-             doc_schema, row_version, user_id, updated_at, deleted_at, created_at, model) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            TRANSCRIPT_FORCE_SQL,
             (
                 row.meeting_id.clone(),
                 content,
@@ -1222,9 +1400,15 @@ pub async fn upsert_transcript_document_remote(
                 row.deleted_at,
                 row.created_at,
                 row.model.clone(),
+                key_id.clone(),
             ),
         )
         .await?;
+        if changed != 1 {
+            return Err(
+                "Transcript recovery key changed; unlock with its current passphrase.".into(),
+            );
+        }
         return Ok(super::UpsertOutcome::Applied);
     }
 
@@ -1237,9 +1421,7 @@ pub async fn upsert_transcript_document_remote(
     let updated = remote_execute(
         "transcript_document OCC update",
         conn,
-        "UPDATE transcript_document SET content = ?1, content_size = ?2, segment_count = ?3, \
-         doc_schema = ?4, row_version = ?5, user_id = ?6, updated_at = ?7, deleted_at = ?8, model = ?9 \
-         WHERE meeting_id = ?10 AND row_version < ?11",
+        TRANSCRIPT_UPDATE_SQL,
         (
             content.clone(),
             row.content_size,
@@ -1252,6 +1434,7 @@ pub async fn upsert_transcript_document_remote(
             row.model.clone(),
             row.meeting_id.clone(),
             threshold,
+            key_id.clone(),
         ),
     )
     .await?;
@@ -1262,9 +1445,7 @@ pub async fn upsert_transcript_document_remote(
     let inserted = remote_execute(
         "transcript_document OCC insert",
         conn,
-        "INSERT OR IGNORE INTO transcript_document (meeting_id, content, content_size, segment_count, \
-         doc_schema, row_version, user_id, updated_at, deleted_at, created_at, model) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        TRANSCRIPT_INSERT_SQL,
         (
             row.meeting_id.clone(),
             content,
@@ -1277,12 +1458,19 @@ pub async fn upsert_transcript_document_remote(
             row.deleted_at,
             row.created_at,
             row.model.clone(),
+            key_id.clone(),
         ),
     )
     .await?;
     if inserted > 0 {
         Ok(super::UpsertOutcome::Applied)
     } else {
+        let remote = fetch_transcript_escrow_remote(conn, &actor.user_id).await?;
+        if !remote.is_some_and(|(_, id, _)| id == key_id) {
+            return Err(
+                "Transcript recovery key changed; unlock with its current passphrase.".into(),
+            );
+        }
         Ok(super::UpsertOutcome::Conflict)
     }
 }
@@ -1292,25 +1480,18 @@ pub async fn upsert_transcript_document_remote_force(
     conn: &libsql::Connection,
     row: &super::TranscriptDocumentPushRow,
 ) -> Result<(), String> {
-    let user_id = row
-        .user_id
-        .clone()
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| {
-            let actor = crate::sync::cloud_sync_actor_user_id();
-            if actor.trim().is_empty() {
-                None
-            } else {
-                Some(actor)
-            }
-        });
-    let content: Vec<u8> = row.content.to_vec();
-    remote_execute(
+    let _operation = crate::ipc::transcript_backup::TRANSCRIPT_KEY_OPERATION
+        .lock()
+        .await;
+    let actor = super::supabase_auth::TranscriptActorSnapshot::capture()?;
+    let user_id = transcript_owner_for_wire(row.user_id.as_deref(), &actor.user_id)?;
+    let (content, key_id) = actor.with_current(|| {
+        seal_body_for_wire(&row.meeting_id, row.content.as_ref(), &actor.user_id)
+    })?;
+    let changed = remote_execute(
         "transcript_document force upsert",
         conn,
-        "INSERT OR REPLACE INTO transcript_document (meeting_id, content, content_size, segment_count, \
-         doc_schema, row_version, user_id, updated_at, deleted_at, created_at, model) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        TRANSCRIPT_FORCE_SQL,
         (
             row.meeting_id.clone(),
             content,
@@ -1323,9 +1504,13 @@ pub async fn upsert_transcript_document_remote_force(
             row.deleted_at,
             row.created_at,
             row.model.clone(),
+            key_id.clone(),
         ),
     )
     .await?;
+    if changed != 1 {
+        return Err("Transcript recovery key changed; unlock with its current passphrase.".into());
+    }
     Ok(())
 }
 
@@ -2327,10 +2512,17 @@ pub(crate) fn transcript_document_pull_watermark(row: &super::TranscriptDocument
     row.updated_at
 }
 
-pub async fn fetch_transcript_document_by_meeting_remote(
+pub(crate) struct FetchedTranscriptDocument {
+    pub row: super::TranscriptDocumentPushRow,
+    pub was_legacy: bool,
+    pub actor: super::supabase_auth::TranscriptActorSnapshot,
+}
+
+pub(crate) async fn fetch_transcript_document_by_meeting_remote(
     conn: &libsql::Connection,
     meeting_id: &str,
-) -> Result<Option<super::TranscriptDocumentPushRow>, String> {
+) -> Result<Option<FetchedTranscriptDocument>, String> {
+    let actor = super::supabase_auth::TranscriptActorSnapshot::capture()?;
     let mut rows = with_remote_timeout(
         "transcript_document by meeting",
         conn.query(
@@ -2348,56 +2540,12 @@ pub async fn fetch_transcript_document_by_meeting_remote(
     else {
         return Ok(None);
     };
-    Ok(Some(super::TranscriptDocumentPushRow {
-        meeting_id: row.get(0).map_err(|e| format!("{e}"))?,
-        content: {
-            let v: Vec<u8> = row.get(1).map_err(|e| format!("{e}"))?;
-            std::sync::Arc::<[u8]>::from(v)
-        },
-        content_size: row.get(2).map_err(|e| format!("{e}"))?,
-        segment_count: row.get(3).map_err(|e| format!("{e}"))?,
-        doc_schema: row.get(4).map_err(|e| format!("{e}"))?,
-        row_version: row.get(5).map_err(|e| format!("{e}"))?,
-        user_id: row.get(6).map_err(|e| format!("{e}"))?,
-        updated_at: row.get(7).map_err(|e| format!("{e}"))?,
-        deleted_at: row.get(8).map_err(|e| format!("{e}"))?,
-        created_at: row.get(9).map_err(|e| format!("{e}"))?,
-        model: row.get(10).map_err(|e| format!("{e}"))?,
-    }))
-}
-
-pub async fn fetch_transcript_documents_changed_since_remote(
-    conn: &libsql::Connection,
-    scope_user_id: &str,
-    since_exclusive: i64,
-    _since_last_id: &str,
-    limit: i64,
-) -> Result<Vec<super::TranscriptDocumentPushRow>, String> {
-    let mut rows = conn
-        .query(
-            "SELECT meeting_id, content, content_size, segment_count, doc_schema, row_version, \
-             user_id, updated_at, deleted_at, created_at, model \
-             FROM transcript_document \
-             WHERE updated_at > ?1 \
-               AND (?2 = '' OR user_id = ?3 OR TRIM(COALESCE(user_id, '')) = '') \
-             ORDER BY updated_at ASC \
-             LIMIT ?4",
-            libsql::params![since_exclusive, scope_user_id, scope_user_id, limit],
-        )
-        .await
-        .map_err(|e| format!("libsql transcript_document pull: {e}"))?;
-    let mut out = Vec::new();
-    while let Some(row) = rows
-        .next()
-        .await
-        .map_err(|e| format!("libsql transcript_document pull row: {e}"))?
-    {
-        out.push(super::TranscriptDocumentPushRow {
-            meeting_id: row.get(0).map_err(|e| format!("{e}"))?,
-            content: {
-                let v: Vec<u8> = row.get(1).map_err(|e| format!("{e}"))?;
-                std::sync::Arc::<[u8]>::from(v)
-            },
+    let meeting_id_col: String = row.get(0).map_err(|e| format!("{e}"))?;
+    let wire: Vec<u8> = row.get(1).map_err(|e| format!("{e}"))?;
+    open_fetched_transcript_document(
+        super::TranscriptDocumentPushRow {
+            meeting_id: meeting_id_col,
+            content: wire.into(),
             content_size: row.get(2).map_err(|e| format!("{e}"))?,
             segment_count: row.get(3).map_err(|e| format!("{e}"))?,
             doc_schema: row.get(4).map_err(|e| format!("{e}"))?,
@@ -2407,9 +2555,121 @@ pub async fn fetch_transcript_documents_changed_since_remote(
             deleted_at: row.get(8).map_err(|e| format!("{e}"))?,
             created_at: row.get(9).map_err(|e| format!("{e}"))?,
             model: row.get(10).map_err(|e| format!("{e}"))?,
-        });
+        },
+        actor,
+    )
+}
+
+/// Decode the single-document response without discarding its wire provenance.
+/// Locked bodies stay absent; neither ciphertext nor a changed actor is adopted.
+pub(crate) fn open_fetched_transcript_document(
+    mut row: super::TranscriptDocumentPushRow,
+    actor: super::supabase_auth::TranscriptActorSnapshot,
+) -> Result<Option<FetchedTranscriptDocument>, String> {
+    actor.ensure_current()?;
+    transcript_owner_for_wire(row.user_id.as_deref(), &actor.user_id)?;
+    let WireBody::Plain { body, was_legacy } =
+        open_body_from_wire(&row.meeting_id, &row.content, &actor.user_id)
+    else {
+        return Ok(None);
+    };
+    row.content = body.into();
+    Ok(Some(FetchedTranscriptDocument {
+        row,
+        was_legacy,
+        actor,
+    }))
+}
+
+/// One page of remote transcript documents, already opened.
+pub(crate) struct TranscriptPullBatch {
+    /// Rows whose body this device could read. Content is plaintext gzip.
+    pub rows: Vec<super::TranscriptDocumentPushRow>,
+    /// Of those, the meeting ids whose remote body was a pre-containment
+    /// unsealed blob. The caller adopts these fill-only.
+    pub legacy_meeting_ids: std::collections::HashSet<String>,
+    /// Rows seen but not readable with this device's key.
+    pub locked: usize,
+    /// Highest watermark across every row seen, readable or not.
+    ///
+    /// The cursor advances on this rather than on `rows`, so a permanently
+    /// unreadable row — sealed by a key the account has since reset — costs one
+    /// transcript instead of wedging every later pull behind it forever.
+    pub max_watermark: Option<(i64, String)>,
+}
+
+pub(crate) const TRANSCRIPT_PULL_SQL: &str =
+    "SELECT meeting_id, content, content_size, segment_count, doc_schema, row_version, \
+     user_id, updated_at, deleted_at, created_at, model FROM transcript_document \
+     WHERE (updated_at > ?1 OR (updated_at = ?1 AND meeting_id > ?2)) \
+       AND (user_id = ?3 OR TRIM(COALESCE(user_id, '')) = '') \
+     ORDER BY updated_at ASC, meeting_id ASC LIMIT ?4";
+
+pub(crate) async fn fetch_transcript_documents_changed_since_remote(
+    conn: &libsql::Connection,
+    scope_user_id: &str,
+    since_exclusive: i64,
+    since_last_id: &str,
+    limit: i64,
+) -> Result<TranscriptPullBatch, String> {
+    if scope_user_id.is_empty() {
+        return Err("Transcript account is missing.".into());
     }
-    Ok(out)
+    let mut rows = conn
+        .query(
+            TRANSCRIPT_PULL_SQL,
+            libsql::params![since_exclusive, since_last_id, scope_user_id, limit],
+        )
+        .await
+        .map_err(|e| format!("libsql transcript_document pull: {e}"))?;
+    let mut batch = TranscriptPullBatch {
+        rows: Vec::new(),
+        legacy_meeting_ids: std::collections::HashSet::new(),
+        locked: 0,
+        max_watermark: None,
+    };
+    while let Some(row) = rows
+        .next()
+        .await
+        .map_err(|e| format!("libsql transcript_document pull row: {e}"))?
+    {
+        let meeting_id: String = row.get(0).map_err(|e| format!("{e}"))?;
+        let wire: Vec<u8> = row.get(1).map_err(|e| format!("{e}"))?;
+        let updated_at: i64 = row.get(7).map_err(|e| format!("{e}"))?;
+        let created_at: i64 = row.get(9).map_err(|e| format!("{e}"))?;
+        let (body, was_legacy) = match open_body_from_wire(&meeting_id, &wire, scope_user_id) {
+            WireBody::Plain { body, was_legacy } => (body, was_legacy),
+            WireBody::Locked => {
+                batch.locked += 1;
+                // Restoring any key rewinds this account's transcript cursor,
+                // so a transient wrong key never permanently consumes a row.
+                batch.max_watermark = Some((updated_at, meeting_id));
+                continue;
+            }
+        };
+        if was_legacy {
+            batch.legacy_meeting_ids.insert(meeting_id.clone());
+        }
+        batch.rows.push(super::TranscriptDocumentPushRow {
+            meeting_id,
+            content: std::sync::Arc::<[u8]>::from(body),
+            content_size: row.get(2).map_err(|e| format!("{e}"))?,
+            segment_count: row.get(3).map_err(|e| format!("{e}"))?,
+            doc_schema: row.get(4).map_err(|e| format!("{e}"))?,
+            row_version: row.get(5).map_err(|e| format!("{e}"))?,
+            user_id: row.get(6).map_err(|e| format!("{e}"))?,
+            updated_at,
+            deleted_at: row.get(8).map_err(|e| format!("{e}"))?,
+            created_at,
+            model: row.get(10).map_err(|e| format!("{e}"))?,
+        });
+        let last = batch.rows.last().expect("just pushed");
+        batch.max_watermark = Some((
+            transcript_document_pull_watermark(last),
+            last.meeting_id.clone(),
+        ));
+    }
+    Ok(batch)
 }
 
 pub(crate) fn summary_pull_watermark(row: &super::SummaryPushRow) -> i64 {
@@ -4336,5 +4596,475 @@ mod occ_guard_tests {
             plain_tick2.is_empty(),
             "plain cursor permanently skips the tied row (F2)"
         );
+    }
+
+    // ── LUM-0269: what actually lands in the remote transcript column ──────
+    //
+    // The rule these guard is one sentence: a transcript body is sealed before
+    // it is bound, and the only thing that can produce a bind value is
+    // `seal_body_for_wire`. LUM-0160 was filed because that was not true.
+
+    /// Stand-in for the remote `transcript_document` table, matching the DDL in
+    /// `turso_bootstrap`. Same technique the voice_profile tests above use: run
+    /// the real SQL constant against local SQLite and inspect what it stored.
+    fn transcript_conn() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE transcript_document (meeting_id TEXT PRIMARY KEY, content BLOB NOT NULL, \
+             content_size INTEGER NOT NULL DEFAULT 0, segment_count INTEGER NOT NULL DEFAULT 0, \
+             doc_schema INTEGER NOT NULL DEFAULT 1, row_version INTEGER NOT NULL DEFAULT 1, \
+             user_id TEXT, updated_at INTEGER, deleted_at INTEGER, created_at INTEGER NOT NULL, \
+             model TEXT);",
+        )
+        .unwrap();
+        conn
+    }
+
+    const CANARY: &str = "Wilhelmina Ashgrove-Petrov said the quarterly numbers were wrong";
+
+    fn canary_body() -> Vec<u8> {
+        let json = format!(r#"{{"schema":1,"segments":[{{"id":"s1","text":"{CANARY}"}}]}}"#);
+        crate::db::document_codec::gzip_json_bytes(json.as_bytes()).unwrap()
+    }
+
+    #[test]
+    fn a_sealed_body_stored_remotely_yields_no_canary_and_no_gzip_magic() {
+        let conn = transcript_conn();
+        let dek = crate::crypto::voiceprint::Dek::generate();
+        let sealed =
+            crate::crypto::transcript_seal::seal_transcript_body(&dek, "m-1", &canary_body())
+                .unwrap();
+        conn.execute(
+            "INSERT INTO transcript_document (meeting_id, content, content_size, segment_count, \
+             doc_schema, row_version, user_id, updated_at, deleted_at, created_at, model) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                "m-1",
+                sealed,
+                0_i64,
+                1_i64,
+                1_i64,
+                1_i64,
+                "u1",
+                1_i64,
+                None::<i64>,
+                1_i64,
+                None::<String>
+            ],
+        )
+        .unwrap();
+
+        let stored: Vec<u8> = conn
+            .query_row(
+                "SELECT content FROM transcript_document WHERE meeting_id='m-1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+
+        // The service holds these bytes. Nothing legible may be in them.
+        assert!(
+            !stored.windows(CANARY.len()).any(|w| w == CANARY.as_bytes()),
+            "the canary sentence survived into the remote column"
+        );
+        for fragment in ["Wilhelmina", "Ashgrove", "quarterly"] {
+            assert!(
+                !stored
+                    .windows(fragment.len())
+                    .any(|w| w == fragment.as_bytes()),
+                "{fragment:?} survived into the remote column"
+            );
+        }
+        assert!(
+            !crate::crypto::transcript_seal::is_legacy_unsealed(&stored),
+            "remote bytes must not be a bare gzip stream"
+        );
+        assert!(crate::crypto::transcript_seal::is_sealed(&stored));
+
+        // And it is still the same transcript when it comes back.
+        let opened =
+            crate::crypto::transcript_seal::open_transcript_body(&dek, "m-1", &stored).unwrap();
+        let json = crate::db::document_codec::gunzip_json_bytes(&opened).unwrap();
+        assert!(String::from_utf8(json).unwrap().contains(CANARY));
+    }
+
+    /// The structural half of the guarantee. A canary test proves the sealed
+    /// path is sealed; it cannot prove someone did not add a *second*,
+    /// unsealed bind next to it. This reads the module's own source and
+    /// asserts every transcript push still funnels through the one helper —
+    /// the same shape as the "base OCC statements must not touch biometric
+    /// columns" guard above, and the check that would have caught LUM-0160.
+    #[test]
+    fn every_transcript_push_binds_through_the_sealing_helper() {
+        let src = include_str!("turso.rs");
+        // Needles are assembled at runtime so this test does not match its own
+        // source and quietly inflate every count it checks.
+        let sealing_bind = format!("{}{}", "seal_body_for_wire(&row.", "meeting_id");
+        let raw_bind = format!("{}{}", "row.content.", "to_vec()");
+        let sealed_binds = src.matches(sealing_bind.as_str()).count();
+        assert_eq!(
+            sealed_binds, 2,
+            "expected exactly the OCC and force push paths to seal; \
+             a new transcript push must seal too"
+        );
+        for stmt in [
+            "INSERT OR REPLACE INTO transcript_document",
+            "UPDATE transcript_document SET content",
+            "INSERT OR IGNORE INTO transcript_document",
+        ] {
+            assert!(
+                src.contains(stmt),
+                "push statement {stmt:?} moved or was renamed"
+            );
+        }
+        assert!(
+            !src.contains(raw_bind.as_str()),
+            "a transcript body was bound without sealing it"
+        );
+    }
+
+    #[test]
+    fn a_locked_device_refuses_to_seal_rather_than_pushing_plaintext() {
+        // Fails closed: with no key the helper errors, and the push path
+        // propagates that instead of falling back to the raw body.
+        let err = super::seal_loaded_body("m-1", &canary_body(), None).unwrap_err();
+        assert!(
+            err.contains("locked"),
+            "a locked device must say so, got {err:?}"
+        );
+    }
+    #[test]
+    fn transcript_cursor_consumes_all_equal_timestamp_pages_exactly_once() {
+        let conn = transcript_conn();
+        for i in 0..301 {
+            conn.execute("INSERT INTO transcript_document(meeting_id,content,user_id,updated_at,created_at) VALUES(?1,?2,'account-a',100,100)",
+                params![format!("meeting-{i:04}"), vec![0_u8]]).unwrap();
+        }
+        let mut cursor = (0_i64, String::new());
+        let mut seen = std::collections::HashSet::new();
+        loop {
+            let page: Vec<(String, i64)> = conn
+                .prepare(super::TRANSCRIPT_PULL_SQL)
+                .unwrap()
+                .query_map(params![cursor.0, cursor.1, "account-a", 100], |r| {
+                    Ok((r.get(0)?, r.get(7)?))
+                })
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            if page.is_empty() {
+                break;
+            }
+            for (id, time) in page {
+                assert!(seen.insert(id.clone()));
+                cursor = (time, id);
+            }
+        }
+        assert_eq!(seen.len(), 301);
+    }
+    #[test]
+    fn transcript_escrow_first_setup_and_rewrap_reset_are_compare_and_swap() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE transcript_key_escrow(user_id TEXT PRIMARY KEY,escrow_blob BLOB,dek_key_id TEXT,created_at INTEGER,updated_at INTEGER,deleted_at INTEGER,row_version INTEGER NOT NULL DEFAULT 1)").unwrap();
+        // Both devices observed no row; only the winner may install its key.
+        for _ in 0..2 {
+            assert_eq!(
+                conn.query_row("SELECT COUNT(*) FROM transcript_key_escrow", [], |r| r
+                    .get::<_, i64>(0))
+                    .unwrap(),
+                0
+            );
+        }
+        assert_eq!(
+            conn.execute(
+                super::TRANSCRIPT_ESCROW_INSERT_SQL,
+                params!["account-a", vec![1_u8], "key-a", 100]
+            )
+            .unwrap(),
+            1
+        );
+        assert_eq!(
+            conn.execute(
+                super::TRANSCRIPT_ESCROW_INSERT_SQL,
+                params!["account-a", vec![2_u8], "key-b", 100]
+            )
+            .unwrap(),
+            0
+        );
+        // Reset wins version 1. An older rewrap must not restore the old key.
+        assert_eq!(
+            conn.execute(
+                super::TRANSCRIPT_ESCROW_CAS_SQL,
+                params!["account-a", vec![3_u8], "key-c", 101, "key-a", 1]
+            )
+            .unwrap(),
+            1
+        );
+        assert_eq!(
+            conn.execute(
+                super::TRANSCRIPT_ESCROW_CAS_SQL,
+                params!["account-a", vec![4_u8], "key-a", 102, "key-a", 1]
+            )
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            conn.query_row("SELECT dek_key_id FROM transcript_key_escrow", [], |r| {
+                r.get::<_, String>(0)
+            })
+            .unwrap(),
+            "key-c"
+        );
+        assert_eq!(
+            conn.execute(
+                super::TRANSCRIPT_ESCROW_CAS_SQL,
+                params!["account-b", vec![5_u8], "key-c", 103, "key-c", 2]
+            )
+            .unwrap(),
+            0
+        );
+    }
+    #[test]
+    fn transcript_wire_refuses_another_accounts_rows() {
+        assert!(super::transcript_owner_for_wire(Some("account-a"), "account-b").is_err());
+        assert!(super::transcript_owner_for_wire(None, "").is_err());
+        assert_eq!(
+            super::transcript_owner_for_wire(Some("account-a"), "account-a")
+                .unwrap()
+                .as_deref(),
+            Some("account-a")
+        );
+    }
+    #[test]
+    fn transcript_first_setup_race_installs_only_the_winners_key() {
+        let dir = std::env::temp_dir().join(format!("lumen-escrow-race-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let database = dir.join("remote.sqlite");
+        let conn = Connection::open(&database).unwrap();
+        conn.execute_batch("CREATE TABLE transcript_key_escrow(user_id TEXT PRIMARY KEY,escrow_blob BLOB,dek_key_id TEXT,created_at INTEGER,updated_at INTEGER,deleted_at INTEGER,row_version INTEGER NOT NULL DEFAULT 1)").unwrap();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let mut threads = Vec::new();
+        for index in 0..2 {
+            let database = database.clone();
+            let device = dir.join(format!("device-{index}"));
+            let barrier = barrier.clone();
+            threads.push(std::thread::spawn(move || {
+                let conn = Connection::open(database).unwrap();
+                conn.busy_timeout(std::time::Duration::from_secs(5))
+                    .unwrap();
+                let count: i64 = conn
+                    .query_row("SELECT COUNT(*) FROM transcript_key_escrow", [], |r| {
+                        r.get(0)
+                    })
+                    .unwrap();
+                assert_eq!(count, 0);
+                let (key, id) = crate::crypto::transcript_key::mint_library_dek();
+                let escrow =
+                    crate::crypto::voiceprint::escrow_dek(&key, "synthetic recovery passphrase")
+                        .unwrap();
+                barrier.wait();
+                let won = conn
+                    .execute(
+                        super::TRANSCRIPT_ESCROW_INSERT_SQL,
+                        params!["account-a", escrow.as_bytes(), id, 100],
+                    )
+                    .unwrap()
+                    == 1;
+                if won {
+                    crate::crypto::transcript_key::install_library_dek_in(
+                        &device,
+                        "account-a",
+                        &key,
+                        &id,
+                    )
+                    .unwrap();
+                }
+                assert_eq!(
+                    crate::crypto::transcript_key::load_library_dek_in(&device, "account-a")
+                        .is_some(),
+                    won
+                );
+                (won, key, id)
+            }));
+        }
+        let devices: Vec<_> = threads
+            .into_iter()
+            .map(|thread| thread.join().unwrap())
+            .collect();
+        assert_eq!(devices.iter().filter(|(won, _, _)| *won).count(), 1);
+        let (blob, id): (Vec<u8>, String) = conn
+            .query_row(
+                "SELECT escrow_blob,dek_key_id FROM transcript_key_escrow",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        let recovered = crate::crypto::voiceprint::recover_dek(
+            &crate::crypto::voiceprint::EscrowBlob::from_bytes(blob),
+            "synthetic recovery passphrase",
+        )
+        .unwrap();
+        let (_, winner, winner_id) = devices.iter().find(|(won, _, _)| *won).unwrap();
+        assert_eq!(&id, winner_id);
+        let body = crate::db::document_codec::gzip_json_bytes(b"{}").unwrap();
+        let wire = crate::crypto::transcript_seal::seal_transcript_body(
+            winner,
+            "synthetic-meeting",
+            &body,
+        )
+        .unwrap();
+        assert_eq!(
+            crate::crypto::transcript_seal::open_transcript_body(
+                &recovered,
+                "synthetic-meeting",
+                &wire
+            )
+            .unwrap(),
+            body
+        );
+        drop(conn);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn transcript_push_sql_refuses_a_reset_or_another_accounts_key() {
+        let conn = transcript_conn();
+        conn.execute_batch("CREATE TABLE transcript_key_escrow(user_id TEXT PRIMARY KEY,dek_key_id TEXT,deleted_at INTEGER); INSERT INTO transcript_key_escrow VALUES('account-a','current-key',NULL)").unwrap();
+        for statement in [super::TRANSCRIPT_FORCE_SQL, super::TRANSCRIPT_INSERT_SQL] {
+            assert_eq!(
+                conn.execute(
+                    statement,
+                    params![
+                        "m-1",
+                        vec![1_u8],
+                        1,
+                        1,
+                        1,
+                        1,
+                        "account-a",
+                        100,
+                        None::<i64>,
+                        100,
+                        None::<String>,
+                        "rejected-key"
+                    ]
+                )
+                .unwrap(),
+                0
+            );
+            assert_eq!(
+                conn.execute(
+                    statement,
+                    params![
+                        "m-1",
+                        vec![1_u8],
+                        1,
+                        1,
+                        1,
+                        1,
+                        "account-b",
+                        100,
+                        None::<i64>,
+                        100,
+                        None::<String>,
+                        "current-key"
+                    ]
+                )
+                .unwrap(),
+                0
+            );
+        }
+        assert_eq!(
+            conn.execute(
+                super::TRANSCRIPT_INSERT_SQL,
+                params![
+                    "m-1",
+                    vec![1_u8],
+                    1,
+                    1,
+                    1,
+                    1,
+                    "account-a",
+                    100,
+                    None::<i64>,
+                    100,
+                    None::<String>,
+                    "current-key"
+                ]
+            )
+            .unwrap(),
+            1
+        );
+        assert_eq!(
+            conn.execute(
+                super::TRANSCRIPT_UPDATE_SQL,
+                params![
+                    vec![2_u8],
+                    1,
+                    1,
+                    1,
+                    2,
+                    "account-a",
+                    101,
+                    None::<i64>,
+                    None::<String>,
+                    "m-1",
+                    2,
+                    "rejected-key"
+                ]
+            )
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            conn.execute(
+                super::TRANSCRIPT_UPDATE_SQL,
+                params![
+                    vec![2_u8],
+                    1,
+                    1,
+                    1,
+                    2,
+                    "account-a",
+                    101,
+                    None::<i64>,
+                    None::<String>,
+                    "m-1",
+                    2,
+                    "current-key"
+                ]
+            )
+            .unwrap(),
+            1
+        );
+        conn.execute(
+            "UPDATE transcript_key_escrow SET dek_key_id='reset-key'",
+            [],
+        )
+        .unwrap();
+        assert_eq!(
+            conn.execute(
+                super::TRANSCRIPT_FORCE_SQL,
+                params![
+                    "m-1",
+                    vec![3_u8],
+                    1,
+                    1,
+                    1,
+                    3,
+                    "account-a",
+                    102,
+                    None::<i64>,
+                    100,
+                    None::<String>,
+                    "current-key"
+                ]
+            )
+            .unwrap(),
+            0
+        );
+        let stored: Vec<u8> = conn
+            .query_row("SELECT content FROM transcript_document", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(stored, vec![2_u8]);
     }
 }

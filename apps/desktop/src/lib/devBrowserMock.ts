@@ -595,6 +595,19 @@ function systemAudioBlockedInQaLane(): boolean {
 
 const QA_SYSTEM_AUDIO_REASON =
   'macOS Screen Recording permission not granted — open System Settings → Privacy & Security → Screen & System Audio Recording, enable Lumen, then restart the app.';
+// LUM-0269 design-QA: the transcript-backup section has four distinct states
+// (no sync, locked, backing-up-without-escrow, fully on) and each needs to be
+// reachable in the browser lane. Starting locked is deliberate — that is what a
+// reinstalled machine actually looks like, and it is the state the section was
+// built for.
+let transcriptBackupMockState = {
+  syncConfigured: true,
+  keyPresent: false,
+  escrowSet: false,
+  escrowSetAtMs: null as number | null,
+  recordingsStayOnDevice: true,
+  minPassphraseChars: 10,
+};
 
 function mockInvoke(cmd: string, args?: unknown): Promise<unknown> {
   // Event plugin: `listen` records the (event → handler-id) mapping so the live
@@ -1075,6 +1088,22 @@ function mockInvoke(cmd: string, args?: unknown): Promise<unknown> {
   if (cmd === 'set_voiceprint_recovery_passphrase' || cmd === 'restore_voiceprint_dek') {
     voiceprintSyncMockState = { ...voiceprintSyncMockState, escrowSet: true };
     return Promise.resolve({ ...voiceprintSyncMockState });
+  }
+  if (cmd === 'get_transcript_backup_state') {
+    return Promise.resolve({ ...transcriptBackupMockState });
+  }
+  if (
+    cmd === 'set_transcript_recovery_passphrase' ||
+    cmd === 'restore_transcript_key' ||
+    cmd === 'reset_transcript_key'
+  ) {
+    transcriptBackupMockState = {
+      ...transcriptBackupMockState,
+      keyPresent: true,
+      escrowSet: true,
+      escrowSetAtMs: 1_790_000_000_000,
+    };
+    return Promise.resolve({ ...transcriptBackupMockState });
   }
   // Browser mock has no recorded audio: report a well-formed playback failure
   // so the Audio Playback tab renders its honest unavailable card (instead of

@@ -402,6 +402,7 @@ pub fn seed_debug_api_session_from_env() -> bool {
     let Some(debug_session) = debug_api_session(&token, &user_id, unix_now_secs()) else {
         return false;
     };
+    SESSION_GENERATION.fetch_add(1, Ordering::SeqCst);
     *session = Some(debug_session);
     true
 }
@@ -709,7 +710,7 @@ fn persist_new_session(resp: GoTrueTokenResponse) -> Result<SupabaseAuthStatus, 
         refresh_token: session.refresh_token.clone(),
     })?;
     // Audit F6: poison-resilient assign via `session_guard_recoverable`.
-    *session_guard_recoverable() = Some(session);
+    replace_session(Some(session));
     auth_status()
 }
 
@@ -1076,7 +1077,7 @@ async fn refresh_with_token(refresh_token: &str) -> Result<SupabaseSession, Stri
 pub fn sign_out() -> Result<(), String> {
     delete_persisted_refresh_payload();
     // Audit F6: poison-resilient assign.
-    *session_guard_recoverable() = None;
+    replace_session(None);
     Ok(())
 }
 
@@ -1211,6 +1212,58 @@ pub fn auth_status() -> Result<SupabaseAuthStatus, String> {
         user_email,
         supabase_url_configured,
     })
+}
+
+/// Captures the authenticated account for a transcript operation. Credentials
+/// and session generation never travel to logs or the frontend.
+pub(crate) struct TranscriptActorSnapshot {
+    pub user_id: String,
+    token: zeroize::Zeroizing<String>,
+    generation: u64,
+}
+static SESSION_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+fn replace_session(value: Option<SupabaseSession>) {
+    let mut held = session_guard_recoverable();
+    SESSION_GENERATION.fetch_add(1, Ordering::SeqCst);
+    *held = value;
+}
+impl TranscriptActorSnapshot {
+    pub fn capture() -> Result<Self, String> {
+        let held = session_guard_recoverable();
+        let session = held
+            .as_ref()
+            .ok_or("Sign in to manage transcript backups.")?;
+        if session.user_id.trim().is_empty()
+            || session.user_id.trim() != session.user_id
+            || session.access_token.is_empty()
+            || unix_now_secs() >= session.expires_at_unix
+        {
+            return Err("Sign in again to manage transcript backups.".into());
+        }
+        Ok(Self {
+            user_id: session.user_id.clone(),
+            token: zeroize::Zeroizing::new(session.access_token.clone()),
+            generation: SESSION_GENERATION.load(Ordering::SeqCst),
+        })
+    }
+    pub fn with_current<T>(&self, action: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+        let held = session_guard_recoverable();
+        let matches = held.as_ref().is_some_and(|session| {
+            session.user_id == self.user_id
+                && session.access_token == *self.token
+                && unix_now_secs() < session.expires_at_unix
+                && SESSION_GENERATION.load(Ordering::SeqCst) == self.generation
+        });
+        if !matches {
+            return Err("Account session changed; retry the transcript operation.".into());
+        }
+        // Hold the session lock through the local commit. Sign-out cannot
+        // interleave between validation and installing an account's key.
+        action()
+    }
+    pub fn ensure_current(&self) -> Result<(), String> {
+        self.with_current(|| Ok(()))
+    }
 }
 
 /// Stable account id for Turso pull cursors when signed in.
@@ -1348,7 +1401,7 @@ pub async fn ensure_fresh_access_token() -> Result<(), String> {
     };
     let session = refresh_with_token(&refresh_token).await?;
     // Audit F6: poison-resilient assign.
-    *session_guard_recoverable() = Some(session);
+    replace_session(Some(session));
     Ok(())
 }
 
@@ -1370,7 +1423,7 @@ pub async fn restore_session_from_disk() -> Result<(), String> {
     };
     let session = refresh_with_token(&p.refresh_token).await?;
     // Audit F6: poison-resilient assign.
-    *session_guard_recoverable() = Some(session);
+    replace_session(Some(session));
     Ok(())
 }
 
@@ -1389,7 +1442,7 @@ pub fn test_session_guard() -> std::sync::MutexGuard<'static, ()> {
 /// never erase the owner's refresh token or keychain entry through `sign_out`.
 #[cfg(test)]
 pub fn test_reset_session_and_disk() {
-    *session_guard_recoverable() = None;
+    replace_session(None);
     *crate::sync_util::safe_lock(&TEST_REFRESH_TOKEN) = None;
 }
 
@@ -1403,26 +1456,26 @@ pub fn test_seed_session_with_access_token(access_token: &str) {
 #[cfg(test)]
 pub fn test_seed_session_for_user_with_access_token(user_id: &str, access_token: &str) {
     let now = unix_now_secs();
-    *session_mtx().lock().expect("lock") = Some(SupabaseSession {
+    replace_session(Some(SupabaseSession {
         user_id: user_id.into(),
         email: Some("tester@example.com".into()),
         access_token: access_token.into(),
         refresh_token: "test-refresh-token".into(),
         expires_at_unix: now + 10_000,
-    });
+    }));
 }
 
 /// Seeds a session whose JWT expires in `secs_left` seconds (may be negative for already-expired).
 #[cfg(test)]
 pub fn test_seed_session_expiring_in_secs(access_token: &str, secs_left: i64) {
     let now = unix_now_secs();
-    *session_mtx().lock().expect("lock") = Some(SupabaseSession {
+    replace_session(Some(SupabaseSession {
         user_id: "test-user-id".into(),
         email: Some("tester@example.com".into()),
         access_token: access_token.into(),
         refresh_token: "test-refresh-token".into(),
         expires_at_unix: now + secs_left,
-    });
+    }));
 }
 
 #[cfg(test)]
@@ -1707,5 +1760,38 @@ mod refresh_payload_persistence_tests {
             & 0o777;
         assert_eq!(mode, 0o600);
         let _ = std::fs::remove_file(&path);
+    }
+}
+
+#[cfg(test)]
+mod transcript_actor_tests {
+    use super::*;
+    #[test]
+    fn transcript_actor_rejects_empty_expired_and_changed_sessions() {
+        let _guard = test_session_guard();
+        replace_session(None);
+        assert!(TranscriptActorSnapshot::capture().is_err());
+        test_seed_session_for_user_with_access_token("", "synthetic");
+        assert!(TranscriptActorSnapshot::capture().is_err());
+        test_seed_session_expiring_in_secs("synthetic", -1);
+        assert!(TranscriptActorSnapshot::capture().is_err());
+        test_seed_session_for_user_with_access_token("account-a", "synthetic");
+        let actor = TranscriptActorSnapshot::capture().unwrap();
+        assert!(actor.ensure_current().is_ok());
+        test_seed_session_for_user_with_access_token("account-b", "synthetic-b");
+        let mut committed = false;
+        assert!(actor
+            .with_current(|| {
+                committed = true;
+                Ok(())
+            })
+            .is_err());
+        assert!(!committed);
+        test_seed_session_for_user_with_access_token("account-a", "synthetic");
+        assert!(
+            actor.ensure_current().is_err(),
+            "A to B to A must invalidate an outstanding operation"
+        );
+        replace_session(None);
     }
 }

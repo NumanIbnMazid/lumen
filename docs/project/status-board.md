@@ -1,10 +1,19 @@
 # Lumen ticket status board
 
-**Updated:** 2026-08-27
+**Updated:** 2026-09-09
 
 This board is a compact status index. Detailed scope, acceptance criteria, and verification evidence live in each ticket. Repository evidence must use registered public-labelled or fully synthetic fixtures; private runtime data and raw agent handoffs are prohibited.
 
 **Rule:** Update the ticket, GitHub issue, Project fields, and this board together whenever status changes.
+
+## Transcript recovery review repair — 2026-09-09
+
+LUM-0269 / #344 remains In Progress. PR #345 now has repairs for account-bound
+key storage, concurrent escrow setup/reset, and transcript cursor recovery.
+The focused Rust gate passed 268 tests and Settings interaction passed 8.
+Four existing Rust lint failures on the older PR base still require combined
+verification; no merge or completion is claimed. The Project item is present,
+unarchived, and verified In Progress in both status fields.
 
 ## Speaker identity is decided against the roster's own noise floor — 2026-08-27
 
@@ -199,6 +208,7 @@ this queue true at once.
 | Ticket | Title | Track | Priority | Issue |
 | --- | --- | --- | --- | --- |
 | [LUM-0285](./tickets/desktop-quality/LUM-0285-a-host-led-call-absorbs-a-participant.md) | Two brief speakers merge on a degraded host-led call (located: the dominant speaker is not the attractor — two low-observation clusters collapse into each other) | desktop-quality | P1 | #403 |
+| [LUM-0269](./tickets/cloud-platform/LUM-0269-a-reinstall-loses-every-transcript.md) | A reinstall loses every transcript, and the voice library forgets everyone (root cause measured: transcript bodies have never synced since the LUM-0160 containment) | cloud-platform | P0 | #344 |
 | [LUM-0224](./tickets/desktop-quality/LUM-0224-a-saved-meeting-never-benefits-from-a-later-speaker-fix.md) | A saved meeting never benefits from a later speaker fix (option B landed in branch: the saved transcript now says so; option A still the owner's call) | desktop-quality | P1 | #286 |
 | [LUM-0227](./tickets/desktop-quality/LUM-0227-copied-transcript-text-is-corrupted-by-the-display-layer.md) | Copied transcript text is corrupted by the display layer (clipboard half landed in branch; the ingest half is blocked on capturing a raw token stream per vendor) | desktop-quality | P1 | #289 |
 | [LUM-0228](./tickets/desktop-quality/LUM-0228-a-block-of-one-speakers-lines-can-only-be-corrected-one-row-at-a-time.md) | A block of one speaker's lines can only be corrected one row at a time (landed in branch: the block header now changes the whole block's speaker) | desktop-quality | P1 | #290 |

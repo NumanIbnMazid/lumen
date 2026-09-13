@@ -241,6 +241,16 @@ CREATE TABLE IF NOT EXISTS voiceprint_key_escrow (
     row_version     INTEGER NOT NULL DEFAULT 1
 );
 
+CREATE TABLE IF NOT EXISTS transcript_key_escrow (
+    user_id         TEXT PRIMARY KEY,
+    escrow_blob     BLOB NOT NULL,
+    dek_key_id      TEXT NOT NULL,
+    created_at      INTEGER NOT NULL,
+    updated_at      INTEGER,
+    deleted_at      INTEGER,
+    row_version     INTEGER NOT NULL DEFAULT 1
+);
+
 CREATE TABLE IF NOT EXISTS summary_custom_template (
     id                  TEXT PRIMARY KEY,
     user_id             TEXT NOT NULL,
@@ -542,6 +552,7 @@ mod tests {
         assert!(TURSO_SCHEMA.contains("encrypted_acoustic_embedding BLOB"));
         assert!(TURSO_SCHEMA.contains("dek_key_id                   TEXT"));
         assert!(TURSO_SCHEMA.contains("CREATE TABLE IF NOT EXISTS voiceprint_key_escrow"));
+        assert!(TURSO_SCHEMA.contains("CREATE TABLE IF NOT EXISTS transcript_key_escrow"));
         assert!(TURSO_SCHEMA.contains("escrow_blob     BLOB NOT NULL"));
         for col in [
             "encrypted_acoustic_embedding",

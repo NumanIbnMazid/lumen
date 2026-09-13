@@ -133,9 +133,22 @@ pub enum SyncPushTable {
     SessionChatMessage,
 }
 
-/// LUM-0160: legacy transcript documents contain unsealed gzip bodies. This
-/// stays false until a versioned, end-to-end sealed wire format ships.
-pub const TRANSCRIPT_BODY_SYNC_ENABLED: bool = false;
+/// Transcript bodies may leave this device (LUM-0269).
+///
+/// LUM-0160 pinned this to `false` because the body reached the sync service as
+/// plain gzip. That containment was correct and it was also expensive: with
+/// bodies never uploaded, a reinstall restored a meeting list and nothing else,
+/// and every derived surface — segments, `speaker` rows, voice-library session
+/// counts, search — came back empty, because all of them are materialised from
+/// the document.
+///
+/// The versioned sealed wire format the containment was waiting for now exists
+/// in [`crate::crypto::transcript_seal`], keyed by an account-scoped DEK that a
+/// new device recovers from a passphrase escrow rather than minting. The seal
+/// is applied at exactly one place — `turso::seal_body_for_wire` — which fails
+/// closed when this device holds no key, so flipping this flag cannot put an
+/// unsealed body on the wire.
+pub const TRANSCRIPT_BODY_SYNC_ENABLED: bool = true;
 
 impl SyncPushTable {
     pub const fn as_str(self) -> &'static str {
