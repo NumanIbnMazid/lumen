@@ -805,8 +805,15 @@ for (const vendor of MEETING_VENDORS) {
       let hiddenChars = 0;
       let hiddenInTrailingRow = 0;
 
+      // The live hook retains its cache across frames. A fresh cache per frame
+      // measures reload grouping, which cannot recover overwritten legacy keys.
+      let liveCache = EMPTY_GROUPING_CACHE;
+      const label = speakers ? captionLabelFor(speakers) : null;
       for (const [index, frame] of captured().entries()) {
-        const now = render(frame).map((sentence) => ({ id: sentence.id, text: sentence.text }));
+        liveCache = regroupIncrementally(liveCache, frame.map(toSegment));
+        const now = coalesceTrailingProvisionalTurn(liveCache.sentences, (id) =>
+          label ? isProvisionalRowSpeaker(id, label) : id === null
+        ).map((sentence) => ({ id: sentence.id, text: sentence.text }));
 
         // Everything but the last row has settled; the last is still in flight.
         //

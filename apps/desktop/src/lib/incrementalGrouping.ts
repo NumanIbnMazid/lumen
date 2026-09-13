@@ -1,4 +1,5 @@
 import type { TranscriptSegment } from '../hooks/useTranscript.js';
+import { legacyBoundaryPresentation } from './legacyBoundaryPresentation.js';
 import { sourceAttributionKind } from './sourceAttribution.js';
 import { type Sentence, groupIntoSentencesWithSpans } from './transcript.js';
 import { normalizePresentation } from './transcriptPresentation.js';
@@ -26,11 +27,10 @@ export const EMPTY_GROUPING_CACHE: GroupingCache = {
 /**
  * Regroup `next` reusing as much of `cache` as is provably identical.
  *
- * Kept as a pure function rather than living inside the hook so the incremental
- * path can be tested against a full regroup directly. A cache that quietly
- * disagrees with `groupIntoSentences` would show the user one transcript live
- * and a different one after a reload, so equivalence is the property that
- * matters and it needs to be checkable without a renderer.
+ * Ordinary updates match a full regroup. Legacy boundary migration also
+ * preserves previously witnessed display containers in the cache, so late
+ * receipts do not make live paragraphs jump. That view history is not persisted
+ * and may differ after reload; current text and speaker ownership remain exact.
  */
 export function regroupIncrementally(
   cache: GroupingCache,
@@ -40,6 +40,21 @@ export function regroupIncrementally(
 
   if (next.some((row) => row.presentation != null)) {
     return regroupPresentation(cache, next);
+  }
+  const legacyView = legacyBoundaryPresentation(cache, next);
+  if (legacyView) {
+    const grouped = groupIntoSentencesWithSpans(legacyView.rows);
+    const oldById = new Map(cache.sentences.map((sentence) => [sentence.id, sentence]));
+    const result: GroupingCache = {
+      segments: next,
+      sentences: grouped.sentences.map((sentence) => {
+        const previous = oldById.get(sentence.id);
+        return previous && samePresentationSentence(previous, sentence) ? previous : sentence;
+      }),
+      firstSegmentIndex: grouped.firstSegmentIndex,
+    };
+    legacyView.remember(result);
+    return result;
   }
   const prev = cache.segments;
   let common = 0;
