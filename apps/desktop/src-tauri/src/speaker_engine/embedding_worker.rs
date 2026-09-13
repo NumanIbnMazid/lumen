@@ -1803,212 +1803,18 @@ fn worker_loop(
                     consecutive_errors = 0;
                     had_embedding = true;
                     let sub_cluster = if job.label.is_empty() {
-                        // Already decided for this local speaker in this window:
-                        // fold the audio in and reuse the answer, so the group
-                        // cannot split itself across clusters.
-                        let already = group_cluster.iter().find(|(origin, _)| {
-                            segmented.origin.same_speaker_as(*origin) == Some(true)
-                        });
-                        if let Some((_, id)) = already {
-                            let id = id.clone();
-                            // The group's verdict is a PRIOR, never an override.
-                            //
-                            // Ask this turn's own audio first: `attribute_turn_to_
-                            // known_voice` matches an existing voice and can never
-                            // originate one. If it recognises somebody, that is
-                            // acoustic evidence about THIS audio and it wins —
-                            // including when it names a different person from the
-                            // group. pyannote resolves up to three speakers per
-                            // window and is not always right about which run is
-                            // whose; forcing every member onto the group's answer
-                            // made a wrong grouping outrank a correct recognition,
-                            // and speakers the engine used to identify correctly
-                            // stopped being identified at all (owner report,
-                            // 2026-08-07, Soniox).
-                            //
-                            // Only when this turn's audio says nothing — the short
-                            // or padded fragment the grouping exists for — does the
-                            // group answer for it.
-                            //
-                            // Either way the cluster learns only from audio that is
-                            // mostly this speaker's: a padded window is partly the
-                            // neighbours' voices, and folding it would trade one
-                            // mislabelled row for a permanently dragged centroid
-                            // (LUM-0192). That is why recognition and learning are
-                            // two calls here. They used to be one on the recognised
-                            // side — `attribute_turn_to_known_voice` folded its own
-                            // match — so an unmatched padded fragment was protected
-                            // while a *matched* one, the same borrowed audio, was
-                            // folded into whoever it resembled.
-                            //
-                            // "Mostly", not "only": a non-padded turn may have
-                            // survived brief interjections, so up to a bounded
-                            // share of its frames (each stretch ≤ ~0.1 s, aggregate
-                            // under a third even adversarially — segmentation.rs,
-                            // MAX_SURVIVED_OVERLAP_FRAMES) can carry a second
-                            // voice. Measured on AMI the centroid effect is nil
-                            // (confusion flat); if that ever moves, the lever is
-                            // carrying the overlapped share on the turn and
-                            // refusing to teach above a threshold, not padding.
-                            bind_same_window_group_turn(
-                                &buf,
-                                &embedding,
-                                turn,
-                                segmented.origin,
-                                &group_cluster,
-                                &id,
-                            )
-                        } else {
-                            // A padded window is partly the neighbours' voices, so it
-                            // may recognise someone but must not declare a new person
-                            // (LUM-0192).
-                            let decided = if turn.is_padded() {
-                                // pyannote already told us, inside this same window,
-                                // that a sibling now bound to a different cluster is
-                                // NOT this speaker. A padded window borrows exactly
-                                // that sibling's audio, so acoustic resemblance to
-                                // their cluster is what padding produces by
-                                // construction, not evidence about who this is.
-                                //
-                                // `acoustic_candidate_for_turn` additionally refuses
-                                // the recognition attempt outright when the window
-                                // crossed into a DIFFERENT local speaker's frames
-                                // (LUM-0265) — the cannot-link origination door below
-                                // is untouched, since it can only mint a NEW cluster,
-                                // and only when pyannote's own verdict says so.
-                                let candidate = acoustic_candidate_for_turn(&buf, &embedding, turn);
-                                let refused = refuse_match_bound_to_a_cannot_link_sibling(
-                                    candidate,
-                                    segmented.origin,
-                                    &group_cluster,
-                                );
-                                // Recognition found nobody it may keep — either
-                                // no match at all, or only the sibling it must
-                                // not borrow. Try the ORIGINATION door instead of
-                                // giving up: when pyannote's own verdict for
-                                // THIS turn, against a sibling already decided in
-                                // this SAME window, is a genuine cannot-link,
-                                // that verdict stands in for the second acoustic
-                                // sighting `attribute_turn_to_known_voice` can
-                                // never demand on its own (see the two "Known
-                                // risk" paragraphs on `attribute_turn_with_
-                                // cannot_link`'s doc comment before touching
-                                // this). `cannot_link_verdict_from_group` can
-                                // only ever produce `Some(false)` or `None` —
-                                // never `Some(true)` — so this call site cannot
-                                // spell a must-link or an absent opinion as a
-                                // cannot-link.
-                                //
-                                // The retry re-runs the identical nearest-cluster
-                                // search against `st.clusters`, which nothing
-                                // between the two calls mutates, so a refused
-                                // match resurfaces unchanged and must be refused
-                                // again here — this is what stops a wrong
-                                // recognition from slipping back in through the
-                                // origination door rather than being redundant
-                                // with the refusal above.
-                                //
-                                // Cluster state only, though: whenever this retry
-                                // goes on to originate, `attribute_turn_to_
-                                // known_voice` above has already reached
-                                // `EngineState::corroborate_pending_voice` on
-                                // this same embedding (same `distinct` verdict,
-                                // its own `cannot_link` is hardcoded `false`) and
-                                // pushed it onto `pending_voices`. The retry then
-                                // originates through `cannot_link`, which
-                                // short-circuits past the second
-                                // `corroborate_pending_voice` call and never
-                                // drains that push — this caller hits the
-                                // "short-circuiting never drains the pending
-                                // sighting" Known risk on `attribute_turn_with_
-                                // cannot_link`'s doc comment on every cannot-link
-                                // origination, not only sometimes.
-                                refused.or_else(|| {
-                                    attribute_padded_turn_via_cannot_link_door(
-                                        &buf,
-                                        &embedding,
-                                        segmented.origin,
-                                        &group_cluster,
-                                    )
-                                })
-                            } else {
-                                // LUM-0244: unpadded origination is gated on
-                                // corroboration now — one odd window (a mixed
-                                // boundary, a cough) no longer mints a phantom
-                                // `A{n}` that lives for the rest of the
-                                // meeting. A genuinely new voice speaks again
-                                // one context later and originates then, and
-                                // this first sighting's span is re-pointed to
-                                // the cluster at that moment instead of
-                                // staying "Unknown speaker" forever.
-                                match assign_unpadded_group_turn(&buf, &embedding, segmented.origin, &group_cluster) {
-                                    crate::speaker_engine::AcousticAssignment::Matched(id) => {
-                                        Some(id)
-                                    }
-                                    crate::speaker_engine::AcousticAssignment::Originated(id) => {
-                                        if let Some(sighting) =
-                                            take_corroborating_sighting(
-                                                &mut pending_first_sightings,
-                                                &embedding,
-                                            )
-                                        {
-                                            // The born cluster must not start
-                                            // life at one observation when the
-                                            // voice was already heard twice:
-                                            // fold the corroborated first
-                                            // sighting in, so the cluster
-                                            // carries the same evidence it
-                                            // would have had without the gate
-                                            // — the authority-grade bars (and
-                                            // the acoustically-distinct
-                                            // promotion escape) measure it
-                                            // fairly.
-                                            attach_remembered_sighting(&buf, &id, &sighting);
-                                        }
-                                        Some(id)
-                                    }
-                                    crate::speaker_engine::AcousticAssignment::PendingFirstSighting => {
-                                        remember_first_sighting(
-                                            &mut pending_first_sightings,
-                                            PendingFirstSighting {
-                                                embedding: embedding.clone(),
-                                                start_ms: acoustic_start_ms + (a as i64) / 16,
-                                                end_ms: acoustic_start_ms + (b as i64) / 16,
-                                            },
-                                        );
-                                        buf.record_unresolved_local_speaker_segment(
-                                            acoustic_start_ms + (a as i64) / 16,
-                                            acoustic_start_ms + (b as i64) / 16,
-                                        );
-                                        None
-                                    }
-                                    crate::speaker_engine::AcousticAssignment::Refused => {
-                                        // The gray zone can never name this
-                                        // speaker, but the segmenter and the
-                                        // embedder agree someone spoke here —
-                                        // the same unresolved marker the
-                                        // padded neither-door path records.
-                                        buf.record_unresolved_local_speaker_segment(
-                                            acoustic_start_ms + (a as i64) / 16,
-                                            acoustic_start_ms + (b as i64) / 16,
-                                        );
-                                        None
-                                    }
-                                }
-                            };
-                            if decided.is_none() && turn.is_padded() {
-                                // Neither door named this speaker, but the
-                                // segmenter and the embedder agree someone
-                                // spoke here. Record that much rather than
-                                // dropping the span outright — see
-                                // `record_unresolved_local_speaker_segment`.
-                                buf.record_unresolved_local_speaker_segment(
-                                    acoustic_start_ms + (a as i64) / 16,
-                                    acoustic_start_ms + (b as i64) / 16,
-                                );
-                            }
-                            decided
-                        }
+                        resolve_local_group_turn(
+                            &buf,
+                            &embedding,
+                            turn,
+                            segmented.origin,
+                            &group_cluster,
+                            &mut pending_first_sightings,
+                            (
+                                acoustic_start_ms + (a as i64) / 16,
+                                acoustic_start_ms + (b as i64) / 16,
+                            ),
+                        )
                     } else {
                         source_correction::observe_labelled_source(
                             &buf,
@@ -3959,6 +3765,70 @@ fn assign_unpadded_group_turn(
     buf.assign_corroborated_excluding(embedding, &excluded)
 }
 
+/// Apply a local run once. Clean own-speech evidence uses the ordinary typed
+/// admission path even when segmentation groups it with an earlier voice.
+/// Only a padded run may borrow a same-window prior without teaching it.
+fn resolve_local_group_turn(
+    buf: &LiveTranscriptBuffer,
+    embedding: &[f32],
+    turn: &segmentation::SpeakerTurn,
+    origin: segmentation::TurnOrigin,
+    groups: &[(segmentation::TurnOrigin, String)],
+    pending: &mut Vec<PendingFirstSighting>,
+    (start_ms, end_ms): (i64, i64),
+) -> Option<String> {
+    use crate::speaker_engine::AcousticAssignment;
+    let selected = if turn.is_padded() {
+        if let Some((_, prior)) = groups
+            .iter()
+            .find(|(sibling, _)| origin.same_speaker_as(*sibling) == Some(true))
+        {
+            bind_same_window_group_turn(buf, embedding, turn, origin, groups, prior)
+        } else {
+            refuse_match_bound_to_a_cannot_link_sibling(
+                acoustic_candidate_for_turn(buf, embedding, turn),
+                origin,
+                groups,
+            )
+            .or_else(|| attribute_padded_turn_via_cannot_link_door(buf, embedding, origin, groups))
+        }
+    } else {
+        match assign_unpadded_group_turn(buf, embedding, origin, groups) {
+            AcousticAssignment::Matched(id) => Some(id),
+            AcousticAssignment::Originated(id) => {
+                if let Some(sighting) = take_corroborating_sighting(pending, embedding) {
+                    attach_remembered_sighting(buf, &id, &sighting);
+                }
+                Some(id)
+            }
+            AcousticAssignment::PendingFirstSighting => {
+                // The general recovery queue cannot carry segmentation exclusions
+                // through later cluster merges. Leave such spans unresolved; only
+                // independent source evidence may recover them safely.
+                if !groups
+                    .iter()
+                    .any(|(sibling, _)| origin.same_speaker_as(*sibling) == Some(false))
+                {
+                    remember_first_sighting(
+                        pending,
+                        PendingFirstSighting {
+                            embedding: embedding.to_vec(),
+                            start_ms,
+                            end_ms,
+                        },
+                    );
+                }
+                None
+            }
+            AcousticAssignment::Refused => None,
+        }
+    };
+    if selected.is_none() {
+        buf.record_unresolved_local_speaker_segment(start_ms, end_ms);
+    }
+    selected
+}
+
 /// Resolve a run with an independently established same-window sibling.
 /// Contaminated embeddings may reuse that prior but never teach or veto it.
 fn bind_same_window_group_turn(
@@ -3969,9 +3839,10 @@ fn bind_same_window_group_turn(
     groups: &[(segmentation::TurnOrigin, String)],
     prior: &str,
 ) -> Option<String> {
-    if !groups
-        .iter()
-        .any(|(sibling, id)| origin.same_speaker_as(*sibling) == Some(true) && id == prior)
+    if !turn.is_padded()
+        || !groups
+            .iter()
+            .any(|(sibling, id)| origin.same_speaker_as(*sibling) == Some(true) && id == prior)
     {
         return None;
     }
@@ -3993,7 +3864,7 @@ fn bind_same_window_group_turn(
         return None;
     }
     let chosen = candidate.as_deref().unwrap_or(prior);
-    buf.attach_embedding_to_cluster(chosen, embedding, !turn.is_padded())
+    buf.attach_embedding_to_cluster(chosen, embedding, false)
         .then(|| chosen.to_string())
 }
 
@@ -4221,11 +4092,11 @@ mod worker_tests {
         pump_local_context_clock_once, receive_next_work, record_boundary_commit_attempt,
         record_boundary_commit_outcome, record_boundary_inference_outcome,
         record_boundary_job_consumption, refuse_match_bound_to_a_cannot_link_sibling,
-        remember_group_identity, select_boundary_ranges, test_job_channel, AcousticEngineStatus,
-        AcousticJob, BoundaryCommitCounterOutcome, BoundaryInputs, EmbeddingJobSender,
-        EmbeddingWorkerMessage, LocalBoundaryEmbedding, LocalBoundaryJob, LocalContextClock,
-        PendingFirstSighting, PriorityEmbeddingWorkerMessage, TurnJob, WorkerInput,
-        EARLY_FIRST_CONTEXT_MS, MAX_BORROWED_FRACTION_FOR_IDENTITY,
+        remember_group_identity, resolve_local_group_turn, select_boundary_ranges,
+        test_job_channel, AcousticEngineStatus, AcousticJob, BoundaryCommitCounterOutcome,
+        BoundaryInputs, EmbeddingJobSender, EmbeddingWorkerMessage, LocalBoundaryEmbedding,
+        LocalBoundaryJob, LocalContextClock, PendingFirstSighting, PriorityEmbeddingWorkerMessage,
+        TurnJob, WorkerInput, EARLY_FIRST_CONTEXT_MS, MAX_BORROWED_FRACTION_FOR_IDENTITY,
     };
     use crate::live_transcript_buffer::{
         BoundaryStability, LiveTranscriptBuffer, SonioxBoundaryPipelineCounter,
@@ -4437,6 +4308,148 @@ mod worker_tests {
     }
 
     #[test]
+    fn same_window_cannot_link_survives_pending_stop_drain() {
+        let buffer = Arc::new(LiveTranscriptBuffer::new(
+            "same-window-stop-exclusion".into(),
+        ));
+        let a = vec![1.0, 0.0, 0.0, 0.0];
+        let b = vec![0.0, 1.0, 0.0, 0.0];
+        let aid = buffer.assign_turn_acoustically(&a).unwrap();
+        let bid = buffer.assign_turn_acoustically(&b).unwrap();
+        let before_a = buffer.embedding_for_speaker(&aid);
+        let before_b = buffer.embedding_for_speaker(&bid);
+        let origin = TurnOrigin {
+            window: 0,
+            local_speaker: 1,
+        };
+        let other = TurnOrigin {
+            window: 0,
+            local_speaker: 2,
+        };
+        let groups = vec![(origin, aid.clone()), (other, bid.clone())];
+        let turn = SpeakerTurn {
+            start: 0,
+            end: 32000,
+            embed_start: 0,
+            embed_end: 32000,
+            embed_crossed_speaker: false,
+        };
+        let mut pending = Vec::new();
+        assert_eq!(
+            resolve_local_group_turn(&buffer, &b, &turn, origin, &groups, &mut pending, (0, 2000)),
+            None
+        );
+        assert!(
+            pending.is_empty(),
+            "cannot-link evidence must not enter unconstrained recovery"
+        );
+        assert_eq!(buffer.embedding_for_speaker(&aid), before_a);
+        assert_eq!(buffer.embedding_for_speaker(&bid), before_b);
+        // A real cluster merge retires the excluded ID before deferred work.
+        // No remembered span may then regain authority under the survivor.
+        let speakers = buffer.snapshot_speakers();
+        let target = speakers.iter().find(|row| row.id == aid).unwrap().clone();
+        let old_label = speakers
+            .iter()
+            .find(|row| row.id == bid)
+            .unwrap()
+            .label
+            .clone();
+        assert!(buffer.redirect_diarization_label_to_speaker(&old_label, target, "manual_merge"));
+        assert!(buffer.embedding_for_speaker(&bid).is_none());
+        let after_merge = buffer.embedding_for_speaker(&aid);
+        drain_pending_first_sightings(&buffer, &mut pending);
+        assert!(pending.is_empty());
+        assert_eq!(buffer.embedding_for_speaker(&aid), after_merge);
+        assert_eq!(buffer.snapshot_speakers().len(), 1);
+        assert_eq!(buffer.local_speaker_at(0, 2000), None);
+    }
+
+    #[test]
+    fn same_window_clean_continuation_keeps_the_prior() {
+        let buffer = LiveTranscriptBuffer::new("same-window-continuation".into());
+        let a = vec![1.0, 0.0, 0.0, 0.0];
+        let aid = buffer.assign_turn_acoustically(&a).unwrap();
+        let origin = TurnOrigin {
+            window: 0,
+            local_speaker: 1,
+        };
+        let groups = vec![(origin, aid.clone())];
+        let turn = SpeakerTurn {
+            start: 0,
+            end: 32000,
+            embed_start: 0,
+            embed_end: 32000,
+            embed_crossed_speaker: false,
+        };
+        assert_eq!(
+            resolve_local_group_turn(
+                &buffer,
+                &a,
+                &turn,
+                origin,
+                &groups,
+                &mut Vec::new(),
+                (0, 2000)
+            ),
+            Some(aid)
+        );
+        assert_eq!(buffer.snapshot_speakers().len(), 1);
+    }
+
+    #[test]
+    fn same_window_new_voice_does_not_teach_prior() {
+        let buffer = LiveTranscriptBuffer::new("same-window-new-voice".into());
+        let a = vec![1.0, 0.0, 0.0, 0.0];
+        let b = vec![0.0, 1.0, 0.0, 0.0];
+        let aid = buffer.assign_turn_acoustically(&a).unwrap();
+        let before = buffer.embedding_for_speaker(&aid);
+        let origin = TurnOrigin {
+            window: 0,
+            local_speaker: 1,
+        };
+        let groups = vec![(origin, aid.clone())];
+        let turn = SpeakerTurn {
+            start: 0,
+            end: 32000,
+            embed_start: 0,
+            embed_end: 32000,
+            embed_crossed_speaker: false,
+        };
+        let mut pending = Vec::new();
+        assert_eq!(
+            resolve_local_group_turn(&buffer, &b, &turn, origin, &groups, &mut pending, (0, 2000)),
+            None,
+            "a usable acoustic refusal cannot inherit the segmentation prior"
+        );
+        assert_eq!(buffer.embedding_for_speaker(&aid), before);
+        assert_eq!(
+            buffer.snapshot_speakers().len(),
+            1,
+            "one odd run must not found a person"
+        );
+        // A separately observed related voice can clear the existing corroboration
+        // policy, without learning from or renaming the original speaker.
+        let b_later = vec![0.0, 0.8, 0.6, 0.0];
+        assert_eq!(pending.len(), 1);
+        let bid = resolve_local_group_turn(
+            &buffer,
+            &b_later,
+            &turn,
+            origin,
+            &groups,
+            &mut pending,
+            (2000, 4000),
+        )
+        .unwrap();
+        assert_ne!(bid, aid);
+        assert!(pending.is_empty());
+        assert_eq!(buffer.embedding_for_speaker(&bid).unwrap().1, 2);
+        assert_eq!(buffer.local_speaker_at(0, 2000), Some(bid));
+        assert_eq!(buffer.embedding_for_speaker(&aid), before);
+    }
+
+    #[test]
     fn incoming_same_group_override_is_excluded_for_later_other_groups_before_teaching() {
         let buffer = LiveTranscriptBuffer::new("group-history".into());
         let a = vec![1.0, 0.0, 0.0, 0.0];
@@ -4459,8 +4472,16 @@ mod worker_tests {
             embed_crossed_speaker: false,
         };
         let mut groups = vec![(first, aid.clone())];
-        let override_id =
-            bind_same_window_group_turn(&buffer, &b, &clean, first, &groups, &aid).unwrap();
+        let override_id = resolve_local_group_turn(
+            &buffer,
+            &b,
+            &clean,
+            first,
+            &groups,
+            &mut Vec::new(),
+            (0, 1000),
+        )
+        .unwrap();
         assert_eq!(override_id, bid);
         remember_group_identity(&mut groups, first, &override_id);
         remember_group_identity(&mut groups, first, &override_id);
