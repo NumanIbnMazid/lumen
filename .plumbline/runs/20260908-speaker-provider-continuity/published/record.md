@@ -118,3 +118,20 @@ PR #418's new overlap/manual-lock/profile-naming regressions now pass, and its
 author reports 1,691 package tests passed/59 skipped. Independent review and
 integration verification remain pending. The interrupted native recording is
 still parked for human-control coordination and is not an acceptance result.
+
+
+## September 14 final saved-speaker repair checkpoint
+
+PR #418 candidate `879ef26aaaf6c23fec47280f61555bf5ae87e390` is committed
+and independently accepted. All 24 reviewed file hashes match the commit.
+The final package passed 1,693 tests with 59 skips; the independent focused
+review passed 77. Both anonymous and profile-linked rejected owners remain
+excluded through saved database persistence, with manual and valid-alternative
+controls preserved. Earlier changes-required reports refer to superseded hashes.
+
+The candidate still needs integration from its `a78e25ef` base onto current
+main `c7390fbf`, integration review and full clean-commit parity. Four original
+PRs are merged; #418 and #423 remain open. Eleven frozen caption quality checks
+still fail on #423. Native capture cleanup is parked after human controls
+changed; no scored native acceptance is claimed. The exact local resume file
+and the public September 14 checkpoint preserve continuation details.

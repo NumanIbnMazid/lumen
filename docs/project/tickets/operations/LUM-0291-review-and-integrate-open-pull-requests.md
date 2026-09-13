@@ -57,8 +57,10 @@ remains In Review under LUM-0269/LUM-0264; hosted reruns remain tracked in #390.
 
 PR #418 review reproduced short-row overlap and all-short manual-lock defects,
 including conflicting profile names across simultaneous clusters. The repaired
-candidate passes 1,691 native package tests with 59 skips; independent re-review,
-integration onto current main and parity are still pending. PR #423 contains the
+candidate `879ef26aaaf6c23fec47280f61555bf5ae87e390` passes 1,693 native package
+tests with 59 skips. Independent review accepted all 24 files with 77 focused
+tests passing, including anonymous and profile-linked saved-speaker refusals.
+Integration onto current main and clean-commit parity are still pending. PR #423 contains the
 provider, speaker and live/saved UI work, with 11 frozen quality failures still
 open. Native replay was interrupted by human controls and remains unscored,
 with cleanup coordination unanswered. Audited live-rate creation and curated

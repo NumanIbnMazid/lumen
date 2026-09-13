@@ -25,9 +25,12 @@ Issues #344 and #334 remain In Review awaiting their real two-device QA.
 PR #418 contains the saved-row attribution repair. Review found overlap
 constraints bypassed by short assignment and profile naming, manual-lock loss
 in the all-short fallback, and a saved fallback that restored a refused name.
-The final repair and independent review are being checkpointed separately;
-acceptance and integration details must be read from the latest local resume
-file before continuing. Do not merge an earlier reviewed-but-rejected patch.
+The final repair is committed as `879ef26aaaf6c23fec47280f61555bf5ae87e390`
+and independently accepted: 77 focused tests passed; the author package gate
+passed 1,693 tests with 59 skips. The 24 committed files match the reviewed
+hashes. It is based on `a78e25ef`; integration onto current main `c7390fbf`,
+review of any integration changes and full clean-commit parity remain pending.
+Do not merge an earlier reviewed-but-rejected patch.
 
 PR #423 contains provider integrations, local/vendor configuration, shared
 identity guards and live/saved UI changes. It remains open on the feature
@@ -41,8 +44,9 @@ Pinned AMI word annotations divide the unidentified intervals into 4.37 seconds
 with one annotated speaker, 4.25 seconds with overlap and 1.18 seconds without an
 annotated lexical word; the last category does not prove silence. Debug replays
 confirm two distinct mechanisms: a successful embedding in the matching gray
-zone is refused; an independently corroborated later voice cannot recover its
-first words because safe separation-constraint retention is missing. The
+zone is refused; a later originated voice leaves earlier pending words unidentified; safe
+separation-constraint retention is missing. Exact corroborating-observation
+identity still needs to be proved. The
 read-only recovery plan does not constitute an implementation. No threshold or
 frozen quality assertion was changed. Temporary test instrumentation was
 restored exactly, and raw diagnostic artifacts remain ignored.
