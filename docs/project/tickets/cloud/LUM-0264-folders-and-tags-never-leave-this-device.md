@@ -1,6 +1,6 @@
 # LUM-0264 — Folders and tags never leave this device
 
-**Status:** In Progress
+**Status:** In Review
 **Track:** cloud-platform
 **Priority:** P1
 **Type:** bug
@@ -8,6 +8,7 @@
 **Created:** 2026-08-28
 **Updated:** 2026-09-14
 **Issue:** #334
+**Landed:** c7390fbfd79446b20f32eba7221f4fa852eec95f
 **Related:** LUM-0258, LUM-0261
 
 ## What happens
@@ -187,3 +188,17 @@ focused Rust organisation, sync and transcript-protection tests. Historical
 PR #345 changes were excluded from the effective PR #347 patch; current main
 transcript protections and their tests were retained. Independent integration
 review, exact clean-commit parity and real two-device cloud QA remain pending.
+
+## Landed — 2026-09-14
+
+PR #347 squash-merged as commit `c7390fbfd79446b20f32eba7221f4fa852eec95f`.
+Its tree exactly equals independently reviewed candidate commit
+`cc5c2be471380d373eb5ea27cfbc975602bb8230`, which passed full clean-commit
+local parity: 2,651 TypeScript tests passed/84 skipped and 1,676 Rust tests
+passed/51 skipped. All applicable workflow gates passed. Hosted run 34778057417
+failed all 12 jobs before any steps because of billing; owner-authorized fallback
+and the full report are recorded in the PR, with hosted rerun tracked in #390.
+
+Status is In Review while real two-data-root account QA remains outstanding.
+No successful native/cloud two-device walkthrough or universal sync guarantee
+is claimed.

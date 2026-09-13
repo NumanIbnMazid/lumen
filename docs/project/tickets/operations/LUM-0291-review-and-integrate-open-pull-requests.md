@@ -47,4 +47,19 @@ PR #348 merged to main as `f44ffbb8a1a2571a870f1a41001ff0c6845f1edd` after indep
 2026-09-13: PRs #348 and #349 remain merged; #345, #347, #418 and #423 remain open. Recovered the interrupted transcript-sync changes exactly from the saved checkpoint and the organisation-sync repair from its local commit into durable worktrees. The owner reports continued speaker and live/saved display failures; the speech investigation is active under LUM-0287. Integration and accuracy acceptance remain incomplete.
 
 ## September 14 exact progress
-Three original PRs are merged (#345/#348/#349); three remain open (#347/#418/#423). PR345 landed as commit SHA `a78e25effe9ffc28199a2856c681f26dfcebb687` with an identical tree to independently reviewed candidate `1988f4f3280fe88352ff5b5165f4534a042452c2`. Full local parity passed2651 TypeScript and1639 Rust tests; real two-device recovery remains In Review under LUM-0269. PR347 review confirmed duplicate-name hydration stalls and missed offline organisation updates; repairs are active. Speaker/UI/accounting repair commits and audited live rate creation are pushed on the feature branch. Desktop tests retain11 frozen caption-quality failures; native replay was interrupted by user control changes and remains unscored. New local replay evidence is diagnostic and undergoing review repair. The versioned Plumbline record preserves completed work and remaining acceptance without publishing raw captures.
+Four original PRs are merged (#345, #347, #348, #349); #418 and #423 remain open.
+PR #345 landed as commit `a78e25effe9ffc28199a2856c681f26dfcebb687` after
+full parity (2,651 TypeScript/1,639 Rust passed). PR #347 landed as commit
+`c7390fbfd79446b20f32eba7221f4fa852eec95f` after independent integration review
+and exact clean-commit parity (2,651 TypeScript/1,676 Rust passed). Both squash
+trees equal their tested candidates. Real two-device recovery/organisation QA
+remains In Review under LUM-0269/LUM-0264; hosted reruns remain tracked in #390.
+
+PR #418 review reproduced short-row overlap and all-short manual-lock defects,
+including conflicting profile names across simultaneous clusters. The repaired
+candidate passes 1,691 native package tests with 59 skips; independent re-review,
+integration onto current main and parity are still pending. PR #423 contains the
+provider, speaker and live/saved UI work, with 11 frozen quality failures still
+open. Native replay was interrupted by human controls and remains unscored,
+with cleanup coordination unanswered. Audited live-rate creation and curated
+Plumbline records are pushed. No full speaker/native acceptance is claimed.

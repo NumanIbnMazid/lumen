@@ -92,3 +92,29 @@ and 1.18 seconds with no annotated lexical word. This is a diagnostic breakdown,
 not a full accuracy score. Source-path investigation continues. The native test
 remains interrupted and unscored while control/cleanup coordination is pending.
 Three original PRs remain merged and three remain open.
+
+## PR #347 landed; speaker repair remains active
+
+PR #347 merged as commit `c7390fbfd79446b20f32eba7221f4fa852eec95f`, exactly
+matching the reviewed and tested tree at candidate
+`cc5c2be471380d373eb5ea27cfbc975602bb8230`. Full clean local parity passed:
+2,651 TypeScript tests/84 skipped; 1,676 Rust tests/51 skipped. All applicable
+jobs passed locally. Hosted run 34778057417 ran zero steps in all 12 jobs due to
+the verified billing annotation. The PR includes the complete parity report,
+coverage gaps, specific authorization and follow-up #390. Issue #334 and both
+Project statuses read back In Review; real two-device QA remains outstanding.
+The remote PR branch was deleted; recovery evidence remains local. Four original
+PRs are merged; #418/#423 remain open.
+
+The next diagnostic replay reproduced the same 17 unknown rows and established
+two underlying cases: a successfully embedded 1.704-second sample at 56 seconds is refused
+with nearest cosine 0.3923 (inside the existing gray zone); a 1.485-second first sample
+at 74.514 seconds is pending with a separation constraint, followed by a new cluster
+at 76 seconds. The current recovery path cannot safely retain that constraint. Temporary
+identifier-free test instrumentation was restored byte for byte after measurement.
+Its dirty build provenance is recorded separately; no threshold changed.
+
+PR #418's new overlap/manual-lock/profile-naming regressions now pass, and its
+author reports 1,691 package tests passed/59 skipped. Independent review and
+integration verification remain pending. The interrupted native recording is
+still parked for human-control coordination and is not an acceptance result.
