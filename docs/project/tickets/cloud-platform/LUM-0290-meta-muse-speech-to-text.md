@@ -3,7 +3,7 @@
 **Status:** In Progress
 **Issue:** #422
 **Created:** 2026-09-08
-**Updated:** 2026-09-09
+**Updated:** 2026-09-14
 **Landed:**
 **Owner:** Numan Ibn Mazid
 **Track:** cloud-platform
@@ -50,3 +50,7 @@ Preserve current defaults and existing signed configuration compatibility. Enabl
 2026-09-09 resumed: owner reports key and macOS access fixed and authorizes review and merge of all six open PRs with hosted billing CI bypass. Local key-presence and Accessibility/Screen Recording preflights pass; real Muse verification resumes. Independent reviewers cover sync, test isolation/documentation, and speech stack before integration; local verification remains explicit.
 
 2026-09-09 real Muse protocol probe: registered synthetic 48.0515-second fixture, all 131 reference words retained, zero normalized word/character errors, five returned labels, fourteen final turns, no unlabelled final rows, 444 ms stop drain. No error frames. This is direct API evidence; label count alone does not prove correct ownership or native desktop behavior.
+
+## Fresh native integration findings — 2026-09-14
+The real native Muse relay produced transcript rows on the registered synthetic fixture, but a stale Pulse plan snapshot incorrectly showed captions off. A separately reviewed UI repair uses backend refusal authority. The diagnostic was stopped after 15 seconds and is not full-fixture accuracy acceptance.
+Usage ingest also rejected missing Muse realtime pricing with a generic server error. The reviewed shared repair classifies this as retriable missing pricing, keeps the complete batch queued and accepts it exactly once after an explicitly configured synthetic test rate. No actual vendor price is inferred or seeded. Administrative creation of verified rate cards remains in progress, along with full live/saved/local-provider acceptance.

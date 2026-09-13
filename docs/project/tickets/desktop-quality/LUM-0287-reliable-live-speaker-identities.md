@@ -3,7 +3,7 @@
 **Status:** In Progress
 **Issue:** #419
 **Created:** 2026-09-05
-**Updated:** 2026-09-08
+**Updated:** 2026-09-14
 **Landed:**
 **Owner:** Numan Ibn Mazid
 **Track:** desktop-quality
@@ -93,3 +93,12 @@ The owner requested continued reliability repairs plus configurable local/vendor
 2026-09-08 review handoff: [draft PR #423](https://github.com/NumanIbnMazid/lumen/pull/423) is stacked on the existing unmerged speaker-engine PR #418. Status remains In Progress. The branch is published; no merge or full-feature acceptance is claimed.
 
 2026-09-08 hosted verification: the Speaker harness on draft PR #423 failed before running any steps because of GitHub billing/spending limits. Standard PR Checks only targets main and is not triggered on this stacked base. This infrastructure block is separate from the retained local test failures. No CI, local-parity pass, protection change or merge is claimed.
+
+## Renewed live failure report — 2026-09-13
+The owner still sees distinct people merged, one person split, and wrong or changing names. Both live and saved views have confusing timing/information and feel unsmooth. Accuracy acceptance remains failed; PRs #418/#423 are still open. Prior native Muse/local replay displayed only two speakers for five reference voices. September13 work will reproduce these errors and inspect elapsed, transcript and playback time plus correction/processing states together. Acceptance requires independently scored speaker decisions and clear, stable live/saved presentation, including pause/resume/Stop and sessions longer than an hour.
+
+Capabilities selected: separate read-only speaker debugger and time/UI explorer for independent diagnoses, then bounded implementation and independent review. Existing native runbook, theme tokens and registered synthetic/held-out fixtures govern tests. Source changes and threshold changes require concrete reproduction; no new external dependencies are planned. Prior incomplete fixes are preserved in durable worktrees and a current checkpoint.
+
+## Reviewed repairs and fresh native findings — 2026-09-14
+Four local commits preserve reviewed speaker changes: commit d5ffe409 prevents clean new voices teaching an earlier group speaker; commit edc88f99 retains negative-only evidence and bounds/cancels saved attribution; commit f179b717 tests source-specific thin corrections; commit dda5adb1 stabilizes witnessed legacy caption containers. Final focused native-core selection passed 644 tests, with independent review. These commits are not yet merged.
+The time/lifecycle UI repair passed 182 focused tests and independent review, plus 52 paragraph/estimated-time tests. A fresh native bundle exposed a further false Captions off warning: preloaded Pulse kept a zero-minute snapshot after a successful trial refresh, although Muse was transcribing. Backend-authoritative status repair passed its three independent component tests; fresh native confirmation showed the corrected Live state. The truncated 15-second diagnostic is not a full fixture accuracy score. The integrated desktop package has 1,899 passing tests, eleven frozen speaker-quality failures and 37 skips, with no unhandled errors. A later full-fixture attempt was interrupted by human control changes and is not scorable as an uninterrupted replay. The free headless replay producer needs original event receipts and production clock scheduling before its results can replace historical diagnostic evidence. No full package or native accuracy pass is claimed.

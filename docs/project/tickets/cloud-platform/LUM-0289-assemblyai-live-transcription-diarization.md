@@ -3,7 +3,7 @@
 **Status:** In Progress
 **Issue:** #421
 **Created:** 2026-09-08
-**Updated:** 2026-09-08
+**Updated:** 2026-09-14
 **Landed:**
 **Owner:** Numan Ibn Mazid
 **Track:** cloud-platform
@@ -46,3 +46,6 @@ Preserve current defaults and existing signed configuration compatibility. Enabl
 2026-09-08 corrected live diagnostic: the same long 40-word source now separates two supported readers around unknown words, preserving exact text and timing. Rough duration attribution improved from 57.99% to 77.46%, with five unknown rows remaining. The real guarded split succeeded after commit 06a7b054; this establishes the repaired mechanism, not overall diarization acceptance. An earlier expired-ticket attempt correctly returned 401 and sent no vendor audio; issuing the normal short-lived ticket immediately before the test resolved that test-start failure without changing authentication.
 
 2026-09-08 review handoff: [draft PR #423](https://github.com/NumanIbnMazid/lumen/pull/423) is stacked on the existing unmerged speaker-engine PR #418. Status remains In Progress. The branch is published; no merge or full-feature acceptance is claimed.
+
+## Usage integration follow-up — 2026-09-14
+Live usage requires verified provider rate cards. Missing AssemblyAI realtime cards currently prevent accounting. The shared repair returns an explicit retriable pricing error and leaves the entire client usage batch pending; it does not invent or substitute a price. Administrative provisioning for new cards is being implemented with validation and audit. Verified actual vendor prices remain required before deferred usage can be accepted. Status remains In Progress.

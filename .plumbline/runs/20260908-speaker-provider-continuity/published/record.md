@@ -1,6 +1,6 @@
 # Provider continuity and PR integration run
 
-Snapshot: September 9, 2026. Status: unfinished. Tickets LUM-0287–0291, issues #419–422 and #424. Draft PR #423 is stacked on #418.
+Snapshot: September 14, 2026. Status: unfinished. Tickets LUM-0287–0291, issues #419–422 and #424. Draft PR #423 is stacked on #418.
 
 ## Goal and decisions
 
@@ -27,3 +27,27 @@ Provider adapters and signed relays; source-scoped identity updates and enrollme
 Independent reviews identified account/key and escrow concurrency defects in transcript sync, incomplete organisation cursors/retry and filing watermarks, test-lock inversion, ignored negative speaker examples in saved attribution, and unbounded/non-cancellable saved clustering. Repairs and fresh reviews precede merges. The older handoff is being marked historical. A test cleanup helper was also found to reach real credential persistence; older-candidate parity was stopped before its Rust tests, and unit-test persistence isolation is being repaired.
 
 No PR has been merged in this resumed boundary. Updated per-PR reports accompany this record. Raw runtime files remain local. Cost is unmetered, not zero.
+
+### 2026-09-09 — first integration completed
+PR #349 merged to main as `2c2f712fbc556ff8c38890ad94a259674b82ff0d`. The squash tree exactly matches the independently reviewed and fully verified `51a18337cbee58022b6cb19794a472d85793e333`: local parity passed all applicable jobs, with TypeScript2639 passed/84skipped and Rust1591 passed/51skipped. Evidence: https://github.com/NumanIbnMazid/lumen/pull/349#issuecomment-5590097945. Hosted CI remains billing-blocked; #390 tracks the hosted rerun. Five other PRs remain in progress.
+
+PR #348 merged to main as `f44ffbb8a1a2571a870f1a41001ff0c6845f1edd` after independent review and complete local parity at9371f57d6b8a85853644788f792d68a796853d10. TypeScript2639/Rust1591 passed; documented skips and host coverage gaps remain. Four PRs remain:345,347,418,423. Evidence: https://github.com/NumanIbnMazid/lumen/pull/348#issuecomment-5590221742.
+
+## September 14 repair checkpoint
+
+Two of the six original PRs are merged (#348 and #349). Four remain open (#345, #347, #418 and draft #423); none of the following branch changes is a main-branch release claim.
+
+Reviewed commits on the speaker branch:
+
+- d5ffe409: clean new voices cannot contaminate a prior speaker after refused admission. Typed admission teaches each source once; constrained first sources stay out of unconstrained deferred recovery. Current source remains unresolved when evidence is insufficient.
+- edc88f99: saved attribution respects negative-only profiles and selected evidence, with bounded/cancellable processing and no partial persistence.
+- f179b717: thin identity regressions distinguish later different voices from corrections supported by the original source audio.
+- dda5adb1: witnessed legacy caption containers stay stable while text and current speaker ownership remain exact.
+- 0057c09d: missing provider pricing defers the entire usage batch with an explicit retriable response. No free or substitute vendor rate is invented.
+- 746424c0: recording clocks retain seconds beyond an hour; paused/saving/saved states are scoped to the meeting; captions survive saving; notes cannot inherit another recording's clock; estimated seek times and ranges are qualified. Pulse uses backend caption-refusal authority rather than a stale account snapshot.
+
+Verification: current speaker/live-buffer/saved-attribution selection passed644 tests; independent same-window review passed5. Original time/lifecycle focused gate passed182 tests, paragraph estimate gate52, and independent lifecycle review19. A subsequent native-found stale Pulse refusal passed3 independent component tests. Full desktop package remains failed:1899 passed,11 frozen caption-quality failures,37 skipped;23 test-bridge errors were repaired. API/packages passed896 tests with8 existing database skips; parent independently ran9 pricing-related checks. These selections are not complete clean-commit merge parity.
+
+Native interactive observations: a fresh bundled app used an empty disposable store, normal test-account trial/plan flow, English and system audio off. A 15-second Muse diagnostic produced transcript rows while Pulse falsely claimed exhausted minutes; that display error was reproduced and repaired. A rebuilt full-fixture attempt visibly showed the correct Live state, but its controls were changed during playback. It is an interrupted run, not an accuracy pass. No full current vendor/local portability matrix has passed.
+
+Remaining: resolve current backend/presentation quality against frozen source receipts; complete uninterrupted native/live/saved acceptance; repair PR345's guarded materialization deadlock, legacy overwrite risk, missing backup reconciliation and first-use setup; review/integrate PR347; provide audited admin creation of verified live rate cards; run exact clean-commit parity and independent review before the four remaining authorized merges. Historical zero-Unknown assertions must not be satisfied by guessing neighboring identities. Raw recordings, snapshots, runtime logs and machine paths stay local and ignored.

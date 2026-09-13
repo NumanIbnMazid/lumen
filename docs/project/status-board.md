@@ -10,7 +10,7 @@ This board is a compact status index. Detailed scope, acceptance criteria, and v
 
 | Ticket | Status | Priority | Outcome |
 | --- | --- | --- | --- |
-| [LUM-0291](./tickets/operations/LUM-0291-review-and-integrate-open-pull-requests.md) | In Progress | P0 | Review and repair all six open PRs, verify locally and integrate to main. |
+| [LUM-0291](./tickets/operations/LUM-0291-review-and-integrate-open-pull-requests.md) | In Progress | P0 | PRs #348 and #349 landed with complete local parity; four PRs remain in progress. |
 
 Tracked in #424. Owner authorized billing-blocked CI override. Independent reviews found sync key/cursor, test isolation and saved-speaker issues; repairs precede merges.
 
@@ -35,7 +35,7 @@ Tracked in #422 and draft PR #423. The adapter and reviewed protocol tests are i
 
 | Ticket | Status | Priority | Outcome |
 | --- | --- | --- | --- |
-| LUM-0287 | In Progress | P0 | Reproduce and repair speaker swaps, turn-boundary leakage, unknown library voices, and delayed live corrections across all three vendors. |
+| LUM-0287 | In Progress | P0 | Reproduce merged/split/wrong speakers and confusing live/saved timing; current native accuracy still fails and PRs #418/#423 remain open. |
 
 Tracked in #419. Baseline and held-out evaluation are being audited before implementation. Owner authorized real API testing and merge with recorded local parity while hosted CI is billing-blocked.
 

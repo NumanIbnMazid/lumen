@@ -3,9 +3,7 @@
     {
       "slug": "recognition-scheduling",
       "role": "implementer",
-      "files": [
-        "apps/desktop/src-tauri/src/speaker_engine/embedding_worker.rs"
-      ],
+      "files": ["apps/desktop/src-tauri/src/speaker_engine/embedding_worker.rs"],
       "needs": [],
       "workClass": "implementation",
       "tier": "standard",
@@ -15,9 +13,7 @@
     {
       "slug": "speechmatics-boundaries",
       "role": "implementer",
-      "files": [
-        "apps/desktop/src-tauri/src/transcription/speechmatics.rs"
-      ],
+      "files": ["apps/desktop/src-tauri/src/transcription/speechmatics.rs"],
       "needs": [],
       "workClass": "implementation",
       "tier": "standard",

@@ -3,7 +3,7 @@
 **Status:** In Progress
 **Issue:** #424
 **Created:** 2026-09-09
-**Updated:** 2026-09-09
+**Updated:** 2026-09-14
 **Landed:**
 **Owner:** Numan Ibn Mazid
 **Track:** operations
@@ -38,3 +38,13 @@ Use ordinary PR squash merges and the owner-authorized billing-blocked local pro
 2026-09-09: Owner explicitly authorized all six current PR merges and hosted billing CI bypass, and reported the key/permissions fixed. Muse key presence, Accessibility and Screen Recording preflights pass. M1 supervised, existing repository ceilings, cost unmetered. Capabilities selected: independent sync security reviewer, test/document reviewer, speech reviewer and scoped implementers; repository local parity workflow. Root coordinates sequential GitHub integration.
 
 2026-09-09 scope addition: owner requested Plumbline runs in git. Publish reviewed run manifests, plans, decisions, verification snapshots and review findings under each run’s published directory. Raw runtime state, environment files and unsanitized captures stay ignored. This does not assert completion.
+
+### 2026-09-09 — first integration completed
+PR #349 merged to main as `2c2f712fbc556ff8c38890ad94a259674b82ff0d`. The squash tree exactly matches the independently reviewed and fully verified `51a18337cbee58022b6cb19794a472d85793e333`: local parity passed all applicable jobs, with TypeScript2639 passed/84skipped and Rust1591 passed/51skipped. Evidence: https://github.com/NumanIbnMazid/lumen/pull/349#issuecomment-5590097945. Hosted CI remains billing-blocked; #390 tracks the hosted rerun. Five other PRs remain in progress.
+
+PR #348 merged to main as `f44ffbb8a1a2571a870f1a41001ff0c6845f1edd` after independent review and complete local parity at9371f57d6b8a85853644788f792d68a796853d10. TypeScript2639/Rust1591 passed; documented skips and host coverage gaps remain. Four PRs remain:345,347,418,423. Evidence: https://github.com/NumanIbnMazid/lumen/pull/348#issuecomment-5590221742.
+
+2026-09-13: PRs #348 and #349 remain merged; #345, #347, #418 and #423 remain open. Recovered the interrupted transcript-sync changes exactly from the saved checkpoint and the organisation-sync repair from its local commit into durable worktrees. The owner reports continued speaker and live/saved display failures; the speech investigation is active under LUM-0287. Integration and accuracy acceptance remain incomplete.
+
+## September 14 exact progress
+Two original PRs are merged (#348/#349); four remain open (#345/#347/#418/#423). Six reviewed speaker/UI/accounting repair commits are preserved on the speaker feature branch, not main. PR345 independent review found a guarded materialization deadlock and three additional recovery/data-preservation gaps; the lock repair passed288 focused tests and the remaining repairs continue. PR347 integration is still pending. Full desktop testing retains11 frozen caption-quality failures, and native replay was interrupted by control changes, so no full acceptance or merge parity is claimed. The versioned Plumbline record carries this checkpoint; raw data stays ignored.
