@@ -193,7 +193,13 @@ pub async fn pull_once_after_ping(db: &std::sync::Arc<crate::db::DbHandle>) -> R
         }};
     }
 
+    // LUM-0264: folders and tags land before the meeting that references a
+    // folder, and `meeting_tag` after both, so a pulled meeting never points at
+    // a folder this device has not received yet.
+    pull_step!("folder", pull_folders(&remote_conn, db, &user_id));
+    pull_step!("tag", pull_tags(&remote_conn, db, &user_id));
     pull_step!("meeting", pull_meetings(&remote_conn, db, &user_id));
+    pull_step!("meeting_tag", pull_meeting_tags(&remote_conn, db, &user_id));
     pull_step!("device", pull_devices(&remote_conn, db, &user_id));
     pull_step!(
         "user_preferences",
@@ -249,6 +255,67 @@ async fn pull_meetings(
     db: &std::sync::Arc<crate::db::DbHandle>,
     user_id: &str,
 ) -> Result<(), String> {
+    pull_meeting_metadata(remote_conn, db, user_id).await?;
+    pull_meeting_changes(remote_conn, db, user_id).await
+}
+
+async fn pull_meeting_changes(
+    remote_conn: &libsql::Connection,
+    db: &std::sync::Arc<crate::db::DbHandle>,
+    user_id: &str,
+) -> Result<(), String> {
+    let table = "meeting:remote-sequence-v1";
+    let (since, _) = read_pull_cursor(db, user_id, table).await?;
+    let rows = super::turso::fetch_meeting_changes_by_receipt_remote(
+        remote_conn,
+        user_id,
+        since,
+        PULL_BATCH_LIMIT,
+    )
+    .await?;
+    let Some(last) = rows.last() else {
+        return Ok(());
+    };
+    let sequence = last.sequence;
+    let last_id = last.id.clone();
+    hydrate_organisation_for_pull(
+        remote_conn,
+        db,
+        user_id,
+        SyncPushTable::Folder,
+        rows.iter()
+            .filter(|r| r.deleted_at.is_none())
+            .filter_map(|r| r.folder_id.as_ref().map(|id| (r.id.clone(), id.clone())))
+            .collect(),
+    )
+    .await?;
+    let db = db.clone();
+    let user_id = user_id.to_owned();
+    tokio::task::spawn_blocking(move || {
+        db.run_pull_apply_transaction(|tx| {
+            for row in &rows {
+                crate::db::DbHandle::apply_meeting_from_remote_pull_conn(tx, row)?;
+            }
+            crate::db::DbHandle::sync_pull_cursor_set_pulled_through_conn(
+                tx,
+                &user_id,
+                table,
+                sequence,
+                &last_id,
+                crate::db::now_ms(),
+            )
+        })
+    })
+    .await
+    .map_err(|e| format!("meeting change apply join: {e}"))?
+    .map_err(|e| format!("meeting change apply: {e}"))
+}
+
+async fn pull_meeting_metadata(
+    remote_conn: &libsql::Connection,
+    db: &std::sync::Arc<crate::db::DbHandle>,
+    user_id: &str,
+) -> Result<(), String> {
     let table = SyncPushTable::Meeting.as_str();
     let (since, since_last_id) = read_pull_cursor(db, user_id, table).await?;
     let rows = super::turso::fetch_meetings_changed_since_remote(
@@ -268,6 +335,14 @@ async fn pull_meetings(
         rows.iter()
             .map(|r| (meeting_pull_watermark(r), r.id.clone())),
     );
+    hydrate_organisation_for_pull(
+        remote_conn,
+        db,
+        user_id,
+        SyncPushTable::Folder,
+        meeting_folder_references(&rows),
+    )
+    .await?;
     let db_apply = db.clone();
     let uid = user_id.to_string();
     let t = table.to_string();
@@ -291,6 +366,68 @@ async fn pull_meetings(
     .map_err(|e| format!("pull meeting apply join: {e}"))?
     .map_err(|e| format!("pull meeting apply: {e}"))?;
     Ok(())
+}
+
+/// Hydrates only references from one bounded child page. Missing or failed
+/// parents fail that page before cursor advancement; the next tick retries it.
+async fn hydrate_organisation_for_pull(
+    remote_conn: &libsql::Connection,
+    db: &std::sync::Arc<crate::db::DbHandle>,
+    user_id: &str,
+    table: SyncPushTable,
+    references: Vec<(String, String)>,
+) -> Result<(), String> {
+    if references.len() > PULL_BATCH_LIMIT as usize {
+        return Err("organisation hydration exceeds pull page limit".into());
+    }
+    let db_check = db.clone();
+    let missing = tokio::task::spawn_blocking(move || {
+        db_check.organisation_ids_missing_locally(table, &references)
+    })
+    .await
+    .map_err(|e| format!("organisation parent check join: {e}"))?
+    .map_err(|e| format!("organisation parent check: {e}"))?;
+    for id in missing {
+        match table {
+            SyncPushTable::Folder => {
+                let row = super::turso::fetch_folder_by_id_remote(remote_conn, user_id, &id)
+                    .await?
+                    .ok_or("folder parent unavailable; child page will retry")?;
+                let db_apply = db.clone();
+                tokio::task::spawn_blocking(move || {
+                    db_apply.run_pull_apply_transaction(|tx| {
+                        crate::db::DbHandle::apply_folder_from_remote_pull_conn(tx, &row)
+                    })
+                })
+                .await
+                .map_err(|e| format!("folder hydrate join: {e}"))?
+                .map_err(|e| format!("folder hydrate apply: {e}"))?;
+            }
+            SyncPushTable::Tag => {
+                let row = super::turso::fetch_tag_by_id_remote(remote_conn, user_id, &id)
+                    .await?
+                    .ok_or("tag parent unavailable; child page will retry")?;
+                let db_apply = db.clone();
+                tokio::task::spawn_blocking(move || {
+                    db_apply.run_pull_apply_transaction(|tx| {
+                        crate::db::DbHandle::apply_tag_from_remote_pull_conn(tx, &row)
+                    })
+                })
+                .await
+                .map_err(|e| format!("tag hydrate join: {e}"))?
+                .map_err(|e| format!("tag hydrate apply: {e}"))?;
+            }
+            _ => return Err("invalid organisation parent table".into()),
+        }
+    }
+    Ok(())
+}
+
+fn meeting_folder_references(rows: &[super::MeetingPushRow]) -> Vec<(String, String)> {
+    rows.iter()
+        .filter(|r| r.deleted_at.is_none())
+        .filter_map(|r| r.folder_id.as_ref().map(|id| (r.id.clone(), id.clone())))
+        .collect()
 }
 
 /// Ensures parent `meeting` rows exist before child tables that reference `meeting(id)`.
@@ -325,6 +462,14 @@ async fn hydrate_meetings_for_pull(
     if hydrated.is_empty() {
         return Ok(());
     }
+    hydrate_organisation_for_pull(
+        remote_conn,
+        db,
+        user_id,
+        SyncPushTable::Folder,
+        meeting_folder_references(&hydrated),
+    )
+    .await?;
     let db_apply = db.clone();
     tokio::task::spawn_blocking(move || {
         db_apply.run_pull_apply_transaction(|tx| {
@@ -711,6 +856,165 @@ async fn pull_voice_profile_identifiers(
     .await
     .map_err(|e| format!("pull voice_profile_identifier apply join: {e}"))?
     .map_err(|e| format!("pull voice_profile_identifier apply: {e}"))?;
+    Ok(())
+}
+
+async fn pull_folders(
+    remote_conn: &libsql::Connection,
+    db: &std::sync::Arc<crate::db::DbHandle>,
+    user_id: &str,
+) -> Result<(), String> {
+    let table = "folder:remote-sequence-v1";
+    let (since, since_last_id) = read_pull_cursor(db, user_id, table).await?;
+    let rows = super::turso::fetch_folders_changed_since_remote(
+        remote_conn,
+        user_id,
+        since,
+        &since_last_id,
+        PULL_BATCH_LIMIT,
+    )
+    .await?;
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let (batch_max, last_seen_id) = advance_cursor(
+        since,
+        &since_last_id,
+        rows.iter().map(|r| (r.sequence, r.id.clone())),
+    );
+    let db_apply = db.clone();
+    let uid = user_id.to_string();
+    let t = table.to_string();
+    tokio::task::spawn_blocking(move || {
+        db_apply.run_pull_apply_transaction(|tx| {
+            for r in &rows {
+                crate::db::DbHandle::apply_folder_from_remote_pull_conn(tx, r)?;
+            }
+            crate::db::DbHandle::sync_pull_cursor_set_pulled_through_conn(
+                tx,
+                &uid,
+                &t,
+                batch_max,
+                &last_seen_id,
+                crate::db::now_ms(),
+            )?;
+            Ok(())
+        })
+    })
+    .await
+    .map_err(|e| format!("pull folder apply join: {e}"))?
+    .map_err(|e| format!("pull folder apply: {e}"))?;
+    Ok(())
+}
+
+async fn pull_tags(
+    remote_conn: &libsql::Connection,
+    db: &std::sync::Arc<crate::db::DbHandle>,
+    user_id: &str,
+) -> Result<(), String> {
+    let table = "tag:remote-sequence-v1";
+    let (since, since_last_id) = read_pull_cursor(db, user_id, table).await?;
+    let rows = super::turso::fetch_tags_changed_since_remote(
+        remote_conn,
+        user_id,
+        since,
+        &since_last_id,
+        PULL_BATCH_LIMIT,
+    )
+    .await?;
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let (batch_max, last_seen_id) = advance_cursor(
+        since,
+        &since_last_id,
+        rows.iter().map(|r| (r.sequence, r.id.clone())),
+    );
+    let db_apply = db.clone();
+    let uid = user_id.to_string();
+    let t = table.to_string();
+    tokio::task::spawn_blocking(move || {
+        db_apply.run_pull_apply_transaction(|tx| {
+            for r in &rows {
+                crate::db::DbHandle::apply_tag_from_remote_pull_conn(tx, r)?;
+            }
+            crate::db::DbHandle::sync_pull_cursor_set_pulled_through_conn(
+                tx,
+                &uid,
+                &t,
+                batch_max,
+                &last_seen_id,
+                crate::db::now_ms(),
+            )?;
+            Ok(())
+        })
+    })
+    .await
+    .map_err(|e| format!("pull tag apply join: {e}"))?
+    .map_err(|e| format!("pull tag apply: {e}"))?;
+    Ok(())
+}
+
+async fn pull_meeting_tags(
+    remote_conn: &libsql::Connection,
+    db: &std::sync::Arc<crate::db::DbHandle>,
+    user_id: &str,
+) -> Result<(), String> {
+    let table = "meeting_tag:remote-sequence-v1";
+    let (since, since_last_id) = read_pull_cursor(db, user_id, table).await?;
+    let rows = super::turso::fetch_meeting_tags_changed_since_remote(
+        remote_conn,
+        user_id,
+        since,
+        &since_last_id,
+        PULL_BATCH_LIMIT,
+    )
+    .await?;
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let last_row = rows.last().expect("nonempty pull page");
+    let batch_max = last_row.sequence;
+    let last_seen_id = super::meeting_tag_row_id(&last_row.meeting_id, &last_row.tag_id);
+    let meeting_ids: Vec<String> = rows
+        .iter()
+        .filter(|r| r.deleted_at.is_none())
+        .map(|r| r.meeting_id.clone())
+        .collect();
+    hydrate_meetings_for_pull(remote_conn, db, user_id, &meeting_ids).await?;
+    hydrate_organisation_for_pull(
+        remote_conn,
+        db,
+        user_id,
+        SyncPushTable::Tag,
+        rows.iter()
+            .filter(|r| r.deleted_at.is_none())
+            .map(|r| (r.meeting_id.clone(), r.tag_id.clone()))
+            .collect(),
+    )
+    .await?;
+    let db_apply = db.clone();
+    let uid = user_id.to_string();
+    let t = table.to_string();
+    tokio::task::spawn_blocking(move || {
+        db_apply.run_pull_apply_transaction(|tx| {
+            for r in &rows {
+                crate::db::DbHandle::apply_meeting_tag_from_remote_pull_conn(tx, r)?;
+            }
+            crate::db::DbHandle::sync_pull_cursor_set_pulled_through_conn(
+                tx,
+                &uid,
+                &t,
+                batch_max,
+                &last_seen_id,
+                crate::db::now_ms(),
+            )?;
+            Ok(())
+        })
+    })
+    .await
+    .map_err(|e| format!("pull meeting_tag apply join: {e}"))?
+    .map_err(|e| format!("pull meeting_tag apply: {e}"))?;
     Ok(())
 }
 
@@ -1312,3 +1616,758 @@ mod advance_cursor_tests {
 
 #[cfg(test)]
 mod transcript_lock_tests;
+
+#[cfg(test)]
+mod organisation_reliability_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    async fn setup(count: usize, joins: usize) -> (libsql::Connection, Arc<crate::db::DbHandle>) {
+        let remote = libsql::Builder::new_local(":memory:")
+            .build()
+            .await
+            .unwrap();
+        let conn = remote.connect().unwrap();
+        conn.execute_batch(super::super::turso_bootstrap::TURSO_SCHEMA)
+            .await
+            .unwrap();
+        for sql in super::super::turso_bootstrap::REMOTE_COLUMN_MIGRATIONS {
+            let _ = conn.execute(sql, ()).await;
+        }
+        super::super::turso_bootstrap::ensure_organisation_change_log(&conn)
+            .await
+            .unwrap();
+        for n in 0..count {
+            let id = format!("{n:03}");
+            conn.execute(
+                "INSERT INTO folder(id,name,user_id,created_at,updated_at,deleted_at,row_version) VALUES (?1,?2,'a',1,100,NULL,1)",
+                libsql::params![format!("f-{id}"), format!("Folder {id}")],
+            )
+            .await
+            .unwrap();
+            conn.execute(
+                "INSERT INTO tag(id,name,color,user_id,created_at,updated_at,deleted_at,row_version) VALUES (?1,?2,NULL,'a',1,100,NULL,1)",
+                libsql::params![format!("t-{id}"), format!("Tag {id}")],
+            )
+            .await
+            .unwrap();
+            conn.execute(
+                "INSERT INTO meeting(id,title,status,created_at,started_at,ended_at,duration_ms,title_regen_after_stop,deleted_at,user_id,updated_at,folder_id,calendar_attendees) VALUES (?1,?2,'done',1,NULL,NULL,NULL,0,NULL,'a',100,?3,NULL)",
+                libsql::params![
+                    format!("m-{id}"),
+                    format!("Synthetic {id}"),
+                    format!("f-{id}")
+                ],
+            )
+            .await
+            .unwrap();
+            if n < joins {
+                conn.execute(
+                    "INSERT INTO meeting_tag(meeting_id,tag_id,user_id,created_at,updated_at,deleted_at,row_version) VALUES (?1,?2,'a',1,200,NULL,1)",
+                    libsql::params![format!("m-{id}"), format!("t-{id}")],
+                )
+                .await
+                .unwrap();
+            }
+        }
+        (
+            conn,
+            Arc::new(crate::db::DbHandle::open_in_memory().unwrap()),
+        )
+    }
+
+    fn count(db: &crate::db::DbHandle, table: &str) -> i64 {
+        let mut result = 0;
+        db.run_pull_apply_transaction(|tx| {
+            result = tx.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))?;
+            Ok(())
+        })
+        .unwrap();
+        result
+    }
+
+    #[tokio::test]
+    async fn delayed_organisation_writes_are_discovered_after_consuming_cursor() {
+        let (remote, db) = setup(1, 1).await;
+        pull_folders(&remote, &db, "a").await.unwrap();
+        pull_tags(&remote, &db, "a").await.unwrap();
+        pull_meeting_tags(&remote, &db, "a").await.unwrap();
+        let folder = crate::sync::FolderPushRow {
+            id: "offline-folder".into(),
+            name: "Offline".into(),
+            user_id: Some("a".into()),
+            created_at: 1,
+            updated_at: 50,
+            deleted_at: None,
+            row_version: 1,
+        };
+        super::super::turso::upsert_folder_remote(&remote, &folder)
+            .await
+            .unwrap();
+        let tag = crate::sync::TagPushRow {
+            id: "t-000".into(),
+            name: "Changed at the same time".into(),
+            color: None,
+            user_id: Some("a".into()),
+            created_at: 1,
+            updated_at: 100,
+            deleted_at: None,
+            row_version: 2,
+        };
+        super::super::turso::upsert_tag_remote(&remote, &tag)
+            .await
+            .unwrap();
+        let join = crate::sync::MeetingTagPushRow {
+            meeting_id: "m-000".into(),
+            tag_id: "t-000".into(),
+            user_id: Some("a".into()),
+            created_at: 1,
+            updated_at: 200,
+            deleted_at: Some(200),
+            row_version: 2,
+        };
+        super::super::turso::upsert_meeting_tag_remote(&remote, &join)
+            .await
+            .unwrap();
+        pull_folders(&remote, &db, "a").await.unwrap();
+        pull_tags(&remote, &db, "a").await.unwrap();
+        pull_meeting_tags(&remote, &db, "a").await.unwrap();
+        assert!(db
+            .folder_row_for_cloud_push("offline-folder")
+            .unwrap()
+            .is_some());
+        assert_eq!(
+            db.tag_row_for_cloud_push("t-000").unwrap().unwrap().name,
+            tag.name
+        );
+        assert!(db.tags_for_meeting("m-000").unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn colliding_parent_names_preserve_ids_and_allow_later_children() {
+        let (remote, db) = setup(3, 3).await;
+        remote
+            .execute_batch(
+                "UPDATE folder SET name='Work' WHERE id IN ('f-000','f-001');
+            UPDATE tag SET name='Urgent' WHERE id IN ('t-000','t-001');",
+            )
+            .await
+            .unwrap();
+        pull_folders(&remote, &db, "a").await.unwrap();
+        pull_tags(&remote, &db, "a").await.unwrap();
+        pull_meetings(&remote, &db, "a").await.unwrap();
+        pull_meeting_tags(&remote, &db, "a").await.unwrap();
+        for table in ["folder", "tag", "meeting", "meeting_tag"] {
+            assert_eq!(
+                count(&db, table),
+                3,
+                "{table} retains both IDs and the later child"
+            );
+        }
+        assert_eq!(
+            db.meeting_row_for_cloud_push("m-001")
+                .unwrap()
+                .unwrap()
+                .folder_id
+                .as_deref(),
+            Some("f-001")
+        );
+        assert_eq!(db.tags_for_meeting("m-001").unwrap()[0].id, "t-001");
+    }
+
+    #[tokio::test]
+    async fn legacy_remote_rows_backfill_once_and_old_timestamp_cursors_are_not_reused() {
+        let remote_db = libsql::Builder::new_local(":memory:")
+            .build()
+            .await
+            .unwrap();
+        let remote = remote_db.connect().unwrap();
+        remote
+            .execute_batch(super::super::turso_bootstrap::TURSO_SCHEMA)
+            .await
+            .unwrap();
+        for sql in super::super::turso_bootstrap::REMOTE_COLUMN_MIGRATIONS {
+            let _ = remote.execute(sql, ()).await;
+        }
+        remote.execute_batch("INSERT INTO folder(id,name,user_id,created_at,updated_at) VALUES ('legacy','Legacy','a',1,50);
+            INSERT INTO tag(id,name,user_id,created_at,updated_at) VALUES ('legacy','Legacy','a',1,50);
+            INSERT INTO meeting(id,title,status,user_id,created_at,updated_at,folder_id) VALUES ('legacy','Synthetic','done','a',1,50,'legacy');
+            INSERT INTO meeting_tag(meeting_id,tag_id,user_id,created_at,updated_at) VALUES ('legacy','legacy','a',1,50);").await.unwrap();
+        super::super::turso_bootstrap::ensure_organisation_change_log(&remote)
+            .await
+            .unwrap();
+        let receipts = remote_receipts(&remote).await;
+        super::super::turso_bootstrap::ensure_organisation_change_log(&remote)
+            .await
+            .unwrap();
+        assert_eq!(remote_receipts(&remote).await, receipts);
+        let db = Arc::new(crate::db::DbHandle::open_in_memory().unwrap());
+        for table in ["folder", "tag", "meeting_tag"] {
+            db.sync_pull_cursor_ensure_row("a", table).unwrap();
+            db.sync_pull_cursor_set_pulled_through(
+                "a",
+                table,
+                9_000_000_000_000,
+                "already-consumed",
+                1,
+            )
+            .unwrap();
+        }
+        pull_folders(&remote, &db, "a").await.unwrap();
+        pull_tags(&remote, &db, "a").await.unwrap();
+        pull_meeting_tags(&remote, &db, "a").await.unwrap();
+        for table in ["folder", "tag", "meeting_tag"] {
+            assert_eq!(count(&db, table), 1);
+            assert_eq!(
+                read_pull_cursor(&db, "a", table).await.unwrap(),
+                (9_000_000_000_000, "already-consumed".into())
+            );
+        }
+        assert_eq!(db.tags_for_meeting("legacy").unwrap()[0].id, "legacy");
+        // A row arriving later with an older device clock is still a new receipt.
+        remote.execute_batch("INSERT INTO folder(id,name,user_id,created_at,updated_at) VALUES ('late','Late','a',1,2);
+            INSERT INTO tag(id,name,user_id,created_at,updated_at) VALUES ('late','Late','a',1,2);
+            INSERT INTO meeting_tag(meeting_id,tag_id,user_id,created_at,updated_at) VALUES ('legacy','late','a',1,2);").await.unwrap();
+        pull_folders(&remote, &db, "a").await.unwrap();
+        pull_tags(&remote, &db, "a").await.unwrap();
+        pull_meeting_tags(&remote, &db, "a").await.unwrap();
+        for table in ["folder", "tag", "meeting_tag"] {
+            assert_eq!(count(&db, table), 2);
+        }
+    }
+
+    async fn remote_receipts(remote: &libsql::Connection) -> Vec<(String, String, i64)> {
+        let mut rows = remote
+            .query(
+                "SELECT table_name,row_id,sequence FROM organisation_change ORDER BY sequence",
+                (),
+            )
+            .await
+            .unwrap();
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().await.unwrap() {
+            out.push((
+                row.get(0).unwrap(),
+                row.get(1).unwrap(),
+                row.get(2).unwrap(),
+            ));
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn receipt_and_row_commit_together_and_rejected_writes_cannot_reappear() {
+        let (remote, db) = setup(1, 1).await;
+        pull_tags(&remote, &db, "a").await.unwrap();
+        let before = remote_receipts(&remote).await;
+        let mut tag = crate::sync::TagPushRow {
+            id: "t-000".into(),
+            name: "Changed".into(),
+            color: None,
+            user_id: Some("a".into()),
+            created_at: 1,
+            updated_at: 200,
+            deleted_at: None,
+            row_version: 2,
+        };
+        remote.execute_batch("CREATE TRIGGER synthetic_receipt_failure BEFORE INSERT ON organisation_change BEGIN SELECT RAISE(ABORT,'synthetic receipt failure'); END;").await.unwrap();
+        assert!(super::super::turso::upsert_tag_remote(&remote, &tag)
+            .await
+            .is_err());
+        assert_eq!(remote_receipts(&remote).await, before);
+        assert_eq!(
+            super::super::turso::fetch_tag_by_id_remote(&remote, "a", "t-000")
+                .await
+                .unwrap()
+                .unwrap()
+                .name,
+            "Tag 000"
+        );
+        remote
+            .execute_batch("DROP TRIGGER synthetic_receipt_failure")
+            .await
+            .unwrap();
+        super::super::turso::upsert_tag_remote(&remote, &tag)
+            .await
+            .unwrap();
+        pull_tags(&remote, &db, "a").await.unwrap();
+        let accepted = remote_receipts(&remote).await;
+        tag.updated_at = 50;
+        tag.name = "Rejected older edit".into();
+        super::super::turso::upsert_tag_remote(&remote, &tag)
+            .await
+            .unwrap();
+        tag.updated_at = 300;
+        tag.user_id = Some("b".into());
+        super::super::turso::upsert_tag_remote(&remote, &tag)
+            .await
+            .unwrap();
+        assert_eq!(remote_receipts(&remote).await, accepted);
+        pull_tags(&remote, &db, "a").await.unwrap();
+        assert_eq!(
+            db.tag_row_for_cloud_push("t-000").unwrap().unwrap().name,
+            "Changed"
+        );
+        let max = accepted.iter().map(|r| r.2).max().unwrap();
+        remote.execute_batch("DELETE FROM meeting_tag; DELETE FROM tag; DELETE FROM folder;
+            INSERT INTO tag(id,name,user_id,created_at,updated_at,row_version) VALUES ('recreated','Recreated','a',1,1,1);").await.unwrap();
+        assert!(remote_receipts(&remote)
+            .await
+            .iter()
+            .filter(|r| r.0 == "tag")
+            .all(|r| r.2 > max));
+        pull_tags(&remote, &db, "a").await.unwrap();
+        assert!(db.tag_row_for_cloud_push("recreated").unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn conflicting_tag_operations_and_folder_filings_settle_after_retries() {
+        let (remote, a) = setup(2, 1).await;
+        let b = Arc::new(crate::db::DbHandle::open_in_memory().unwrap());
+        for db in [&a, &b] {
+            pull_meeting_tags(&remote, db, "a").await.unwrap();
+        }
+        let removed = crate::sync::MeetingTagPushRow {
+            meeting_id: "m-000".into(),
+            tag_id: "t-000".into(),
+            user_id: Some("a".into()),
+            created_at: 1,
+            updated_at: 300,
+            deleted_at: Some(300),
+            row_version: 2,
+        };
+        let mut attached = removed.clone();
+        attached.updated_at = 400;
+        attached.deleted_at = None;
+        attached.row_version = 3;
+        for row in [&attached, &removed, &attached, &removed] {
+            super::super::turso::upsert_meeting_tag_remote(&remote, row)
+                .await
+                .unwrap();
+        }
+        let mut filed = a.meeting_row_for_cloud_push("m-000").unwrap().unwrap();
+        filed.updated_at = Some(400);
+        filed.folder_updated_at = Some(400);
+        filed.folder_id = Some("f-001".into());
+        super::super::turso::upsert_meeting_remote(&remote, &filed)
+            .await
+            .unwrap();
+        filed.updated_at = Some(300);
+        filed.folder_updated_at = Some(300);
+        filed.folder_id = Some("f-000".into());
+        super::super::turso::upsert_meeting_remote(&remote, &filed)
+            .await
+            .unwrap();
+        for db in [&a, &b] {
+            pull_meetings(&remote, db, "a").await.unwrap();
+            pull_meeting_tags(&remote, db, "a").await.unwrap();
+            assert_eq!(
+                db.meeting_row_for_cloud_push("m-000")
+                    .unwrap()
+                    .unwrap()
+                    .folder_id
+                    .as_deref(),
+                Some("f-001")
+            );
+            assert_eq!(db.tags_for_meeting("m-000").unwrap()[0].id, "t-000");
+        }
+        let mut tombstone = attached;
+        tombstone.updated_at = 500;
+        tombstone.deleted_at = Some(500);
+        super::super::turso::upsert_meeting_tag_remote(&remote, &tombstone)
+            .await
+            .unwrap();
+        for db in [&a, &b] {
+            pull_meeting_tags(&remote, db, "a").await.unwrap();
+            assert!(db.tags_for_meeting("m-000").unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn delayed_filing_and_unfiling_preserve_newer_metadata_and_are_discovered() {
+        let (remote, a) = setup(2, 0).await;
+        let b = Arc::new(crate::db::DbHandle::open_in_memory().unwrap());
+        pull_meetings(&remote, &a, "a").await.unwrap();
+        let mut metadata = a.meeting_row_for_cloud_push("m-000").unwrap().unwrap();
+        metadata.updated_at = Some(900);
+        metadata.folder_updated_at = Some(100);
+        metadata.title = Some("New title".into());
+        metadata.calendar_attendees = Some("[\"Synthetic invitee\"]".into());
+        metadata.duration_ms = Some(12345);
+        super::super::turso::upsert_meeting_remote(&remote, &metadata)
+            .await
+            .unwrap();
+        remote.execute("UPDATE meeting SET origin_device_id='server-device',row_version=77,declared_language='en',detected_language='en' WHERE id='m-000'",()).await.unwrap();
+        for db in [&a, &b] {
+            pull_meetings(&remote, db, "a").await.unwrap();
+        }
+        let mut filing = metadata.clone();
+        filing.updated_at = Some(300);
+        filing.folder_updated_at = Some(300);
+        filing.folder_id = Some("f-001".into());
+        filing.title = Some("Old title".into());
+        filing.calendar_attendees = None;
+        filing.duration_ms = Some(1);
+        super::super::turso::upsert_meeting_remote(&remote, &filing)
+            .await
+            .unwrap();
+        // A newer metadata clock cannot impersonate a new filing.
+        metadata.updated_at = Some(1000);
+        metadata.title = Some("Newest title".into());
+        super::super::turso::upsert_meeting_remote(&remote, &metadata)
+            .await
+            .unwrap();
+        for db in [&a, &b] {
+            pull_meetings(&remote, db, "a").await.unwrap();
+            let row = db.meeting_row_for_cloud_push("m-000").unwrap().unwrap();
+            assert_eq!(row.folder_id.as_deref(), Some("f-001"));
+            assert_eq!(row.folder_updated_at, Some(300));
+            assert_eq!(row.title.as_deref(), Some("Newest title"));
+            assert_eq!(row.calendar_attendees, metadata.calendar_attendees);
+            assert_eq!(row.duration_ms, Some(12345));
+        }
+        // This unfile arrives behind both consumed general meeting cursors.
+        filing.updated_at = Some(400);
+        filing.folder_updated_at = Some(400);
+        filing.folder_id = None;
+        super::super::turso::upsert_meeting_remote(&remote, &filing)
+            .await
+            .unwrap();
+        for db in [&a, &b] {
+            pull_meetings(&remote, db, "a").await.unwrap();
+            let row = db.meeting_row_for_cloud_push("m-000").unwrap().unwrap();
+            assert_eq!(row.folder_id, None);
+            assert_eq!(row.folder_updated_at, Some(400));
+            assert_eq!(row.updated_at, Some(1000));
+            assert_eq!(row.title.as_deref(), Some("Newest title"));
+        }
+        let mut raw=remote.query("SELECT origin_device_id,row_version,declared_language,detected_language FROM meeting WHERE id='m-000'",()).await.unwrap();
+        let row = raw.next().await.unwrap().unwrap();
+        assert_eq!(row.get::<String>(0).unwrap(), "server-device");
+        assert_eq!(row.get::<i64>(1).unwrap(), 77);
+        assert_eq!(row.get::<String>(2).unwrap(), "en");
+        assert_eq!(row.get::<String>(3).unwrap(), "en");
+        let mut foreign = metadata;
+        foreign.user_id = Some("b".into());
+        foreign.updated_at = Some(9000);
+        foreign.folder_updated_at = Some(9000);
+        super::super::turso::upsert_meeting_remote(&remote, &foreign)
+            .await
+            .unwrap();
+        assert_eq!(
+            super::super::turso::fetch_meeting_by_id_remote(&remote, "a", "m-000")
+                .await
+                .unwrap()
+                .unwrap()
+                .folder_id,
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn equal_clock_opposite_filings_choose_one_answer_in_either_upload_order() {
+        for reverse in [false, true] {
+            let (remote, db) = setup(2, 0).await;
+            pull_meetings(&remote, &db, "a").await.unwrap();
+            let mut first = db.meeting_row_for_cloud_push("m-000").unwrap().unwrap();
+            first.updated_at = Some(300);
+            first.folder_updated_at = Some(300);
+            first.folder_id = Some("f-001".into());
+            let mut second = first.clone();
+            second.folder_id = None;
+            let pair = if reverse {
+                [&second, &first]
+            } else {
+                [&first, &second]
+            };
+            for row in pair.into_iter().cycle().take(4) {
+                super::super::turso::upsert_meeting_remote(&remote, row)
+                    .await
+                    .unwrap();
+            }
+            pull_meetings(&remote, &db, "a").await.unwrap();
+            assert_eq!(
+                db.meeting_row_for_cloud_push("m-000")
+                    .unwrap()
+                    .unwrap()
+                    .folder_id,
+                None
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn legacy_meeting_replace_receives_a_new_filing_receipt() {
+        let (remote, db) = setup(2, 0).await;
+        pull_meetings(&remote, &db, "a").await.unwrap();
+        let before = remote_receipts(&remote).await;
+        remote.execute("INSERT OR REPLACE INTO meeting(id,title,status,created_at,user_id,updated_at,folder_id) VALUES ('m-000','Synthetic legacy client','done',1,'a',50,'f-001')",()).await.unwrap();
+        let after = remote_receipts(&remote).await;
+        let old = before
+            .iter()
+            .find(|r| r.0 == "meeting" && r.1 == "m-000")
+            .unwrap()
+            .2;
+        let new = after
+            .iter()
+            .find(|r| r.0 == "meeting" && r.1 == "m-000")
+            .unwrap()
+            .2;
+        assert!(new > old);
+        assert_eq!(after.len(), before.len());
+    }
+
+    #[tokio::test]
+    async fn real_local_filing_and_folder_deletion_do_not_promote_stale_metadata() {
+        let (remote, a) = setup(2, 0).await;
+        let b = Arc::new(crate::db::DbHandle::open_in_memory().unwrap());
+        for db in [&a, &b] {
+            pull_meetings(&remote, db, "a").await.unwrap();
+        }
+        let mut metadata = a.meeting_row_for_cloud_push("m-000").unwrap().unwrap();
+        metadata.updated_at = Some(300);
+        metadata.title = Some("New remote title".into());
+        metadata.calendar_attendees = Some("[\"Synthetic invitee\"]".into());
+        metadata.duration_ms = Some(23456);
+        super::super::turso::upsert_meeting_remote(&remote, &metadata)
+            .await
+            .unwrap();
+        for db in [&a, &b] {
+            db.stamp_cloud_actor_user_id_if_missing("a").unwrap();
+        }
+        a.set_meeting_folder("m-000", Some("f-001")).unwrap();
+        let filed = a.meeting_row_for_cloud_push("m-000").unwrap().unwrap();
+        super::super::turso::upsert_meeting_remote(&remote, &filed)
+            .await
+            .unwrap();
+        let result = super::super::turso::fetch_meeting_by_id_remote(&remote, "a", "m-000")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            result.title, metadata.title,
+            "a filing does not acquire authority over its stale title"
+        );
+        assert_eq!(result.calendar_attendees, metadata.calendar_attendees);
+        assert_eq!(result.duration_ms, metadata.duration_ms);
+        assert_eq!(result.folder_id.as_deref(), Some("f-001"));
+        assert_eq!(result.updated_at, Some(300));
+        b.delete_folder("f-000", filed.folder_updated_at.unwrap() + 1)
+            .unwrap();
+        let unfiled = b.meeting_row_for_cloud_push("m-000").unwrap().unwrap();
+        super::super::turso::upsert_meeting_remote(&remote, &unfiled)
+            .await
+            .unwrap();
+        for db in [&a, &b] {
+            pull_meetings(&remote, db, "a").await.unwrap();
+            let row = db.meeting_row_for_cloud_push("m-000").unwrap().unwrap();
+            assert_eq!(row.title, metadata.title);
+            assert_eq!(row.calendar_attendees, metadata.calendar_attendees);
+            assert_eq!(row.duration_ms, metadata.duration_ms);
+            assert_eq!(row.folder_id, None);
+            assert_eq!(row.updated_at, Some(300));
+        }
+    }
+
+    #[tokio::test]
+    async fn actual_calendar_backfill_and_late_meeting_are_discovered_without_new_edit_clocks() {
+        let (remote, a) = setup(0, 0).await;
+        let b = Arc::new(crate::db::DbHandle::open_in_memory().unwrap());
+        remote.execute("INSERT INTO meeting(id,title,status,user_id,created_at,updated_at) VALUES ('calendar','Original','done','a',1,100)",()).await.unwrap();
+        for db in [&a, &b] {
+            pull_meetings(&remote, db, "a").await.unwrap();
+        }
+        a.run_pull_apply_transaction(|tx| { tx.execute("UPDATE meeting SET calendar_attendees='[\"Synthetic invitee\"]' WHERE id='calendar'",[])?; Ok(()) }).unwrap();
+        a.stamp_cloud_actor_user_id_if_missing("a").unwrap();
+        let backfill = a.meeting_row_for_cloud_push("calendar").unwrap().unwrap();
+        assert_eq!(backfill.updated_at, Some(100));
+        assert_eq!(backfill.folder_updated_at, None);
+        super::super::turso::upsert_meeting_remote(&remote, &backfill)
+            .await
+            .unwrap();
+        pull_meetings(&remote, &b, "a").await.unwrap();
+        assert_eq!(
+            b.meeting_row_for_cloud_push("calendar")
+                .unwrap()
+                .unwrap()
+                .calendar_attendees,
+            backfill.calendar_attendees
+        );
+        let mut late = backfill.clone();
+        late.id = "older-offline-calendar".into();
+        late.updated_at = Some(50);
+        super::super::turso::upsert_meeting_remote(&remote, &late)
+            .await
+            .unwrap();
+        pull_meetings(&remote, &b, "a").await.unwrap();
+        assert!(b
+            .meeting_row_for_cloud_push("older-offline-calendar")
+            .unwrap()
+            .is_some());
+        let mut newer = backfill.clone();
+        newer.updated_at = Some(300);
+        newer.title = Some("Newer title".into());
+        newer.calendar_attendees = Some("[\"Newer synthetic invitee\"]".into());
+        newer.duration_ms = Some(34567);
+        super::super::turso::upsert_meeting_remote(&remote, &newer)
+            .await
+            .unwrap();
+        super::super::turso::upsert_meeting_remote(&remote, &backfill)
+            .await
+            .unwrap();
+        pull_meetings(&remote, &b, "a").await.unwrap();
+        let result = b.meeting_row_for_cloud_push("calendar").unwrap().unwrap();
+        assert_eq!(result.title, newer.title);
+        assert_eq!(result.calendar_attendees, newer.calendar_attendees);
+        assert_eq!(result.duration_ms, newer.duration_ms);
+        assert_eq!(result.updated_at, Some(300));
+    }
+
+    #[tokio::test]
+    async fn organisation_pages_with_tied_timestamps_are_consumed_once() {
+        let (remote, db) = setup(205, 205).await;
+        remote
+            .execute(
+                "INSERT INTO folder(id,name,user_id,created_at,updated_at,deleted_at,row_version) VALUES ('foreign','Foreign','b',1,100,NULL,1)",
+                (),
+            )
+            .await
+            .unwrap();
+        remote
+            .execute(
+                "INSERT INTO tag(id,name,color,user_id,created_at,updated_at,deleted_at,row_version) VALUES ('foreign','Foreign',NULL,'b',1,100,NULL,1)",
+                (),
+            )
+            .await
+            .unwrap();
+        remote.execute("INSERT INTO meeting(id,title,status,created_at,started_at,ended_at,duration_ms,title_regen_after_stop,deleted_at,user_id,updated_at,folder_id,calendar_attendees) VALUES ('foreign','Foreign','done',1,NULL,NULL,NULL,0,NULL,'b',100,NULL,NULL)",()).await.unwrap();
+        remote
+            .execute(
+                "INSERT INTO meeting_tag(meeting_id,tag_id,user_id,created_at,updated_at,deleted_at,row_version) VALUES ('foreign','foreign','b',1,200,NULL,1)",
+                (),
+            )
+            .await
+            .unwrap();
+        for expected in [100, 200, 205, 205] {
+            pull_folders(&remote, &db, "a").await.unwrap();
+            pull_tags(&remote, &db, "a").await.unwrap();
+            pull_meetings(&remote, &db, "a").await.unwrap();
+            pull_meeting_tags(&remote, &db, "a").await.unwrap();
+            for table in ["folder", "tag", "meeting", "meeting_tag"] {
+                assert_eq!(
+                    count(&db, table),
+                    expected,
+                    "{table} must retain the full boundary tie"
+                );
+            }
+        }
+        assert_eq!(
+            read_pull_cursor(&db, "a", "folder:remote-sequence-v1")
+                .await
+                .unwrap(),
+            (817, "f-204".into())
+        );
+        assert_eq!(
+            read_pull_cursor(&db, "a", "meeting_tag:remote-sequence-v1")
+                .await
+                .unwrap(),
+            (820, "m-204|t-204".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn page_two_parents_are_hydrated_before_the_join_cursor_advances() {
+        let (remote, db) = setup(205, 0).await;
+        remote
+            .execute(
+                "INSERT INTO meeting_tag(meeting_id,tag_id,user_id,created_at,updated_at,deleted_at,row_version) VALUES ('m-204','t-204','a',1,200,NULL,1)",
+                (),
+            )
+            .await
+            .unwrap();
+        pull_folders(&remote, &db, "a").await.unwrap();
+        pull_tags(&remote, &db, "a").await.unwrap();
+        pull_meetings(&remote, &db, "a").await.unwrap();
+        assert_eq!(count(&db, "meeting"), 100);
+        pull_meeting_tags(&remote, &db, "a").await.unwrap();
+        assert_eq!(count(&db, "meeting"), 101);
+        assert_eq!(count(&db, "tag"), 101);
+        assert_eq!(count(&db, "folder"), 101);
+        assert_eq!(count(&db, "meeting_tag"), 1);
+        assert_eq!(db.tags_for_meeting("m-204").unwrap()[0].id, "t-204");
+        assert_eq!(
+            db.meeting_row_for_cloud_push("m-204")
+                .unwrap()
+                .unwrap()
+                .folder_id
+                .as_deref(),
+            Some("f-204")
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_parent_pulls_leave_child_cursors_retryable() {
+        let (remote, db) = setup(1, 1).await;
+        remote
+            .execute_batch("ALTER TABLE folder RENAME TO unavailable_folder")
+            .await
+            .unwrap();
+        assert!(pull_meetings(&remote, &db, "a").await.is_err());
+        assert_eq!(
+            read_pull_cursor(&db, "a", "meeting").await.unwrap(),
+            (0, String::new())
+        );
+        assert_eq!(count(&db, "meeting"), 0);
+        remote
+            .execute_batch("ALTER TABLE unavailable_folder RENAME TO folder")
+            .await
+            .unwrap();
+        pull_meetings(&remote, &db, "a").await.unwrap();
+        remote
+            .execute_batch("ALTER TABLE tag RENAME TO unavailable_tag")
+            .await
+            .unwrap();
+        assert!(pull_tags(&remote, &db, "a").await.is_err());
+        assert!(pull_meeting_tags(&remote, &db, "a").await.is_err());
+        assert_eq!(
+            read_pull_cursor(&db, "a", "meeting_tag:remote-sequence-v1")
+                .await
+                .unwrap(),
+            (0, String::new())
+        );
+        assert_eq!(count(&db, "meeting_tag"), 0);
+        remote
+            .execute_batch("ALTER TABLE unavailable_tag RENAME TO tag")
+            .await
+            .unwrap();
+        pull_meeting_tags(&remote, &db, "a").await.unwrap();
+        assert_eq!(db.tags_for_meeting("m-000").unwrap()[0].id, "t-000");
+    }
+
+    #[tokio::test]
+    async fn an_explicit_local_purge_is_not_hydrated_or_resurrected() {
+        let (remote, db) = setup(1, 1).await;
+        db.run_pull_apply_transaction(|tx| {
+            tx.execute(
+                "INSERT INTO locally_purged_meeting(id,purged_at) VALUES ('m-000',1)",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        remote
+            .execute_batch("DROP TABLE folder; DROP TABLE tag;")
+            .await
+            .unwrap();
+        pull_meetings(&remote, &db, "a").await.unwrap();
+        pull_meeting_tags(&remote, &db, "a").await.unwrap();
+        assert_eq!(count(&db, "meeting"), 0);
+        assert_eq!(count(&db, "meeting_tag"), 0);
+        assert_eq!(
+            read_pull_cursor(&db, "a", "meeting_tag:remote-sequence-v1")
+                .await
+                .unwrap(),
+            (4, "m-000|t-000".into())
+        );
+    }
+}

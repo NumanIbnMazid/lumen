@@ -1,12 +1,12 @@
 # LUM-0264 — Folders and tags never leave this device
 
-**Status:** Todo
+**Status:** In Progress
 **Track:** cloud-platform
 **Priority:** P1
 **Type:** bug
 **Owner:** Numan Ibn Mazid
 **Created:** 2026-08-28
-**Updated:** 2026-08-28
+**Updated:** 2026-09-14
 **Issue:** #334
 **Related:** LUM-0258, LUM-0261
 
@@ -68,3 +68,122 @@ Two devices — or two data roots against the same account — showing a folder,
 meeting created on one and appearing on the other, then a delete on one propagating. Plus a
 conflict case: the same meeting filed into different folders on both devices, resolving to one
 answer rather than flapping.
+
+
+## Update — 2026-08-29: implemented, on a branch stacked on LUM-0269
+
+All five things travel now: `folder`, `tag`, `meeting_tag`, and the two
+`meeting` columns.
+
+### The schema change this needed first
+
+`meeting_tag` shipped as a pure join with no sync columns, and untagging was a
+`DELETE`. A deleted row is indistinguishable from one that never existed, so
+the removal could never reach the other device — it would keep the tag
+forever. The join now carries `user_id`, `updated_at`, `deleted_at`,
+`origin_device_id` and `row_version`; removal writes a tombstone; re-attaching
+clears it and bumps the version; and every read filters on it. The migration is
+additive, so an existing library keeps every tag it has.
+
+The queue keys rows by a single string and this table's key is a pair, so it is
+encoded `<meeting_id>|<tag_id>`. Both halves are UUIDs, which is what makes `|`
+safe as the separator; a delimiter that could appear inside an id is how a tag
+ends up on the wrong meeting.
+
+### The ordering constraint, enforced rather than assumed
+
+`folder` and `tag` are claimed before `meeting`, which carries `folder_id`, and
+`meeting_tag` after it. Lexicographic order would give `folder`, `meeting`,
+`meeting_tag`, `tag` — pushing a join before the tag it names. There is a test
+asserting that exact sequence.
+
+Two guards on the receiving side, so a partial arrival cannot leave a dangling
+reference:
+
+- a pulled `meeting` adopts `folder_id` only when that folder exists locally,
+  and stays unfiled otherwise;
+- a pulled `meeting_tag` is skipped unless both ends are present.
+
+Neither loses anything. The remote keeps the row, the parent pull runs first,
+and the next tick completes it.
+
+### What the repository's own guard caught
+
+`every_meeting_scoped_remote_table_is_covered_by_the_subtree_delete` failed:
+permanently deleting a meeting was not taking its remote tag links with it.
+That is exactly the silent divergence this ticket was filed about, and the test
+found it before a second device did.
+
+### Verification
+
+`cargo nextest run` — **1567 passed, 48 skipped.** Thirteen new tests cover the
+composite queue key, the tombstone, re-attach, the delete cascade,
+enqueue-on-write for every path, both dangling-reference guards,
+last-write-wins, and the claim order.
+
+### Still not done
+
+The evidence this ticket asks for — two data roots against one account showing
+a folder, a tag and a tagged meeting appear on the second device, then a delete
+propagate, plus a conflicting filing resolving rather than flapping — has
+**not** been run. It needs a real account, which is not reachable from here.
+Everything above is unit and integration level.
+
+
+## Update — 2026-09-09: repair lost updates and incomplete parent pulls
+
+PR #347 remains In Progress. Filing, unfiling, attendee edits and their push
+queue entries now commit together, with a strictly increasing meeting change
+time even if the clock moves backwards. Folder, tag and join pulls resume by
+both timestamp and ID, so a page of 100 equal timestamps cannot hide later rows.
+Missing parents are fetched by ID within the child page limit. A failed or
+missing live parent keeps the child cursor unchanged for retry; an explicit
+local meeting purge remains authoritative.
+
+The sign-in migration stamps and queues legacy organisation rows only when
+references do not identify another account and adoption would not collide with
+an existing account-owned name. Ambiguous rows remain local and unclaimed;
+no automatic relationship merge or guessed ownership is performed.
+
+Verification: 31 focused Rust tests passed, including in-memory libsql pull
+integration tests with 205 equal-timestamp rows, second-page parents, failed
+parent reads, local purges, atomic queue rollback and account-scoped backfill.
+Restoring the original three meeting mutation methods makes the atomic rollback
+and monotonic watermark regressions fail. Default Clippy still fails on four
+unchanged files in this branch's older base: calendar, speaker engine,
+Speechmatics and vocabulary. Full clean-commit parity and the two-data-root live
+account walk remain integration gates.
+
+Capabilities: the existing Rust test runner and an isolated implementation
+worktree were selected for deterministic database and pull-path evidence.
+Independent review and release verification are owned by the parent run under
+LUM-0291; no native surface or real-account validation is claimed here.
+
+## Update — 2026-09-14: reviewed convergence repair, integration pending
+
+Independent review accepted the recovered PR #347 repair. Folder/tag name
+collisions preserve both physical records and relationships with deterministic
+local display names. Account-scoped remote receipts discover accepted changes
+independently of client clocks, including older offline arrivals and calendar-only
+backfills. Filing advances its own clock and cannot promote stale title, calendar
+or duration values over newer metadata. Backfill preserves original edit times.
+These changes supersede the timestamp-only discovery and generic meeting-clock
+behavior described in the historical notes above.
+
+The author ran 1,591 native package tests with 48 existing skips; independent
+review ran 47 focused database/sync tests, including actual filing controls and
+backfill after a consumed cursor. Formatting and Clippy passed, with unchanged
+warning paths. The reviewed source is being integrated onto current main after
+PR #345. Exact clean-commit parity and real two-data-root cloud acceptance remain
+pending. Older clients using unconditional replacement do not gain the new
+selective filing policy merely from receipt triggers.
+
+Capabilities: bounded implementation and independent reviewer roles were used
+for distinct source and regression evidence. Integration preserves repaired
+transcript encryption from PR #345; no native process or private data is used.
+
+Integration verification: the candidate based on current main passed 204
+focused Rust organisation, sync and transcript-protection tests. Historical
+PR #345 changes were excluded from the effective PR #347 patch; current main
+transcript protections and their tests were retained. Independent integration
+review, exact clean-commit parity and real two-device cloud QA remain pending.
