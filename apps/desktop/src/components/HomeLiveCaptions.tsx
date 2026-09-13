@@ -1,6 +1,7 @@
-import { useCallback, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { useRecording } from '../hooks/useRecording.js';
+import { useSession } from '../hooks/useSessions.js';
 import { MANAGED_SIGNIN_REQUIRED_MESSAGE } from '../lib/userFacingError.js';
 import { LiveTranscript } from './LiveTranscript.js';
 import { SystemAudioNotice } from './SystemAudioNotice.js';
@@ -78,8 +79,31 @@ function writeStoredChoice(expanded: boolean): void {
  * being told to close is worse than one that never opens at all.
  */
 export function HomeLiveCaptions() {
-  const { status, meetingId, liveCaptionsWarning, systemAudioWarning, dismissSystemAudioWarning } =
-    useRecording();
+  const {
+    status,
+    meetingId: activeMeetingId,
+    liveCaptionsWarning,
+    systemAudioWarning,
+    dismissSystemAudioWarning,
+  } = useRecording();
+  // Stop clears the active recorder ID before the audio is saved. Keep the
+  // caption subscription scoped to that finishing meeting until its terminal
+  // result, while a new active recording always takes precedence.
+  const [finishingMeetingId, setFinishingMeetingId] = useState(activeMeetingId);
+  const meetingId = activeMeetingId ?? finishingMeetingId;
+  const { recordingPhase, loading: sessionLoading } = useSession(meetingId ?? undefined);
+  useEffect(() => {
+    if (activeMeetingId) setFinishingMeetingId(activeMeetingId);
+  }, [activeMeetingId]);
+  useEffect(() => {
+    if (
+      !activeMeetingId &&
+      !sessionLoading &&
+      (recordingPhase === 'saved' || recordingPhase === 'failed')
+    ) {
+      setFinishingMeetingId(null);
+    }
+  }, [activeMeetingId, sessionLoading, recordingPhase]);
   const [explicitChoice, setExplicitChoice] = useState<boolean | null>(readStoredChoice);
 
   const toggle = useCallback(() => {
@@ -90,7 +114,10 @@ export function HomeLiveCaptions() {
     });
   }, []);
 
-  const capturing = status === 'recording' || status === 'paused';
+  const capturing =
+    recordingPhase === 'recording' ||
+    recordingPhase === 'paused' ||
+    recordingPhase === 'finalizing';
   if (!capturing || !meetingId) return null;
 
   // No explicit choice recorded yet this session: default to expanded. This
@@ -146,7 +173,13 @@ export function HomeLiveCaptions() {
           className="min-w-0 flex-1 truncate text-sm font-semibold"
           style={{ color: 'var(--lumen-text-primary)' }}
         >
-          {blockedReason ? 'Captions off' : 'Live captions'}
+          {blockedReason
+            ? 'Captions off'
+            : recordingPhase === 'paused'
+              ? 'Captions paused'
+              : recordingPhase === 'finalizing'
+                ? 'Saving recording…'
+                : 'Live captions'}
         </span>
         {/*
           Adjacent spans concatenate into one accessible name with nothing
@@ -252,6 +285,7 @@ export function HomeLiveCaptions() {
             <LiveTranscript
               meetingId={meetingId}
               isActive
+              recordingPhase={recordingPhase}
               isFollowingLiveRecording
               layout="column-fill"
               compactChrome

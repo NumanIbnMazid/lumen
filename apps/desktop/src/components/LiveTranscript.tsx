@@ -29,6 +29,12 @@ import {
   needsSyntheticPlaybackTimeline,
 } from '../lib/playbackTranscriptHighlight.js';
 import {
+  type RecordingPhase,
+  recordingPhaseHint,
+  recordingPhaseLabel,
+} from '../lib/recordingPresentation.js';
+import { formatRecordingClock as formatTime } from '../lib/sessionFormat.js';
+import {
   isProvisionalRowSpeaker,
   speakerCaptionName,
   speakerNumberingOrder,
@@ -114,6 +120,8 @@ interface Props {
   activeMs?: number | null;
   /** True while this transcript belongs to an actively recording meeting. */
   isFollowingLiveRecording?: boolean;
+  /** Status chrome only; keep the caption stream mounted through pause and save. */
+  recordingPhase?: RecordingPhase;
   /**
    * Playhead from `useHtmlMediaClock(sessionAudioElement)` while the file playback transcript is open.
    * Omit on Echo / live so highlights use `activeMs` + segment timestamps.
@@ -161,16 +169,6 @@ interface Props {
   compactChrome?: boolean;
 }
 
-function formatTime(ms: number): string {
-  const s = Math.floor(ms / 1000);
-  const h = Math.floor(s / 3600);
-  const m = Math.floor(s / 60);
-  const mm = Math.floor((s % 3600) / 60);
-  const sec = s % 60;
-  if (h > 0) return `${h}:${mm.toString().padStart(2, '0')}:${sec.toString().padStart(2, '0')}`;
-  return `${m.toString().padStart(2, '0')}:${sec.toString().padStart(2, '0')}`;
-}
-
 function indexByNormalizedTimeline(
   sentences: Sentence[],
   positionMs: number,
@@ -205,6 +203,7 @@ export function LiveTranscript({
   onSeek,
   activeMs = null,
   isFollowingLiveRecording = false,
+  recordingPhase = 'recording',
   playbackClock = null,
   layout = 'viewport',
   isActive = false,
@@ -1225,8 +1224,7 @@ export function LiveTranscript({
         s.speakerUpdatedAt
       );
       const seekMs = useSyntheticTimeline ? (syntheticStartMs[idx] ?? s.startMs) : s.startMs;
-      const displayMs =
-        useSyntheticTimeline && s.startMs <= 0 && inFilePlaybackSync ? seekMs : s.startMs;
+      const displayMs = seekMs;
       const isNewRow =
         isFollowingLiveRecording && idx >= (mountSentenceCountRef.current ?? sentences.length);
       return {
@@ -1237,6 +1235,7 @@ export function LiveTranscript({
         order,
         voiceTag: transcriptVoiceTag(s.speakerId),
         displayMs,
+        isEstimatedTime: useSyntheticTimeline,
         formatTime,
         isLatest,
         isSpeakingNow,
@@ -1321,7 +1320,11 @@ export function LiveTranscript({
         >
           <div className="flex min-w-0 items-center gap-2">
             {isFollowingLiveRecording ? (
-              <span className="lumen-pill lumen-pill-live text-[9px]">Live</span>
+              <span
+                className={`lumen-pill ${recordingPhase === 'recording' ? 'lumen-pill-live' : 'lumen-pill-warn'} text-[9px]`}
+              >
+                {recordingPhaseLabel[recordingPhase]}
+              </span>
             ) : null}
             {!compactChrome ? (
               <span
@@ -1344,7 +1347,11 @@ export function LiveTranscript({
                * is 120 content-free announcements over an hour of meeting.
                * `aria-label` supplies the framing the bare number lacks.
                */
-              aria-label={liveTranscriptStatusLabel(sentenceCount, isFollowingLiveRecording)}
+              aria-label={
+                isFollowingLiveRecording && recordingPhase !== 'recording'
+                  ? `${recordingPhaseLabel[recordingPhase]}, ${liveTranscriptStatusLabel(sentenceCount, false)}`
+                  : liveTranscriptStatusLabel(sentenceCount, isFollowingLiveRecording)
+              }
             >
               {sentenceCount} {sentenceCount === 1 ? 'line' : 'lines'}
             </span>
@@ -1412,10 +1419,12 @@ export function LiveTranscript({
                   </svg>
                 </div>
                 <p className="text-xs font-medium" style={{ color: 'var(--lumen-text-secondary)' }}>
-                  Listening…
+                  {recordingPhase === 'recording'
+                    ? 'Listening…'
+                    : recordingPhaseLabel[recordingPhase]}
                 </p>
                 <p className="text-[11px]" style={{ color: 'var(--lumen-text-muted)' }}>
-                  First words appear after ~2 s of speech.
+                  {recordingPhaseHint[recordingPhase]}
                 </p>
               </div>
             ) : (

@@ -895,26 +895,46 @@ the same signal twice and contaminate both the mic and system paths.
 7. Test **Mute microphone** / **Unmute microphone**. With a physical mic, the
    signal and new mic-derived text should respond; system audio must continue
    if enabled.
-8. Test **Pause recording** / **Resume recording**. The timer/status and data
-   flow must pause/resume without creating a second session.
+8. Test **Pause recording** / **Resume recording**. Capture pauses without
+   creating a second session. Pulse, main captions and session badges read
+   **Paused**; an empty caption panel must not say **Listening…**. The recording
+   timeline continues during pause (the audio contains silence), so the timer,
+   notes and playback positions stay aligned. Resume restores the live badge
+   without remounting captions or changing the disclosure choice.
 9. If system audio is in scope, toggle **Capture system audio** once mid-session
    and verify an explicit success or actionable failure. Do not change the
    microphone or spoken language mid-session; those controls intentionally
    apply to the next recording.
 10. Select **Stop recording** once. Confirm **Stopping…** appears, duplicate
     presses are disabled, tail audio is finalized or marked incomplete, and the
-    app reaches the saved meeting within the ticket's bound.
+    app reaches the saved meeting within the ticket's bound. While audio is
+    finalizing, session details and expanded main captions say **Saving recording…**.
+    The last known elapsed time remains visible; playback must not report a
+    missing file merely because saving is still running. After finalization,
+    the open session refreshes its Length and playback without navigation.
+    A save failure shows its error on that session, never on another session. If a
+    new recording starts while the previous one is saving, Home switches to the
+    new recording and the previous completion cannot hide it. Notes entered in
+    the finishing session have no live timestamp; active or paused notes anchor
+    only to their own recording's elapsed time. Check Paused/Saving in the
+    Audio Playback transcript too, not only the Transcript tab.
 11. If Stop exceeds the bound, preserve the UI state and logs. Do not force-quit
     until the failure evidence is captured and the run's privacy boundary is
     safe.
+
+Check a session longer than an hour: live, caption and playback clocks use
+**1:01:01** for 3,661 seconds, retain seconds at every tick, and show **00:00**
+for a known zero. Session-list summaries may remain compact (for example
+**1h 1m**). An unknown duration is a dash, not an invented zero.
 
 The main **Live** surface also shows the active recording and can reopen Pulse
 through the **Recording · time · Open live** control.
 
 While a meeting is capturing, the main window also carries a **Live captions**
-section above the cockpit grid. It is **collapsed by default** and absent
-entirely when nothing is recording; the disclosure remembers its state for the
-rest of the app session and opens collapsed again next launch. Expanding mounts
+section above the cockpit grid. It opens **expanded** when recording starts
+unless the user has already chosen otherwise during this app session. It stays
+visible while saving and disappears after completion; the disclosure remembers
+the user’s choice for the rest of the app session. Expanding mounts
 the transcript — collapsed, it is not rendered at all, so a collapsed pane is
 not evidence that captions are flowing.
 

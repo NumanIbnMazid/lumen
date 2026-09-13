@@ -30,6 +30,8 @@ export interface TranscriptSentenceRowProps {
    */
   voiceTag?: string | null;
   displayMs: number;
+  /** Legacy playback positions are estimates, not exact transcript timestamps. */
+  isEstimatedTime?: boolean;
   formatTime: (ms: number) => string;
   isLatest: boolean;
   isSpeakingNow: boolean;
@@ -59,6 +61,7 @@ function TranscriptSentenceRowInner({
   order,
   voiceTag,
   displayMs,
+  isEstimatedTime = false,
   formatTime,
   isLatest,
   isSpeakingNow,
@@ -141,12 +144,22 @@ function TranscriptSentenceRowInner({
       type="button"
       onClick={() => onSeek()}
       className="lumen-transcript-time lumen-transcript-time--clickable"
-      title="Jump to this moment"
+      title={isEstimatedTime ? 'Jump to estimated position' : 'Jump to this moment'}
+      aria-label={
+        isEstimatedTime ? `Jump to estimated position ${formatTime(displayMs)}` : undefined
+      }
     >
+      {isEstimatedTime ? '≈ ' : ''}
       {formatTime(displayMs)}
     </button>
   ) : (
-    <span className="lumen-transcript-time">{formatTime(displayMs)}</span>
+    <span
+      className="lumen-transcript-time"
+      title={isEstimatedTime ? 'Estimated position' : undefined}
+    >
+      {isEstimatedTime ? '≈ ' : ''}
+      {formatTime(displayMs)}
+    </span>
   );
 
   const clipControl =
@@ -426,6 +439,7 @@ export function TranscriptParagraphLineFragment({
   speakerNameForId,
   color,
   displayMs,
+  isEstimatedTime = false,
   formatTime,
   isSpeakingNow,
   isPlaybackHighlight = false,
@@ -599,12 +613,22 @@ export function TranscriptParagraphLineFragment({
           type="button"
           onClick={() => onSeek()}
           className="lumen-transcript-time lumen-transcript-time--clickable"
-          title="Jump to this moment"
+          title={isEstimatedTime ? 'Jump to estimated position' : 'Jump to this moment'}
+          aria-label={
+            isEstimatedTime ? `Jump to estimated position ${formatTime(displayMs)}` : undefined
+          }
         >
+          {isEstimatedTime ? '≈ ' : ''}
           {formattedTime}
         </button>
       ) : (
-        <span className="lumen-transcript-time">{formattedTime}</span>
+        <span
+          className="lumen-transcript-time"
+          title={isEstimatedTime ? 'Estimated position' : undefined}
+        >
+          {isEstimatedTime ? '≈ ' : ''}
+          {formattedTime}
+        </span>
       )}
       {onExportClip && sentence.isComplete ? (
         <button
@@ -793,6 +817,7 @@ export const TranscriptSentenceRow = memo(TranscriptSentenceRowInner, (prev, nex
     prev.isPlaybackHighlight === next.isPlaybackHighlight &&
     prev.showJumpFlash === next.showJumpFlash &&
     prev.displayMs === next.displayMs &&
+    prev.isEstimatedTime === next.isEstimatedTime &&
     prev.liveTextRef === next.liveTextRef &&
     prev.speakerCorrection === next.speakerCorrection &&
     prev.onExportClip === next.onExportClip &&

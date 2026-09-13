@@ -1,5 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
 import { useCallback, useEffect, useRef, useState } from 'react';
+import type { RecordingPhase } from '../lib/recordingPresentation.js';
 import type { SessionSortMode } from '../lib/sessionSort.js';
 import { useRecordingStable } from './useRecording.js';
 
@@ -144,6 +146,21 @@ export function useSessions(filter: SessionsFilter = {}): UseSessionsReturn {
     }
   }, [activeMeetingId, reload]);
 
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    void listen<{ meetingId: string }>('recording-finalized', () => {
+      if (!disposed) void reload();
+    }).then((fn) => {
+      if (disposed) fn();
+      else unlisten = fn;
+    });
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [reload]);
+
   // Segment count is intentionally hidden in UI for now, so we skip
   // per-segment live updates here to avoid unnecessary state churn.
 
@@ -170,53 +187,126 @@ export function useSession(id: string | undefined, options?: UseSessionOptions) 
   const [session, setSession] = useState<SessionRow | null>(null);
   const [loading, setLoading] = useState(true);
 
-  // `isActive` guards against a stale resolution overwriting a newer session: on a
-  // fast A→B→A switch the slower `get_meeting` could otherwise win and set the wrong
-  // row (the page shell is driven by this hook and is NOT remounted between sessions).
-  // Defaults to always-apply so external `reload()` callers behave as before.
-  const load = useCallback(
-    async (isActive: () => boolean = () => true) => {
-      if (!id) {
-        setSession(null);
-        setLoading(false);
-        return;
-      }
-      const seeded = seed?.id === id;
-      if (seeded && seed) {
-        setSession(seed);
-        setLoading(false);
-      } else {
-        setSession(null);
-        setLoading(true);
-      }
-      try {
-        const row = await invoke<SessionRow | null>('get_meeting', { id });
-        if (!isActive()) return;
-        setSession(row);
-      } catch {
-        if (!isActive()) return;
-        if (!seeded) {
-          setSession(null);
-        }
-      } finally {
-        if (isActive()) setLoading(false);
-      }
-    },
-    [id, seed]
-  );
+  const epoch = useRef(0);
+  const { meetingId: activeId, status: captureStatus } = useRecordingStable();
+  const [terminal, setTerminal] = useState<{
+    id: string;
+    phase: 'finalizing' | 'saved' | 'failed';
+    error?: string;
+  } | null>(null);
+  const load = useCallback(async () => {
+    const request = ++epoch.current;
+    if (!id) return;
+    try {
+      const row = await invoke<SessionRow | null>('get_meeting', { id });
+      if (request === epoch.current) setSession(row);
+    } catch {
+      // Keep the last visible metadata when a background refresh fails.
+    } finally {
+      if (request === epoch.current) setLoading(false);
+    }
+  }, [id]);
 
   useEffect(() => {
-    let active = true;
-    void load(() => active);
+    let disposed = false;
+    const unlisteners: Array<() => void> = [];
+    setSession(seed?.id === id ? (seed ?? null) : null);
+    setLoading(seed?.id !== id);
+    setTerminal(null);
+    if (!id) {
+      setLoading(false);
+      return () => {
+        ++epoch.current;
+      };
+    }
+    const subscribe = <T>(name: string, handler: (payload: T) => void) =>
+      listen<T>(name, ({ payload }) => {
+        if (!disposed) handler(payload);
+      }).then((fn) => {
+        if (disposed) fn();
+        else unlisteners.push(fn);
+      });
+    // Register before reading: an event between registration and the initial
+    // response must invalidate that older response, not disappear behind it.
+    void Promise.allSettled([
+      subscribe<string>('recording-stopped', (meetingId) => {
+        if (meetingId !== id) return;
+        setTerminal((previous) =>
+          previous?.id === id && previous.phase !== 'finalizing'
+            ? previous
+            : { id: meetingId, phase: 'finalizing' }
+        );
+      }),
+      subscribe<{ meetingId: string }>('recording-finalized', (payload) => {
+        if (payload.meetingId !== id) return;
+        setTerminal({ id: payload.meetingId, phase: 'saved' });
+        void load().catch(() => {});
+      }),
+      subscribe<{ meetingId: string; message: string }>('recording-finalize-failed', (payload) => {
+        if (payload.meetingId !== id) return;
+        setTerminal((previous) =>
+          previous?.id === id && previous.phase === 'saved'
+            ? previous
+            : { id: payload.meetingId, phase: 'failed', error: payload.message }
+        );
+      }),
+    ]).then(() => {
+      if (!disposed) void load().catch(() => {});
+    });
     return () => {
-      active = false;
+      disposed = true;
+      ++epoch.current;
+      for (const unlisten of unlisteners) unlisten();
     };
-  }, [load]);
+  }, [id, seed, load]);
 
-  // Segment count is intentionally hidden in UI for now, so we skip
-  // per-segment live updates here to avoid unnecessary state churn.
+  const scopedTerminal = terminal?.id === id ? terminal : null;
+  const currentSession = session?.id === id ? session : null;
+  const recordingPhase: RecordingPhase =
+    scopedTerminal?.phase === 'saved'
+      ? 'saved'
+      : scopedTerminal?.phase === 'failed'
+        ? 'failed'
+        : scopedTerminal?.phase === 'finalizing'
+          ? 'finalizing'
+          : activeId === id && (captureStatus === 'recording' || captureStatus === 'paused')
+            ? captureStatus
+            : activeId === id && captureStatus === 'stopping'
+              ? 'finalizing'
+              : currentSession?.status === 'recording'
+                ? 'finalizing'
+                : 'saved';
 
-  return { session, loading, reload: load };
+  // A reopened webview can miss the finalization event. Only the persisted
+  // recording state needs reconciliation; recap/transcription jobs do not.
+  useEffect(() => {
+    if (recordingPhase !== 'finalizing') return;
+    let disposed = false;
+    let timer: ReturnType<typeof setTimeout>;
+    const reconcile = async () => {
+      await load().catch(() => {});
+      if (!disposed) timer = setTimeout(reconcile, 1500);
+    };
+    timer = setTimeout(reconcile, 1500);
+    return () => {
+      disposed = true;
+      clearTimeout(timer);
+    };
+  }, [recordingPhase, load]);
+
+  // Persisted completion also repairs a missed success event after Stop.
+  useEffect(() => {
+    if (currentSession?.status === 'done' && scopedTerminal?.phase === 'finalizing' && id)
+      setTerminal({ id, phase: 'saved' });
+  }, [currentSession?.status, scopedTerminal?.phase, id]);
+
+  return {
+    session: currentSession,
+    loading,
+    reload: load,
+    recordingPhase,
+    finalizationError: scopedTerminal?.error ?? null,
+  };
 }
 
 interface UseTrashedSessionsReturn {

@@ -705,6 +705,43 @@ describe('all transcript surfaces use semantic canonical-owner paragraphs', () =
     expect(document.activeElement).toBe(correction);
   });
 
+  it.each([0, 5_000])(
+    'labels synthetic playback positions and seeks to the displayed time (source start %i)',
+    (startMs) => {
+      state.sentences = scheduleSentences(requiredSchedule(0), 0).map((sentence) => ({
+        ...sentence,
+        startMs,
+        endMs: startMs + 900,
+      }));
+      const onSeek = vi.fn();
+      act(() =>
+        root.render(
+          <LiveTranscript
+            meetingId="surface-meeting"
+            playbackClock={{ positionMs: 0, durationMs: 60_000 }}
+            onSeek={onSeek}
+            layout="column-fill"
+            compactChrome
+          />
+        )
+      );
+      const seeks = Array.from(
+        container.querySelectorAll<HTMLButtonElement>('.lumen-transcript-time--clickable')
+      );
+      expect(seeks.map((button) => button.textContent)).toEqual(['≈ 00:00', '≈ 00:20', '≈ 00:40']);
+      expect(seeks.map((button) => button.getAttribute('aria-label'))).toEqual([
+        'Jump to estimated position 00:00',
+        'Jump to estimated position 00:20',
+        'Jump to estimated position 00:40',
+      ]);
+      expect(
+        container.querySelector('header .lumen-transcript-paragraph-time-span')?.textContent
+      ).toBe('≈ 00:00–00:40');
+      for (const button of seeks) act(() => button.click());
+      expect(onSeek.mock.calls).toEqual([[0], [20_000], [40_000]]);
+    }
+  );
+
   it('resets authoritative partial text for a genuinely new key and unsubscribes on unmount', () => {
     const finals = scheduleSentences(requiredSchedule(0), 0);
     const opening = requiredSentence(finals, 0);

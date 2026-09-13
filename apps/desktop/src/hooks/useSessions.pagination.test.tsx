@@ -24,6 +24,14 @@ vi.mock('@tauri-apps/api/core', () => ({
   }),
 }));
 
+const events = vi.hoisted(() => new Map<string, () => void>());
+vi.mock('@tauri-apps/api/event', () => ({
+  listen: vi.fn(async (name: string, callback: () => void) => {
+    events.set(name, callback);
+    return () => events.delete(name);
+  }),
+}));
+
 vi.mock('./useRecording.js', () => ({
   useRecordingStable: () => recordingState,
 }));
@@ -153,4 +161,13 @@ describe('useSessions server pagination', () => {
     expect(api?.page).toBe(2);
     expect(api?.loading).toBe(false);
   });
+});
+
+it('refreshes saved duration when finalization lands after the initial Stop refresh', async () => {
+  await act(async () => root.render(<Harness page={1} />));
+  recordingState.status = 'stopped';
+  await act(async () => root.render(<Harness page={1} />));
+  expect(requests).toHaveLength(2);
+  await act(async () => events.get('recording-finalized')?.());
+  expect(requests).toHaveLength(3);
 });
