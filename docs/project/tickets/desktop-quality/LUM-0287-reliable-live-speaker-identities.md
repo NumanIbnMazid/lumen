@@ -107,4 +107,15 @@ The time/lifecycle UI repair passed 182 focused tests and independent review, pl
 
 2026-09-14 save-state repair is independently accepted: failures survive a real database close/reopen, saving completion is atomic with duration/end metadata, and persisted audio state wins over generic processing state or delayed errors. Six hook regressions failed before their repairs; final focused frontend26 and independent15 passed, with four independently passed DB regressions. Full current native package1804 passed (two process-leak classifications),71 skipped. Full desktop frontend1924 passed,11 unchanged frozen quality failures,37 skipped. Typecheck passes. No native save-failure or speaker accuracy acceptance is claimed.
 
-2026-09-14 free replay is independently accepted as a separate headless evidence lane. It binds each original final to its exact insertion, preserves explicit conservation diagnostics, refuses unsafe output/WAV inputs, and cannot masquerade as a live capture. Parent and reviewer122 tests passed with one existing capability skip; three independent WAV tests and the author's actual model replay passed. Canonical generation06 conserves all267 original Speechmatics finals across502 frames;17 terminal rows remain unattributed and one roster entry remains provisional. Soniox refuses its incomplete original final instead of inventing one. Frozen source artifacts and quality gates are unchanged; this is not speaker accuracy or native latency acceptance.
+2026-09-14 free replay is independently accepted as a separate headless evidence lane. It binds each original final to its exact insertion, preserves explicit conservation diagnostics, refuses unsafe output/WAV inputs, and cannot masquerade as a live capture. Parent and reviewer122 tests passed with one existing capability skip; three independent WAV tests and the author's actual model replay passed. Canonical generation06 conserves all 267 original Speechmatics finals across502 frames;17 terminal rows remain unattributed and one roster entry remains provisional. Soniox refuses its incomplete original final instead of inventing one. Frozen source artifacts and quality gates are unchanged; this is not speaker accuracy or native latency acceptance.
+
+## Reference diagnosis — 2026-09-14
+The accepted fresh headless Speechmatics replay conserves all 267 source rows,
+but 17 terminal rows remain unidentified, totalling 9.8 seconds. None ever had a
+supported candidate in the captured frames. Pinned AMI word annotations separate
+these intervals into 4.37 seconds of one annotated speaker, 4.25 seconds of overlap
+and 1.18 seconds without an annotated lexical word. The last category does not
+prove silence. The clean single-speaker gaps now guide a bounded producer-path
+investigation; no neighbor label, threshold or frozen assertion was changed.
+Native cleanup remains paused because human control of the isolated test window
+is unresolved. This interrupted recording cannot establish accuracy acceptance.

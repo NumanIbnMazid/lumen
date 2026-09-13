@@ -68,4 +68,27 @@ Commit SHA `9017bbc0` fixes save failures disappearing on reopen, contradictory 
 
 Commit SHA `a310391b` replaces the earlier diagnostic replay with the reviewed free Speechmatics evidence producer. Exact original inputs, insertion receipts, clocks, file/model/source hashes and separate conservation diagnostics are verified. Outputs stay in ignored fresh directories and WAV ingestion is bounded before decoding. Parent/reviewer122 tests passed with one existing capability skip; three independent WAV tests and one author model replay passed. The canonical generation06 preserves267 finals and502 frames but still ends with17 unattributed rows and one provisional speaker. This establishes evidence integrity, not accuracy. Frozen capture generations and quality thresholds are unchanged.
 
-PR347 convergence repairs passed the author's1588 native tests with48 existing skips and are undergoing independent review. PR418 is being prepared separately with the reviewed negative-evidence and bounded-clustering repair. Issue417's five missing Project fields were filled and read back; both statuses remain In Progress. All current run work remains unfinished. The interrupted isolated native recording is still awaiting human-control coordination for cleanup; it is never reported as a valid full replay.
+PR347 convergence repairs passed the author's1588 native tests with 48 existing skips and are undergoing independent review. PR418 is being prepared separately with the reviewed negative-evidence and bounded-clustering repair. Issue417's five missing Project fields were filled and read back; both statuses remain In Progress. All current run work remains unfinished. The interrupted isolated native recording is still awaiting human-control coordination for cleanup; it is never reported as a valid full replay.
+
+## September 14 convergence review and current speaker diagnosis
+
+PR #347's recovered repair is independently accepted: duplicate names preserve
+physical records, receipt-based discovery handles delayed writes/backfill, and
+filing cannot overwrite newer meeting metadata. The author ran 1,591 native
+package tests with 48 existing skips; independent review ran 47 focused tests.
+Integration onto current main and exact clean parity are next; real two-device
+cloud QA remains outstanding. Issue #334 and all six Project fields read back
+with the expected values, including both statuses In Progress. The local
+ticket now matches that state.
+
+PR #418 review has reproduced two additional original-algorithm defects in short
+row overlap exclusion and manual-lock handling during all-short fallback. Both
+require repair before integration. Previously passing focused tests do not
+waive these findings.
+
+The current headless replay still leaves 17 rows unidentified for 9.8 seconds.
+Pinned reference words show 4.37 seconds with one speaker, 4.25 seconds with overlap,
+and 1.18 seconds with no annotated lexical word. This is a diagnostic breakdown,
+not a full accuracy score. Source-path investigation continues. The native test
+remains interrupted and unscored while control/cleanup coordination is pending.
+Three original PRs remain merged and three remain open.
