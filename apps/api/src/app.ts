@@ -12,6 +12,7 @@ import {
 import type { LanguageDetector } from '@lumen/ai-providers';
 import {
   AI_CREDIT_USD,
+  MissingRateCardError,
   VENDOR_PRICING_REFERENCE,
   buildPlanStudioSuggestions,
   buildUtilizationMarginRows,
@@ -1714,7 +1715,34 @@ export function createApp(deps: AppDeps): Hono {
       return c.json({ error: 'bad_request' }, 400);
     }
     const events = parsed.data.events.map((e) => ({ ...e, userId: user.userId }));
-    const enriched = await enrichUsageEventsForIngest(deps.store, user.userId, events);
+    let enriched: UsageEvent[];
+    try {
+      enriched = await enrichUsageEventsForIngest(deps.store, user.userId, events);
+    } catch (error) {
+      if (!(error instanceof MissingRateCardError)) throw error;
+      // No acknowledgement or partial ledger write: the desktop retains the
+      // complete batch and retries after an operator supplies verified pricing.
+      await finishApiCall(apiCalls, apiCtx, {
+        provider: 'speechmatics',
+        operation: 'usage.ingest',
+        userId: user.userId,
+        userEmail: await resolveUserEmail(deps.store, user.userId),
+        status: 'error',
+        httpStatus: 503,
+        errorCode: 'usage_rate_card_missing',
+        metadata: { vendorId: error.vendorId, sku: error.sku, eventCount: events.length },
+      });
+      c.header('Retry-After', '60');
+      return c.json(
+        {
+          error: 'usage_rate_card_missing',
+          vendorId: error.vendorId,
+          sku: error.sku,
+          retryable: true,
+        },
+        503
+      );
+    }
     const result = await deps.store.recordUsageEvents(user.userId, enriched);
     const billableSeconds = enriched.reduce((s, e) => s + (e.billableSeconds ?? 0), 0);
     const inTokens = enriched.reduce((s, e) => s + (e.inTokens ?? 0), 0);

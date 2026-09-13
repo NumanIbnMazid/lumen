@@ -2976,6 +2976,58 @@ describe('/admin/retention-status (LUM-0041)', () => {
 });
 
 describe('/usage/ingest', () => {
+  it('defers unpriced Muse usage atomically and accepts one retry after rate configuration', async () => {
+    const deps = makeDeps();
+    const record = vi.spyOn(deps.store, 'recordUsageEvents');
+    const events: UsageEvent[] = ['meta', 'speechmatics'].map((vendorId, index) => ({
+      clientEventId: `22222222-2222-4222-8222-22222222222${index}`,
+      userId: 'pro_user',
+      kind: 'stt.stream.tick',
+      meetingId: 'synthetic',
+      billableSeconds: 120,
+      estCostUsd: 0,
+      createdAt: NOW,
+      metadata: { vendorId: vendorId as 'meta' | 'speechmatics' },
+    }));
+    const app = createApp(deps);
+    const deferred = await app.request('/usage/ingest', json({ events }, 'tok-pro'));
+    expect(deferred.status).toBe(503);
+    expect(deferred.headers.get('Retry-After')).toBe('60');
+    expect(await deferred.json()).toEqual({
+      error: 'usage_rate_card_missing',
+      vendorId: 'meta',
+      sku: 'rt_enhanced',
+      retryable: true,
+    });
+    expect(record).not.toHaveBeenCalled();
+    expect((await deps.store.getUsageRollup('pro_user')).minutesUsed).toBe(0);
+    const cards = await deps.store.listRateCards();
+    vi.spyOn(deps.store, 'listRateCards').mockResolvedValue([
+      ...cards,
+      {
+        id: 'synthetic-meta-live',
+        provider: 'meta',
+        sku: 'rt_enhanced',
+        unit: 'hour',
+        unitCostUsd: 0.72,
+        effectiveFrom: 0,
+        source: 'synthetic-test',
+        verifiedAt: NOW,
+      },
+    ]);
+    const accepted = await app.request('/usage/ingest', json({ events }, 'tok-pro'));
+    expect(accepted.status).toBe(200);
+    expect(await accepted.json()).toMatchObject({ accepted: 2, duplicates: 0 });
+    expect(record.mock.calls[0]?.[1][0]).toMatchObject({
+      billableSeconds: 120,
+      estCostUsd: 0.024,
+      metadata: { vendorId: 'meta', channel: 'rt_enhanced' },
+    });
+    const repeated = await app.request('/usage/ingest', json({ events }, 'tok-pro'));
+    expect(repeated.status).toBe(200);
+    expect(await repeated.json()).toMatchObject({ accepted: 0, duplicates: 2 });
+    expect((await deps.store.getUsageRollup('pro_user')).minutesUsed).toBe(4);
+  });
   it('is idempotent on clientEventId', async () => {
     const deps = makeDeps();
     const event: UsageEvent = {

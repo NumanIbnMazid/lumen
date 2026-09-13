@@ -60,11 +60,22 @@ function card(
   };
 }
 
+/** Missing pricing is not a free rate; callers may defer accounting until configured. */
+export class MissingRateCardError extends Error {
+  constructor(
+    readonly vendorId: ProviderRateCard['provider'],
+    readonly sku: string
+  ) {
+    super(`no rate card for ${vendorId}/${sku}`);
+    this.name = 'MissingRateCardError';
+  }
+}
+
 /** Build a {@link RateLookup} from a set of rate cards (first match wins). */
 export function makeRateLookup(cards: readonly ProviderRateCard[]): RateLookup {
   return (provider, sku) => {
     const hit = cards.find((c) => c.provider === provider && c.sku === sku);
-    if (!hit) throw new Error(`no rate card for ${provider}/${sku}`);
+    if (!hit) throw new MissingRateCardError(provider, sku);
     return hit.unitCostUsd;
   };
 }
