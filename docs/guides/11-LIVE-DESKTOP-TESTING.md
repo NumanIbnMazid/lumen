@@ -942,7 +942,13 @@ the same signal twice and contaminate both the mic and system paths.
     The last known elapsed time remains visible; playback must not report a
     missing file merely because saving is still running. After finalization,
     the open session refreshes its Length and playback without navigation.
-    A save failure shows its error on that session, never on another session. If a
+    A save failure shows its error on that session, never on another session.
+    Navigate away and reopen it: the persisted recording failure must still show
+    **Recording could not be saved**, retain the measured Length, and stop
+    displaying Saving. Repeat with the finalization event deliberately missed
+    in the test harness. A recap error alone must not claim audio saving failed;
+    an interrupted audio recording is shown as unsuccessful. Saved is emitted
+    only after recording metadata and meeting duration commit together. If a
     new recording starts while the previous one is saving, Home switches to the
     new recording and the previous completion cannot hide it. Notes entered in
     the finishing session have no live timestamp; active or paused notes anchor

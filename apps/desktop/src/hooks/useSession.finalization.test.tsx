@@ -157,3 +157,59 @@ it('settles a received Stop when the success event is missed but polling reads d
   await act(async () => vi.advanceTimersByTime(5000));
   expect(bridge.requests).toHaveLength(requestCount);
 });
+
+it.each(['failed', 'interrupted'])(
+  'restores a persisted %s recording without its event',
+  async (recordingStatus) => {
+    bridge.recording = { meetingId: 'other', status: 'recording' };
+    await act(async () => root.render(<Harness id="test-a" />));
+    await act(async () =>
+      bridge.requests[0]?.({ ...row('test-a', 'error', 48000), recordingStatus })
+    );
+    expect(view.recordingPhase).toBe('failed');
+    expect(view.session?.durationMs).toBe(48000);
+    await act(async () => vi.advanceTimersByTime(5000));
+    expect(bridge.requests).toHaveLength(1);
+  }
+);
+
+it('settles Stop from persisted audio failure when its event is missed', async () => {
+  await act(async () => root.render(<Harness id="test-a" />));
+  await act(async () => bridge.requests[0]?.(row()));
+  await emit('recording-stopped', 'test-a');
+  bridge.recording.status = 'idle';
+  await act(async () => vi.advanceTimersByTime(1500));
+  await act(async () =>
+    bridge.requests.at(-1)?.({ ...row('test-a', 'failed', 48000), recordingStatus: 'failed' })
+  );
+  expect(view.recordingPhase).toBe('failed');
+  const requestCount = bridge.requests.length;
+  await act(async () => vi.advanceTimersByTime(5000));
+  expect(bridge.requests).toHaveLength(requestCount);
+});
+
+it.each([
+  ['recording', 'done', 'saved'],
+  ['done', 'recording', 'finalizing'],
+])(
+  'uses audio state when meeting=%s and recording=%s disagree',
+  async (status, recordingStatus, phase) => {
+    bridge.recording.status = 'idle';
+    await act(async () => root.render(<Harness id="test-a" />));
+    await act(async () =>
+      bridge.requests[0]?.({ ...row('test-a', status, 48000), recordingStatus })
+    );
+    expect(view.recordingPhase).toBe(phase);
+  }
+);
+
+it('does not downgrade durable saved audio after a late failure event', async () => {
+  bridge.recording.status = 'idle';
+  await act(async () => root.render(<Harness id="test-a" />));
+  await act(async () =>
+    bridge.requests[0]?.({ ...row('test-a', 'done', 48000), recordingStatus: 'done' })
+  );
+  await emit('recording-finalize-failed', { meetingId: 'test-a', message: 'Late failure' });
+  expect(view.recordingPhase).toBe('saved');
+  expect(view.finalizationError).toBeNull();
+});

@@ -45,6 +45,25 @@ struct RecordingFinalizeFailedEvent {
     message: String,
 }
 
+fn report_recording_finalization_failure(
+    app: &tauri::AppHandle,
+    db: &DbHandle,
+    meeting_id: &str,
+    duration_ms: u64,
+    message: String,
+) {
+    if let Err(error) = db.fail_recording_finalization(meeting_id, duration_ms as i64) {
+        log::warn!("[lumen] could not persist recording failure: {error}");
+    }
+    let _ = app.emit(
+        "recording-finalize-failed",
+        RecordingFinalizeFailedEvent {
+            meeting_id: meeting_id.to_owned(),
+            message,
+        },
+    );
+}
+
 struct ClearPostStopLive(Arc<RecordingHandle>);
 impl Drop for ClearPostStopLive {
     fn drop(&mut self) {
@@ -433,7 +452,17 @@ pub fn stop_recording(
             trx_for_stop.stop_and_join();
             let _ = asr_done_tx.send(());
         })
-        .map_err(|e| format!("failed to spawn asr stop thread: {e}"))?;
+        .map_err(|e| {
+            let message = format!("failed to spawn asr stop thread: {e}");
+            report_recording_finalization_failure(
+                &app,
+                &db,
+                &meeting_id,
+                duration_ms,
+                message.clone(),
+            );
+            message
+        })?;
 
     let _ = app.emit("recording-stopped", &meeting_id);
 
@@ -454,12 +483,8 @@ pub fn stop_recording(
                 Ok(capture) => capture,
                 Err(e) => {
                     log::warn!("[lumen] finish_capture failed: {e}");
-                    let _ = app_clone.emit(
-                        "recording-finalize-failed",
-                        RecordingFinalizeFailedEvent {
-                            meeting_id: finalize_meeting_id,
-                            message: e.to_string(),
-                        },
+                    report_recording_finalization_failure(
+                        &app_clone, &db_clone, &finalize_meeting_id, duration_ms, e.to_string(),
                     );
                     return;
                 }
@@ -521,12 +546,8 @@ pub fn stop_recording(
                 Ok(p) => p,
                 Err(e) => {
                     log::warn!("[lumen] stop finalize encryption failed: {e}");
-                    let _ = app_clone.emit(
-                        "recording-finalize-failed",
-                        RecordingFinalizeFailedEvent {
-                            meeting_id,
-                            message: e.to_string(),
-                        },
+                    report_recording_finalization_failure(
+                        &app_clone, &db_clone, &meeting_id, duration_ms, e.to_string(),
                     );
                     return;
                 }
@@ -537,9 +558,10 @@ pub fn stop_recording(
                 db_clone.finish_recording(&meeting_id, &encrypted_path_str, duration_ms as i64)
             {
                 log::warn!("[lumen] finish_recording failed: {e}");
-            }
-            if let Err(e) = db_clone.finish_meeting(&meeting_id, duration_ms as i64) {
-                log::warn!("[lumen] finish_meeting failed: {e}");
+                report_recording_finalization_failure(
+                    &app_clone, &db_clone, &meeting_id, duration_ms, e.to_string(),
+                );
+                return;
             }
             crate::cloud::api_client::close_session(&meeting_id);
             // Usage was queued at stop phase-1; do not bill twice on finalize.
@@ -630,7 +652,11 @@ pub fn stop_recording(
                 }
             }
         })
-        .map_err(|e| format!("failed to spawn finalize thread: {e}"))?;
+        .map_err(|e| {
+            let message = format!("failed to spawn finalize thread: {e}");
+            report_recording_finalization_failure(&app, &db, &meeting_id, duration_ms, message.clone());
+            message
+        })?;
 
     Ok(StopResponse {
         meeting_id,

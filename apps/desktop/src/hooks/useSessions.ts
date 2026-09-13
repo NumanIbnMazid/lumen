@@ -9,6 +9,8 @@ export interface SessionRow {
   id: string;
   title: string | null;
   status: string;
+  /** Latest recording state; separate from recap/transcription processing. */
+  recordingStatus?: string | null;
   createdAt: number;
   startedAt: number | null;
   endedAt: number | null;
@@ -262,20 +264,29 @@ export function useSession(id: string | undefined, options?: UseSessionOptions) 
 
   const scopedTerminal = terminal?.id === id ? terminal : null;
   const currentSession = session?.id === id ? session : null;
+  const persistedRecordingFailed =
+    currentSession?.recordingStatus === 'failed' ||
+    currentSession?.recordingStatus === 'interrupted';
+  const persistedRecordingSaved = currentSession?.recordingStatus
+    ? currentSession.recordingStatus === 'done'
+    : currentSession?.status === 'done';
   const recordingPhase: RecordingPhase =
-    scopedTerminal?.phase === 'saved'
+    scopedTerminal?.phase === 'saved' || currentSession?.recordingStatus === 'done'
       ? 'saved'
-      : scopedTerminal?.phase === 'failed'
+      : scopedTerminal?.phase === 'failed' || persistedRecordingFailed
         ? 'failed'
-        : scopedTerminal?.phase === 'finalizing'
-          ? 'finalizing'
-          : activeId === id && (captureStatus === 'recording' || captureStatus === 'paused')
-            ? captureStatus
-            : activeId === id && captureStatus === 'stopping'
-              ? 'finalizing'
-              : currentSession?.status === 'recording'
+        : persistedRecordingSaved
+          ? 'saved'
+          : scopedTerminal?.phase === 'finalizing'
+            ? 'finalizing'
+            : activeId === id && (captureStatus === 'recording' || captureStatus === 'paused')
+              ? captureStatus
+              : activeId === id && captureStatus === 'stopping'
                 ? 'finalizing'
-                : 'saved';
+                : currentSession?.recordingStatus === 'recording' ||
+                    (!currentSession?.recordingStatus && currentSession?.status === 'recording')
+                  ? 'finalizing'
+                  : 'saved';
 
   // A reopened webview can miss the finalization event. Only the persisted
   // recording state needs reconciliation; recap/transcription jobs do not.
@@ -296,16 +307,21 @@ export function useSession(id: string | undefined, options?: UseSessionOptions) 
 
   // Persisted completion also repairs a missed success event after Stop.
   useEffect(() => {
-    if (currentSession?.status === 'done' && scopedTerminal?.phase === 'finalizing' && id)
+    if (
+      !persistedRecordingFailed &&
+      persistedRecordingSaved &&
+      scopedTerminal?.phase === 'finalizing' &&
+      id
+    )
       setTerminal({ id, phase: 'saved' });
-  }, [currentSession?.status, scopedTerminal?.phase, id]);
+  }, [persistedRecordingSaved, persistedRecordingFailed, scopedTerminal?.phase, id]);
 
   return {
     session: currentSession,
     loading,
     reload: load,
     recordingPhase,
-    finalizationError: scopedTerminal?.error ?? null,
+    finalizationError: recordingPhase === 'failed' ? (scopedTerminal?.error ?? null) : null,
   };
 }
 

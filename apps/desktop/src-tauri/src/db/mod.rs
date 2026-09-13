@@ -18,6 +18,7 @@ mod long_text_backfill;
 mod long_text_codec;
 mod materialised_view;
 mod organisation;
+mod recording_finalization;
 pub(crate) mod transcript_backup_backfill;
 pub use organisation::{FolderRow, TagRow};
 mod summary_custom_template;
@@ -1706,6 +1707,9 @@ fn meeting_search_page_sql(has_query: bool, sort: &str) -> MeetingPageSql {
 #[derive(Debug, Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct MeetingRow {
+    /// Latest audio state, independent of recap/transcription status.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recording_status: Option<String>,
     pub id: String,
     pub title: Option<String>,
     pub status: String,
@@ -6209,18 +6213,6 @@ impl DbHandle {
         Ok(())
     }
 
-    /// Mark a meeting as completed and store its duration.
-    pub fn finish_meeting(&self, meeting_id: &str, duration_ms: i64) -> Result<(), DbError> {
-        let now = now_ms();
-        let conn = self.conn.lock().unwrap();
-        conn.execute(
-            "UPDATE meeting SET status = 'done', ended_at = ?1, duration_ms = ?2 WHERE id = ?3",
-            params![now, duration_ms, meeting_id],
-        )?;
-        Self::sync_enqueue_row_push_conn(&conn, SyncPushTable::Meeting, meeting_id)?;
-        Ok(())
-    }
-
     /// After a crash or force-quit, meetings can remain `status = 'recording'` because
     /// `stop_recording` / `finish_meeting` never ran. On a fresh process there is no
     /// active recorder, so every such row is stale — mark **`interrupted`** (not `done`)
@@ -6475,6 +6467,7 @@ impl DbHandle {
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map(params![scope_uid], |row| {
             Ok(MeetingRow {
+                recording_status: None,
                 id: row.get(0)?,
                 title: row.get(1)?,
                 status: row.get(2)?,
@@ -6572,6 +6565,7 @@ impl DbHandle {
             params![from_ms, to_ms, q_norm, q_like, fts_phrase, fts_broad, scope_uid],
             |row| {
                 Ok(MeetingRow {
+                    recording_status: None,
                     id: row.get(0)?,
                     title: row.get(1)?,
                     status: row.get(2)?,
@@ -6746,6 +6740,7 @@ impl DbHandle {
                     let declared_language = row.get::<_, Option<String>>(13)?;
                     let detected_language = row.get::<_, Option<String>>(14)?;
                     Ok(MeetingRow {
+                        recording_status: None,
                         id: row.get(0)?,
                         title: row.get(1)?,
                         status: row.get(2)?,
@@ -6801,7 +6796,9 @@ impl DbHandle {
                     m.deleted_at,
                     {audio},
                     m.declared_language, m.detected_language,
-                    {visible_speaker_count} as speaker_count
+                    {visible_speaker_count} as speaker_count,
+                    (SELECT r.status FROM recording r WHERE r.meeting_id = m.id
+                     AND r.deleted_at IS NULL ORDER BY r.created_at DESC, r.id DESC LIMIT 1)
              FROM meeting m
              LEFT JOIN transcript_segment ts ON ts.meeting_id = m.id
              WHERE m.id = ?1
@@ -6811,6 +6808,7 @@ impl DbHandle {
         let mut stmt = conn.prepare(&sql)?;
         let mut rows = stmt.query_map(params![meeting_id, scope_uid], |row| {
             Ok(MeetingRow {
+                recording_status: row.get(16)?,
                 id: row.get(0)?,
                 title: row.get(1)?,
                 status: row.get(2)?,
@@ -6897,6 +6895,7 @@ impl DbHandle {
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map(params![scope_uid], |row| {
             Ok(MeetingRow {
+                recording_status: None,
                 id: row.get(0)?,
                 title: row.get(1)?,
                 status: row.get(2)?,
@@ -7357,8 +7356,9 @@ impl DbHandle {
             params![encrypted_path, duration_ms, recording_id],
         )?;
         tx.execute(
-            "UPDATE meeting SET status = 'done' WHERE id = (SELECT meeting_id FROM recording WHERE id = ?1)",
-            params![recording_id],
+            "UPDATE meeting SET status = 'done', ended_at = ?2, duration_ms = ?3
+             WHERE id = (SELECT meeting_id FROM recording WHERE id = ?1)",
+            params![recording_id, now_ms(), duration_ms],
         )?;
         Self::sync_enqueue_row_push_conn(&tx, SyncPushTable::Recording, recording_id)?;
         Self::sync_enqueue_row_push_conn(&tx, SyncPushTable::Meeting, &meeting_id)?;
