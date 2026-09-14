@@ -1,4 +1,5 @@
 import { type Sentence, canonicalSpeakerOwnerKey } from './transcript.js';
+import { hasUniformKnownSpeaker } from './transcriptReading.js';
 
 export interface TranscriptParagraphLineViewModel {
   /** React/data identity for this immutable backend turn. */
@@ -95,8 +96,11 @@ export function projectTranscriptParagraphsWithWork(
 
   for (const [sourceIndex, sentence] of sentences.entries()) {
     visitedLines += 1;
+    // Shared profile names cannot collapse distinct acoustic IDs in current data.
     const owner = sentence.ownershipSpans
-      ? null
+      ? hasUniformKnownSpeaker(sentence)
+        ? canonicalSpeakerOwnerKey(sentence.speakerId)
+        : null
       : canonicalSpeakerOwnerKey(sentence.speakerId, identities);
     const line = lineViewModel(sentence, sourceIndex);
     const previous = paragraphs.at(-1);

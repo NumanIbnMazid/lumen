@@ -119,3 +119,22 @@ prove silence. The clean single-speaker gaps now guide a bounded producer-path
 investigation; no neighbor label, threshold or frozen assertion was changed.
 Native cleanup remains paused because human control of the isolated test window
 is unresolved. This interrupted recording cannot establish accuracy acceptance.
+
+
+## Transcript and identity redesign — 2026-09-15
+The latest live test still merges distinct voices under one name. The live view also repeats speaker/timestamp controls before fragmented text. The owner explicitly requests a redesign of the complete identification and transcription flow. Accuracy and UX acceptance remain failed.
+
+Goal: fast streaming text that settles into readable speaker turns, with one clear identity per turn, accurate evidence-scoped corrections, and equivalent saved behavior. Scope includes the shared presentation model, live and saved surfaces, correction interaction and the acoustic identity lifecycle. Preserve portable profiles, original text/timing receipts and manual corrections. Destructive profile resets, invented punctuation and guessed adjacent identities are out of scope.
+
+The initial source diagnosis finds that every sentence with ownership metadata is forced into its own paragraph; sentence reflow is disabled for the same metadata; the renderer prints one name/time correction button per fragment even when all fragments have the same identity. These presentation rules must be replaced without deleting source provenance. A separate acoustic diagnosis must establish why different voices receive the same identity; presentation cannot claim to fix that.
+
+Plan: `docs/project/plans/speaker-transcript-redesign-20260915.md`. Start with a tested shared read model for homogeneous attributed speech, then explicit mixed-speaker turns and correction scope, then evidence-based identity separation, native verification and integration. A synthetic three-chunk sentence reproduces the live clutter without publishing transcript excerpts.
+
+Verification: focused projection/reflow/component regressions including Unicode conservation, mixed/unknown boundaries, identical display names, source-specific correction and live-tail transitions; full desktop tests/typecheck; light/dark browser QA; independent review; registered native vendor/local replay and disjoint held-out speaker scoring. Record first-text latency, stable-identity latency, wrong-name duration, merged-speaker rate and layout shifts separately. Full clean-commit parity remains required before merge.
+
+Capabilities: root implements one bounded presentation unit, with independent reviewer at its gate; repository native runbook and theme rules govern UI validation. No new external dependency selected. M1 supervised, repository ceilings retained; account usage begins at92percent consumed, so keep this unit small and checkpoint remaining architecture instead of starting a broad unverified rewrite.
+
+
+2026-09-15 first presentation unit: three modern attributed chunks reproduced as three blocks before repair (three regression failures). The repaired shared read model joins uniform known speech into readable sentences and reveals precise fragment corrections only when requested. Different raw acoustic IDs remain separate even with a shared profile alias; mixed and unknown speech remain boundaries. Independent review accepted six files with44 tests passing; the broader shared-surface selection passed88. Final desktop suite:1,931 passed,11 unchanged frozen quality failures,37 skipped. Typecheck and ticket/rules/privacy checks pass. Browser component QA in daybreak/midnight verified joined text, keyboard focus/expansion and second-source correction. This is a browser component lane, not native capture or acoustic acceptance. The complete redesign and voice separation remain unfinished. Account usage reached96percent; checkpoint before another unit.
+
+The prior isolated native process and old local test service listeners are absent on fresh read-only inspection. No process was stopped or reconfigured this session. This clears the old control-collision condition, but does not prove how the interrupted recording ended or make it a scored replay.

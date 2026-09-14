@@ -135,3 +135,23 @@ PRs are merged; #418 and #423 remain open. Eleven frozen caption quality checks
 still fail on #423. Native capture cleanup is parked after human controls
 changed; no scored native acceptance is claimed. The exact local resume file
 and the public September 14 checkpoint preserve continuation details.
+
+
+## September 15 redesign and first reading unit
+
+The live report still describes merged voices, fragmented sentences and repeated
+speaker/time controls. The redesign plan is now tracked under LUM-0287/#419 in
+`docs/project/plans/speaker-transcript-redesign-20260915.md`. Its contract separates
+source receipts, identity evidence and readable turns, with explicit correction
+scope and equivalent live/saved presentation.
+
+The first reviewed unit replaces blanket metadata barriers with qualified
+homogeneous ownership. Known speech can read as one sentence without repeated
+fragment chips; precise source correction remains available on demand. Different
+acoustic IDs remain separate through shared names/profile aliases. Three tests
+failed before the repair. Final independent44 and shared-surface88 tests passed.
+Final desktop suite:1931 passed,11 unchanged frozen quality failures,37 skipped.
+Browser component QA passed for the changed reading/correction flow in both
+light and dark themes, including keyboard focus and source targeting. No new
+native or acoustic quality pass is claimed. The full redesign, voice separation
+and integration of PR418/423 remain pending.

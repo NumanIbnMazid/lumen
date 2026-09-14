@@ -2,6 +2,7 @@ import { type Ref, memo, useLayoutEffect, useRef, useState } from 'react';
 import { isUnknownSpeakerLabel } from '../lib/speakerDisplay.js';
 import { type Sentence, type SpeakerChrome, isAutoHealedSentence } from '../lib/transcript.js';
 import type { TranscriptParagraphDisplayLine } from '../lib/transcriptParagraphReflow.js';
+import { hasUniformKnownSpeaker } from '../lib/transcriptReading.js';
 import { patchTailTextContent, transcriptSentenceTextClass } from '../lib/transcriptRowUi.js';
 import type { TailViewState } from '../lib/transcriptTailView.js';
 import { SpeakerAvatar } from './SpeakerAvatar.js';
@@ -119,6 +120,7 @@ function TranscriptSentenceRowInner({
       speakerName={speakerNameForId}
       correction={speakerCorrection}
       formatTime={formatTime}
+      compactUniform
     />
   );
   const textContent = liveTextRef ? (
@@ -466,6 +468,27 @@ export function TranscriptParagraphLineFragment({
       : 'var(--lumen-text-secondary)';
   const mergedLines = displayLine.lines;
   const isMerged = mergedLines.length > 1;
+  const correctionSentence =
+    isMerged && mergedLines.some((line) => line.sentence.ownershipSpans)
+      ? {
+          ...sentence,
+          text: mergedLines.map((line) => line.sentence.text).join(''),
+          ownershipSpans: mergedLines.flatMap(
+            ({ sentence: source }) =>
+              source.ownershipSpans ?? [
+                {
+                  id: source.id,
+                  segmentIds: [source.id],
+                  turnKey: source.turnKey ?? null,
+                  speakerId: source.speakerId,
+                  startMs: source.startMs,
+                  endMs: source.endMs,
+                  text: source.text,
+                },
+              ]
+          ),
+        }
+      : sentence;
   const lastLine = mergedLines[mergedLines.length - 1] ?? mergedLines[0];
   const lastSentence = lastLine?.sentence ?? sentence;
   // Healed status is a property of any covered turn, not only the first one a
@@ -770,16 +793,18 @@ export function TranscriptParagraphLineFragment({
         </span>
       ) : (
         <span>
-          <TranscriptOwnershipControls
-            sentence={sentence}
-            speakerName={speakerNameForId}
-            correction={speakerCorrection}
-            formatTime={formatTime}
-          />
+          {!hasUniformKnownSpeaker(correctionSentence) ? (
+            <TranscriptOwnershipControls
+              sentence={correctionSentence}
+              speakerName={speakerNameForId}
+              correction={speakerCorrection}
+              formatTime={formatTime}
+            />
+          ) : null}
           <span className={`lumen-transcript-paragraph-line-text ${bodyClass} ${textClass}`}>
             {liveTextRef ? (
               <span ref={liveTextRef} />
-            ) : sentence.ownershipSpans ? (
+            ) : sentence.ownershipSpans && !hasUniformKnownSpeaker(sentence) ? (
               <TranscriptOwnedText sentence={sentence} speakerName={speakerNameForId} />
             ) : (
               displayLine.text
@@ -791,6 +816,15 @@ export function TranscriptParagraphLineFragment({
               />
             ) : null}
           </span>
+          {hasUniformKnownSpeaker(correctionSentence) ? (
+            <TranscriptOwnershipControls
+              sentence={correctionSentence}
+              speakerName={speakerNameForId}
+              correction={speakerCorrection}
+              formatTime={formatTime}
+              compactUniform
+            />
+          ) : null}
         </span>
       )}
     </span>

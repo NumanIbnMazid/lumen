@@ -42,7 +42,7 @@ Tracked in #422 and draft PR #423. The adapter and reviewed protocol tests are i
 
 | Ticket | Status | Priority | Outcome |
 | --- | --- | --- | --- |
-| LUM-0287 | In Progress | P0 | Reproduce merged/split/wrong speakers and confusing live/saved timing; current native accuracy still fails and PRs #418/#423 remain open. |
+| LUM-0287 | In Progress | P0 | Redesign speaker identity and live/saved reading flow; repair repeated attribution chips and fragment breaks. Distinct-voice collapse and native acceptance remain open. |
 
 Tracked in #419. Baseline and held-out evaluation are being audited before implementation. Owner authorized real API testing and merge with recorded local parity while hosted CI is billing-blocked.
 

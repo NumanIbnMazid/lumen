@@ -1506,6 +1506,18 @@ The simulator uses synthetic content and 12 synthetic speaker IDs. Use it for:
 - partial-to-final rendering, speaker heal, scroll-follow, and empty/error UI;
 - daybreak and dark-theme screenshots.
 
+#### Attributed speech reading and precise correction
+
+Check a known speaker whose sentence arrives in several final chunks. The
+shared paragraph renderer must show continuous sentence text under one speaker
+heading, without repeated name/time chips. **Correct a part** reveals the
+original source slices for precise speaker correction. Selecting a slice must
+target its own time interval and speaker, including after several sources have
+become one reading line. Different acoustic IDs, unknown words and mixed speech
+remain boundaries; a shared display name or profile does not prove one voice.
+Check both themes, keyboard focus, expansion and a late ownership change.
+These browser checks do not establish acoustic or native capture accuracy.
+
 #### Where the replay credentials actually live
 
 Same file the top of this runbook names: **`.env.replay.local`** at the repository root — mode 0600
