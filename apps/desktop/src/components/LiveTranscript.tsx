@@ -1239,6 +1239,7 @@ export function LiveTranscript({
         formatTime,
         isLatest,
         isSpeakingNow,
+        isLiveTail: isLiveTailHighlight,
         isPlaybackHighlight,
         showJumpFlash: isJumpFlash,
         speakerMetaTitle,
