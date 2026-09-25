@@ -429,6 +429,8 @@ describe('explicit free replay evidence', () => {
   );
   it('refuses a normal source-tree destination and a symlink ancestor before writing', () => {
     const repository = execFileSync('git', ['rev-parse', '--show-toplevel']).toString().trim();
+    // The ignored scratch root is absent from a clean checkout (CI, ci:parity).
+    mkdirSync(join(repository, '.qa-fixtures'), { recursive: true });
     const scratch = mkdtempSync(join(repository, '.qa-fixtures/replay-policy-unit-'));
     const ordinary = join(repository, `replay-policy-outside-${scratch.split('-').at(-1)}`);
     try {
@@ -475,6 +477,7 @@ describe('explicit free replay evidence', () => {
   });
   it('refuses an existing destination and preserves the first immutable artifact', () => {
     const repository = execFileSync('git', ['rev-parse', '--show-toplevel']).toString().trim();
+    mkdirSync(join(repository, '.qa-fixtures'), { recursive: true });
     const root = mkdtempSync(join(repository, '.qa-fixtures/lumen-replay-unit-'));
     try {
       const destination = join(root, 'new-generation');
