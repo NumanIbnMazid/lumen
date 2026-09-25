@@ -1,14 +1,14 @@
 # LUM-0286 — Speaker attribution never listens to the row it is labelling
 
-**Status:** In Progress — repaired local PR418 integration candidate; rebase, clean-commit parity and merge remain pending
+**Status:** In Progress — the saved-transcript fix merged as commit 447b13c7 (PR #418, 2026-09-26); acceptance criterion 1 measures the live path, which still falls short
 **Track:** desktop-quality
 **Priority:** P0
 **Type:** bug
 **Owner:** Numan Ibn Mazid
 **Created:** 2026-09-04
-**Updated:** 2026-09-14
+**Updated:** 2026-09-26
 **Issue:** https://github.com/NumanIbnMazid/lumen/issues/417
-**Landed:**
+**Landed:** commit 447b13c72bdbad6a9ecaabdd777fc990733acade (2026-09-26: PR #418, the saved-transcript path only; the live path that acceptance criterion 1 measures has not landed)
 **Related:** LUM-0285 (the fixture and every eliminated lever), LUM-0284,
 LUM-0279, LUM-0276, LUM-0277, LUM-0267
 
@@ -496,3 +496,24 @@ The candidate preserves model/account-scoped negative-only evidence, rejects inc
 Latest full Rust package gate: `CARGO_TARGET_DIR=.qa-fixtures/pr418-cargo-target cargo nextest run --manifest-path apps/desktop/src-tauri/Cargo.toml -p lumen --bin lumen` — **1,693 passed, 59 skipped**; the exact test-run receipt is retained in the local findings. The prior package run reported one leaky no-spend dotenv test; that signal is retained in the run findings, and the final rerun has no leak/retry report. Formatting/diff checks passed. Final independent source review precedes the local checkpoint commit; that commit is not a merge or a full parity receipt.
 
 Earlier shape/vendor scores in this ticket are historical measurements, not fresh held-out or native acceptance. Real native/all-scenario speaker acceptance remains open. Project #2 item was read back with all six fields: Status and Lumen Status both In Progress; Priority P0; Track desktop-quality; Type Bug; Ticket ID LUM-0286. The issue remains open.
+
+## PR #418 merged — 2026-09-26
+
+**What landed.** PR #418 merged to `main` as commit 447b13c7 on 2026-09-26, so the
+"PR #418 remains unmerged" line above is out of date. When a recording stops, Lumen now
+works out who spoke each saved row from that row's own audio. The speaker limits that pass
+sets now hold through naming and saving: for example, two rows that overlap in time cannot
+become the same automatic speaker, and the saved-row fallback can no longer put back a
+speaker the pass refused. Manual corrections are kept, and if the voice library cannot be
+read in full, the saved transcript is left unchanged.
+
+**Why this ticket stays In Progress.** Acceptance criterion 1 is about the live path, not
+the saved one. `dominant-live` scores the names shown *during* a recording, and PR #418 did
+not change how those are chosen. Measured on 2026-09-26 with the offline harness on the
+rebased PR #423 branch, `dominant-live` finds all 5 readers but gives 3 of 35 rows (8.6%)
+to the wrong person and leaves 5 (14.3%) unnamed. Criterion 1 asks for at most 2% wrong and
+5% unnamed. Native acceptance in the real app is also still open.
+
+**Next.** The live-path work continues in PR #423 (LUM-0287). This ticket can move to In
+Review once criterion 1 is met, or once the live-path criterion is split into its own
+ticket; the issue and both Project status fields move with it.
