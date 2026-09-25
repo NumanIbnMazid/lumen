@@ -149,6 +149,6 @@ What we measured, on the free offline harness with one shared scorer (headless l
 
 The design, in short: each turn is judged from its own audio, and identities carry over between passes. A new turn waits for enough audio before it shows a name. Older lines need more agreeing passes before they change. Manual corrections are never overridden. Stop runs the same method, so the saved transcript matches the live view. The measured cost is a first name after 0.6–0.9 s, and 0–3 later name changes per two-minute meeting (28 on Speechmatics word lines, down from 47).
 
-Also landed today: PR #418 merged to main as `447b13c7` after a clean-commit local parity pass. PR #423 is being rebased onto it, with the reviewed safety rules as the baseline in every conflict.
+Also landed today: PR #418 merged to main as commit `447b13c7` after a clean-commit local parity pass. PR #423 is being rebased onto it, with the reviewed safety rules as the baseline in every conflict.
 
 Capabilities used: three read-only investigators (live write seam, the incremental row-attribution interface, and PR integration state) plus an isolated integration worker. Root owns the design, implementation and publication. Independent review happens at each unit gate, and the repository runbook governs native testing. No new dependency.
