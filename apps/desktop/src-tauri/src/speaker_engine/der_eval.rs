@@ -3705,6 +3705,18 @@ fn captured_live_local_first_replay() {
     buffer.attach_turn_tap(Arc::clone(&tap));
     let sender = spawn_embedding_worker(Arc::downgrade(&buffer), Arc::clone(&tap));
     buffer.attach_embedding_pipeline(sender.clone());
+    // The live row attributor (`live_rows`), exactly as a recording starts it.
+    // Its final pass runs inside `drain_embedding_pipeline` below, as at Stop.
+    if std::env::var("LUMEN_LIVE_REPLAY_ROW_ATTRIBUTION").as_deref() == Ok("1") {
+        let model = embedder::embedding_model_path().expect("embedding model path");
+        let rows_embedder = embedder::SpeakerEmbedder::load(&model).expect("load embedder");
+        crate::speaker_engine::live_rows::runtime::spawn_with_embedder(
+            &buffer,
+            Arc::clone(&tap),
+            rows_embedder,
+        );
+        println!("live row attribution: on");
+    }
 
     // ---- vendor-socket lane (opt-in) -------------------------------------
     //
@@ -3936,7 +3948,7 @@ fn captured_live_local_first_replay() {
             .iter()
             .map(|s| {
                 serde_json::json!({"start_ms": s.start_ms, "end_ms": s.end_ms,
-                "speaker_id": s.speaker_id})
+                "speaker_id": s.speaker_id, "turn_key": s.turn_key})
             })
             .collect();
         let speakers: Vec<_> = ui_speakers

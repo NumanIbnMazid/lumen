@@ -26,6 +26,8 @@
 //! session ids already on screen, and a row that already shows a speaker only
 //! changes after two passes agree.
 
+pub(crate) mod engine_ops;
+pub(crate) mod runtime;
 pub(crate) mod stable_ids;
 
 #[cfg(test)]
@@ -37,6 +39,13 @@ use super::row_attribution::{
     self, AttributionRow, LibraryEvidence, Opts, Reason, RowObservation, RowVerdict,
 };
 use stable_ids::{map_clusters, settle_row, PassRow, RowDisplay, Settle, MATURE_UNIT_MS};
+
+/// Most units one pass re-clusters. Older rows keep what they show; newer
+/// speech is still recognised against the window's speakers and the library.
+/// Bounded by the pass's own admission and linkage limits, which refuse a
+/// pass outright above roughly 255 founding units — a refused pass would
+/// freeze every name on screen.
+pub(crate) const MAX_WINDOW_UNITS: usize = 240;
 
 /// One audio span the pass listens to.
 #[derive(Debug, Clone, PartialEq)]
@@ -84,6 +93,9 @@ pub(crate) struct PassOutcome {
     /// `(session id, library profile)` for ids whose automatic name was
     /// decided or changed this pass. `None` withdraws a name.
     pub names: Vec<(String, Option<String>)>,
+    /// `(session id, centroid, observed units)` for every speaker this pass
+    /// heard: the voice its rows were judged by.
+    pub evidence: Vec<(String, Vec<f32>, u32)>,
 }
 
 /// Why a pass could not run. Nothing is changed when it fails.
@@ -271,30 +283,62 @@ impl LiveRowAttributor {
         cancelled: &dyn Fn() -> bool,
         mint: impl FnMut() -> String,
     ) -> Result<PassOutcome, PassRefused> {
+        let first = self.window_start(library);
         let unit_speakers = self.unit_speakers();
-        let attribution_rows: Vec<AttributionRow> = self
-            .units
+        let attribution_rows: Vec<AttributionRow> = self.units[first..]
             .iter()
             .enumerate()
             .map(|(i, u)| AttributionRow {
-                id: i.to_string(),
+                id: (first + i).to_string(),
                 start_ms: u.start_ms,
                 end_ms: u.end_ms,
-                locked_speaker: unit_speakers[i].clone(),
+                locked_speaker: unit_speakers[first + i].clone(),
             })
             .collect();
-        let observations: Vec<Option<RowObservation>> =
-            self.units.iter().map(|u| u.observation.clone()).collect();
-        let verdicts = row_attribution::attribute_observations(
+        let observations: Vec<Option<RowObservation>> = self.units[first..]
+            .iter()
+            .map(|u| u.observation.clone())
+            .collect();
+        let local_separations: Vec<(usize, usize)> = separations
+            .iter()
+            .filter(|(a, b)| *a >= first && *b >= first)
+            .map(|(a, b)| (a - first, b - first))
+            .collect();
+        let windowed = row_attribution::attribute_observations(
             &attribution_rows,
             &observations,
             library,
-            separations,
+            &local_separations,
             self.opts,
             cancelled,
         )
         .map_err(PassRefused)?;
-        Ok(self.settle(now_ms, final_pass, &verdicts, mint))
+        // Units before the window keep no verdict; rows entirely before it are
+        // left exactly as they are shown.
+        let mut verdicts: Vec<RowVerdict> = (0..first)
+            .map(|i| RowVerdict {
+                id: i.to_string(),
+                cluster: None,
+                speaker: None,
+                score: 0.0,
+                reason: Reason::NoVoicedAudio,
+                rejected_profile_ids: Vec::new(),
+                refused_clusters: Vec::new(),
+            })
+            .collect();
+        verdicts.extend(windowed);
+        Ok(self.settle(now_ms, final_pass, first, &verdicts, mint))
+    }
+
+    /// First unit of the window this pass may re-cluster: the most recent
+    /// units the pass admits, never more than [`MAX_WINDOW_UNITS`].
+    fn window_start(&self, library: LibraryEvidence<'_>) -> usize {
+        let total = self.units.len();
+        let mut size = total.min(MAX_WINDOW_UNITS);
+        while size > 0 && row_attribution::admit_attribution(size, library).is_err() {
+            size = size * 3 / 4;
+        }
+        total - size
     }
 
     /// A unit whose every covering row was corrected to the same speaker
@@ -322,6 +366,7 @@ impl LiveRowAttributor {
         &mut self,
         now_ms: i64,
         final_pass: bool,
+        first_unit: usize,
         verdicts: &[RowVerdict],
         mint: impl FnMut() -> String,
     ) -> PassOutcome {
@@ -339,6 +384,11 @@ impl LiveRowAttributor {
                 cluster_profiles[c].get_or_insert_with(|| p.clone());
             }
         }
+        let in_window: Vec<bool> = self
+            .rows
+            .iter()
+            .map(|row| row.units.iter().any(|&(u, _)| u >= first_unit))
+            .collect();
         let row_cluster: Vec<Option<usize>> = self
             .rows
             .iter()
@@ -348,7 +398,9 @@ impl LiveRowAttributor {
             .rows
             .iter()
             .zip(&row_cluster)
-            .map(|(row, cluster)| PassRow {
+            .zip(&in_window)
+            .filter(|(_, inside)| **inside)
+            .map(|((row, cluster), _)| PassRow {
                 weight: (row.end_ms - row.start_ms).max(1) as f64,
                 cluster: if row.locked.is_some() { None } else { *cluster },
                 displayed: row.display.displayed.clone(),
@@ -367,7 +419,10 @@ impl LiveRowAttributor {
             ..PassOutcome::default()
         };
         let units = &self.units;
-        for (row, cluster) in self.rows.iter_mut().zip(&row_cluster) {
+        for ((row, cluster), inside) in self.rows.iter_mut().zip(&row_cluster).zip(&in_window) {
+            if !inside {
+                continue;
+            }
             let candidate = cluster.map(|c| mapping.ids[c].as_str());
             let absorbed = row
                 .display
@@ -387,6 +442,39 @@ impl LiveRowAttributor {
                 outcome
                     .changed_rows
                     .push((row.id.clone(), row.display.displayed.clone()));
+            }
+        }
+
+        let mut sums: Vec<(Vec<f32>, f32, u32)> = vec![(Vec::new(), 0.0, 0); clusters];
+        for (unit, verdict) in self.units.iter().zip(verdicts) {
+            let (Some(c), Some(obs)) = (verdict.cluster, unit.observation.as_ref()) else {
+                continue;
+            };
+            let (acc, weight, count) = &mut sums[c];
+            let w = obs.voiced as f32;
+            if acc.is_empty() {
+                *acc = vec![0.0; obs.embedding.len()];
+            }
+            if acc.len() == obs.embedding.len() {
+                for (a, x) in acc.iter_mut().zip(&obs.embedding) {
+                    *a += x * w;
+                }
+                *weight += w;
+                *count += 1;
+            }
+        }
+        for (c, (mut centroid, weight, count)) in sums.into_iter().enumerate() {
+            if count == 0 || weight <= 0.0 {
+                continue;
+            }
+            let norm = centroid.iter().map(|x| x * x).sum::<f32>().sqrt();
+            if norm > 0.0 {
+                for x in &mut centroid {
+                    *x /= norm;
+                }
+                outcome
+                    .evidence
+                    .push((mapping.ids[c].clone(), centroid, count));
             }
         }
 
@@ -483,6 +571,7 @@ mod tests {
         let first = a.settle(
             12_000,
             false,
+            0,
             &[
                 verdict(Some(0), None),
                 verdict(Some(1), None),
@@ -496,6 +585,7 @@ mod tests {
         let second = a.settle(
             12_000,
             false,
+            0,
             &[
                 verdict(Some(1), None),
                 verdict(Some(0), None),
@@ -515,6 +605,7 @@ mod tests {
         a.settle(
             12_000,
             false,
+            0,
             &[
                 verdict(Some(0), None),
                 verdict(Some(1), None),
@@ -528,10 +619,10 @@ mod tests {
             verdict(Some(1), None),
         ];
         assert!(a
-            .settle(12_000, false, &flip, &mut mint)
+            .settle(12_000, false, 0, &flip, &mut mint)
             .changed_rows
             .is_empty());
-        let applied = a.settle(12_000, false, &flip, &mut mint);
+        let applied = a.settle(12_000, false, 0, &flip, &mut mint);
         assert_eq!(
             applied.changed_rows,
             vec![("r2".to_string(), Some("S2".to_string()))]
@@ -545,6 +636,7 @@ mod tests {
         a.settle(
             12_000,
             false,
+            0,
             &[verdict(Some(0), None), verdict(Some(0), None)],
             &mut mint,
         );
@@ -553,6 +645,7 @@ mod tests {
         let out = a.settle(
             12_000,
             false,
+            0,
             &[verdict(Some(0), None), verdict(Some(0), None)],
             &mut mint,
         );
@@ -570,6 +663,7 @@ mod tests {
         let named = a.settle(
             12_000,
             false,
+            0,
             &[verdict(Some(0), Some("prof-a"))],
             &mut mint,
         );
@@ -580,11 +674,12 @@ mod tests {
         let again = a.settle(
             12_000,
             false,
+            0,
             &[verdict(Some(0), Some("prof-a"))],
             &mut mint,
         );
         assert!(again.names.is_empty());
-        let lapsed = a.settle(12_000, false, &[verdict(Some(0), None)], &mut mint);
+        let lapsed = a.settle(12_000, false, 0, &[verdict(Some(0), None)], &mut mint);
         assert_eq!(lapsed.names, vec![("S1".to_string(), None)]);
     }
 
@@ -608,6 +703,68 @@ mod tests {
         a.commit_row("r0", 0, 4000, vec![(u0, 2000), (u1, 2000)], 4000);
         let v = [verdict(Some(0), None), verdict(Some(1), None)];
         assert_eq!(dominant_cluster(&a.rows()[0], &v), None);
+    }
+
+    #[test]
+    fn rows_before_the_window_keep_what_they_show() {
+        let mut a = attributor(&[(0, 3000), (3000, 6000), (6000, 9000)]);
+        let mut mint = minter();
+        a.settle(
+            12_000,
+            false,
+            0,
+            &[
+                verdict(Some(0), None),
+                verdict(Some(1), None),
+                verdict(Some(0), None),
+            ],
+            &mut mint,
+        );
+        let before = shown(&a);
+        // A later pass that only re-clusters the last unit, and disagrees
+        // about everything, can only move that unit's row.
+        let v = [
+            verdict(None, None),
+            verdict(None, None),
+            verdict(Some(0), None),
+        ];
+        for _ in 0..3 {
+            a.settle(12_000, false, 2, &v, &mut mint);
+        }
+        assert_eq!(shown(&a)[..2], before[..2]);
+    }
+
+    #[test]
+    fn a_pass_reports_each_speakers_voice() {
+        let mut a = attributor(&[(0, 3000), (3000, 6000)]);
+        a.observe_unit(
+            0,
+            Some(RowObservation {
+                embedding: vec![1.0, 0.0],
+                voiced: 16_000,
+            }),
+        );
+        a.observe_unit(
+            1,
+            Some(RowObservation {
+                embedding: vec![0.0, 2.0],
+                voiced: 16_000,
+            }),
+        );
+        let mut mint = minter();
+        let out = a.settle(
+            12_000,
+            false,
+            0,
+            &[verdict(Some(0), None), verdict(Some(0), None)],
+            &mut mint,
+        );
+        assert_eq!(out.evidence.len(), 1);
+        let (id, centroid, count) = &out.evidence[0];
+        assert_eq!(id, "S1");
+        assert_eq!(*count, 2);
+        let norm = centroid.iter().map(|x| x * x).sum::<f32>().sqrt();
+        assert!((norm - 1.0).abs() < 1e-5);
     }
 
     #[test]

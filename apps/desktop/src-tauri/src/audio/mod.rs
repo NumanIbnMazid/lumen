@@ -310,8 +310,15 @@ impl RecordingHandle {
         if local_first {
             crate::speaker_engine::embedding_worker::spawn_local_context_scheduler(
                 Arc::downgrade(&live_transcript),
-                turn_tap,
+                Arc::clone(&turn_tap),
             );
+            // Live row attribution: rows are named from their own audio by a
+            // pass that re-clusters the whole meeting, instead of by the grid.
+            if crate::speaker_engine::live_rows::runtime::enabled()
+                && crate::speaker_engine::live_rows::runtime::spawn(&live_transcript, turn_tap)
+            {
+                log::info!("[lumen] live row attribution active");
+            }
         }
 
         *guard = Some(ActiveRecording {

@@ -111,8 +111,7 @@ pub(crate) fn max_weight_assignment(weights: &[Vec<f64>]) -> Vec<Option<usize>> 
         }
     }
     let mut out = vec![None; rows];
-    for j in 1..=n {
-        let i = p[j];
+    for (j, &i) in p.iter().enumerate().skip(1) {
         if i == 0 || i > rows || j > cols {
             continue;
         }

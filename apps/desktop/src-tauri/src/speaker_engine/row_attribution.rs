@@ -768,6 +768,7 @@ pub fn observe_row_samples(
     }
 }
 
+#[cfg(test)]
 /// Row pairs the segmentation model heard as two different local speakers
 /// inside one context — the same evidence the saved pass collects before it
 /// clusters. `samples` is how much audio exists; contexts past it are skipped

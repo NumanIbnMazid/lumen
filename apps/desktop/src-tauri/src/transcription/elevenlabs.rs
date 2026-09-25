@@ -1501,7 +1501,9 @@ fn commit_segment<R: tauri::Runtime>(
             turn_evidence.as_ref(),
         );
         let mut speaker_id = row.speaker_id.clone();
-        if speaker_id.is_none() {
+        // The grid still cuts ElevenLabs finals at local speaker changes, but
+        // while the live row attributor owns speakers it names the pieces.
+        if speaker_id.is_none() && !buf.grid_row_writers_retired() {
             if let Some(local_speaker_id) = turn.speaker_id {
                 if buf.assign_segment_speaker(
                     &row.id,

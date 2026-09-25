@@ -33,7 +33,7 @@ use crate::speaker_engine::row_attribution::{
 };
 
 #[derive(Debug, Clone, serde::Deserialize)]
-struct TruthSegment {
+pub(super) struct TruthSegment {
     start: f64,
     end: f64,
     speaker: String,

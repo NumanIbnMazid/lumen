@@ -941,6 +941,10 @@ impl LiveTranscriptBuffer {
     }
 
     fn repair_late_acoustic_boundaries_for(&self, terminal: bool) -> LateBoundaryRepair {
+        // Partitions follow grid spans; the attributor keeps rows whole.
+        if self.grid_row_writers_retired() {
+            return LateBoundaryRepair::default();
+        }
         let (plan, mut outcome) = self.plan_late_boundary_for(terminal);
         let Some(plan) = plan else {
             return outcome;

@@ -352,7 +352,7 @@ pub(crate) fn emit_boundary_advisory_now(
         .is_some_and(|app| app.emit(event, meeting_id.to_string()).is_ok())
 }
 
-fn emit_speaker_updated(buffer: &LiveTranscriptBuffer) {
+pub(crate) fn emit_speaker_updated(buffer: &LiveTranscriptBuffer) {
     if let Some(app) = SPEAKER_EVENT_APP.get() {
         let _ = crate::transcription::live_common::emit_ordered_lossless(
             app,
@@ -368,7 +368,7 @@ fn emit_speaker_updated(buffer: &LiveTranscriptBuffer) {
 /// speaker: either two clusters merged or rolling local-first evidence replaced
 /// provisional vendor attribution. The frontend always polls on this event so
 /// already-rendered rows heal in place instead of staying wrong until stop.
-fn emit_speaker_heal(buffer: &LiveTranscriptBuffer) {
+pub(crate) fn emit_speaker_heal(buffer: &LiveTranscriptBuffer) {
     if let Some(app) = SPEAKER_EVENT_APP.get() {
         let _ = crate::transcription::live_common::emit_ordered_lossless(
             app,
