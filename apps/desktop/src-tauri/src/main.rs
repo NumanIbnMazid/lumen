@@ -12,6 +12,11 @@ mod cross_meeting_chat;
 mod cross_meeting_search;
 mod crypto;
 mod db;
+/// LUM-0286 — debug-only headless record→stop driver for the native lane.
+/// Gated here so a release build never compiles it; the module carries a
+/// `compile_error!` tripwire in case this gate is ever removed.
+#[cfg(debug_assertions)]
+mod dev_replay_drive;
 mod export;
 mod ipc;
 mod live_transcript_buffer;
@@ -646,6 +651,15 @@ fn main() {
                     }
                 });
             }
+
+            // LUM-0286 — debug-only: drive one record -> stop cycle with no GUI,
+            // so the post-stop speaker pass can be verified in the real binary
+            // without a macOS Accessibility grant. Inert unless the full replay
+            // tuple, a fixture microphone AND LUMEN_TEST_DRIVE_MS are all set;
+            // not compiled into a release build at all. Placed last so every
+            // managed state it needs — including the database at :506 — exists.
+            #[cfg(debug_assertions)]
+            dev_replay_drive::arm(app.handle().clone());
 
             Ok(())
         })

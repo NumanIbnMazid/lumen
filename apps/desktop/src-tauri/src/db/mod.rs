@@ -23,6 +23,7 @@ pub use organisation::{FolderRow, TagRow};
 mod summary_custom_template;
 pub(crate) mod transcript_document;
 mod vocabulary_store;
+mod voice_library;
 
 pub use summary_custom_template::SummaryTemplatePrefs;
 pub use transcript_document::{

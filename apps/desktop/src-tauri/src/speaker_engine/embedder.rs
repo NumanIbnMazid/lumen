@@ -259,7 +259,29 @@ impl SpeakerEmbedder {
     /// Returns an L2-normalized `EMBEDDING_DIM` vector, or `None` when the
     /// turn is too short / too quiet to carry a reliable voice signature.
     pub fn embed_turn_16k(&self, samples: &[f32]) -> Result<Option<Vec<f32>>, String> {
-        if samples.len() < MIN_EMBED_SAMPLES {
+        self.embed_samples_16k(samples, MIN_EMBED_SAMPLES)
+    }
+
+    /// [`Self::embed_turn_16k`] with the length floor supplied by the caller.
+    ///
+    /// The 1.2 s default exists to stop a lone short vector originating a
+    /// phantom participant in the *online* path, where a new observation may
+    /// have to found a speaker. A caller that structurally cannot originate
+    /// from short audio does not need that protection and pays real accuracy
+    /// for it: `row_attribution` refuses to let a short row found a cluster at
+    /// all, and on the `dominant-live` fixture the ten rows under the floor are
+    /// refused for length alone and every one is identified correctly once
+    /// embedded (LUM-0286).
+    ///
+    /// Every other guard is unchanged — level floor, speech envelope, the
+    /// 25-frame model minimum, CMN, L2 — so this widens *what may be asked*,
+    /// never *what counts as an answer*.
+    pub fn embed_samples_16k(
+        &self,
+        samples: &[f32],
+        min_samples: usize,
+    ) -> Result<Option<Vec<f32>>, String> {
+        if samples.len() < min_samples {
             return Ok(None);
         }
         let samples = if samples.len() > MAX_EMBED_SAMPLES {

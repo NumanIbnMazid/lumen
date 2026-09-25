@@ -93,7 +93,8 @@ pub struct ReplayedRow {
     /// Replay-local turn identity. Consecutive rows sharing it are one turn.
     pub turn_group: String,
     /// Replay-local voice identity. `None` means the engine formed no opinion,
-    /// which is not the same as "nobody" — such a row keeps its stored speaker.
+    /// which is not the same as "nobody" — such a row keeps its stored speaker
+    /// unless explicit negative evidence rejects that profile.
     pub cluster_id: Option<String>,
     /// Who the replay engine RECOGNISED this cluster as, if anyone (LUM-0245).
     ///
@@ -108,6 +109,10 @@ pub struct ReplayedRow {
     /// speaker row is still never renamed or relinked.
     pub recognised_name: Option<String>,
     pub recognised_profile_id: Option<String>,
+    /// Rejected voices cannot return through stored-owner overlap or fallback.
+    pub rejected_profile_ids: Vec<String>,
+    /// Qualified cannot-link refusals; never generated from absent observations.
+    pub refused_cluster_ids: Vec<String>,
 }
 
 /// One row the run intends to rewrite. Absent fields are left alone.
@@ -349,7 +354,33 @@ pub fn plan_rederivation(
     }
 
     // ---- cluster to speaker ---------------------------------------------
-    let cluster_owner = map_clusters_to_speakers(stored, replayed, &by_id, &protected);
+    let speaker_profiles: HashMap<&str, &str> = existing_speakers
+        .iter()
+        .filter_map(|speaker| {
+            speaker
+                .voice_profile_id
+                .as_deref()
+                .map(|profile| (speaker.id.as_str(), profile))
+        })
+        .collect();
+    let mut cluster_rejections: HashMap<&str, HashSet<&str>> = HashMap::new();
+    for row in replayed.iter().filter(|row| !protected(&row.segment_id)) {
+        if let Some(cluster) = row.cluster_id.as_deref() {
+            cluster_rejections
+                .entry(cluster)
+                .or_default()
+                .extend(row.rejected_profile_ids.iter().map(String::as_str));
+        }
+    }
+    let allowed_owner = |cluster: &str, speaker: &str| {
+        !speaker_profiles.get(speaker).is_some_and(|profile| {
+            cluster_rejections
+                .get(cluster)
+                .is_some_and(|rejected| rejected.contains(profile))
+        })
+    };
+    let cluster_owner =
+        map_clusters_to_speakers(stored, replayed, &by_id, &protected, &allowed_owner);
 
     // An existing row the engine recognised, which nobody has ever named, may
     // take that name (LUM-0245 / LUM-0224 AC1). Never a named row, never a
@@ -454,16 +485,36 @@ pub fn plan_rederivation(
             let Some(stored_row) = by_id.get(row.segment_id.as_str()) else {
                 continue;
             };
+            let stored_owner = stored_row.speaker_id.clone().filter(|speaker| {
+                !speaker_profiles
+                    .get(speaker.as_str())
+                    .is_some_and(|profile| {
+                        row.rejected_profile_ids
+                            .iter()
+                            .any(|rejected| rejected == profile)
+                    })
+            });
             let owner = match row.cluster_id.as_deref() {
                 // No opinion is not an opinion of "nobody" — leave the stored
-                // owner alone rather than clearing a name the reader can see.
-                None => stored_row.speaker_id.clone(),
+                // owner alone unless explicit negative evidence rejects it.
+                None => stored_owner.clone(),
                 Some(cluster) => cluster_owner
                     .get(cluster)
                     .cloned()
                     .or_else(|| minted.get(cluster).cloned())
-                    .or_else(|| stored_row.speaker_id.clone()),
+                    .or_else(|| stored_owner.filter(|speaker| allowed_owner(cluster, speaker))),
             };
+            // Refusing an observed candidate must survive the no-opinion
+            // fallback even when that candidate has no enrolled profile. Veto
+            // only its resolved owner, preserving unrelated/alternative owners.
+            let owner = owner.filter(|speaker| {
+                row.refused_cluster_ids.iter().all(|refused| {
+                    cluster_owner
+                        .get(refused.as_str())
+                        .or_else(|| minted.get(refused.as_str()))
+                        .is_none_or(|other| other != speaker)
+                })
+            });
             let key_changed = stored_row.turn_key.as_deref() != Some(group_key.as_str());
             let owner_changed = stored_row.speaker_id != owner;
             if !key_changed && !owner_changed {
@@ -518,6 +569,7 @@ fn map_clusters_to_speakers<'a>(
     replayed: &'a [ReplayedRow],
     by_id: &HashMap<&'a str, &'a TranscriptSegmentRow>,
     protected: &dyn Fn(&str) -> bool,
+    allowed_owner: &dyn Fn(&str, &str) -> bool,
 ) -> HashMap<&'a str, String> {
     let _ = stored;
     let mut weight: HashMap<(&str, String), i64> = HashMap::new();
@@ -534,6 +586,9 @@ fn map_clusters_to_speakers<'a>(
         let Some(speaker_id) = stored_row.speaker_id.clone() else {
             continue;
         };
+        if !allowed_owner(cluster, &speaker_id) {
+            continue;
+        }
         let duration = stored_row.end_ms.saturating_sub(stored_row.start_ms).max(0);
         if duration == 0 {
             continue;
@@ -710,24 +765,27 @@ pub fn run_rederivation(
         return Ok(stopped(stored.len(), protected_rows));
     }
 
-    // The enrolled library, read here because this layer has the DB. A failure
-    // degrades to "no acoustic library" exactly as the live seed does — it must
-    // never block a re-derivation that would still improve clustering.
+    // Naming authority requires both sides of one model/account-scoped snapshot.
+    // A failed negative read must not turn existing positives into authority.
     let model_tag = crate::speaker_engine::embedder::EMBEDDING_MODEL_TAG;
-    let library = db
-        .get_voice_profile_acoustic_embeddings(model_tag)
-        .unwrap_or_default();
-    let profile_names: Vec<(String, String)> = library
+    let library = db.get_voice_library_snapshot(model_tag).map_err(|error| {
+        log::warn!("[speaker-rederive] complete voice library unavailable: {error}");
+        RederiveError::new(
+            "voice_library_unavailable",
+            "The complete voice library could not be read. The transcript is unchanged.",
+        )
+    })?;
+    let profile_names = library
+        .profiles
         .iter()
         .map(|(id, name, _)| (id.clone(), name.clone()))
         .collect();
-    let profile_embeddings: Vec<(String, Vec<f32>)> = library
+    let profile_embeddings = library
+        .profiles
         .into_iter()
         .map(|(id, _, embedding)| (id, embedding))
         .collect();
-    let profile_negatives = db
-        .list_voice_profile_negative_embeddings(model_tag)
-        .unwrap_or_default();
+    let profile_negatives = library.negatives;
 
     let replayed = replay.replay(
         &ReplayRequest {
@@ -811,6 +869,10 @@ pub fn run_rederivation(
 }
 
 pub mod engine_replay;
+
+/// LUM-0286 — the offline, row-anchored replay source. Same trait, same
+/// planner, same `manual_` guards; it only decides who spoke differently.
+pub mod row_replay;
 
 #[cfg(test)]
 mod real_meeting_harness;
