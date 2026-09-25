@@ -1,0 +1,649 @@
+//! Keeping the speaker a reader sees on a row stable while the live pass
+//! re-clusters the whole meeting.
+//!
+//! Every live pass clusters all rows heard so far from scratch, so its cluster
+//! indices mean nothing from one pass to the next: the person who was cluster 0
+//! a moment ago can be cluster 2 now. Printing those indices would repaint
+//! every name on screen each pass. Two things stop that.
+//!
+//! 1. **Identity carry-over.** Each new cluster is matched to the session
+//!    speaker ids already on screen by the rows the two share, weighted by how
+//!    much audio each row carries — a maximum-weight assignment, so the pairing
+//!    that preserves the most displayed audio wins as a whole instead of each
+//!    cluster greedily grabbing the id it overlaps most. A cluster with no
+//!    shared rows can still recover an id through the library profile both
+//!    carry. Anything left over is a new person and gets a new id.
+//! 2. **Hysteresis.** A row that already shows a speaker changes only when two
+//!    consecutive passes agree on the new one. A single pass that wobbles
+//!    across a decision boundary therefore never reaches the screen. A row that
+//!    showed nobody takes the first answer immediately, because making a reader
+//!    wait for a name costs more than a rare later correction.
+//!
+//! Merges are the one change applied at once: when every row of an id moves
+//! into another id's cluster, the two were one person all along, and showing
+//! the old id any longer only keeps an error on screen.
+
+use std::collections::HashMap;
+
+/// How many consecutive passes must agree before a row that already shows a
+/// speaker is repainted with a different one.
+pub(crate) const PASSES_TO_CHANGE: u8 = 2;
+
+/// Maximum-weight bipartite assignment between `weights.len()` rows and
+/// `weights[0].len()` columns (Kuhn–Munkres with potentials, O(n³)).
+///
+/// Returns, for each row, the column it was paired with — only when that pair
+/// carries strictly positive weight, so a cluster is never "matched" to an id it
+/// shares nothing with just because the square padding needed a partner.
+pub(crate) fn max_weight_assignment(weights: &[Vec<f64>]) -> Vec<Option<usize>> {
+    let rows = weights.len();
+    let cols = weights.iter().map(Vec::len).max().unwrap_or(0);
+    if rows == 0 || cols == 0 {
+        return vec![None; rows];
+    }
+    let n = rows.max(cols);
+    let top = weights
+        .iter()
+        .flat_map(|row| row.iter().copied())
+        .filter(|w| w.is_finite())
+        .fold(0.0_f64, f64::max);
+    // Minimise cost = top - weight over a square matrix; padded cells cost
+    // `top`, the same as a zero-weight real pair, so padding never wins a tie
+    // against real shared evidence.
+    let cost = |i: usize, j: usize| -> f64 {
+        let w = weights
+            .get(i)
+            .and_then(|row| row.get(j))
+            .copied()
+            .filter(|w| w.is_finite() && *w > 0.0)
+            .unwrap_or(0.0);
+        top - w
+    };
+    // 1-indexed potentials, as in the classic formulation.
+    let mut u = vec![0.0_f64; n + 1];
+    let mut v = vec![0.0_f64; n + 1];
+    let mut p = vec![0usize; n + 1];
+    let mut way = vec![0usize; n + 1];
+    for i in 1..=n {
+        p[0] = i;
+        let mut j0 = 0usize;
+        let mut minv = vec![f64::INFINITY; n + 1];
+        let mut used = vec![false; n + 1];
+        loop {
+            used[j0] = true;
+            let i0 = p[j0];
+            let mut delta = f64::INFINITY;
+            let mut j1 = 0usize;
+            for j in 1..=n {
+                if used[j] {
+                    continue;
+                }
+                let cur = cost(i0 - 1, j - 1) - u[i0] - v[j];
+                if cur < minv[j] {
+                    minv[j] = cur;
+                    way[j] = j0;
+                }
+                if minv[j] < delta {
+                    delta = minv[j];
+                    j1 = j;
+                }
+            }
+            for j in 0..=n {
+                if used[j] {
+                    u[p[j]] += delta;
+                    v[j] -= delta;
+                } else {
+                    minv[j] -= delta;
+                }
+            }
+            j0 = j1;
+            if p[j0] == 0 {
+                break;
+            }
+        }
+        loop {
+            let j1 = way[j0];
+            p[j0] = p[j1];
+            j0 = j1;
+            if j0 == 0 {
+                break;
+            }
+        }
+    }
+    let mut out = vec![None; rows];
+    for j in 1..=n {
+        let i = p[j];
+        if i == 0 || i > rows || j > cols {
+            continue;
+        }
+        let w = weights[i - 1].get(j - 1).copied().unwrap_or(0.0);
+        if w.is_finite() && w > 0.0 {
+            out[i - 1] = Some(j - 1);
+        }
+    }
+    out
+}
+
+/// One row as a pass left it, in the terms carry-over needs.
+#[derive(Debug, Clone)]
+pub(crate) struct PassRow {
+    /// Voiced audio the row carries, in ms — the weight of its vote.
+    pub weight: f64,
+    /// This pass's cluster for the row, if it decided one.
+    pub cluster: Option<usize>,
+    /// The session id the row currently shows, if any.
+    pub displayed: Option<String>,
+}
+
+/// How this pass's clusters map onto session ids.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct ClusterMapping {
+    /// Session id per pass cluster index.
+    pub ids: Vec<String>,
+    /// Ids minted this pass, in cluster order.
+    pub minted: Vec<String>,
+    /// `(absorbed, into)`: every row that showed `absorbed` and was decided this
+    /// pass now belongs to the cluster carrying `into`.
+    pub absorbed: Vec<(String, String)>,
+}
+
+/// Match this pass's clusters to the session ids already on screen.
+///
+/// `cluster_profiles[c]` is the library profile the pass named cluster `c`
+/// after, and `id_profiles` the profile each existing session id carries; they
+/// only break ties for clusters that share no displayed rows with any id.
+pub(crate) fn map_clusters(
+    rows: &[PassRow],
+    cluster_profiles: &[Option<String>],
+    id_profiles: &HashMap<String, String>,
+    mut mint: impl FnMut() -> String,
+) -> ClusterMapping {
+    let clusters = cluster_profiles.len();
+    let mut known: Vec<String> = Vec::new();
+    let mut known_index: HashMap<String, usize> = HashMap::new();
+    for row in rows {
+        if let Some(id) = &row.displayed {
+            if !known_index.contains_key(id) {
+                known_index.insert(id.clone(), known.len());
+                known.push(id.clone());
+            }
+        }
+    }
+    let mut weights = vec![vec![0.0_f64; known.len()]; clusters];
+    // Where each displayed id's decided rows went this pass.
+    let mut outflow = vec![vec![0.0_f64; clusters]; known.len()];
+    for row in rows {
+        let (Some(c), Some(id)) = (row.cluster, row.displayed.as_ref()) else {
+            continue;
+        };
+        if c >= clusters {
+            continue;
+        }
+        let k = known_index[id];
+        let w = row.weight.max(0.0);
+        weights[c][k] += w;
+        outflow[k][c] += w;
+    }
+    let assignment = max_weight_assignment(&weights);
+    let mut ids: Vec<Option<String>> = assignment
+        .iter()
+        .map(|m| m.map(|k| known[k].clone()))
+        .collect();
+    let mut taken: Vec<bool> = vec![false; known.len()];
+    for k in assignment.iter().flatten() {
+        taken[*k] = true;
+    }
+    // A cluster that shares no displayed rows can still be a person already on
+    // screen under the same library name — keep that id rather than minting a
+    // second "same name, different speaker".
+    for c in 0..clusters {
+        if ids[c].is_some() {
+            continue;
+        }
+        let Some(profile) = cluster_profiles[c].as_deref() else {
+            continue;
+        };
+        let reusable = known.iter().enumerate().find(|(k, id)| {
+            !taken[*k] && id_profiles.get(id.as_str()).map(String::as_str) == Some(profile)
+        });
+        if let Some((k, id)) = reusable {
+            taken[k] = true;
+            ids[c] = Some(id.clone());
+            continue;
+        }
+        let unseen = id_profiles
+            .iter()
+            .filter(|(id, p)| p.as_str() == profile && !known_index.contains_key(id.as_str()))
+            .map(|(id, _)| id.clone())
+            .min();
+        if let Some(id) = unseen {
+            if !ids.iter().flatten().any(|used| *used == id) {
+                ids[c] = Some(id);
+            }
+        }
+    }
+    let mut minted = Vec::new();
+    let ids: Vec<String> = ids
+        .into_iter()
+        .map(|id| {
+            id.unwrap_or_else(|| {
+                let fresh = mint();
+                minted.push(fresh.clone());
+                fresh
+            })
+        })
+        .collect();
+    let mut absorbed = Vec::new();
+    for (k, id) in known.iter().enumerate() {
+        if taken[k] {
+            continue;
+        }
+        let total: f64 = outflow[k].iter().sum();
+        if total <= 0.0 {
+            continue;
+        }
+        // Absorbed only when ALL of the id's decided rows landed in one other
+        // cluster. A split (rows spread over several clusters) is not a merge;
+        // those rows move one by one under hysteresis.
+        let targets: Vec<usize> = (0..clusters).filter(|c| outflow[k][*c] > 0.0).collect();
+        if let [only] = targets.as_slice() {
+            if ids[*only] != *id {
+                absorbed.push((id.clone(), ids[*only].clone()));
+            }
+        }
+    }
+    ClusterMapping {
+        ids,
+        minted,
+        absorbed,
+    }
+}
+
+/// What a row shows, plus any change it is waiting to confirm.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct RowDisplay {
+    pub displayed: Option<String>,
+    /// A different candidate and how many consecutive passes proposed it.
+    pub pending: Option<(Option<String>, u8)>,
+    /// How many times the displayed speaker has changed after first display.
+    pub changes: u32,
+}
+
+/// A unit shorter than this, whose turn is still growing, has not said enough
+/// to be recognised reliably: measured on a natural meeting, the first half
+/// second of a new turn was routinely given to the previous speaker and then
+/// corrected two to four seconds later. Its rows wait instead of flashing a
+/// name that is about to change.
+pub(crate) const MATURE_UNIT_MS: i64 = 1_500;
+
+/// However immature its unit, a row shows its best answer after this long, so
+/// a reader never watches a line sit nameless while its evidence exists.
+pub(crate) const MAX_PENDING_MS: i64 = 4_000;
+
+/// A row on screen at least this long has been read. It changes only when
+/// [`PASSES_TO_CHANGE_SETTLED`] passes agree, because a late re-split of old
+/// rows was the other measured source of names jumping around.
+pub(crate) const SETTLED_AFTER_MS: i64 = 15_000;
+pub(crate) const PASSES_TO_CHANGE_SETTLED: u8 = 4;
+
+/// What a pass knows about one row when it decides what the row shows.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Settle<'a> {
+    pub candidate: Option<&'a str>,
+    /// Set when the row's displayed id was absorbed this pass (see
+    /// [`ClusterMapping::absorbed`]).
+    pub absorbed_into: Option<&'a str>,
+    /// A reader's correction; never revisited by a pass.
+    pub locked: bool,
+    /// The unit under the row has heard enough, or its turn has ended.
+    pub mature: bool,
+    /// How long since the row was committed, in audio-clock ms.
+    pub age_ms: i64,
+    /// The recording has stopped: nobody is watching the line change, so the
+    /// best final answer applies at once (still never over a correction).
+    pub final_pass: bool,
+}
+
+/// Decide what a row shows after this pass. Returns true when the displayed
+/// speaker changed.
+pub(crate) fn settle_row(row: &mut RowDisplay, s: Settle<'_>) -> bool {
+    if s.locked {
+        row.pending = None;
+        return false;
+    }
+    let current = row.displayed.as_deref();
+    if current == s.candidate {
+        row.pending = None;
+        return false;
+    }
+    if current.is_none() {
+        if s.candidate.is_some() && (s.mature || s.final_pass || s.age_ms >= MAX_PENDING_MS) {
+            row.displayed = s.candidate.map(str::to_owned);
+            row.pending = None;
+            return true;
+        }
+        return false;
+    }
+    if s.absorbed_into.is_some() && s.absorbed_into == s.candidate {
+        row.displayed = s.candidate.map(str::to_owned);
+        row.pending = None;
+        row.changes = row.changes.saturating_add(1);
+        return true;
+    }
+    let needed = if s.final_pass {
+        1
+    } else if s.age_ms >= SETTLED_AFTER_MS {
+        PASSES_TO_CHANGE_SETTLED
+    } else {
+        PASSES_TO_CHANGE
+    };
+    let proposal = s.candidate.map(str::to_owned);
+    let count = match &row.pending {
+        Some((pending, count)) if *pending == proposal => count.saturating_add(1),
+        _ => 1,
+    };
+    if count >= needed {
+        row.displayed = proposal;
+        row.pending = None;
+        row.changes = row.changes.saturating_add(1);
+        true
+    } else {
+        row.pending = Some((proposal, count));
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn minter() -> impl FnMut() -> String {
+        let mut n = 0;
+        move || {
+            n += 1;
+            format!("new{n}")
+        }
+    }
+
+    fn row(weight: f64, cluster: Option<usize>, displayed: Option<&str>) -> PassRow {
+        PassRow {
+            weight,
+            cluster,
+            displayed: displayed.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn assignment_prefers_the_pairing_that_keeps_the_most_weight() {
+        // Greedy would give row 0 column 0 (9) and leave row 1 with column 1
+        // (1): total 10. The optimum crosses them: 8 + 8 = 16.
+        let w = vec![vec![9.0, 8.0], vec![8.0, 1.0]];
+        assert_eq!(max_weight_assignment(&w), vec![Some(1), Some(0)]);
+    }
+
+    #[test]
+    fn assignment_never_pairs_on_zero_weight() {
+        let w = vec![vec![5.0, 0.0, 0.0], vec![0.0, 0.0, 0.0]];
+        assert_eq!(max_weight_assignment(&w), vec![Some(0), None]);
+    }
+
+    #[test]
+    fn assignment_handles_more_clusters_than_ids_and_the_reverse() {
+        assert_eq!(
+            max_weight_assignment(&[vec![1.0], vec![3.0], vec![2.0]]),
+            vec![None, Some(0), None]
+        );
+        assert_eq!(max_weight_assignment(&[vec![1.0, 4.0, 2.0]]), vec![Some(1)]);
+        assert_eq!(max_weight_assignment(&[]), Vec::<Option<usize>>::new());
+    }
+
+    #[test]
+    fn assignment_ignores_non_finite_weights() {
+        let w = vec![vec![f64::NAN, 2.0], vec![f64::INFINITY, 0.0]];
+        assert_eq!(max_weight_assignment(&w), vec![Some(1), None]);
+    }
+
+    #[test]
+    fn permuted_cluster_indices_keep_their_ids() {
+        // Last pass: rows 0-1 were A, rows 2-3 were B. This pass numbers the
+        // same two groups the other way round.
+        let rows = vec![
+            row(2000.0, Some(1), Some("A")),
+            row(1500.0, Some(1), Some("A")),
+            row(2500.0, Some(0), Some("B")),
+            row(900.0, Some(0), Some("B")),
+        ];
+        let map = map_clusters(&rows, &[None, None], &HashMap::new(), minter());
+        assert_eq!(map.ids, vec!["B".to_string(), "A".to_string()]);
+        assert!(map.minted.is_empty());
+        assert!(map.absorbed.is_empty());
+    }
+
+    #[test]
+    fn a_new_voice_gets_a_new_id_and_old_ids_survive() {
+        let rows = vec![row(2000.0, Some(0), Some("A")), row(3000.0, Some(1), None)];
+        let map = map_clusters(&rows, &[None, None], &HashMap::new(), minter());
+        assert_eq!(map.ids, vec!["A".to_string(), "new1".to_string()]);
+        assert_eq!(map.minted, vec!["new1".to_string()]);
+    }
+
+    #[test]
+    fn two_ids_collapsing_into_one_cluster_is_reported_as_absorption() {
+        // A had more audio, so the merged cluster keeps A and B is absorbed.
+        let rows = vec![
+            row(4000.0, Some(0), Some("A")),
+            row(1000.0, Some(0), Some("B")),
+            row(800.0, Some(0), Some("B")),
+        ];
+        let map = map_clusters(&rows, &[None], &HashMap::new(), minter());
+        assert_eq!(map.ids, vec!["A".to_string()]);
+        assert_eq!(map.absorbed, vec![("B".to_string(), "A".to_string())]);
+    }
+
+    #[test]
+    fn a_split_is_not_an_absorption() {
+        // One displayed id now spans two clusters: the bigger part keeps it,
+        // the smaller part is a new person, and nothing is "absorbed".
+        let rows = vec![
+            row(3000.0, Some(0), Some("A")),
+            row(2500.0, Some(1), Some("A")),
+        ];
+        let map = map_clusters(&rows, &[None, None], &HashMap::new(), minter());
+        assert_eq!(map.ids, vec!["A".to_string(), "new1".to_string()]);
+        assert!(map.absorbed.is_empty());
+    }
+
+    #[test]
+    fn a_library_name_brings_a_person_back_to_their_id_without_shared_rows() {
+        // Rows of this cluster are all new, but it carries the same profile as
+        // an id already on screen.
+        let rows = vec![row(2000.0, Some(0), Some("A")), row(2500.0, Some(1), None)];
+        let profiles: HashMap<String, String> = [("B".to_string(), "prof-b".to_string())]
+            .into_iter()
+            .collect();
+        let rows_with_b = {
+            let mut r = rows.clone();
+            r.push(row(1000.0, None, Some("B")));
+            r
+        };
+        let map = map_clusters(
+            &rows_with_b,
+            &[None, Some("prof-b".to_string())],
+            &profiles,
+            minter(),
+        );
+        assert_eq!(map.ids, vec!["A".to_string(), "B".to_string()]);
+        assert!(map.minted.is_empty());
+    }
+
+    #[test]
+    fn a_library_name_can_reclaim_an_id_that_no_row_shows_any_more() {
+        let rows = vec![row(2500.0, Some(0), None)];
+        let profiles: HashMap<String, String> = [("B".to_string(), "prof-b".to_string())]
+            .into_iter()
+            .collect();
+        let map = map_clusters(&rows, &[Some("prof-b".to_string())], &profiles, minter());
+        assert_eq!(map.ids, vec!["B".to_string()]);
+    }
+
+    fn settle(
+        r: &mut RowDisplay,
+        candidate: Option<&str>,
+        absorbed: Option<&str>,
+        locked: bool,
+    ) -> bool {
+        settle_row(
+            r,
+            Settle {
+                candidate,
+                absorbed_into: absorbed,
+                locked,
+                mature: true,
+                age_ms: 0,
+                final_pass: false,
+            },
+        )
+    }
+
+    #[test]
+    fn a_row_without_a_speaker_takes_the_first_answer_immediately() {
+        let mut r = RowDisplay::default();
+        assert!(settle(&mut r, Some("A"), None, false));
+        assert_eq!(r.displayed.as_deref(), Some("A"));
+        assert_eq!(r.changes, 0);
+    }
+
+    #[test]
+    fn a_shown_speaker_changes_only_after_two_agreeing_passes() {
+        let mut r = RowDisplay {
+            displayed: Some("A".into()),
+            ..Default::default()
+        };
+        assert!(!settle(&mut r, Some("B"), None, false));
+        assert_eq!(r.displayed.as_deref(), Some("A"));
+        assert!(settle(&mut r, Some("B"), None, false));
+        assert_eq!(r.displayed.as_deref(), Some("B"));
+        assert_eq!(r.changes, 1);
+    }
+
+    #[test]
+    fn a_wobble_never_reaches_the_screen() {
+        let mut r = RowDisplay {
+            displayed: Some("A".into()),
+            ..Default::default()
+        };
+        for candidate in ["B", "A", "C", "A", "B"] {
+            assert!(!settle(&mut r, Some(candidate), None, false));
+        }
+        assert_eq!(r.displayed.as_deref(), Some("A"));
+        assert_eq!(r.changes, 0);
+    }
+
+    #[test]
+    fn withdrawing_a_name_also_needs_two_passes() {
+        let mut r = RowDisplay {
+            displayed: Some("A".into()),
+            ..Default::default()
+        };
+        assert!(!settle(&mut r, None, None, false));
+        assert!(settle(&mut r, None, None, false));
+        assert_eq!(r.displayed, None);
+    }
+
+    #[test]
+    fn an_absorbed_id_moves_at_once() {
+        let mut r = RowDisplay {
+            displayed: Some("B".into()),
+            ..Default::default()
+        };
+        assert!(settle(&mut r, Some("A"), Some("A"), false));
+        assert_eq!(r.displayed.as_deref(), Some("A"));
+    }
+
+    #[test]
+    fn an_immature_unit_waits_until_it_matures_or_has_waited_long_enough() {
+        let mut r = RowDisplay::default();
+        let young = Settle {
+            candidate: Some("A"),
+            age_ms: 500,
+            ..Settle::default()
+        };
+        assert!(!settle_row(&mut r, young));
+        assert_eq!(r.displayed, None);
+        assert!(settle_row(
+            &mut r,
+            Settle {
+                mature: true,
+                ..young
+            }
+        ));
+        let mut waited = RowDisplay::default();
+        assert!(settle_row(
+            &mut waited,
+            Settle {
+                age_ms: MAX_PENDING_MS,
+                ..young
+            }
+        ));
+    }
+
+    #[test]
+    fn a_settled_row_needs_more_agreeing_passes_to_change() {
+        let mut r = RowDisplay {
+            displayed: Some("A".into()),
+            ..Default::default()
+        };
+        let old = Settle {
+            candidate: Some("B"),
+            mature: true,
+            age_ms: SETTLED_AFTER_MS,
+            ..Settle::default()
+        };
+        for _ in 1..PASSES_TO_CHANGE_SETTLED {
+            assert!(!settle_row(&mut r, old));
+        }
+        assert!(settle_row(&mut r, old));
+        assert_eq!(r.displayed.as_deref(), Some("B"));
+    }
+
+    #[test]
+    fn the_final_pass_applies_the_best_answer_but_never_over_a_correction() {
+        let mut r = RowDisplay {
+            displayed: Some("A".into()),
+            ..Default::default()
+        };
+        let last = Settle {
+            candidate: Some("B"),
+            age_ms: SETTLED_AFTER_MS * 10,
+            final_pass: true,
+            ..Settle::default()
+        };
+        assert!(settle_row(&mut r, last));
+        assert_eq!(r.displayed.as_deref(), Some("B"));
+        let mut fresh = RowDisplay::default();
+        assert!(settle_row(&mut fresh, last));
+        let mut corrected = RowDisplay {
+            displayed: Some("M".into()),
+            ..Default::default()
+        };
+        assert!(!settle_row(
+            &mut corrected,
+            Settle {
+                locked: true,
+                ..last
+            }
+        ));
+    }
+
+    #[test]
+    fn a_locked_row_never_changes() {
+        let mut r = RowDisplay {
+            displayed: Some("M".into()),
+            ..Default::default()
+        };
+        for _ in 0..3 {
+            assert!(!settle(&mut r, Some("A"), Some("A"), true));
+        }
+        assert_eq!(r.displayed.as_deref(), Some("M"));
+    }
+}

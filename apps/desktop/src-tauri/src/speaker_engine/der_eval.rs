@@ -3929,6 +3929,30 @@ fn captured_live_local_first_replay() {
         .filter_map(|segment| segment.speaker_id.as_deref())
         .collect();
     let ui_speakers = buffer.snapshot_speakers_for_ui();
+    // Terminal rows and roster, for scoring this arm with the same scorer as
+    // the live-row-attribution replay (`live_rows::eval`).
+    if let Ok(dump) = std::env::var("LUMEN_LIVE_REPLAY_DUMP") {
+        let rows: Vec<_> = segments
+            .iter()
+            .map(|s| {
+                serde_json::json!({"start_ms": s.start_ms, "end_ms": s.end_ms,
+                "speaker_id": s.speaker_id})
+            })
+            .collect();
+        let speakers: Vec<_> = ui_speakers
+            .iter()
+            .map(|s| {
+                serde_json::json!({"id": s.id, "profile": s.voice_profile_id,
+                "match_source": s.match_source})
+            })
+            .collect();
+        std::fs::write(
+            &dump,
+            serde_json::to_vec(&serde_json::json!({"rows": rows, "speakers": speakers}))
+                .expect("dump json"),
+        )
+        .expect("write replay dump");
+    }
     let durable_speakers: Vec<_> = ui_speakers
         .iter()
         .filter(|speaker| speaker.match_source != "provisional")

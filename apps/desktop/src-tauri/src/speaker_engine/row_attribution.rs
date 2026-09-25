@@ -736,6 +736,78 @@ struct Observed {
     voiced: usize,
 }
 
+/// One row's own acoustic evidence: everything the pass needs from its audio.
+///
+/// It depends on nothing but that row's samples, so a live caller computes it
+/// once when the row's audio arrives and reuses it on every later pass instead
+/// of re-reading audio the capture buffer may already have released.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RowObservation {
+    pub embedding: Vec<f32>,
+    /// Samples the embedding was computed from.
+    pub voiced: usize,
+}
+
+/// Observe one row's samples exactly as the pass observes a row: the same
+/// floor, the same explicit-floor embedder entry point. `None` when the row is
+/// too short to embed or the embedder refuses it.
+pub fn observe_row_samples(
+    samples: &[f32],
+    embedder: &SpeakerEmbedder,
+    opts: Opts,
+) -> Option<RowObservation> {
+    if samples.len() < opts.min_voiced_samples {
+        return None;
+    }
+    match embedder.embed_samples_16k(samples, opts.min_voiced_samples) {
+        Ok(Some(embedding)) => Some(RowObservation {
+            embedding,
+            voiced: samples.len(),
+        }),
+        _ => None,
+    }
+}
+
+/// Row pairs the segmentation model heard as two different local speakers
+/// inside one context — the same evidence the saved pass collects before it
+/// clusters. `samples` is how much audio exists; contexts past it are skipped
+/// or truncated, so a live caller can ask again as audio arrives.
+pub fn local_separations(
+    rows: &[AttributionRow],
+    samples: usize,
+    segment: impl FnMut(usize, usize) -> Result<Vec<super::segmentation::SegmentedTurn>, String>,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Vec<(usize, usize)>, String> {
+    local_separation::collect(rows, samples, segment, cancelled)
+}
+
+/// The pass over observations computed earlier — [`attribute_rows_with_library_evidence`]
+/// without the audio. `observations[i]` belongs to `rows[i]`.
+pub fn attribute_observations(
+    rows: &[AttributionRow],
+    observations: &[Option<RowObservation>],
+    library: LibraryEvidence<'_>,
+    separations: &[(usize, usize)],
+    opts: Opts,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Vec<RowVerdict>, String> {
+    if observations.len() != rows.len() {
+        return Err(ATTRIBUTION_LIMIT.into());
+    }
+    let observed: Vec<Observed> = observations
+        .iter()
+        .enumerate()
+        .filter_map(|(index, o)| {
+            o.as_ref().map(|o| Observed {
+                index,
+                embedding: o.embedding.clone(),
+                voiced: o.voiced,
+            })
+        })
+        .collect();
+    attribute_observed_rows_cancellable(rows, library, opts, &observed, separations, cancelled)
+}
+
 #[cfg(test)]
 fn observe_rows(
     pcm16k: &[f32],

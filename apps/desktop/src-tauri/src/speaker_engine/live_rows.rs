@@ -1,0 +1,629 @@
+//! Live row attribution: decide who spoke each transcript row, during the
+//! meeting, by listening to the audio under that row — the way the saved pass
+//! does, instead of through a grid.
+//!
+//! The live path used to cut audio on a rolling 4 000 ms grid, cluster those
+//! windows online and name a row by whichever window spans overlapped it. On
+//! identical audio and an identical enrolled library that got 63–77% of rows
+//! right across the harness's meeting shapes, where the row-anchored pass
+//! ([`super::row_attribution`]) got every row right. The difference is not a
+//! threshold: a window that straddles a hand-off can only carry one label, a
+//! refused window leaves the rows under it with nobody, and an online decision
+//! can never be revisited when a clearer row arrives later.
+//!
+//! This module keeps two things apart:
+//!
+//! - **Units** are the audio spans the pass listens to. Each is observed once
+//!   ([`RowObservation`]) when its audio is available, and re-observed only if
+//!   it grows. How rows become units is the caller's policy — one unit per row
+//!   is the saved pass's shape; very short vendor rows may need grouping.
+//! - **Rows** are what the reader sees. A row takes the speaker of the unit that
+//!   covers most of it.
+//!
+//! Every [`LiveRowAttributor::pass`] re-clusters ALL units heard so far, so a
+//! late, clearer row can correct an early guess, and [`stable_ids`] keeps the
+//! displayed speaker steady across passes: cluster indices are matched to the
+//! session ids already on screen, and a row that already shows a speaker only
+//! changes after two passes agree.
+
+pub(crate) mod stable_ids;
+
+#[cfg(test)]
+mod eval;
+
+use std::collections::HashMap;
+
+use super::row_attribution::{
+    self, AttributionRow, LibraryEvidence, Opts, Reason, RowObservation, RowVerdict,
+};
+use stable_ids::{map_clusters, settle_row, PassRow, RowDisplay, Settle, MATURE_UNIT_MS};
+
+/// One audio span the pass listens to.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Unit {
+    pub start_ms: i64,
+    pub end_ms: i64,
+    /// `None` until observed, or when too short / refused by the embedder.
+    pub observation: Option<RowObservation>,
+    /// No further rows will join this unit.
+    pub closed: bool,
+}
+
+impl Unit {
+    /// Heard enough to be recognised, or its turn is over.
+    fn mature(&self) -> bool {
+        self.closed || self.end_ms - self.start_ms >= MATURE_UNIT_MS
+    }
+}
+
+/// One transcript row as the reader sees it.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Row {
+    pub id: String,
+    pub start_ms: i64,
+    pub end_ms: i64,
+    /// Units under this row and how many ms of the row each covers.
+    pub units: Vec<(usize, i64)>,
+    pub display: RowDisplay,
+    /// Audio-clock time the row was committed.
+    pub committed_ms: i64,
+    /// The reader's own correction: a session speaker id, or `Some(None)` for
+    /// "nobody I can name". Never changed by a pass.
+    pub locked: Option<Option<String>>,
+}
+
+/// What one pass changed, for the caller to publish.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct PassOutcome {
+    /// `(row id, speaker now shown)` for every row whose display changed.
+    pub changed_rows: Vec<(String, Option<String>)>,
+    /// Session ids created this pass.
+    pub minted: Vec<String>,
+    /// `(absorbed, into)` — ids that turned out to be the same person.
+    pub absorbed: Vec<(String, String)>,
+    /// `(session id, library profile)` for ids whose automatic name was
+    /// decided or changed this pass. `None` withdraws a name.
+    pub names: Vec<(String, Option<String>)>,
+}
+
+/// Why a pass could not run. Nothing is changed when it fails.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct PassRefused(pub String);
+
+#[derive(Debug, Default)]
+pub(crate) struct LiveRowAttributor {
+    units: Vec<Unit>,
+    rows: Vec<Row>,
+    row_index: HashMap<String, usize>,
+    /// Library profile each session id is currently named after. Manual names
+    /// are the caller's business; this map only ever holds automatic ones.
+    id_profiles: HashMap<String, String>,
+    opts: Opts,
+}
+
+impl LiveRowAttributor {
+    pub(crate) fn new(opts: Opts) -> Self {
+        Self {
+            opts,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn opts(&self) -> Opts {
+        self.opts
+    }
+
+    pub(crate) fn units(&self) -> &[Unit] {
+        &self.units
+    }
+
+    pub(crate) fn rows(&self) -> &[Row] {
+        &self.rows
+    }
+
+    pub(crate) fn row(&self, id: &str) -> Option<&Row> {
+        self.row_index.get(id).map(|&i| &self.rows[i])
+    }
+
+    /// Add a unit and return its index.
+    pub(crate) fn push_unit(&mut self, start_ms: i64, end_ms: i64) -> usize {
+        self.units.push(Unit {
+            start_ms,
+            end_ms: end_ms.max(start_ms),
+            observation: None,
+            closed: false,
+        });
+        self.units.len() - 1
+    }
+
+    /// Grow a unit's span. Its observation is dropped, because it no longer
+    /// describes the whole span; the caller re-observes it.
+    pub(crate) fn extend_unit(&mut self, unit: usize, end_ms: i64) {
+        if let Some(u) = self.units.get_mut(unit) {
+            if end_ms > u.end_ms {
+                u.end_ms = end_ms;
+                u.observation = None;
+            }
+        }
+    }
+
+    /// No more rows will join this unit, so its rows may show its verdict.
+    pub(crate) fn close_unit(&mut self, unit: usize) {
+        if let Some(u) = self.units.get_mut(unit) {
+            u.closed = true;
+        }
+    }
+
+    pub(crate) fn observe_unit(&mut self, unit: usize, observation: Option<RowObservation>) {
+        if let Some(u) = self.units.get_mut(unit) {
+            u.observation = observation;
+        }
+    }
+
+    /// Record a committed row and the units under it. Re-committing an id
+    /// updates its bounds and coverage but keeps what it shows.
+    pub(crate) fn commit_row(
+        &mut self,
+        id: &str,
+        start_ms: i64,
+        end_ms: i64,
+        units: Vec<(usize, i64)>,
+        committed_ms: i64,
+    ) {
+        let units = units
+            .into_iter()
+            .filter(|(u, ms)| *u < self.units.len() && *ms > 0)
+            .collect();
+        match self.row_index.get(id) {
+            Some(&i) => {
+                let row = &mut self.rows[i];
+                row.start_ms = start_ms;
+                row.end_ms = end_ms.max(start_ms);
+                row.units = units;
+            }
+            None => {
+                self.row_index.insert(id.to_owned(), self.rows.len());
+                self.rows.push(Row {
+                    id: id.to_owned(),
+                    start_ms,
+                    end_ms: end_ms.max(start_ms),
+                    units,
+                    display: RowDisplay::default(),
+                    committed_ms,
+                    locked: None,
+                });
+            }
+        }
+    }
+
+    /// The reader corrected a row. `speaker` is a session id, or `None` for an
+    /// explicit "unknown". The row shows it at once and no pass changes it.
+    pub(crate) fn lock_row(&mut self, id: &str, speaker: Option<String>) -> bool {
+        let Some(&i) = self.row_index.get(id) else {
+            return false;
+        };
+        let row = &mut self.rows[i];
+        row.display.displayed = speaker.clone();
+        row.display.pending = None;
+        row.locked = Some(speaker);
+        true
+    }
+
+    /// A reader's rename or merge replaced one session id with another.
+    pub(crate) fn rename_id(&mut self, from: &str, to: &str) {
+        for row in &mut self.rows {
+            if row.display.displayed.as_deref() == Some(from) {
+                row.display.displayed = Some(to.to_owned());
+            }
+            if let Some((Some(pending), _)) = &mut row.display.pending {
+                if pending == from {
+                    *pending = to.to_owned();
+                }
+            }
+            if let Some(Some(locked)) = &mut row.locked {
+                if locked == from {
+                    *locked = to.to_owned();
+                }
+            }
+        }
+        if let Some(profile) = self.id_profiles.remove(from) {
+            self.id_profiles.entry(to.to_owned()).or_insert(profile);
+        }
+    }
+
+    /// Re-cluster everything heard so far and settle what every row shows.
+    ///
+    /// `separations` are unit index pairs known to be different people (for
+    /// example two local speakers inside one segmentation window). `mint`
+    /// creates a new session id when a new person appears.
+    pub(crate) fn pass(
+        &mut self,
+        now_ms: i64,
+        library: LibraryEvidence<'_>,
+        separations: &[(usize, usize)],
+        cancelled: &dyn Fn() -> bool,
+        mint: impl FnMut() -> String,
+    ) -> Result<PassOutcome, PassRefused> {
+        self.run(now_ms, false, library, separations, cancelled, mint)
+    }
+
+    /// The pass at Stop: every unit is complete and nobody is watching lines
+    /// change, so the best answer applies at once. Corrections still hold.
+    pub(crate) fn finish(
+        &mut self,
+        library: LibraryEvidence<'_>,
+        separations: &[(usize, usize)],
+        cancelled: &dyn Fn() -> bool,
+        mint: impl FnMut() -> String,
+    ) -> Result<PassOutcome, PassRefused> {
+        for unit in &mut self.units {
+            unit.closed = true;
+        }
+        self.run(i64::MAX / 4, true, library, separations, cancelled, mint)
+    }
+
+    fn run(
+        &mut self,
+        now_ms: i64,
+        final_pass: bool,
+        library: LibraryEvidence<'_>,
+        separations: &[(usize, usize)],
+        cancelled: &dyn Fn() -> bool,
+        mint: impl FnMut() -> String,
+    ) -> Result<PassOutcome, PassRefused> {
+        let unit_speakers = self.unit_speakers();
+        let attribution_rows: Vec<AttributionRow> = self
+            .units
+            .iter()
+            .enumerate()
+            .map(|(i, u)| AttributionRow {
+                id: i.to_string(),
+                start_ms: u.start_ms,
+                end_ms: u.end_ms,
+                locked_speaker: unit_speakers[i].clone(),
+            })
+            .collect();
+        let observations: Vec<Option<RowObservation>> =
+            self.units.iter().map(|u| u.observation.clone()).collect();
+        let verdicts = row_attribution::attribute_observations(
+            &attribution_rows,
+            &observations,
+            library,
+            separations,
+            self.opts,
+            cancelled,
+        )
+        .map_err(PassRefused)?;
+        Ok(self.settle(now_ms, final_pass, &verdicts, mint))
+    }
+
+    /// A unit whose every covering row was corrected to the same speaker
+    /// carries that correction into the pass as evidence.
+    fn unit_speakers(&self) -> Vec<Option<String>> {
+        let mut votes: Vec<Option<Option<String>>> = vec![None; self.units.len()];
+        let mut mixed = vec![false; self.units.len()];
+        for row in &self.rows {
+            for &(u, _) in &row.units {
+                match (&row.locked, &votes[u]) {
+                    (Some(Some(speaker)), None) => votes[u] = Some(Some(speaker.clone())),
+                    (Some(Some(speaker)), Some(Some(existing))) if speaker == existing => {}
+                    _ => mixed[u] = true,
+                }
+            }
+        }
+        votes
+            .into_iter()
+            .zip(mixed)
+            .map(|(vote, mixed)| if mixed { None } else { vote.flatten() })
+            .collect()
+    }
+
+    fn settle(
+        &mut self,
+        now_ms: i64,
+        final_pass: bool,
+        verdicts: &[RowVerdict],
+        mint: impl FnMut() -> String,
+    ) -> PassOutcome {
+        let clusters = verdicts
+            .iter()
+            .filter_map(|v| v.cluster)
+            .max()
+            .map_or(0, |m| m + 1);
+        // A cluster's library name: the profile its unnamed-by-hand units were
+        // given. The saved pass names a whole cluster at once, so any one of
+        // its verdicts carries it.
+        let mut cluster_profiles: Vec<Option<String>> = vec![None; clusters];
+        for v in verdicts {
+            if let (Some(c), Some(p), false) = (v.cluster, &v.speaker, v.reason == Reason::Locked) {
+                cluster_profiles[c].get_or_insert_with(|| p.clone());
+            }
+        }
+        let row_cluster: Vec<Option<usize>> = self
+            .rows
+            .iter()
+            .map(|row| dominant_cluster(row, verdicts))
+            .collect();
+        let pass_rows: Vec<PassRow> = self
+            .rows
+            .iter()
+            .zip(&row_cluster)
+            .map(|(row, cluster)| PassRow {
+                weight: (row.end_ms - row.start_ms).max(1) as f64,
+                cluster: if row.locked.is_some() { None } else { *cluster },
+                displayed: row.display.displayed.clone(),
+            })
+            .collect();
+        let mapping = map_clusters(&pass_rows, &cluster_profiles, &self.id_profiles, mint);
+        let absorbed_into: HashMap<&str, &str> = mapping
+            .absorbed
+            .iter()
+            .map(|(from, into)| (from.as_str(), into.as_str()))
+            .collect();
+
+        let mut outcome = PassOutcome {
+            minted: mapping.minted.clone(),
+            absorbed: mapping.absorbed.clone(),
+            ..PassOutcome::default()
+        };
+        let units = &self.units;
+        for (row, cluster) in self.rows.iter_mut().zip(&row_cluster) {
+            let candidate = cluster.map(|c| mapping.ids[c].as_str());
+            let absorbed = row
+                .display
+                .displayed
+                .as_deref()
+                .and_then(|shown| absorbed_into.get(shown).copied());
+            let mature = row.units.iter().all(|&(u, _)| units[u].mature());
+            let settle = Settle {
+                candidate,
+                absorbed_into: absorbed,
+                locked: row.locked.is_some(),
+                mature,
+                age_ms: now_ms.saturating_sub(row.committed_ms),
+                final_pass,
+            };
+            if settle_row(&mut row.display, settle) {
+                outcome
+                    .changed_rows
+                    .push((row.id.clone(), row.display.displayed.clone()));
+            }
+        }
+
+        for (c, id) in mapping.ids.iter().enumerate() {
+            let profile = cluster_profiles[c].clone();
+            let current = self.id_profiles.get(id).cloned();
+            if profile != current {
+                match &profile {
+                    Some(p) => {
+                        self.id_profiles.insert(id.clone(), p.clone());
+                    }
+                    None => {
+                        self.id_profiles.remove(id);
+                    }
+                }
+                outcome.names.push((id.clone(), profile));
+            }
+        }
+        for (from, _) in &mapping.absorbed {
+            self.id_profiles.remove(from);
+        }
+        outcome
+    }
+}
+
+/// The cluster of the unit covering most of this row, if that unit has one.
+fn dominant_cluster(row: &Row, verdicts: &[RowVerdict]) -> Option<usize> {
+    let mut by_cluster: HashMap<usize, i64> = HashMap::new();
+    let mut unknown = 0i64;
+    for &(u, ms) in &row.units {
+        match verdicts.get(u).and_then(|v| v.cluster) {
+            Some(c) => *by_cluster.entry(c).or_default() += ms,
+            None => unknown += ms,
+        }
+    }
+    let (best, best_ms) = by_cluster
+        .iter()
+        .max_by(|a, b| a.1.cmp(b.1).then(b.0.cmp(a.0)))
+        .map(|(c, ms)| (*c, *ms))?;
+    let total = unknown + by_cluster.values().sum::<i64>();
+    // A row whose audio is not mostly one person's stays unnamed: a name on
+    // somebody else's words is the worse error.
+    (best_ms * 2 > total).then_some(best)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn verdict(cluster: Option<usize>, speaker: Option<&str>) -> RowVerdict {
+        RowVerdict {
+            id: String::new(),
+            cluster,
+            speaker: speaker.map(str::to_owned),
+            score: 0.0,
+            reason: if cluster.is_some() {
+                Reason::Founded
+            } else {
+                Reason::Ambiguous
+            },
+            rejected_profile_ids: Vec::new(),
+        }
+    }
+
+    fn minter() -> impl FnMut() -> String {
+        let mut n = 0;
+        move || {
+            n += 1;
+            format!("S{n}")
+        }
+    }
+
+    fn attributor(rows: &[(i64, i64)]) -> LiveRowAttributor {
+        let mut a = LiveRowAttributor::new(Opts::default());
+        for (i, &(s, e)) in rows.iter().enumerate() {
+            let u = a.push_unit(s, e);
+            a.commit_row(&format!("r{i}"), s, e, vec![(u, e - s)], e);
+        }
+        a
+    }
+
+    fn shown(a: &LiveRowAttributor) -> Vec<Option<String>> {
+        a.rows()
+            .iter()
+            .map(|r| r.display.displayed.clone())
+            .collect()
+    }
+
+    #[test]
+    fn first_pass_names_rows_and_later_passes_keep_ids_when_clusters_renumber() {
+        let mut a = attributor(&[(0, 3000), (3000, 6000), (6000, 9000)]);
+        let mut mint = minter();
+        let first = a.settle(
+            12_000,
+            false,
+            &[
+                verdict(Some(0), None),
+                verdict(Some(1), None),
+                verdict(Some(0), None),
+            ],
+            &mut mint,
+        );
+        assert_eq!(first.minted, vec!["S1".to_string(), "S2".to_string()]);
+        let before = shown(&a);
+        // Same grouping, indices swapped.
+        let second = a.settle(
+            12_000,
+            false,
+            &[
+                verdict(Some(1), None),
+                verdict(Some(0), None),
+                verdict(Some(1), None),
+            ],
+            &mut mint,
+        );
+        assert!(second.changed_rows.is_empty());
+        assert!(second.minted.is_empty());
+        assert_eq!(shown(&a), before);
+    }
+
+    #[test]
+    fn a_row_moves_to_another_speaker_only_after_two_passes() {
+        let mut a = attributor(&[(0, 3000), (3000, 6000), (6000, 7000)]);
+        let mut mint = minter();
+        a.settle(
+            12_000,
+            false,
+            &[
+                verdict(Some(0), None),
+                verdict(Some(1), None),
+                verdict(Some(0), None),
+            ],
+            &mut mint,
+        );
+        let flip = [
+            verdict(Some(0), None),
+            verdict(Some(1), None),
+            verdict(Some(1), None),
+        ];
+        assert!(a
+            .settle(12_000, false, &flip, &mut mint)
+            .changed_rows
+            .is_empty());
+        let applied = a.settle(12_000, false, &flip, &mut mint);
+        assert_eq!(
+            applied.changed_rows,
+            vec![("r2".to_string(), Some("S2".to_string()))]
+        );
+    }
+
+    #[test]
+    fn a_locked_row_keeps_the_readers_choice_and_lends_it_to_the_pass() {
+        let mut a = attributor(&[(0, 3000), (3000, 6000)]);
+        let mut mint = minter();
+        a.settle(
+            12_000,
+            false,
+            &[verdict(Some(0), None), verdict(Some(0), None)],
+            &mut mint,
+        );
+        assert!(a.lock_row("r1", Some("M1".into())));
+        assert_eq!(a.unit_speakers(), vec![None, Some("M1".to_string())]);
+        let out = a.settle(
+            12_000,
+            false,
+            &[verdict(Some(0), None), verdict(Some(0), None)],
+            &mut mint,
+        );
+        assert!(out.changed_rows.is_empty());
+        assert_eq!(
+            a.row("r1").unwrap().display.displayed.as_deref(),
+            Some("M1")
+        );
+    }
+
+    #[test]
+    fn library_names_are_reported_once_and_withdrawn_when_they_lapse() {
+        let mut a = attributor(&[(0, 3000)]);
+        let mut mint = minter();
+        let named = a.settle(
+            12_000,
+            false,
+            &[verdict(Some(0), Some("prof-a"))],
+            &mut mint,
+        );
+        assert_eq!(
+            named.names,
+            vec![("S1".to_string(), Some("prof-a".to_string()))]
+        );
+        let again = a.settle(
+            12_000,
+            false,
+            &[verdict(Some(0), Some("prof-a"))],
+            &mut mint,
+        );
+        assert!(again.names.is_empty());
+        let lapsed = a.settle(12_000, false, &[verdict(Some(0), None)], &mut mint);
+        assert_eq!(lapsed.names, vec![("S1".to_string(), None)]);
+    }
+
+    #[test]
+    fn a_row_mostly_under_an_unnamed_unit_stays_unnamed() {
+        let mut a = LiveRowAttributor::new(Opts::default());
+        let u0 = a.push_unit(0, 1000);
+        let u1 = a.push_unit(1000, 4000);
+        a.commit_row("r0", 0, 4000, vec![(u0, 1000), (u1, 3000)], 4000);
+        let v = [verdict(Some(0), None), verdict(None, None)];
+        assert_eq!(dominant_cluster(&a.rows()[0], &v), None);
+        let v = [verdict(None, None), verdict(Some(0), None)];
+        assert_eq!(dominant_cluster(&a.rows()[0], &v), Some(0));
+    }
+
+    #[test]
+    fn a_row_split_evenly_between_two_speakers_is_not_given_to_either() {
+        let mut a = LiveRowAttributor::new(Opts::default());
+        let u0 = a.push_unit(0, 2000);
+        let u1 = a.push_unit(2000, 4000);
+        a.commit_row("r0", 0, 4000, vec![(u0, 2000), (u1, 2000)], 4000);
+        let v = [verdict(Some(0), None), verdict(Some(1), None)];
+        assert_eq!(dominant_cluster(&a.rows()[0], &v), None);
+    }
+
+    #[test]
+    fn extending_a_unit_invalidates_its_observation() {
+        let mut a = LiveRowAttributor::new(Opts::default());
+        let u = a.push_unit(0, 1000);
+        a.observe_unit(
+            u,
+            Some(RowObservation {
+                embedding: vec![1.0],
+                voiced: 16_000,
+            }),
+        );
+        a.extend_unit(u, 900);
+        assert!(a.units()[u].observation.is_some());
+        a.extend_unit(u, 2000);
+        assert!(a.units()[u].observation.is_none());
+        assert_eq!(a.units()[u].end_ms, 2000);
+    }
+}
