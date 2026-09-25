@@ -448,6 +448,7 @@ mod tests {
                 Reason::Ambiguous
             },
             rejected_profile_ids: Vec::new(),
+            refused_clusters: Vec::new(),
         }
     }
 
