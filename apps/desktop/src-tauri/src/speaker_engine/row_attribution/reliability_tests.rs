@@ -647,8 +647,11 @@ fn separated_anchor_components_also_exclude_decisively_matched_residual_candidat
     assert!(!constraints.conflicts(0, 4));
 }
 
+// Manual rows that overlap a founder may not join its cluster, so they can
+// never vouch for filling the row between them. The fill's own membership
+// check is pinned by the next test.
 #[test]
-fn neighbor_fill_checks_nonadjacent_members_of_the_agreed_cluster() {
+fn manual_rows_overlapping_a_founder_cannot_vouch_for_a_fill() {
     let mut rows = vec![
         AttributionRow {
             id: "long".into(),
@@ -717,4 +720,62 @@ fn neighbor_fill_checks_nonadjacent_members_of_the_agreed_cluster() {
     let enclosed = attribute_observed_rows(&rows, &[], opts, &observed);
     assert_eq!(enclosed[2].reason, Reason::Enclosed);
     assert_eq!(enclosed[2].cluster, enclosed[0].cluster);
+}
+
+#[test]
+fn neighbor_fill_checks_nonadjacent_members_of_the_agreed_clusters() {
+    // Reviewed cannot-link keeps overlapping rows out of one cluster, so the
+    // non-adjacent member must come from the other cluster the agreeing name
+    // spans: two manual rows with one owner land in over-split clusters.
+    let row = |id: &str, start_ms: i64, end_ms: i64, locked: Option<&str>| AttributionRow {
+        id: id.into(),
+        start_ms,
+        end_ms,
+        locked_speaker: locked.map(Into::into),
+    };
+    for overlaps in [true, false] {
+        let member_end = if overlaps { 3_600 } else { 3_450 };
+        let rows = vec![
+            row("founder-k1", 0, 2_000, None),
+            row("member-k2", 2_100, member_end, None),
+            row("manual-before-k1", 3_000, 3_400, Some("reader")),
+            row("candidate", 3_500, 4_000, None),
+            row("manual-after-k2", 4_100, 4_500, Some("reader")),
+        ];
+        let observed = vec![
+            Observed {
+                index: 0,
+                embedding: voice(1.0),
+                voiced: 48_000,
+            },
+            Observed {
+                index: 1,
+                embedding: voice(0.0),
+                voiced: 48_000,
+            },
+            Observed {
+                index: 2,
+                embedding: voice(1.0),
+                voiced: 6_400,
+            },
+            Observed {
+                index: 4,
+                embedding: voice(0.0),
+                voiced: 6_400,
+            },
+        ];
+        let verdicts = attribute_observed_rows(&rows, &[], Opts::default(), &observed);
+        assert_eq!(verdicts[2].cluster, verdicts[0].cluster);
+        assert_eq!(verdicts[4].cluster, verdicts[1].cluster);
+        assert_ne!(verdicts[0].cluster, verdicts[1].cluster);
+        if overlaps {
+            assert_eq!(
+                verdicts[3].cluster, None,
+                "agreeing neighbours cannot vouch across a non-adjacent overlapping member"
+            );
+        } else {
+            assert_eq!(verdicts[3].reason, Reason::Enclosed);
+            assert_eq!(verdicts[3].cluster, verdicts[0].cluster);
+        }
+    }
 }
