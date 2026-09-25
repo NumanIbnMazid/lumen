@@ -11,6 +11,7 @@
 #   scripts/speaker-harness.sh conference # the degraded VoIP condition (LUM-0276)
 #   scripts/speaker-harness.sh dominant-conference # LUM-0285, offline scorer (FAILS on purpose)
 #   scripts/speaker-harness.sh dominant-live       # LUM-0285, the LIVE path
+#   scripts/speaker-harness.sh rows       # LUM-0286, row-anchored attribution
 #   scripts/speaker-harness.sh single-turn # a participant who speaks once (LUM-0276)
 #   scripts/speaker-harness.sh ami        # owner-hosted natural-meeting leg only
 #   scripts/speaker-harness.sh library    # identification-only leg (no network)
@@ -769,6 +770,101 @@ fi
 # padding must stay safe. It is why this leg can now see the reported symptom at
 # all; the clean lengths above score 0.0% wrong and always did.
 # ---------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# LUM-0286 — the ROW-ANCHORED arm.
+#
+# Every other leg here scores attribution as the live engine performs it:
+# audio cut on a fixed 4 000 ms grid, segmented, clustered online, and rows
+# named by which spans overlap them. This leg scores the same fixtures with the
+# rows themselves as the unit — each transcript row's own audio embedded between
+# its own bounds, clustered globally, named from the enrolled library.
+#
+# It runs on EVERY meeting shape the repository can generate, not one, because
+# the failure this replaces was a fix that helped one shape and broke another.
+# Each shape is regenerated immediately before it is scored: `segments.json` is
+# per-profile and the generator overwrites it, so scoring a stale one silently
+# measures the wrong truth.
+#
+# Gates are per shape and deliberately absolute — wrong 0%, unnamed 0%, every
+# reader named — because that is what was measured, and a gate set below the
+# measurement stops being able to detect a regression.
+# ---------------------------------------------------------------------------
+if [ "$LEG" = "all" ] || [ "$LEG" = "rows" ]; then
+  echo "== row-anchored attribution [LUM-0286]"
+  ROWS_DIR="${TMPDIR:-/tmp}/lumen-der-meeting"
+  ROW_PROFILES="$ROWS_DIR/row-profiles.json"
+  LOG="$OUT/gate-row-attribution.log"
+  : > "$LOG"
+
+  row_leg() { # row_leg <label> <PROFILE> <bitrate|-> <band|-> <truth-speakers> <max-clusters>
+    local label="$1" profile="$2" bitrate="$3" band="$4" want="$5" max_clusters="$6"
+    if [ "$bitrate" = "-" ]; then
+      PROFILE="$profile" LUMEN_MEETING_FIXTURE_ONLY=1 \
+        bash "$ROOT/scripts/der-meeting-turn-benchmark.sh" >> "$LOG" 2>&1
+    else
+      PROFILE="$profile" FAREND_BITRATE="$bitrate" FAREND_BAND="$band" \
+        LUMEN_MEETING_FIXTURE_ONLY=1 \
+        bash "$ROOT/scripts/der-meeting-turn-benchmark.sh" >> "$LOG" 2>&1
+    fi
+    # The vendor's rows are the fixture's own turns: this leg measures WHO, and
+    # feeding it boundaries it did not derive is what keeps that separate from
+    # the boundary question the other legs own.
+    python3 - "$ROWS_DIR/segments.json" "$ROWS_DIR/row-finals.json" <<'PYEOF'
+import json, sys
+segments = json.load(open(sys.argv[1]))
+json.dump(
+    [
+        {"start_ms": int(round(s["start"] * 1000)), "end_ms": int(round(s["end"] * 1000)),
+         "text": f"turn {i}"}
+        for i, s in enumerate(segments)
+    ],
+    open(sys.argv[2], "w"),
+)
+PYEOF
+    cat > "$ROW_PROFILES" <<PROFILES
+{"A":"$ROOT/fixtures/audio/librispeech/1089.wav",
+ "B":"$ROOT/fixtures/audio/librispeech/1188.wav",
+ "C":"$ROOT/fixtures/audio/librispeech/121.wav",
+ "D":"$ROOT/fixtures/audio/librispeech/1221.wav",
+ "E":"$ROOT/fixtures/audio/librispeech/1284.wav"}
+PROFILES
+    printf '  %-22s ' "$label"
+    if ( cd "$TAURI" && env \
+        LUMEN_LIVE_REPLAY_WAV="$ROWS_DIR/meeting.wav" \
+        LUMEN_LIVE_REPLAY_FINALS="$ROWS_DIR/row-finals.json" \
+        LUMEN_LIVE_REPLAY_TRUTH_SEGMENTS="$ROWS_DIR/segments.json" \
+        LUMEN_LIVE_REPLAY_PROFILES="$ROW_PROFILES" \
+        LUMEN_ROW_MAX_WRONG_PCT="${ROW_MAX_WRONG_PCT:-0}" \
+        LUMEN_ROW_MAX_UNNAMED_PCT="${ROW_MAX_UNNAMED_PCT:-0}" \
+        LUMEN_ROW_MIN_COVERED="$want" \
+        LUMEN_ROW_MAX_CLUSTERS="${ROW_MAX_CLUSTERS:-$max_clusters}" \
+        cargo test --bin lumen speaker_engine::row_attribution_eval \
+        -- --ignored --nocapture ) >> "$LOG" 2>&1; then
+      grep -E "^row-anchored" "$LOG" | tail -1 | sed 's/^row-anchored: //'
+    else
+      echo "FAILED"
+      grep -E "^row-anchored|^clusters=|panicked at|assertion|  row " "$LOG" | tail -12
+      echo "!! row-anchored gate FAILED on $label — full log: $LOG"
+      exit 1
+    fi
+  }
+
+  # The sixth column is a CLUSTER ceiling, and it is the gate this leg was
+  # missing. Every shape below scored 100% correct while the engine was
+  # inventing up to twelve speakers for five — accuracy per row said nothing
+  # about it because an over-split cluster still carries the right NAME once the
+  # library resolves it. A reader with no enrolled voices sees the split, and
+  # that is what "it got worse" meant. Ceilings are the measured counts, so a
+  # regression that re-splits fails here rather than in a meeting.
+  row_leg "balanced"           balanced            -   -                                 4  4
+  row_leg "conference 8k"      conference          8k  "highpass=f=300,lowpass=f=3400"    4  4
+  row_leg "single-turn"        single-turn         -   -                                 5  5
+  row_leg "brief-speaker"      brief-speaker       -   -                                 4  4
+  row_leg "dominant clean"     dominant            -   -                                 5  6
+  row_leg "dominant 24k VoIP"  dominant-conference 24k "highpass=f=200,lowpass=f=3800"    5  5
+  echo "  row-anchored gate PASS (every shape: 0% wrong, 0% unnamed, every reader named, cluster ceiling held)"
+fi
+
 if [ "$LEG" = "all" ] || [ "$LEG" = "library" ]; then
   echo "== identification gate [librispeech-held-out]"
   LOG="$OUT/gate-library-recognition.log"

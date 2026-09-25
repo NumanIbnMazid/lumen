@@ -18,7 +18,10 @@ use tauri::{AppHandle, Emitter};
 
 use crate::{
     db::DbHandle,
-    speaker_rederivation::{self, engine_replay::EngineReplay, RederivationOutcome, RederiveError},
+    speaker_rederivation::{
+        self, engine_replay::EngineReplay, row_replay::RowAnchoredReplay, RederivationOutcome,
+        RederiveError,
+    },
 };
 
 /// Whether the affordance can be offered at all, and what would stop it.
@@ -164,7 +167,29 @@ pub fn rederive_speakers(
             serde_json::json!({ "meetingId": thread_meeting_id }),
         );
 
-        match speaker_rederivation::run_rederivation(&db, &thread_meeting_id, &EngineReplay) {
+        // LUM-0286 — decide who spoke from each row's own audio.
+        //
+        // `EngineReplay` drives the saved meeting through the *live* engine: a
+        // fixed 4 000 ms context grid, online clustering, rows named by span
+        // overlap. That engine is causal because during a recording it has to
+        // be. A re-derivation is not in that situation — the whole recording is
+        // on disk and every row is known — so it was paying an accuracy penalty
+        // for a constraint that no longer applied. Measured on the fixture that
+        // reproduced the owner's report: 21/35 rows correct through the grid,
+        // 35/35 from the row.
+        //
+        // The escape hatch is a real one, not a formality. This is the pass
+        // that decides what a saved transcript says, and if a recording shape
+        // nobody has fixtured makes it worse, an operator needs to be able to
+        // put the old path back without a release.
+        let use_grid = std::env::var("LUMEN_REDERIVE_USE_GRID").as_deref() == Ok("1");
+        let source: &dyn speaker_rederivation::SpeakerReplaySource = if use_grid {
+            log::info!("[rederive] LUMEN_REDERIVE_USE_GRID=1 — using the live-engine replay");
+            &EngineReplay
+        } else {
+            &RowAnchoredReplay
+        };
+        match speaker_rederivation::run_rederivation(&db, &thread_meeting_id, source) {
             Ok(outcome) => {
                 if outcome.status == "changed" {
                     // The same event every manual correction fans, so the

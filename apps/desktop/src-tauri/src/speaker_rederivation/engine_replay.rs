@@ -240,6 +240,8 @@ impl SpeakerReplaySource for EngineReplay {
             .filter_map(|(stored_id, buffer_id)| {
                 let row = by_buffer_id.get(buffer_id.as_str())?;
                 Some(ReplayedRow {
+                    rejected_profile_ids: Vec::new(),
+                    refused_cluster_ids: Vec::new(),
                     segment_id: stored_id,
                     // Rows the buffer left without a turn key group only with
                     // themselves; using the row id keeps them separate rather
@@ -267,7 +269,11 @@ impl SpeakerReplaySource for EngineReplay {
 
 /// Decrypt if needed, decode, downmix, resample to the 16 kHz mono the engine
 /// listens at. The recording itself is only ever read.
-fn decode_recording(path: &std::path::Path) -> Result<Vec<i16>, RederiveError> {
+///
+/// Shared with [`super::row_replay`], which needs the identical bytes: two
+/// replay sources decoding a recording differently would make their results
+/// incomparable, and comparing them is the point.
+pub(super) fn decode_recording(path: &std::path::Path) -> Result<Vec<i16>, RederiveError> {
     let unreadable = |detail: &str| {
         log::warn!("[rederive] {detail}");
         RederiveError::new(

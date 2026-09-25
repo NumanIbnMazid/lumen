@@ -7,6 +7,10 @@ pub mod elevenlabs;
 pub mod live_common;
 #[cfg(test)]
 mod live_vendor_conditions;
+
+/// LUM-0286 — row-anchored attribution scored on real vendor row bounds.
+#[cfg(test)]
+mod live_vendor_row_attribution;
 #[cfg(test)]
 mod live_vendor_session;
 pub mod relay;

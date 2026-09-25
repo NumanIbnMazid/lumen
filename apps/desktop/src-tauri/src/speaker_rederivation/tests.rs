@@ -117,6 +117,8 @@ fn segment(
 
 fn replayed(segment_id: &str, turn_group: &str, cluster_id: Option<&str>) -> ReplayedRow {
     ReplayedRow {
+        rejected_profile_ids: Vec::new(),
+        refused_cluster_ids: Vec::new(),
         segment_id: segment_id.to_string(),
         turn_group: turn_group.to_string(),
         cluster_id: cluster_id.map(str::to_string),
@@ -135,6 +137,8 @@ fn replayed_recognised(
     profile_id: &str,
 ) -> ReplayedRow {
     ReplayedRow {
+        rejected_profile_ids: Vec::new(),
+        refused_cluster_ids: Vec::new(),
         segment_id: segment_id.to_string(),
         turn_group: turn_group.to_string(),
         cluster_id: Some(cluster_id.to_string()),
@@ -1537,5 +1541,125 @@ fn rederiving_a_real_meeting_changes_what_the_reader_sees() {
     println!(
         "AFTER   rows {total_after}  unknown {unknown_after} ({:.1}%)  named speakers {named_speakers_after}  roster {roster_after} (empty {empty_after}, 1-2 rows {tiny_after})",
         100.0 * unknown_after as f32 / total_after.max(1) as f32
+    );
+}
+
+#[test]
+fn explicit_replay_refusal_leaves_saved_rows_and_speakers_unchanged() {
+    for code in [
+        "cancelled",
+        crate::speaker_engine::row_attribution::ATTRIBUTION_LIMIT,
+    ] {
+        let db = DbHandle::open_in_memory().unwrap();
+        let mid = format!("synthetic-refusal-{code}");
+        let ids = seed_meeting(&db, &mid, &["S1"]);
+        seed_rows(
+            &db,
+            &mid,
+            &[
+                segment("r1", 0, 1_000, Some(&ids[0]), Some(&key('a')), None),
+                segment(
+                    "r2",
+                    1_000,
+                    2_000,
+                    Some(&ids[0]),
+                    Some(&key('a')),
+                    Some("manual_sentence_assign"),
+                ),
+            ],
+        );
+        let _audio = with_audio(&db, &mid);
+        let before_rows = serde_json::to_value(db.get_transcript_segments(&mid).unwrap()).unwrap();
+        let before_speakers = serde_json::to_value(db.get_speakers(&mid).unwrap()).unwrap();
+        assert_eq!(
+            run_rederivation(&db, &mid, &FailingReplay(code))
+                .unwrap_err()
+                .code,
+            code
+        );
+        assert_eq!(
+            serde_json::to_value(db.get_transcript_segments(&mid).unwrap()).unwrap(),
+            before_rows
+        );
+        assert_eq!(
+            serde_json::to_value(db.get_speakers(&mid).unwrap()).unwrap(),
+            before_speakers
+        );
+    }
+}
+
+#[test]
+fn an_explicit_negative_without_a_cluster_clears_only_the_rejected_automatic_owner() {
+    let stored = vec![
+        segment("r1", 0, 1_000, Some("speaker-a"), Some(&key('a')), None),
+        segment(
+            "r2",
+            1_000,
+            2_000,
+            Some("speaker-a"),
+            Some(&key('b')),
+            Some("manual_sentence_assign"),
+        ),
+        segment("r3", 2_000, 3_000, Some("speaker-a"), Some(&key('c')), None),
+    ];
+    let mut speaker = speaker_row("speaker-a", "S1");
+    speaker.voice_profile_id = Some("profile-a".into());
+    let mut replay: Vec<_> = (1..=3)
+        .map(|i| replayed(&format!("r{i}"), &format!("g{i}"), None))
+        .collect();
+    replay[0].rejected_profile_ids.push("profile-a".into());
+    replay[1].rejected_profile_ids.push("profile-a".into());
+    let plan = plan_rederivation(&stored, &replay, &[speaker]);
+    assert_eq!(plan.rewrites.len(), 1);
+    assert_eq!(plan.rewrites[0].segment_id, "r1");
+    assert_eq!(plan.rewrites[0].speaker_id, None);
+    assert_eq!(plan.protected_rows, 1);
+}
+
+#[test]
+fn incomplete_library_snapshot_never_reaches_replay_or_changes_saved_data() {
+    let db = DbHandle::open_in_memory().unwrap();
+    let mid = "synthetic-incomplete-library";
+    let ids = seed_meeting(&db, mid, &["S1"]);
+    seed_rows(
+        &db,
+        mid,
+        &[segment(
+            "r1",
+            0,
+            1_000,
+            Some(&ids[0]),
+            Some(&key('a')),
+            None,
+        )],
+    );
+    let _audio = with_audio(&db, mid);
+    let profile = db
+        .upsert_voice_profile_by_name("Synthetic positive")
+        .unwrap();
+    db.save_voice_profile_acoustic_embedding(
+        &profile,
+        &[1.0, 0.0],
+        crate::speaker_engine::embedder::EMBEDDING_MODEL_TAG,
+        2,
+    )
+    .unwrap();
+    let before_rows = serde_json::to_value(db.get_transcript_segments(mid).unwrap()).unwrap();
+    let before_speakers = serde_json::to_value(db.get_speakers(mid).unwrap()).unwrap();
+    db.with_test_conn(|conn| {
+        conn.execute("DROP TABLE voice_profile_negative_embedding", [])
+            .unwrap();
+    });
+    // Delivering positives after a negative lookup failure reaches this source
+    // and yields a different error code, failing the regression.
+    let result = run_rederivation(&db, mid, &FailingReplay("replay_should_not_run"));
+    assert_eq!(result.unwrap_err().code, "voice_library_unavailable");
+    assert_eq!(
+        serde_json::to_value(db.get_transcript_segments(mid).unwrap()).unwrap(),
+        before_rows
+    );
+    assert_eq!(
+        serde_json::to_value(db.get_speakers(mid).unwrap()).unwrap(),
+        before_speakers
     );
 }

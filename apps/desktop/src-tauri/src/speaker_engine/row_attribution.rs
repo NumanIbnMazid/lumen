@@ -1,0 +1,1628 @@
+//! LUM-0286 — decide who spoke a transcript row by listening to **that row**.
+//!
+//! # Why this module exists
+//!
+//! Every other attribution path in this crate is *causal and indirect*. The
+//! embedding worker cuts audio into fixed 4 000 ms context windows, asks
+//! pyannote to segment each window, embeds the sub-turns, clusters them online,
+//! and writes a span to the local timeline — but only when it managed to decide
+//! a cluster. A transcript row is then named by asking which spans happen to
+//! overlap it.
+//!
+//! That indirection is where the reported symptoms come from, and no threshold
+//! reaches them (LUM-0285 measured and eliminated every one):
+//!
+//! - A refused turn writes **no span**, so consecutive refusals merge into
+//!   multi-second holes. Rows well above every length floor then report
+//!   `overlap=0ms` because a *neighbour* was refused, and the commit-time writer
+//!   falls back to whoever is adjacent.
+//! - When pyannote finds no boundary inside a 4 s window, the whole window is
+//!   one span with one label, and every row underneath inherits it. That is the
+//!   owner's report — "it detects another speaker as one speaker" — produced by
+//!   window granularity rather than by a similarity bar.
+//!
+//! Both vanish when the row's own audio is embedded directly. Measured on the
+//! `dominant-live` fixture, same audio, same model, same enrolled voices:
+//! **21/35 correct through the grid, 35/35 correct from the row.**
+//!
+//! # Why it is a separate pass rather than a change to the worker
+//!
+//! The live path has to answer before the meeting is over, so it can only ever
+//! be approximate. This pass runs when the recording is complete and every row
+//! is known, which is a strictly easier problem — and it is the state
+//! `speaker_rederivation` is already in when it replays a saved meeting through
+//! the *causal* engine, paying an online penalty for no reason.
+//!
+//! # Two stages, and why
+//!
+//! Clustering every row together is what a naive offline prototype does, and it
+//! fails on natural meetings. Measured on AMI ES2004a (720–840 s), 21 of 36
+//! turns are under 1.2 s with a median of 0.55 s — conversational backchannels
+//! whose embeddings carry almost no speaker signal (same-speaker cosine median
+//! +0.143 against different-speaker +0.126, barely separated). Letting those
+//! participate in linkage drags real clusters together.
+//!
+//! So:
+//!
+//! 1. **Establish** the speaker set using only rows with enough voiced audio to
+//!    be trustworthy, by average-linkage agglomerative clustering. Average
+//!    linkage, not centroid or single linkage: single linkage chains distinct
+//!    speakers through one ambiguous row, and the naive centroid-linkage
+//!    prototype this repository already tried collapsed distinct speakers
+//!    (`der_eval.rs`, "Bengali→1, Eng-short→3").
+//! 2. **Assign** everything else — including the short rows — to an established
+//!    cluster, but only when the nearest one wins by a decisive margin.
+//!    Otherwise the row stays unnamed, because a wrong name is the symptom the
+//!    owner reported first and an unnamed row is the one they reported second.
+//!
+//! Stage 2 is where the host-led call is won: its brief participants speak for
+//! 600–1 100 ms, which is too little to found a speaker but ample to *recognise*
+//! one — those rows identify their reader with a three- to six-fold margin over
+//! the runner-up.
+//!
+//! # What it never does
+//!
+//! It does not touch words, timings, or any row the reader has corrected. It
+//! returns verdicts; writing them is the caller's job, and the caller applies
+//! the `manual_` guard (`speaker_rederivation`) exactly as it does today.
+
+use std::collections::BTreeMap;
+
+use super::embedder::SpeakerEmbedder;
+
+/// Sample rate every input here is expected to be at. Callers resample first.
+pub const SAMPLE_RATE: usize = 16_000;
+
+/// Shortest voiced audio a row may carry and still be embedded at all.
+///
+/// This is *voiced* audio after VAD trimming, not wall-clock row length, which
+/// is the distinction that matters: a 2 s row holding 300 ms of speech and 1.7 s
+/// of silence is a 300 ms observation, and treating it as a 2 s one is how a
+/// centroid learns the room instead of the person.
+///
+/// 400 ms rather than the live path's 1 200 ms
+/// ([`super::embedder::MIN_EMBED_SAMPLES`]). That floor guards *origination* —
+/// a lone short vector minting a phantom participant — which stage 1 here
+/// prevents structurally by refusing to let short rows found a cluster at all.
+/// For stage-2 recognition the floor costs accuracy outright: on `dominant-live`
+/// the ten rows below it are refused for length alone, and every one of them is
+/// identified correctly once embedded.
+///
+/// The model itself needs 25 fbank frames (400 + 24×160 samples = 4 240), so
+/// this sits exactly at the point where inference becomes possible: refusing
+/// anything the model could have answered gives away accuracy for nothing.
+pub const MIN_VOICED_SAMPLES: usize = 4_400;
+
+/// Voiced audio a row needs before it may **found** a speaker.
+///
+/// 2 s, and it is measured rather than chosen. Below roughly this length the
+/// same-speaker and different-speaker score distributions overlap on every
+/// fixture here, so a short row cannot settle whether a person exists — on the
+/// host-led leg two rows of ONE speaker at 0.8–1.2 s score as low as z 0.51
+/// while two rows of DIFFERENT speakers reach z 1.66. At and above 2 s they
+/// separate cleanly on both clean and degraded material.
+///
+/// This has now been wrong in both directions, which is why the bar is stated
+/// with its evidence:
+///
+/// - **1.25 s (first draft)** — too high in the wrong way: it excluded
+///   participants who only ever speak briefly, and they were absorbed or lost.
+///   The fix for that was not a lower bar but stage 3's corroboration path.
+/// - **400 ms (second draft)** — let every short row found. Each one failed the
+///   bar tuned for long rows and became its own speaker, so a five-person call
+///   rendered as twelve. That is the "it got worse" the owner reported.
+///
+/// Founding is now reserved for rows that can carry the decision, and every
+/// shorter row reaches a speaker through recognition ([`ASSIGN_Z`]) or
+/// corroboration ([`MIN_ROWS_TO_CORROBORATE`]) instead.
+pub const MIN_VOICED_SAMPLES_TO_FOUND: usize = 32_000;
+
+/// How alike two groups of rows must be, in cohort-normalised standard
+/// deviations, before they are declared one person.
+///
+/// In z units rather than raw cosine because the raw scale does not transfer —
+/// see [`asnorm`] for the two fixtures that disagree by a factor of two on the
+/// same question.
+///
+/// Measured on rows at or above [`MIN_VOICED_SAMPLES_TO_FOUND`], where the two
+/// distributions actually separate:
+///
+/// | fixture | same-speaker z (min) | different-speaker z (max) |
+/// | --- | ---: | ---: |
+/// | host-led, clean LibriSpeech, ≥2 s | 2.33 | — (no cross pairs) |
+/// | balanced 8 kbit/s VoIP, 2–4 s | 2.31 | 1.52 |
+/// | balanced 8 kbit/s VoIP, >4 s | 2.90 | 1.36 |
+///
+/// 1.8 sits in the gap on both. Below 1.5 the VoIP leg starts merging two
+/// people; above 2.3 it starts splitting one.
+pub const FOUND_Z: f32 = 1.8;
+
+/// A plain-cosine sanity floor that a founding merge must ALSO clear.
+///
+/// [`asnorm`] removes the scale, which is what makes a bar transfer between a
+/// clean room and a degraded VoIP leg. It also, occasionally, removes
+/// information: on the 20-reader leg two readers score as one another under
+/// normalisation at any z bar up to 3.0, while their raw cosine separates them
+/// easily. A conjunction keeps both — z asks "much more alike than typical",
+/// this asks "and plausibly the same voice at all".
+///
+/// 0.45 rather than higher because the degraded leg's own same-speaker floor at
+/// 2–4 s is 0.479; anything at 0.50 or above starts refusing genuine merges
+/// there. Only founding is gated this way. Recognition and corroboration are
+/// deliberately left on the normalised score alone, because that is where the
+/// scale problem actually bites.
+pub const FOUND_RAW_FLOOR: f32 = 0.45;
+
+/// How well a row too short to found must match an established centroid before
+/// it is recognised as that speaker.
+///
+/// Lower than [`FOUND_Z`] on purpose, and the asymmetry is the point: a
+/// centroid is averaged over every row its cluster holds, so matching against
+/// it is a much better-evidenced question than matching two single rows to each
+/// other. Recognising is also the recoverable direction — a row given to the
+/// wrong established speaker is one row wrong, where founding a phantom is a
+/// person who was never in the room.
+pub const ASSIGN_Z: f32 = 1.2;
+
+/// How far the best centroid must beat the runner-up before a short row is
+/// given to it. A margin rather than a second absolute bar, because between two
+/// clusters the ordering is what carries the information.
+pub const ASSIGN_Z_MARGIN: f32 = 0.4;
+
+/// How alike two unexplained rows must be, in z, before they corroborate each
+/// other into a speaker.
+///
+/// Lower than [`FOUND_Z`] because it is measured on a different population.
+/// Stage 3 only ever sees rows too short to found, and short rows score lower
+/// against each other even when they are the same person — on the host-led leg
+/// two rows of one speaker at 0.8–1.2 s run z 0.51–1.11 where two long rows of
+/// one speaker run 2.3–3.0. Judging them by the long-row bar is what left brief
+/// participants unowned.
+///
+/// Swept on the host-led leg, where the brief participants live:
+///
+/// | corroborate z | correct | wrong | clusters (truth 5) |
+/// | ---: | ---: | ---: | ---: |
+/// | **0.6** | **100%** | **0%** | **5** |
+/// | 0.8 | 94.3% | 2.9% | 5 |
+/// | 1.0 | 91.4% | 2.9% | 5 |
+/// | 1.2 | 91.4% | 2.9% | 5 |
+///
+/// It is safe this low only because of what stage 3 is: the rows reaching it
+/// have already failed to match every established centroid, so the question is
+/// no longer "which of these people is it" but "do these leftovers describe
+/// somebody". Two corroborating rows answer that; the bar is not being asked to
+/// separate a known speaker from another known speaker.
+pub const CORROBORATE_Z: f32 = 0.6;
+
+/// How many unexplained rows must agree with each other before they are allowed
+/// to be a person nobody has met yet. Two: one row is noise, two that resemble
+/// each other are corroboration.
+pub const MIN_ROWS_TO_CORROBORATE: usize = 2;
+
+/// How much better a library profile must fit a cluster than the runner-up
+/// profile before the cluster takes that name.
+///
+/// Naming is the step the owner sees, and naming the wrong person is worse than
+/// leaving "Speaker 2" on screen, so this is stricter than [`MIN_ASSIGN_MARGIN`].
+pub const MIN_LIBRARY_MARGIN: f32 = 0.12;
+
+/// Floor on a library match's own similarity.
+pub const MIN_LIBRARY_SIMILARITY: f32 = 0.25;
+
+/// How far either side of an unowned row this pass will look for a neighbour
+/// that can answer for it.
+///
+/// A vendor row can be too short to embed at all — Speechmatics emits
+/// word-level rows on this fixture, some as short as 60 ms — and there is
+/// nothing acoustic to be done with those. What there is, is context: if the
+/// rows on both sides agree, no hand-off happened across this one.
+///
+/// That argument only holds while the speech is CONTINUOUS. 600 ms rather than
+/// the 2 000 ms this shipped with, because two seconds of silence is ample room
+/// for somebody else to say a word — and measured on a real Speechmatics
+/// capture, that is exactly what happened: at 2 000 ms the fill reached across a
+/// ~1 s gap and gave a brief participant's fragment to the speaker on either
+/// side of it. At 600 ms it does not fire there, and time-weighted purity is
+/// unchanged at 97.5%.
+///
+/// The trade this encodes is the one the owner has been explicit about twice: a
+/// row with somebody else's name is worse than a row with no name.
+pub const NEIGHBOUR_FILL_GAP_MS: i64 = 600;
+
+/// Above this, two enrolled profiles are treated as the same person rather than
+/// as rivals competing to name a cluster. See the naming step for what it costs
+/// when they are not.
+pub const DUPLICATE_PROFILE_COSINE: f32 = 0.80;
+
+/// One transcript row as this pass sees it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttributionRow {
+    /// Stable identity of the row in the caller's store. Never interpreted.
+    pub id: String,
+    pub start_ms: i64,
+    pub end_ms: i64,
+    /// The reader corrected this row. It is used as evidence — a corrected row
+    /// is the most reliable label in the meeting — and never overwritten.
+    pub locked_speaker: Option<String>,
+}
+
+/// What the pass decided for one row.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RowVerdict {
+    pub id: String,
+    /// The cluster this row belongs to, if any. Local to this run.
+    pub cluster: Option<usize>,
+    /// The library profile id the cluster carries, if it earned one.
+    pub speaker: Option<String>,
+    /// Similarity that decided it, for diagnostics and gates.
+    pub score: f32,
+    pub reason: Reason,
+    /// Profiles vetoed by negative evidence or incompatible simultaneous rows,
+    /// preserved through saved-owner reconciliation.
+    pub rejected_profile_ids: Vec<String>,
+    /// Qualified candidate clusters refused by a hard membership constraint.
+    /// Retained even without a library identity; absent evidence leaves this empty.
+    pub refused_clusters: Vec<usize>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reason {
+    /// The reader's own decision. Returned unchanged.
+    Locked,
+    /// Long enough to have founded or joined a cluster in stage 1.
+    Founded,
+    /// Recognised in stage 2 against an established cluster.
+    Recognised,
+    /// Carried no embeddable voiced audio.
+    NoVoicedAudio,
+    /// Embeddable, but no cluster won by a decisive enough margin.
+    Ambiguous,
+    /// Too short to embed, but the rows on both sides agree on who was
+    /// speaking, so no hand-off happened across it.
+    Enclosed,
+    /// Too short to found a speaker alone, but enough other unexplained rows
+    /// resemble it that together they are somebody.
+    Corroborated,
+    /// Alone and too short to found, but an enrolled voice matches it
+    /// decisively — corroboration from outside the meeting.
+    LibraryVouched,
+}
+
+impl Reason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Reason::Locked => "manual",
+            Reason::Founded => "row_cluster",
+            Reason::Recognised => "row_recognised",
+            Reason::NoVoicedAudio => "row_no_voiced_audio",
+            Reason::Ambiguous => "row_ambiguous",
+            Reason::Enclosed => "row_enclosed_by_agreement",
+            Reason::Corroborated => "row_corroborated",
+            Reason::LibraryVouched => "row_library_vouched",
+        }
+    }
+}
+
+/// Knobs, so a harness can sweep them without editing constants.
+#[derive(Debug, Clone, Copy)]
+pub struct Opts {
+    pub found_z: f32,
+    pub found_raw_floor: f32,
+    pub assign_z: f32,
+    pub assign_z_margin: f32,
+    pub corroborate_z: f32,
+    pub min_rows_to_corroborate: usize,
+    pub min_voiced_samples: usize,
+    pub min_voiced_to_found: usize,
+    pub library_margin: f32,
+    pub library_similarity: f32,
+    pub neighbour_fill_gap_ms: i64,
+}
+
+impl Default for Opts {
+    fn default() -> Self {
+        Self {
+            found_z: FOUND_Z,
+            found_raw_floor: FOUND_RAW_FLOOR,
+            assign_z: ASSIGN_Z,
+            assign_z_margin: ASSIGN_Z_MARGIN,
+            corroborate_z: CORROBORATE_Z,
+            min_rows_to_corroborate: MIN_ROWS_TO_CORROBORATE,
+            min_voiced_samples: MIN_VOICED_SAMPLES,
+            min_voiced_to_found: MIN_VOICED_SAMPLES_TO_FOUND,
+            library_margin: MIN_LIBRARY_MARGIN,
+            library_similarity: MIN_LIBRARY_SIMILARITY,
+            neighbour_fill_gap_ms: NEIGHBOUR_FILL_GAP_MS,
+        }
+    }
+}
+
+/// An enrolled voice: profile id and its L2-normalised centroid.
+pub type LibraryProfile = (String, Vec<f32>);
+
+/// Model-scoped positive and rejected examples from one library snapshot.
+#[derive(Clone, Copy)]
+pub struct LibraryEvidence<'a> {
+    pub profiles: &'a [LibraryProfile],
+    pub negatives: &'a [LibraryProfile],
+}
+
+// These are resource limits, not recognition thresholds. A refused pass returns
+// no verdicts, so the caller cannot persist a partially analyzed meeting.
+pub const MAX_ATTRIBUTION_ROWS: usize = 1_024;
+const MAX_LIBRARY_VECTORS: usize = 8_192;
+const MAX_EMBEDDING_DIMENSIONS: usize = 256;
+const MAX_SCORE_COMPONENTS: usize = 128 * 1024 * 1024;
+const MAX_LINKAGE_WORK: usize = 16 * 1024 * 1024;
+pub const ATTRIBUTION_LIMIT: &str = "attribution_limit";
+
+pub fn admit_attribution(rows: usize, library: LibraryEvidence<'_>) -> Result<(), String> {
+    let vectors = library
+        .profiles
+        .len()
+        .saturating_add(library.negatives.len());
+    let dimensions = library
+        .profiles
+        .iter()
+        .chain(library.negatives)
+        .map(|(_, v)| v.len())
+        .max()
+        .unwrap_or(256)
+        .max(256);
+    // Row pairs, row/centroid library scoring and negative vetoes. Centroids
+    // never outnumber rows. The remaining linkage has its own runtime budget.
+    let components = rows
+        .saturating_mul(rows.saturating_add(vectors.saturating_mul(2)))
+        .saturating_mul(dimensions);
+    if rows > MAX_ATTRIBUTION_ROWS
+        || vectors > MAX_LIBRARY_VECTORS
+        || dimensions > MAX_EMBEDDING_DIMENSIONS
+        || components > MAX_SCORE_COMPONENTS
+    {
+        return Err(ATTRIBUTION_LIMIT.into());
+    }
+    Ok(())
+}
+
+struct AttributionWork<'a> {
+    remaining: usize,
+    cancelled: &'a dyn Fn() -> bool,
+    until_poll: usize,
+}
+
+impl<'a> AttributionWork<'a> {
+    fn new(cancelled: &'a dyn Fn() -> bool) -> Self {
+        Self {
+            remaining: MAX_LINKAGE_WORK,
+            cancelled,
+            until_poll: 256,
+        }
+    }
+
+    fn spend(&mut self, amount: usize) -> Result<(), String> {
+        // The production callback consults the meeting store. Poll at outer
+        // boundaries and every 256 pair visits, not once per scalar addition.
+        if amount == 0 || amount >= self.until_poll {
+            if (self.cancelled)() {
+                return Err("cancelled".into());
+            }
+            self.until_poll = 256;
+        } else {
+            self.until_poll -= amount;
+        }
+        self.remaining = self
+            .remaining
+            .checked_sub(amount)
+            .ok_or_else(|| ATTRIBUTION_LIMIT.to_string())?;
+        Ok(())
+    }
+}
+
+fn rejected_by_library(candidate: &[f32], negatives: &[&[f32]], threshold: f32) -> bool {
+    negatives
+        .iter()
+        .any(|negative| super::gates::cosine_similarity(candidate, negative) >= threshold)
+}
+
+/// The row's own audio, clamped to the recording.
+///
+/// # Why there is no voice-activity trimming here
+///
+/// The obvious refinement is to run VAD inside the row and embed only the
+/// voiced part, so a long mostly-silent row is judged on what was actually
+/// said. It was built, measured, and removed, because it makes the answer
+/// worse on every fixture tried:
+///
+/// | | rows correct | clusters (truth) |
+/// | --- | ---: | ---: |
+/// | `dominant-live`, raw row audio | **100%** | **5 (5)** |
+/// | `dominant-live`, silero-trimmed | 88.6% | 8 (5) |
+/// | AMI, raw row audio | 94.3% time-weighted | 5 (4) |
+/// | AMI, silero-trimmed | 92.1% time-weighted | 6 (4) |
+///
+/// Two reasons, and both are about what an embedding is. Concatenating
+/// disjoint voiced spans splices audio across the joins, and the model was
+/// trained on continuous speech, not on a cut-up of it. And the onsets and
+/// offsets VAD trims are not filler — they carry the articulation that
+/// distinguishes one voice from another.
+///
+/// The bounds are already a speech region: the vendor transcribed words from
+/// it. Trimming inside it is second-guessing a decision that has more
+/// information than this pass does.
+pub fn row_samples(pcm16k: &[f32], start_ms: i64, end_ms: i64) -> &[f32] {
+    let start = ms_to_sample(start_ms).min(pcm16k.len());
+    let end = ms_to_sample(end_ms).clamp(start, pcm16k.len());
+    &pcm16k[start..end]
+}
+
+fn ms_to_sample(ms: i64) -> usize {
+    if ms <= 0 {
+        0
+    } else {
+        (ms as usize).saturating_mul(SAMPLE_RATE) / 1000
+    }
+}
+
+fn cosine(a: &[f32], b: &[f32]) -> f32 {
+    // Both sides are L2-normalised by the embedder and by `normalise`, so the
+    // dot product is the cosine. Guarded against a dimension mismatch rather
+    // than trusting it, because a model swap must not silently score garbage.
+    if a.len() != b.len() {
+        return -1.0;
+    }
+    a.iter().zip(b.iter()).map(|(x, y)| x * y).sum()
+}
+
+fn normalise(v: &mut [f32]) {
+    let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+    if norm > 0.0 {
+        for x in v.iter_mut() {
+            *x /= norm;
+        }
+    }
+}
+
+/// Cohort statistics for one embedding: mean and spread of its similarity to the
+/// closest `topn` members of a fixed reference cohort.
+///
+/// See [`asnorm`] for why this exists.
+pub fn cohort_stats(v: &[f32], cohort: &[&[f32]], topn: usize) -> (f32, f32) {
+    let mut sims: Vec<f32> = cohort.iter().map(|c| cosine(v, c)).collect();
+    sims.sort_by(|a, b| b.total_cmp(a));
+    let k = topn.min(sims.len()).max(1);
+    let top = &sims[..k];
+    let mean = top.iter().sum::<f32>() / k as f32;
+    let var = top.iter().map(|s| (s - mean) * (s - mean)).sum::<f32>() / k as f32;
+    (mean, var.sqrt().max(1e-6))
+}
+
+/// Adaptive score normalisation: a raw cosine expressed in standard deviations
+/// above what each side scores against a fixed reference cohort.
+///
+/// # Why a raw cosine cannot be thresholded
+///
+/// Measured on this repository's own fixtures, the similarity between two rows
+/// of the **same** speaker whose shorter side is 0.8–1.2 s:
+///
+/// | fixture | same-speaker min | same-speaker median |
+/// | --- | ---: | ---: |
+/// | host-led, clean LibriSpeech | 0.237 | 0.355 |
+/// | balanced, 8 kbit/s VoIP | 0.331 | **0.634** |
+///
+/// The same question, the same model, the same row lengths — and the answer
+/// moves by a factor of nearly two. A constant bar tuned on one is wrong on the
+/// other, and the repository's own status board recorded the same finding from
+/// the other direction: on real recordings a same-voice score runs 0.610–0.926
+/// where `gates.rs` had assumed ~0.97. **The ordering transfers; the scale does
+/// not.**
+///
+/// Normalising against a fixed cohort removes the scale. What survives is "how
+/// much more alike than typical", which is the question clustering actually
+/// wants to ask, and it is already how the online path gates a cluster match
+/// ([`super::gates::MIN_COHORT_Z_FOR_CLUSTER_MATCH`]).
+pub fn asnorm(cos: f32, a: (f32, f32), b: (f32, f32)) -> f32 {
+    0.5 * ((cos - a.0) / a.1 + (cos - b.0) / b.1)
+}
+
+/// How many cohort members feed [`cohort_stats`]. The cohort ships 16 vectors;
+/// the closest ten describe the neighbourhood without letting the far tail
+/// flatten the spread.
+pub const COHORT_TOP_N: usize = 10;
+
+/// Average-linkage agglomerative clustering over a precomputed similarity
+/// matrix, with a hard cannot-link constraint.
+///
+/// Takes the matrix rather than the embeddings because the score that should
+/// drive clustering is not a raw cosine — see [`asnorm`]. Keeping the metric
+/// out here means the linkage cannot silently disagree with the bar it is
+/// compared against.
+///
+/// Order-independent: at every step it merges the globally closest pair, so the
+/// answer does not depend on the order rows arrived in. That is the property
+/// the online path cannot have and the whole reason this pass can do better.
+///
+/// `cannot_link(i, j)` is respected transitively — a group containing `i` may
+/// never absorb a group containing `j`. It carries the one piece of evidence
+/// acoustics cannot supply: **two rows that sound alike but happened at the
+/// same time are two people**, since nobody talks over themselves.
+#[cfg(test)]
+pub fn average_linkage_matrix(
+    sim: &[Vec<f32>],
+    threshold: f32,
+    cannot_link: impl Fn(usize, usize) -> bool,
+) -> Vec<usize> {
+    average_linkage_matrix_cancellable(
+        sim,
+        threshold,
+        cannot_link,
+        &mut AttributionWork::new(&|| false),
+    )
+    .expect("test matrix must fit the attribution budget")
+}
+
+fn average_linkage_matrix_cancellable(
+    sim: &[Vec<f32>],
+    threshold: f32,
+    cannot_link: impl Fn(usize, usize) -> bool,
+    work: &mut AttributionWork<'_>,
+) -> Result<Vec<usize>, String> {
+    let n = sim.len();
+    if n == 0 {
+        return Ok(Vec::new());
+    }
+    work.spend(0)?;
+    work.spend(n.saturating_mul(n))?;
+    if n > MAX_ATTRIBUTION_ROWS || sim.iter().any(|row| row.len() != n) {
+        return Err(ATTRIBUTION_LIMIT.into());
+    }
+    let mut blocked = vec![vec![false; n]; n];
+    for (i, row) in blocked.iter_mut().enumerate() {
+        work.spend(0)?;
+        for (j, cell) in row.iter_mut().enumerate() {
+            *cell = i != j && cannot_link(i, j);
+        }
+    }
+    let mut members: Vec<Vec<usize>> = (0..n).map(|i| vec![i]).collect();
+    loop {
+        work.spend(0)?;
+        let mut best = f32::NEG_INFINITY;
+        let mut pair = None;
+        for a in 0..members.len() {
+            for b in (a + 1)..members.len() {
+                work.spend(
+                    members[a]
+                        .len()
+                        .saturating_mul(members[b].len())
+                        .saturating_mul(2),
+                )?;
+                if members[a]
+                    .iter()
+                    .any(|&i| members[b].iter().any(|&j| blocked[i][j]))
+                {
+                    continue;
+                }
+                let mut acc = 0.0f32;
+                for &i in &members[a] {
+                    for &j in &members[b] {
+                        acc += sim[i][j];
+                    }
+                }
+                let avg = acc / (members[a].len() * members[b].len()) as f32;
+                if avg > best {
+                    best = avg;
+                    pair = Some((a, b));
+                }
+            }
+        }
+        match pair {
+            Some((a, b)) if best >= threshold => {
+                let moved = members.remove(b);
+                members[a].extend(moved);
+            }
+            _ => break,
+        }
+    }
+    let mut labels = vec![0usize; n];
+    for (c, mem) in members.iter().enumerate() {
+        for &i in mem {
+            labels[i] = c;
+        }
+    }
+    Ok(labels)
+}
+
+/// The pass.
+///
+/// `pcm16k` is the whole meeting at 16 kHz mono. `rows` are the transcript rows
+/// in any order. `library` is the enrolled voices, which may be empty — the
+/// clustering does not need it, and without it the verdicts carry a cluster but
+/// no name, which is exactly "Speaker 1 / Speaker 2".
+#[cfg(test)]
+pub fn attribute_rows(
+    pcm16k: &[f32],
+    rows: &[AttributionRow],
+    library: &[LibraryProfile],
+    embedder: &SpeakerEmbedder,
+    opts: Opts,
+) -> Vec<RowVerdict> {
+    attribute_rows_with_library_evidence(
+        pcm16k,
+        rows,
+        LibraryEvidence {
+            profiles: library,
+            negatives: &[],
+        },
+        embedder,
+        opts,
+        &|| false,
+    )
+    .expect("fixture attribution must fit the explicit work budget")
+}
+
+/// Saved attribution: retain the original row-audio algorithm, but refuse work
+/// beyond its budget and stop before returning any partial result on cancellation.
+pub fn attribute_rows_with_library_evidence(
+    pcm16k: &[f32],
+    rows: &[AttributionRow],
+    library: LibraryEvidence<'_>,
+    embedder: &SpeakerEmbedder,
+    opts: Opts,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Vec<RowVerdict>, String> {
+    if cancelled() {
+        return Err("cancelled".into());
+    }
+    admit_attribution(rows.len(), library)?;
+    let observed = observe_rows_cancellable(pcm16k, rows, embedder, opts, cancelled)?;
+    attribute_observed_rows_cancellable(rows, library, opts, &observed, cancelled)
+}
+
+#[derive(Clone)]
+struct Observed {
+    index: usize,
+    embedding: Vec<f32>,
+    voiced: usize,
+}
+
+fn observe_rows_cancellable(
+    pcm16k: &[f32],
+    rows: &[AttributionRow],
+    embedder: &SpeakerEmbedder,
+    opts: Opts,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Vec<Observed>, String> {
+    let mut observed: Vec<Observed> = Vec::new();
+
+    for (index, row) in rows.iter().enumerate() {
+        if cancelled() {
+            return Err("cancelled".into());
+        }
+        let voiced = row_samples(pcm16k, row.start_ms, row.end_ms);
+        if voiced.len() < opts.min_voiced_samples {
+            continue;
+        }
+        // `embed_turn_16k` refuses under its own 1 200 ms floor, which is the
+        // very refusal this pass exists to avoid, so the short arm goes through
+        // the explicit-floor entry point. Everything else about the call —
+        // level floor, speech-envelope check, CMN, L2 — is identical.
+        let embedded = embedder.embed_samples_16k(voiced, opts.min_voiced_samples);
+        match embedded {
+            Ok(Some(embedding)) => observed.push(Observed {
+                index,
+                embedding,
+                voiced: voiced.len(),
+            }),
+            // A refusal or an inference error leaves the row unnamed. It does
+            // NOT remove evidence from its neighbours, which is the compounding
+            // failure the grid path has: every other row still carries its own
+            // audio and is unaffected.
+            _ => continue,
+        }
+    }
+
+    if cancelled() {
+        return Err("cancelled".into());
+    }
+    Ok(observed)
+}
+
+fn attribute_observed_rows_cancellable(
+    rows: &[AttributionRow],
+    library: LibraryEvidence<'_>,
+    opts: Opts,
+    observed: &[Observed],
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Vec<RowVerdict>, String> {
+    let mut work = AttributionWork::new(cancelled);
+    work.spend(0)?;
+    admit_attribution(rows.len(), library)?;
+    if observed.len() > rows.len()
+        || observed
+            .iter()
+            .any(|o| o.index >= rows.len() || o.embedding.len() > MAX_EMBEDDING_DIMENSIONS)
+    {
+        return Err(ATTRIBUTION_LIMIT.into());
+    }
+    let LibraryEvidence {
+        profiles: library,
+        negatives,
+    } = library;
+    let mut verdicts: Vec<RowVerdict> = rows
+        .iter()
+        .map(|r| RowVerdict {
+            id: r.id.clone(),
+            rejected_profile_ids: Vec::new(),
+            refused_clusters: Vec::new(),
+            cluster: None,
+            speaker: r.locked_speaker.clone(),
+            score: 0.0,
+            reason: if r.locked_speaker.is_some() {
+                Reason::Locked
+            } else {
+                Reason::NoVoicedAudio
+            },
+        })
+        .collect();
+
+    if observed.is_empty() {
+        return Ok(verdicts);
+    }
+
+    // Rejection authority is independent of a usable positive centroid. A
+    // profile can retain current-model corrections while its centroid is absent
+    // or from an older model; its stored meeting name must still be vetoable.
+    let mut negative_index: BTreeMap<&str, Vec<&[f32]>> = BTreeMap::new();
+    for (id, _) in library {
+        negative_index.entry(id.as_str()).or_default();
+    }
+    for (id, vector) in negatives {
+        negative_index.entry(id.as_str()).or_default().push(vector);
+    }
+    let rejection_ids: Vec<&str> = negative_index.keys().copied().collect();
+    let rejection_examples: Vec<&[&[f32]]> = negative_index.values().map(Vec::as_slice).collect();
+    let positive_rejection_indices: Vec<usize> = library
+        .iter()
+        .map(|(id, _)| {
+            rejection_ids
+                .binary_search(&id.as_str())
+                .expect("positive profile is in rejection index")
+        })
+        .collect();
+    let mut row_rejected = vec![vec![false; rejection_ids.len()]; rows.len()];
+    for o in observed {
+        work.spend(0)?;
+        for (p, negatives) in rejection_examples.iter().enumerate() {
+            row_rejected[o.index][p] =
+                rejected_by_library(&o.embedding, negatives, opts.library_similarity);
+        }
+    }
+
+    // ---- 2. score every pair the way the bar is calibrated ----------------
+    //
+    // Cohort-normalised, not raw cosine. A raw cosine's SCALE moves with the
+    // recording condition — measured on this repository's own fixtures, two
+    // rows of one speaker whose shorter side is 0.8-1.2 s score 0.355 (median)
+    // on clean stitched speech and 0.634 on an 8 kbit/s VoIP leg. A constant
+    // tuned on either is wrong on the other. See [`asnorm`].
+    let cohort =
+        super::reference_cohort::reference_cohort_for(super::embedder::EMBEDDING_MODEL_TAG);
+    let mut stats = Vec::with_capacity(observed.len());
+    for o in observed {
+        work.spend(0)?;
+        stats.push(cohort_stats(&o.embedding, cohort, COHORT_TOP_N));
+    }
+    let n = observed.len();
+    let mut sim = vec![vec![0.0f32; n]; n];
+    for i in 0..n {
+        work.spend(0)?;
+        work.spend(n)?;
+        for j in 0..n {
+            let raw = cosine(&observed[i].embedding, &observed[j].embedding);
+            sim[i][j] = asnorm(raw, stats[i], stats[j]);
+        }
+    }
+    let overlaps = |a: usize, b: usize| {
+        let (x, y) = (&rows[observed[a].index], &rows[observed[b].index]);
+        rows_overlap(x, y)
+    };
+
+    // ---- 3. stage 1: found the speaker set from rows long enough to trust ---
+    //
+    // Only rows carrying [`Opts::min_voiced_to_found`] of audio may say that a
+    // person exists. That bar is measured, not guessed: below about two seconds
+    // the same-speaker and different-speaker score distributions OVERLAP on
+    // both fixtures, so a short row cannot settle the question either way. At
+    // and above it they separate cleanly — same-speaker z ≥ 2.3 against
+    // different-speaker z ≤ 1.5 on clean speech and on a degraded VoIP leg
+    // alike.
+    //
+    // Letting short rows found was the previous shape and it is what made a
+    // five-person call render as twelve speakers: every brief row failed to
+    // reach any bar tuned for long rows, so each one became its own person.
+    let founders: Vec<usize> = (0..n)
+        .filter(|&k| {
+            observed[k].voiced >= opts.min_voiced_to_found
+                && rows[observed[k].index].locked_speaker.is_none()
+        })
+        .collect();
+
+    // A meeting whose every row is short still deserves an answer. With nothing
+    // long enough to found, every automatic observation takes part — less
+    // reliable, which is the honest state of that meeting. Reader-supplied
+    // owners remain locked evidence; they are never automatic founders.
+    let founder_set: Vec<usize> = if founders.is_empty() {
+        (0..n)
+            .filter(|&k| rows[observed[k].index].locked_speaker.is_none())
+            .collect()
+    } else {
+        founders
+    };
+
+    // The conjunction: a pair may only merge where the normalised score clears
+    // `found_z` AND the plain cosine is at least plausible. Encoded by pushing
+    // implausible pairs to negative infinity so average linkage cannot average
+    // its way past one — a group carrying a single impossible pair is held back
+    // by it, which is the intent.
+    let mut founder_sim = Vec::with_capacity(founder_set.len());
+    for &a in &founder_set {
+        work.spend(founder_set.len())?;
+        founder_sim.push(
+            founder_set
+                .iter()
+                .map(|&b| {
+                    if a != b
+                        && cosine(&observed[a].embedding, &observed[b].embedding)
+                            < opts.found_raw_floor
+                    {
+                        f32::NEG_INFINITY
+                    } else {
+                        sim[a][b]
+                    }
+                })
+                .collect(),
+        );
+    }
+    let founder_labels = average_linkage_matrix_cancellable(
+        &founder_sim,
+        opts.found_z,
+        |i, j| overlaps(founder_set[i], founder_set[j]),
+        &mut work,
+    )?;
+    let mut cluster_count = founder_labels.iter().copied().max().map_or(0, |m| m + 1);
+
+    // Cluster centroids, weighted by voiced audio: a cluster's identity should
+    // be dominated by the audio that carries the most of it, not by however
+    // many rows happened to land in it.
+    let mut centroids: Vec<Vec<f32>> = vec![Vec::new(); cluster_count];
+    let mut weights: Vec<f32> = vec![0.0; cluster_count];
+    for (slot, &k) in founder_set.iter().enumerate() {
+        let c = founder_labels[slot];
+        let w = observed[k].voiced as f32;
+        if centroids[c].is_empty() {
+            centroids[c] = observed[k].embedding.iter().map(|x| x * w).collect();
+        } else {
+            for (acc, x) in centroids[c].iter_mut().zip(observed[k].embedding.iter()) {
+                *acc += x * w;
+            }
+        }
+        weights[c] += w;
+        verdicts[observed[k].index].cluster = Some(c);
+        verdicts[observed[k].index].reason = Reason::Founded;
+    }
+    for c in centroids.iter_mut() {
+        normalise(c);
+    }
+    let mut centroid_stats: Vec<(f32, f32)> = centroids
+        .iter()
+        .map(|c| {
+            if c.is_empty() {
+                (0.0, 1.0)
+            } else {
+                cohort_stats(c, cohort, COHORT_TOP_N)
+            }
+        })
+        .collect();
+
+    // A row the reader corrected is the most reliable label in the meeting.
+    // Fold it into the cluster it matches so the correction improves every
+    // other row's answer, without ever changing the corrected row itself.
+    for (k, o) in observed.iter().enumerate() {
+        work.spend(0)?;
+        if rows[o.index].locked_speaker.is_none() {
+            continue;
+        }
+        if let Some((c, _)) = best_two_z(&centroids, &centroid_stats, &o.embedding, stats[k]).0 {
+            work.spend(rows.len())?;
+            if row_can_join_cluster(rows, o.index, c, &verdicts) {
+                verdicts[o.index].cluster = Some(c);
+            }
+        }
+    }
+
+    // ---- 3b. stage 2: recognise the short rows against those centroids -----
+    //
+    // A centroid is averaged over every row its cluster holds, so it is a far
+    // better estimate than any single short row — which is why a row too short
+    // to FOUND a speaker can still reliably be RECOGNISED as one.
+    // An observed strong match refused by cannot-link is different from no
+    // observation. Carry its candidate identity until library naming settles,
+    // so the saved planner cannot reinstate that same refused profile.
+    let mut membership_refusals: Vec<std::collections::BTreeSet<usize>> =
+        vec![Default::default(); rows.len()];
+    let mut refused_profiles: Vec<std::collections::BTreeSet<String>> =
+        vec![Default::default(); rows.len()];
+    let mut residual: Vec<usize> = Vec::new();
+    for (k, o) in observed.iter().enumerate() {
+        work.spend(0)?;
+        if verdicts[o.index].reason == Reason::Locked || founder_set.contains(&k) {
+            continue;
+        }
+        let (best, runner) = best_two_z(&centroids, &centroid_stats, &o.embedding, stats[k]);
+        let Some((c, score)) = best else {
+            residual.push(k);
+            continue;
+        };
+        let margin = score - runner.map_or(f32::NEG_INFINITY, |(_, s)| s);
+        work.spend(rows.len())?;
+        if score >= opts.assign_z
+            && margin >= opts.assign_z_margin
+            && row_can_join_cluster(rows, o.index, c, &verdicts)
+        {
+            verdicts[o.index].cluster = Some(c);
+            verdicts[o.index].score = score;
+            verdicts[o.index].reason = Reason::Recognised;
+        } else {
+            if score >= opts.assign_z && margin >= opts.assign_z_margin {
+                membership_refusals[o.index].insert(c);
+            }
+            verdicts[o.index].score = score;
+            residual.push(k);
+        }
+    }
+
+    // ---- 3c. stage 3: let unexplained rows corroborate each other ----------
+    //
+    // A participant who ONLY ever speaks briefly matches no established
+    // centroid, because none of them is theirs. Refusing there loses them
+    // entirely — the LUM-0193 / LUM-0276 case. Admitting them one row at a time
+    // invents a speaker per row, which is the defect this rewrite is fixing.
+    //
+    // Corroboration is the way between: cluster what is left among itself, and
+    // let a group become a person only when **at least two** rows agree. One
+    // unexplained row is noise; two that resemble each other are somebody the
+    // meeting has not met yet. Offline this is honest in a way the online path
+    // could never manage — every sighting is already in hand, so a first
+    // sighting can be judged against its own later ones.
+    if residual.len() >= 2 {
+        let residual_sim: Vec<Vec<f32>> = residual
+            .iter()
+            .map(|&a| residual.iter().map(|&b| sim[a][b]).collect())
+            .collect();
+        let labels = average_linkage_matrix_cancellable(
+            &residual_sim,
+            opts.corroborate_z,
+            |i, j| overlaps(residual[i], residual[j]),
+            &mut work,
+        )?;
+        let groups = labels.iter().copied().max().map_or(0, |m| m + 1);
+        for g in 0..groups {
+            work.spend(0)?;
+            let members: Vec<usize> = (0..residual.len())
+                .filter(|&slot| labels[slot] == g)
+                .map(|slot| residual[slot])
+                .collect();
+            if members.len() < opts.min_rows_to_corroborate {
+                continue;
+            }
+            let c = cluster_count;
+            cluster_count += 1;
+            let mut centroid: Vec<f32> = vec![0.0; observed[members[0]].embedding.len()];
+            let mut w_total = 0.0f32;
+            for &k in &members {
+                let w = observed[k].voiced as f32;
+                for (acc, x) in centroid.iter_mut().zip(observed[k].embedding.iter()) {
+                    *acc += x * w;
+                }
+                w_total += w;
+            }
+            normalise(&mut centroid);
+            centroid_stats.push(cohort_stats(&centroid, cohort, COHORT_TOP_N));
+            centroids.push(centroid);
+            weights.push(w_total);
+            for &k in &members {
+                verdicts[observed[k].index].cluster = Some(c);
+                verdicts[observed[k].index].reason = Reason::Corroborated;
+            }
+        }
+    }
+    let _ = &weights;
+
+    // An embedded row that reached no cluster is AMBIGUOUS, not silent. The
+    // initial reason assumes no audio, which is true for rows that never
+    // embedded and false for these — and a reason field that lies is how the
+    // last investigation lost four days (LUM-0285).
+    let centroids_in_use: std::collections::BTreeSet<usize> =
+        verdicts.iter().filter_map(|v| v.cluster).collect();
+
+    let cluster_rejects = |c: usize, centroid: &[f32], p: usize, verdicts: &[RowVerdict]| {
+        let rejection = positive_rejection_indices[p];
+        rejected_by_library(
+            centroid,
+            rejection_examples[rejection],
+            opts.library_similarity,
+        ) || observed
+            .iter()
+            .any(|o| verdicts[o.index].cluster == Some(c) && row_rejected[o.index][rejection])
+    };
+
+    // ---- 3d. a single row the enrolled library vouches for ----------------
+    //
+    // Corroboration needs two rows, and a participant who speaks **once**, for
+    // less than the founding floor, has only one. On the `single-turn` fixture
+    // that is a reader with a single 1.3 s contribution, and requiring a partner
+    // loses them outright — the LUM-0276 case this engine has lost before.
+    //
+    // An enrolled voice settles it from outside the meeting. A row that matches
+    // a known profile decisively is not a lone unexplained observation; it is a
+    // person the library already says exists. That is corroboration from a
+    // different direction, and it is the only kind available to somebody who
+    // speaks once.
+    //
+    // Without a library there is nothing to vouch, and the row stays unowned —
+    // which is the honest answer rather than a phantom minted from one short
+    // observation.
+    if !library.is_empty() {
+        // Only a profile that NO established cluster already covers may be
+        // vouched for. Without this the rescue fires on ordinary ambiguous rows
+        // in a meeting where every participant is already found, and hands them
+        // to whichever profile they resemble least badly — measured on the
+        // balanced leg as 76.7% of rows given the wrong name. The rescue exists
+        // for somebody the meeting has NOT established, not as a second opinion
+        // about somebody it has.
+        let mut profile_taken = vec![false; library.len()];
+        for (c, centroid) in centroids.iter().enumerate() {
+            work.spend(0)?;
+            if centroid.is_empty() || !centroids_in_use.contains(&c) {
+                continue;
+            }
+            if let Some((_, p)) = library
+                .iter()
+                .enumerate()
+                .map(|(p, (_, profile))| (cosine(centroid, profile), p))
+                .max_by(|a, b| a.0.total_cmp(&b.0))
+                .filter(|(score, p)| {
+                    *score >= opts.library_similarity
+                        && !cluster_rejects(c, centroid, *p, &verdicts)
+                })
+            {
+                profile_taken[p] = true;
+            }
+        }
+        let mut cluster_for_profile: BTreeMap<usize, usize> = BTreeMap::new();
+        for (k, o) in observed.iter().enumerate() {
+            work.spend(0)?;
+            if verdicts[o.index].cluster.is_some() || verdicts[o.index].reason == Reason::Locked {
+                continue;
+            }
+            let mut scored: Vec<(f32, usize)> = library
+                .iter()
+                .enumerate()
+                .map(|(p, (_, profile))| (cosine(&o.embedding, profile), p))
+                .collect();
+            scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+            let Some(&(score, winner)) = scored.first() else {
+                continue;
+            };
+            if score < opts.library_similarity
+                || profile_taken[winner]
+                || row_rejected[o.index][positive_rejection_indices[winner]]
+            {
+                continue;
+            }
+            // Same duplicate-profile rule the naming step uses: a runner-up that
+            // is itself the winner's voice is not a rival.
+            let rival = scored
+                .iter()
+                .skip(1)
+                .find(|&&(_, p)| {
+                    cosine(&library[winner].1, &library[p].1) < DUPLICATE_PROFILE_COSINE
+                })
+                .map_or(-1.0, |&(s, _)| s);
+            if score - rival < opts.library_margin {
+                continue;
+            }
+            if let Some(&c) = cluster_for_profile.get(&winner) {
+                work.spend(rows.len())?;
+                if !row_can_join_cluster(rows, o.index, c, &verdicts) {
+                    membership_refusals[o.index].insert(c);
+                    continue;
+                }
+            }
+            let c = *cluster_for_profile.entry(winner).or_insert_with(|| {
+                let c = cluster_count;
+                cluster_count += 1;
+                let mut centroid = o.embedding.clone();
+                normalise(&mut centroid);
+                centroid_stats.push(cohort_stats(&centroid, cohort, COHORT_TOP_N));
+                centroids.push(centroid);
+                weights.push(observed[k].voiced as f32);
+                c
+            });
+            verdicts[o.index].cluster = Some(c);
+            verdicts[o.index].score = score;
+            verdicts[o.index].reason = Reason::LibraryVouched;
+        }
+    }
+
+    for o in observed.iter() {
+        let v = &mut verdicts[o.index];
+        if v.cluster.is_none() && v.reason == Reason::NoVoicedAudio {
+            v.reason = Reason::Ambiguous;
+        }
+    }
+
+    // ---- 4. name the clusters from the enrolled library -------------------
+    //
+    // Each cluster takes at most one profile, and a profile may name **more
+    // than one** cluster. That asymmetry is deliberate and it is what makes
+    // over-splitting harmless.
+    //
+    // Splitting one person across two clusters and merging two people into one
+    // are not symmetric mistakes. A merge is unrecoverable — the rows are
+    // already labelled with somebody else's name, which is the owner's first
+    // reported symptom. A split is recoverable the moment a library exists: both
+    // clusters match the same profile, both get the same name, and the reader
+    // sees one person. Measured at the 0.35 linkage bar, the two host-led legs
+    // produce 8 clusters for 5 readers and still name every row correctly.
+    //
+    // The first draft reserved each profile for one cluster. On those same legs
+    // that turned the extra clusters into unnamed rows — 91.4% correct with
+    // 8.6% unnamed, where allowing reuse reaches 100%.
+    let mut cluster_name_conflicts: BTreeMap<usize, std::collections::BTreeSet<String>> =
+        BTreeMap::new();
+    if !library.is_empty() && cluster_count > 0 {
+        let mut cluster_named: BTreeMap<usize, (String, f32)> = BTreeMap::new();
+        for (c, centroid) in centroids.iter().enumerate() {
+            work.spend(0)?;
+            if centroid.is_empty() {
+                continue;
+            }
+            let mut scored: Vec<(f32, usize)> = library
+                .iter()
+                .enumerate()
+                .map(|(p, (_, profile))| (cosine(centroid, profile), p))
+                .collect();
+            scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+            let Some(&(score, winner)) = scored.first() else {
+                continue;
+            };
+            if score < opts.library_similarity || cluster_rejects(c, centroid, winner, &verdicts) {
+                continue;
+            }
+            // The runner-up only counts as a rival if it is a rival *person*.
+            //
+            // Two enrolments of one voice sit close to each other, so a cluster
+            // that genuinely belongs to them scores nearly the same against
+            // both — and a plain margin test reads that as ambiguity and
+            // refuses. The status board records exactly this costing a real
+            // meeting: two profiles that were the same voice (cosine 0.972)
+            // made **both** permanently unnameable, and a speaker with 472.9 s
+            // of speech had to be named by hand.
+            //
+            // So a runner-up that is itself the winner's voice is skipped. The
+            // choice between two enrolments of one person is not a choice the
+            // reader cares about.
+            let rival = scored
+                .iter()
+                .skip(1)
+                .find(|&&(_, p)| {
+                    cosine(&library[winner].1, &library[p].1) < DUPLICATE_PROFILE_COSINE
+                })
+                .map_or(-1.0, |&(s, _)| s);
+            if score - rival < opts.library_margin {
+                continue;
+            }
+            cluster_named.insert(c, (library[winner].0.clone(), score));
+        }
+        for (index, clusters) in membership_refusals.iter().enumerate() {
+            work.spend(clusters.len())?;
+            for cluster in clusters {
+                if let Some((profile, _)) = cluster_named.get(cluster) {
+                    refused_profiles[index].insert(profile.clone());
+                }
+            }
+        }
+        // Naming is another identity join. Independently cannot-linked
+        // automatic clusters cannot both regain one identity through the
+        // library. Neither has priority merely because it was visited first.
+        // Collect all conflicts before removing names so reversal is symmetric;
+        // nonoverlapping over-splits may still reuse a profile.
+        for (i, a) in verdicts.iter().enumerate() {
+            work.spend(rows.len())?;
+            if a.reason == Reason::Locked {
+                continue;
+            }
+            let Some(c) = a.cluster else {
+                continue;
+            };
+            let Some((profile, _)) = cluster_named.get(&c) else {
+                continue;
+            };
+            for (j, b) in verdicts.iter().enumerate().skip(i + 1) {
+                if b.reason == Reason::Locked || !rows_overlap(&rows[i], &rows[j]) {
+                    continue;
+                }
+                let Some(other) = b.cluster.filter(|&other| other != c) else {
+                    continue;
+                };
+                if cluster_named
+                    .get(&other)
+                    .is_some_and(|(name, _)| name == profile)
+                {
+                    cluster_name_conflicts
+                        .entry(c)
+                        .or_default()
+                        .insert(profile.clone());
+                    cluster_name_conflicts
+                        .entry(other)
+                        .or_default()
+                        .insert(profile.clone());
+                }
+            }
+        }
+        cluster_named.retain(|c, _| !cluster_name_conflicts.contains_key(c));
+        for v in verdicts.iter_mut() {
+            if v.reason == Reason::Locked {
+                continue;
+            }
+            if let Some(c) = v.cluster {
+                if let Some((name, score)) = cluster_named.get(&c) {
+                    v.speaker = Some(name.clone());
+                    v.score = *score;
+                }
+            }
+        }
+    }
+
+    // ---- 5. let an unowned row take an owner both its neighbours agree on --
+    //
+    // This is "borrow from the neighbour", which is the move that produced the
+    // wrong rows this ticket is about — so the difference matters.
+    //
+    // The live path borrows because it has nothing else: it sits at the end of
+    // what it has heard, the only evidence near an unowned row is the row
+    // before it, and it takes that. It cannot consult the row *after*, because
+    // that row has not happened yet.
+    //
+    // Here both sides exist. So the rule is not "take the previous owner", it
+    // is **"take the owner only when the rows on both sides agree"**. Two
+    // agreeing neighbours mean no hand-off happened across this row; a
+    // disagreement means one did, and precisely then the row keeps no name,
+    // because that is the case where guessing produces the reported symptom.
+    //
+    // It runs AFTER naming, and it compares the **resolved owner** — the
+    // library name where there is one, the cluster otherwise. Comparing cluster
+    // ids was the first attempt and it barely fired: the 0.50 linkage bar
+    // deliberately over-splits, so two rows of one person routinely hold
+    // different cluster ids and every comparison read as a disagreement. On
+    // real Speechmatics rows that version filled 2 rows out of 51 unowned.
+    //
+    // Bounded by [`NEIGHBOUR_FILL_GAP_MS`] on each side: past a couple of
+    // seconds of silence the neighbours stop describing this row's moment.
+    // A row at the very start or end of a meeting has only one side, and one
+    // side is not agreement, so it keeps no name.
+    {
+        let mut order: Vec<usize> = (0..rows.len()).collect();
+        order.sort_by_key(|i| (rows[*i].start_ms, rows[*i].end_ms));
+        // Resolved owners read from a snapshot, so a filled row can never
+        // become the evidence for the next fill. Otherwise one guess
+        // propagates down the transcript — the compounding failure in
+        // miniature.
+        let settled: Vec<Option<(Option<String>, usize)>> = verdicts
+            .iter()
+            .map(|v| v.cluster.map(|c| (v.speaker.clone(), c)))
+            .collect();
+        for (position, &index) in order.iter().enumerate() {
+            work.spend(0)?;
+            if verdicts[index].reason == Reason::Locked || settled[index].is_some() {
+                continue;
+            }
+            let before = order[..position].iter().rev().find_map(|&i| {
+                settled[i]
+                    .clone()
+                    .map(|o| (o, rows[index].start_ms - rows[i].end_ms))
+            });
+            let after = order[position + 1..].iter().find_map(|&i| {
+                settled[i]
+                    .clone()
+                    .map(|o| (o, rows[i].start_ms - rows[index].end_ms))
+            });
+            let (Some((before_owner, before_gap)), Some((after_owner, after_gap))) =
+                (before, after)
+            else {
+                continue;
+            };
+            // Two named rows agree when the NAME matches, whatever cluster each
+            // came from. Two unnamed rows can only agree by cluster.
+            let agree = match (&before_owner.0, &after_owner.0) {
+                (Some(a), Some(b)) => a == b,
+                (None, None) => before_owner.1 == after_owner.1,
+                _ => false,
+            };
+            let rejected_owner = before_owner.0.as_ref().is_some_and(|id| {
+                rejection_ids
+                    .binary_search(&id.as_str())
+                    .ok()
+                    .is_some_and(|rejection| row_rejected[index][rejection])
+            });
+            work.spend(rows.len().saturating_mul(3))?;
+            let compatible_name = before_owner.0.as_ref().is_none_or(|owner| {
+                row_can_join_members(rows, index, &verdicts, |v| {
+                    v.speaker.as_ref() == Some(owner)
+                })
+            });
+            if !agree
+                || rejected_owner
+                || before_gap < 0
+                || after_gap < 0
+                || !row_can_join_cluster(rows, index, before_owner.1, &verdicts)
+                || !row_can_join_cluster(rows, index, after_owner.1, &verdicts)
+                || !compatible_name
+                || before_gap > opts.neighbour_fill_gap_ms
+                || after_gap > opts.neighbour_fill_gap_ms
+            {
+                continue;
+            }
+            verdicts[index].cluster = Some(before_owner.1);
+            verdicts[index].speaker = before_owner.0;
+            verdicts[index].reason = Reason::Enclosed;
+        }
+    }
+
+    // Persist negative authority alongside the decision. Anonymous clusters
+    // must not regain a rejected profile through the planner's overlap votes.
+    let mut cluster_rejected = vec![vec![false; rejection_ids.len()]; cluster_count];
+    for (c, centroid) in centroids.iter().enumerate() {
+        work.spend(0)?;
+        for (p, negatives) in rejection_examples.iter().enumerate() {
+            cluster_rejected[c][p] =
+                rejected_by_library(centroid, negatives, opts.library_similarity);
+        }
+    }
+    for (index, v) in verdicts.iter().enumerate() {
+        if v.reason == Reason::Locked {
+            continue;
+        }
+        if let Some(c) = v.cluster {
+            for (p, rejected) in row_rejected[index].iter().enumerate() {
+                cluster_rejected[c][p] |= rejected;
+            }
+        }
+    }
+    for (index, v) in verdicts.iter_mut().enumerate() {
+        work.spend(0)?;
+        if v.reason == Reason::Locked {
+            continue;
+        }
+        v.refused_clusters = membership_refusals[index].iter().copied().collect();
+        v.rejected_profile_ids = rejection_ids
+            .iter()
+            .enumerate()
+            .filter(|(p, _)| {
+                row_rejected[index][*p] || v.cluster.is_some_and(|c| cluster_rejected[c][*p])
+            })
+            .map(|(_, id)| (*id).to_string())
+            .collect();
+        v.rejected_profile_ids
+            .extend(refused_profiles[index].iter().cloned());
+        if let Some(conflicts) = v.cluster.and_then(|c| cluster_name_conflicts.get(&c)) {
+            v.rejected_profile_ids.extend(conflicts.iter().cloned());
+        }
+        v.rejected_profile_ids.sort();
+        v.rejected_profile_ids.dedup();
+    }
+
+    if cancelled() {
+        return Err("cancelled".into());
+    }
+    Ok(verdicts)
+}
+
+fn rows_overlap(a: &AttributionRow, b: &AttributionRow) -> bool {
+    a.start_ms < b.end_ms && b.start_ms < a.end_ms
+}
+
+/// Every later membership join must retain linkage's half-open cannot-link.
+/// Read current verdicts so earlier short/rescued/filled rows count too.
+fn row_can_join_members(
+    rows: &[AttributionRow],
+    index: usize,
+    verdicts: &[RowVerdict],
+    is_member: impl Fn(&RowVerdict) -> bool,
+) -> bool {
+    verdicts.iter().enumerate().all(|(other, verdict)| {
+        other == index || !is_member(verdict) || !rows_overlap(&rows[index], &rows[other])
+    })
+}
+
+fn row_can_join_cluster(
+    rows: &[AttributionRow],
+    index: usize,
+    cluster: usize,
+    verdicts: &[RowVerdict],
+) -> bool {
+    row_can_join_members(rows, index, verdicts, |v| v.cluster == Some(cluster))
+}
+
+/// A cluster and how well it fits, when one fits at all.
+type ClusterFit = Option<(usize, f32)>;
+
+/// Best and runner-up cluster for one embedding, scored the way the bars are
+/// calibrated — cohort-normalised, not raw cosine. See [`asnorm`].
+fn best_two_z(
+    centroids: &[Vec<f32>],
+    centroid_stats: &[(f32, f32)],
+    embedding: &[f32],
+    row_stats: (f32, f32),
+) -> (ClusterFit, ClusterFit) {
+    let mut best: ClusterFit = None;
+    let mut runner: ClusterFit = None;
+    for (c, centroid) in centroids.iter().enumerate() {
+        if centroid.is_empty() {
+            continue;
+        }
+        let z = asnorm(cosine(centroid, embedding), row_stats, centroid_stats[c]);
+        match best {
+            Some((_, bs)) if z <= bs => {
+                if runner.is_none_or(|(_, rs)| z > rs) {
+                    runner = Some((c, z));
+                }
+            }
+            _ => {
+                runner = best;
+                best = Some((c, z));
+            }
+        }
+    }
+    (best, runner)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn unit(v: Vec<f32>) -> Vec<f32> {
+        let mut v = v;
+        normalise(&mut v);
+        v
+    }
+
+    /// Linkage with nothing forbidden, over raw cosines — the shape these
+    /// tests are about. Production clusters on normalised scores instead; what
+    /// is pinned here is the linkage rule, not the speaker metric.
+    fn unconstrained(embeddings: &[Vec<f32>], threshold: f32) -> Vec<usize> {
+        let n = embeddings.len();
+        let mut sim = vec![vec![0.0f32; n]; n];
+        for (i, row) in sim.iter_mut().enumerate() {
+            for (j, cell) in row.iter_mut().enumerate() {
+                *cell = cosine(&embeddings[i], &embeddings[j]);
+            }
+        }
+        average_linkage_matrix(&sim, threshold, |_, _| false)
+    }
+
+    #[test]
+    fn average_linkage_is_independent_of_input_order() {
+        // Three points: two close together, one far away.
+        let a = unit(vec![1.0, 0.0, 0.0]);
+        let b = unit(vec![0.95, 0.31, 0.0]);
+        let c = unit(vec![0.0, 0.0, 1.0]);
+        let forward = unconstrained(&[a.clone(), b.clone(), c.clone()], 0.5);
+        let backward = unconstrained(&[c.clone(), b.clone(), a.clone()], 0.5);
+        // Same partition, whichever order they arrive in.
+        assert_eq!(forward[0], forward[1]);
+        assert_ne!(forward[0], forward[2]);
+        assert_eq!(backward[1], backward[2]);
+        assert_ne!(backward[0], backward[1]);
+    }
+
+    #[test]
+    fn average_linkage_does_not_chain_through_one_ambiguous_point() {
+        // The failure single linkage has: A and C are unrelated, B sits between
+        // them, and single linkage would merge all three. Average linkage must
+        // not, because the A–C distance is counted in the merge.
+        // cos(A, bridge) = cos(bridge, C) = 0.707, cos(A, C) = 0.
+        //
+        // At 0.60 the bridge merges with A. Single linkage would then admit C
+        // on the 0.707 it shares with the bridge alone and collapse all three;
+        // average linkage weighs the 0.0 that A contributes, giving 0.354, and
+        // refuses. Two clusters is the correct answer and one is the bug.
+        let a = unit(vec![1.0, 0.0]);
+        let bridge = unit(vec![1.0, 1.0]);
+        let c = unit(vec![0.0, 1.0]);
+        let labels = unconstrained(&[a, bridge, c], 0.60);
+        assert_eq!(labels[0], labels[1], "A and the bridge should have merged");
+        assert_ne!(
+            labels[0], labels[2],
+            "average linkage chained A and C through the bridge point"
+        );
+    }
+
+    #[test]
+    fn a_single_cluster_collapses_when_everything_matches() {
+        let a = unit(vec![1.0, 0.0, 0.0]);
+        let b = unit(vec![0.99, 0.14, 0.0]);
+        let labels = unconstrained(&[a, b], 0.5);
+        assert_eq!(labels, vec![0, 0]);
+    }
+
+    #[test]
+    fn empty_input_is_not_a_panic() {
+        assert!(unconstrained(&[], 0.5).is_empty());
+    }
+
+    #[test]
+    fn best_two_z_reports_the_runner_up_not_just_the_winner() {
+        let centroids = vec![
+            unit(vec![1.0, 0.0, 0.0]),
+            unit(vec![0.0, 1.0, 0.0]),
+            unit(vec![0.0, 0.0, 1.0]),
+        ];
+        // Identity cohort statistics: mean 0, spread 1, so the normalised score
+        // is the raw cosine and the ORDERING under test is unobscured.
+        let stats = vec![(0.0f32, 1.0f32); centroids.len()];
+        let probe = unit(vec![0.9, 0.4, 0.1]);
+        let (best, runner) = best_two_z(&centroids, &stats, &probe, (0.0, 1.0));
+        assert_eq!(best.map(|(c, _)| c), Some(0));
+        assert_eq!(runner.map(|(c, _)| c), Some(1));
+        assert!(best.unwrap().1 > runner.unwrap().1);
+    }
+
+    /// The scale-free property, stated as a test: multiplying every similarity
+    /// by a constant — which is what a change of recording condition does to a
+    /// raw cosine — must not change which cluster wins.
+    #[test]
+    fn normalised_scoring_is_unmoved_by_a_shift_in_scale() {
+        let a = asnorm(0.90, (0.50, 0.10), (0.50, 0.10));
+        let b = asnorm(0.45, (0.25, 0.05), (0.25, 0.05));
+        assert!(
+            (a - b).abs() < 1e-4,
+            "a condition that halves every cosine must leave the z-score alone: {a} vs {b}"
+        );
+    }
+
+    #[test]
+    fn row_samples_returns_exactly_the_rows_own_span() {
+        let pcm: Vec<f32> = (0..SAMPLE_RATE).map(|i| (i as f32).sin()).collect();
+        assert_eq!(row_samples(&pcm, 100, 600).len(), SAMPLE_RATE / 1000 * 500);
+    }
+
+    #[test]
+    fn row_samples_clamps_bounds_past_the_end_of_the_recording() {
+        // A vendor final can carry an end past the last captured sample when
+        // the stream is cut. That must clamp, not panic.
+        let pcm = vec![0.1f32; SAMPLE_RATE];
+        let got = row_samples(&pcm, 900, 5_000);
+        assert_eq!(got.len(), SAMPLE_RATE - ms_to_sample(900));
+    }
+
+    #[test]
+    fn a_reversed_row_yields_nothing_rather_than_panicking() {
+        let pcm = vec![0.1f32; SAMPLE_RATE];
+        assert!(row_samples(&pcm, 800, 200).is_empty());
+    }
+
+    #[test]
+    fn cosine_refuses_to_score_across_a_dimension_change() {
+        assert_eq!(cosine(&[1.0, 0.0], &[1.0, 0.0, 0.0]), -1.0);
+    }
+}
+
+#[cfg(test)]
+#[path = "row_attribution/saved_safety_tests.rs"]
+mod saved_safety_tests;
+
+#[cfg(test)]
+#[path = "row_attribution/integration_review_tests.rs"]
+mod integration_review_tests;

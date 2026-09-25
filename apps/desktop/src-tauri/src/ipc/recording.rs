@@ -567,11 +567,73 @@ pub fn stop_recording(
             let _ = app_clone.emit(
                 "recording-finalized",
                 RecordingFinalizedEvent {
-                    meeting_id,
+                    meeting_id: meeting_id.clone(),
                     encrypted_path: encrypted_path_str,
                     duration_ms,
                 },
             );
+
+            // LUM-0286 — settle who spoke, now that the whole recording exists.
+            //
+            // Everything above this line was decided *causally*: the live
+            // engine had to name each row while the meeting was still running,
+            // from a fixed 4 000 ms grid, before it had heard the rest of the
+            // call. That is the best a live view can do and it is measurably
+            // not good enough — on the fixture that reproduced the owner's
+            // report it gets 21 of 35 rows right.
+            //
+            // At this point none of that constraint applies. The audio is on
+            // disk, every row is known, and the same evidence read row-by-row
+            // gets 35 of 35. Running it here is what makes a saved transcript
+            // correct without the reader having to find the "work out speakers"
+            // button and ask for it.
+            //
+            // Deliberately AFTER `recording-finalized`: the UI leaves its
+            // finalising state on that event, so this must never be in front of
+            // it. The reader sees the transcript immediately and the names
+            // settle a moment later through `speaker-updated`, the same event
+            // every manual correction already fans.
+            //
+            // Failure here is never the recording's failure. The meeting is
+            // saved, encrypted and complete; a re-derivation that cannot run
+            // leaves the live engine's answer in place, which is exactly what
+            // shipped before this existed.
+            if std::env::var("LUMEN_SKIP_POST_STOP_REDERIVE").as_deref() != Ok("1") {
+                match crate::speaker_rederivation::try_begin(&meeting_id) {
+                    None => log::info!(
+                        "[lumen] post-stop speaker pass skipped for {meeting_id}: already running"
+                    ),
+                    Some(guard) => {
+                        let _guard = guard;
+                        match crate::speaker_rederivation::run_rederivation(
+                            &db_clone,
+                            &meeting_id,
+                            &crate::speaker_rederivation::row_replay::RowAnchoredReplay,
+                        ) {
+                            Ok(outcome) => {
+                                log::info!(
+                                    "[lumen] post-stop speaker pass for {meeting_id}: {} \
+                                     ({} examined, {} rewritten, {} protected)",
+                                    outcome.status,
+                                    outcome.rows_examined,
+                                    outcome.rows_rewritten,
+                                    outcome.rows_protected
+                                );
+                                if outcome.status == "changed" {
+                                    let _ =
+                                        app_clone.emit("speaker-updated", meeting_id.clone());
+                                }
+                            }
+                            Err(error) => log::info!(
+                                "[lumen] post-stop speaker pass for {meeting_id} did not run \
+                                 ({}): {} — the capture's own attribution stands",
+                                error.code,
+                                error.message
+                            ),
+                        }
+                    }
+                }
+            }
         })
         .map_err(|e| format!("failed to spawn finalize thread: {e}"))?;
 

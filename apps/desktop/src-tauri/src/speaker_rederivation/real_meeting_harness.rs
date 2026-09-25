@@ -33,6 +33,7 @@
 //! code. Every other question is answered with SQL against the copy.
 
 use super::engine_replay::EngineReplay;
+use super::row_replay::RowAnchoredReplay;
 use super::run_rederivation;
 use crate::db::DbHandle;
 
@@ -64,8 +65,28 @@ fn rederive_one_saved_meeting() {
     refuse_the_live_store();
 
     let db = DbHandle::open().expect("open the database copy");
+
+    // Which replay to drive. `row` is what production runs (LUM-0286); `grid`
+    // is the live-engine replay it replaced. Both are offered here because the
+    // only way to compare them on the owner's *own* recording is to run each on
+    // a copy and diff the result — no fixture can stand in for a real room.
+    let grid = std::env::var("LUMEN_REDERIVE_SOURCE").as_deref() == Ok("grid");
+    let source: &dyn super::SpeakerReplaySource = if grid {
+        &EngineReplay
+    } else {
+        &RowAnchoredReplay
+    };
+    println!(
+        "[harness] replay source: {}",
+        if grid {
+            "grid (live engine)"
+        } else {
+            "row-anchored"
+        }
+    );
+
     let started = std::time::Instant::now();
-    let result = run_rederivation(&db, &meeting_id, &EngineReplay);
+    let result = run_rederivation(&db, &meeting_id, source);
     let elapsed = started.elapsed();
 
     match result {

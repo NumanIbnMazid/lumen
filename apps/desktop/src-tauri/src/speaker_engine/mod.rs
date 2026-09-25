@@ -31,6 +31,7 @@ pub mod fbank;
 pub mod gates;
 pub mod offline_enroll;
 pub mod reference_cohort;
+pub mod row_attribution;
 pub mod segmentation;
 pub mod turn_audio;
 pub mod vad;
@@ -4320,6 +4321,11 @@ mod tests;
 
 #[cfg(test)]
 mod der_eval;
+
+/// LUM-0286 — the row-anchored arm of the speaker gate, scored on the same
+/// fixtures and the same env inputs as the grid arm in [`der_eval`].
+#[cfg(test)]
+mod row_attribution_eval;
 
 #[cfg(test)]
 mod degenerate_audio;
