@@ -708,6 +708,35 @@ or a person’s name. Record the provider, identity mode and verification lane i
 every result. Missing credentials or native permissions are explicit untested
 conditions, never a pass.
 
+#### Live speaker names come from each turn's own audio (LUM-0287)
+
+When speaker diarization is set to **Local acoustic engine** (the default),
+live speaker names are decided by the live row attributor, not the older
+4-second grid. Each transcript turn is judged from its own audio and everyone
+heard so far is re-grouped about once a second. What an operator should see:
+
+- `[lumen] live row attribution active` in the log right after recording
+  starts. Without it the session is on the grid writers.
+- A new person's first line may read `Unknown speaker` for about a second
+  while their turn gathers enough audio; later lines of the same turn show
+  the name as they arrive. A name that is later corrected by the engine
+  carries the small auto-corrected mark.
+- Lines that have been on screen for a while change only when several passes
+  agree, so names should not flip back and forth.
+- At Stop, the final pass runs before the transcript is saved. The log then
+  says `post-stop speaker pass skipped … the live row attributor's final pass
+  already decided every row`, and the saved transcript should show the same
+  speakers the live view showed last. If the final pass could not finish, the
+  older post-stop pass runs instead and says so.
+- A saved transcript never shows the green `Live` badge or a blinking typing
+  cursor, including on the line under the playback head.
+
+To compare against the old grid path on the same fixture, start the app with
+`LUMEN_LIVE_ROW_ATTRIBUTION=0`. The headless replay uses
+`LUMEN_LIVE_REPLAY_ROW_ATTRIBUTION=1` to run the attributor through the real
+buffer and worker, and `LUMEN_LIVE_REPLAY_DUMP=<path>` to write its terminal
+rows for scoring.
+
 #### Driving record → stop with no Accessibility grant (LUM-0286)
 
 Pressing Record needed `ax-press.swift`, which needs macOS Accessibility — a
