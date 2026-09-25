@@ -138,6 +138,30 @@ impl LiveTranscriptBuffer {
             });
     }
 
+    /// The speaker the attributor currently shows on the newest earlier row of
+    /// this row's turn, if any.
+    pub(super) fn row_attribution_turn_speaker(
+        &self,
+        row: &LiveTranscriptSegment,
+    ) -> Option<String> {
+        let turn = row.turn_key.as_deref()?;
+        self.segments
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .rev()
+            .filter(|other| other.id != row.id && other.turn_key.as_deref() == Some(turn))
+            .find_map(|other| {
+                let automatic = other
+                    .speaker_update_reason
+                    .as_deref()
+                    .is_some_and(|reason| {
+                        reason == LOCAL_ROW_ATTRIBUTION || reason == LOCAL_ROW_RELABEL
+                    });
+                automatic.then(|| other.speaker_id.clone()).flatten()
+            })
+    }
+
     pub(crate) fn take_row_attribution_commits(&self) -> Vec<RowCommit> {
         std::mem::take(
             &mut *self
@@ -352,6 +376,32 @@ mod tests {
         let owners = b.row_owners();
         assert!(owners[0].locked);
         assert!(!owners[1].locked);
+    }
+
+    #[test]
+    fn a_row_continuing_a_named_turn_shows_that_speaker_at_commit() {
+        let b = LiveTranscriptBuffer::new("m".into());
+        b.set_local_first(true);
+        b.enable_row_attribution();
+        let (first, _) = b.push_final_segment(0, 900, "one".into(), None, None, None);
+        assert_eq!(
+            first.speaker_id, None,
+            "a new turn waits for the attributor"
+        );
+        b.apply_row_attribution(&[(first.id.clone(), Some("A".into()))]);
+        let (second, _) = b.push_final_segment(900, 1_800, "two".into(), None, None, None);
+        assert_eq!(second.turn_key, first.turn_key);
+        assert_eq!(second.speaker_id.as_deref(), Some("A"));
+        assert_eq!(
+            b.snapshot_segments()[1].speaker_update_reason.as_deref(),
+            Some(LOCAL_ROW_ATTRIBUTION)
+        );
+        // A reader's correction is theirs, not an automatic answer to spread.
+        assert!(b.assign_segment_speaker(&first.id, "M", "manual_reassign"));
+        assert!(b.assign_segment_speaker(&second.id, "M", "manual_reassign"));
+        let (third, _) = b.push_final_segment(1_800, 2_600, "three".into(), None, None, None);
+        assert_eq!(third.turn_key, first.turn_key);
+        assert_eq!(third.speaker_id, None);
     }
 
     #[test]

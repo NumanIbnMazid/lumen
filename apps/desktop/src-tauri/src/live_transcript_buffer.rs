@@ -6582,7 +6582,16 @@ impl LiveTranscriptBuffer {
         } else if self.grid_row_writers_retired() {
             // The live row attributor names this row from its own audio on its
             // next pass; the grid's window claim would put a second, competing
-            // answer on it first.
+            // answer on it first. A row that continues a turn already showing a
+            // speaker shows that speaker now: the attributor judges the turn as
+            // one unit, so this is the answer it would give, without the row
+            // flashing unnamed first.
+            if let Some(speaker) = self.row_attribution_turn_speaker(&row) {
+                row.speaker_id = Some(speaker);
+                row.speaker_updated_at = Some(now);
+                row.speaker_update_reason =
+                    Some(row_attribution::LOCAL_ROW_ATTRIBUTION.to_string());
+            }
             self.queue_row_attribution_commit(&row);
         } else if let Some(cluster_id) = self.local_first_window_candidate(start_ms, end_ms) {
             // Preserve the existing live-owner policy (including its newest
