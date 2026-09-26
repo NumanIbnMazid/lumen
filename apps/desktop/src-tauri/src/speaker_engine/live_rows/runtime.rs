@@ -29,6 +29,13 @@ pub(crate) const PASS_INTERVAL_MS: i64 = 1_000;
 /// A live pass observes a unit only once its audio is in the tap. The final
 /// pass observes whatever of it the tap still holds.
 const TAP_GRACE_MS: i64 = 50;
+/// A live pass slower than this makes the next pass re-cluster fewer units;
+/// one well under it lets the window grow back. Passes run about once a second,
+/// so this keeps the attributor near a tenth of one core: a full 700-unit pass
+/// takes about 78 ms in a release build but seconds in a debug build.
+const PASS_BUDGET: Duration = Duration::from_millis(120);
+/// The live window never shrinks below this many units.
+const MIN_WINDOW_UNITS: usize = 120;
 /// A thread waiting for the speaker model to be fetched looks this often, and
 /// gives up (leaving the grid in charge) after the download's own timeout.
 const MODEL_POLL: Duration = Duration::from_millis(500);
@@ -61,6 +68,8 @@ pub(crate) struct Session {
     /// Newest row speaker change already brought in from the buffer.
     synced_until: Option<i64>,
     turn_cap_ms: i64,
+    /// Units the next live pass may re-cluster, adapted to how long passes take.
+    window_cap: usize,
 }
 
 impl Default for Session {
@@ -73,6 +82,7 @@ impl Default for Session {
             last_pass_ms: None,
             synced_until: None,
             turn_cap_ms: turn_unit_cap_ms(),
+            window_cap: super::MAX_WINDOW_UNITS,
         }
     }
 }
@@ -198,6 +208,19 @@ impl Session {
 
     pub(crate) fn mark_pass(&mut self, now_ms: i64) {
         self.last_pass_ms = Some(now_ms);
+    }
+
+    /// Shrink the live window after a slow pass, grow it back after fast ones.
+    pub(crate) fn adapt_window(&mut self, took: Duration) {
+        let cap = self.window_cap;
+        self.window_cap = if took > PASS_BUDGET {
+            (cap * 3 / 4).max(MIN_WINDOW_UNITS)
+        } else if took < PASS_BUDGET / 3 {
+            (cap + cap / 4).clamp(MIN_WINDOW_UNITS, super::MAX_WINDOW_UNITS)
+        } else {
+            cap
+        };
+        self.attributor.set_window_cap(self.window_cap);
     }
 }
 
@@ -458,6 +481,7 @@ fn tick(
             String::new()
         })
     };
+    let started = Instant::now();
     let outcome = if final_pass {
         session.attributor.finish(evidence, &[], &|| false, mint)
     } else {
@@ -465,6 +489,9 @@ fn tick(
             .attributor
             .pass(now_ms, evidence, &[], &|| false, mint)
     };
+    if !final_pass {
+        session.adapt_window(started.elapsed());
+    }
     session.mark_pass(now_ms);
     match outcome {
         Ok(outcome) => Tick::Pass(outcome),
@@ -652,6 +679,24 @@ mod tests {
         .join();
         assert!(crashed.is_err());
         assert!(!buffer.grid_row_writers_retired());
+    }
+
+    #[test]
+    fn slow_passes_shrink_the_live_window_and_fast_ones_grow_it_back() {
+        let mut s = Session::default();
+        assert_eq!(s.window_cap, super::super::MAX_WINDOW_UNITS);
+        s.adapt_window(PASS_BUDGET * 3);
+        assert_eq!(s.window_cap, super::super::MAX_WINDOW_UNITS * 3 / 4);
+        for _ in 0..40 {
+            s.adapt_window(Duration::from_secs(3));
+        }
+        assert_eq!(s.window_cap, MIN_WINDOW_UNITS, "never below the floor");
+        s.adapt_window(PASS_BUDGET);
+        assert_eq!(s.window_cap, MIN_WINDOW_UNITS, "a pass near budget holds");
+        for _ in 0..40 {
+            s.adapt_window(Duration::from_millis(1));
+        }
+        assert_eq!(s.window_cap, super::super::MAX_WINDOW_UNITS);
     }
 
     #[test]

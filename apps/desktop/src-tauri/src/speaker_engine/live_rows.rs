@@ -130,6 +130,9 @@ pub(crate) struct LiveRowAttributor {
     minted_ids: std::collections::BTreeSet<String>,
     /// First unit the last pass re-clustered; 0 when it covered the meeting.
     last_window_first: usize,
+    /// A smaller window for live passes, set by the caller when passes run
+    /// slow. `None` is [`MAX_WINDOW_UNITS`]. The final pass ignores it.
+    window_cap: Option<usize>,
     /// The library could not be admitted at all, so passes ran without it.
     library_refused: bool,
     opts: Opts,
@@ -343,6 +346,12 @@ impl LiveRowAttributor {
         self.run(i64::MAX / 4, true, library, separations, cancelled, mint)
     }
 
+    /// Re-cluster at most `units` per live pass (at least one). The final
+    /// pass at Stop still takes the full window.
+    pub(crate) fn set_window_cap(&mut self, units: usize) {
+        self.window_cap = Some(units.clamp(1, MAX_WINDOW_UNITS));
+    }
+
     /// Whether the last pass re-clustered every unit of the meeting. When it
     /// did not, rows before its window kept what they showed, and the whole-
     /// meeting pass after Stop still has something to add.
@@ -374,7 +383,12 @@ impl LiveRowAttributor {
                 negatives: &[],
             }
         };
-        let first = self.window_start(library);
+        let cap = if final_pass {
+            MAX_WINDOW_UNITS
+        } else {
+            self.window_cap.unwrap_or(MAX_WINDOW_UNITS)
+        };
+        let first = self.window_start(library, cap);
         self.last_window_first = first;
         // A corrected row's audio still says whose voice it is, so it takes
         // part like any other; only the display of a corrected row is fixed.
@@ -437,9 +451,9 @@ impl LiveRowAttributor {
 
     /// First unit of the window this pass may re-cluster: the most recent
     /// units the pass admits, never more than [`MAX_WINDOW_UNITS`].
-    fn window_start(&self, library: LibraryEvidence<'_>) -> usize {
+    fn window_start(&self, library: LibraryEvidence<'_>, cap: usize) -> usize {
         let total = self.units.len();
-        let mut size = total.min(MAX_WINDOW_UNITS);
+        let mut size = total.min(cap.min(MAX_WINDOW_UNITS));
         while size > 0 && row_attribution::admit_attribution(size, library).is_err() {
             size = size * 3 / 4;
         }
@@ -1417,12 +1431,12 @@ mod tests {
             );
             a.close_unit(u);
         }
-        assert_eq!(a.window_start(typical), 0);
+        assert_eq!(a.window_start(typical, MAX_WINDOW_UNITS), 0);
         let larger = LibraryEvidence {
             profiles: &profiles,
             negatives: &negatives,
         };
-        assert!(a.window_start(larger) > 0);
+        assert!(a.window_start(larger, MAX_WINDOW_UNITS) > 0);
 
         // Every step merges, which is the linkage's heaviest shape.
         let outcome = a
@@ -1431,6 +1445,15 @@ mod tests {
         assert_eq!(outcome.minted, ["S1"]);
         assert_eq!(outcome.names, [("S1".to_owned(), Some("p0".to_owned()))]);
         assert!(shown(&a).iter().all(|s| s.as_deref() == Some("S1")));
+
+        // A slow machine narrows live passes; the pass at Stop stays whole.
+        a.set_window_cap(100);
+        a.pass(i64::MAX / 4, typical, &[], &|| false, minter())
+            .expect("narrowed pass");
+        assert!(!a.last_pass_covered_all());
+        a.finish(typical, &[], &|| false, minter())
+            .expect("final pass");
+        assert!(a.last_pass_covered_all());
     }
 
     #[test]

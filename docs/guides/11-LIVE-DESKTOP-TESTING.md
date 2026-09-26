@@ -734,8 +734,9 @@ heard so far is re-grouped about once a second. What an operator should see:
   name the engine corrects carries the small auto-corrected mark.
 - One enrolled person appears once in the speaker list, even when their voice
   sounds different at times (for example over a poor connection).
-- Somebody who stays quiet for a long stretch (beyond the roughly 240 turns
-  one pass re-groups) comes back under the same speaker, recognised by their
+- Somebody who stays quiet for a long stretch (beyond the roughly 700 turns
+  one pass re-groups — fewer with a large voice library or on a machine where
+  passes run slow) comes back under the same speaker, recognised by their
   voice, rather than as a new "Speaker N".
 - Renaming a speaker during the meeting keeps their later lines under the new
   name. Moving a line to another speaker by hand is never undone by an
