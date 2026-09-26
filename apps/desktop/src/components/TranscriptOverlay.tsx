@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useRef } from 'react';
+import { type WheelEvent, useCallback, useMemo, useRef } from 'react';
 import { useIncrementalGroupedSentences } from '../hooks/useIncrementalGroupedSentences.js';
 import { useTranscriptFinals, useTranscriptPartial } from '../hooks/useTranscript.js';
 import { judgeLiveTailScroll, useLiveTailScrollSignals } from '../lib/liveTailPin.js';
@@ -38,6 +38,15 @@ export function TranscriptOverlay({ meetingId }: Props) {
     atBottomRef.current = verdict.pinned;
     if (verdict.repin) scheduleInstantScrollToBottom(el, suppressScrollHandlerUntilRef);
   }, [takeScrollSignals]);
+
+  // An upward wheel stops the follow at once, before the next caption can pull
+  // the view back — the rule the recording window and main window already have.
+  const handleWheel = useCallback((event: WheelEvent<HTMLDivElement>) => {
+    if (Date.now() < suppressScrollHandlerUntilRef.current) return;
+    if (Math.abs(event.deltaY) < Math.abs(event.deltaX) || event.deltaY >= 0) return;
+    const el = scrollRef.current;
+    if (el && distanceFromBottom(el) > 24) atBottomRef.current = false;
+  }, []);
 
   // The same grouper as every other live caption surface. Grouping afresh here
   // recomputed row boundaries from whatever was known at that moment, so a
@@ -92,6 +101,7 @@ export function TranscriptOverlay({ meetingId }: Props) {
       <div
         ref={scrollRef}
         onScroll={handleScroll}
+        onWheel={handleWheel}
         className="lumen-live-transcript-scroll flex-1 space-y-0.5 overflow-y-auto px-3 py-2"
       >
         {listIsEmpty ? (

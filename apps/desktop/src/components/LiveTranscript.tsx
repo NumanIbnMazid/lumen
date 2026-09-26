@@ -1115,7 +1115,12 @@ export function LiveTranscript({
     if (e.deltaY >= 0) return;
     const el = scrollRef.current;
     if (!el) return;
-    if (distanceFromBottom(el) > 24) setAtBottom(false);
+    if (distanceFromBottom(el) > 24) {
+      // The scroll handler reads the ref as the prior state; left `true` until
+      // the next render, it would put the reader back on the tail.
+      atBottomRef.current = false;
+      setAtBottom(false);
+    }
   }, []);
 
   const useViewportHeight = layout === 'viewport';

@@ -76,3 +76,16 @@ it('leaves a reader who scrolled up where they are', async () => {
 
   expect(scroller.scrollTop).toBe(400);
 });
+
+it('stops following after a short upward wheel while captions stream', async () => {
+  const scroller = renderOverlay();
+  scroller.scrollTop = scrollHeight - CLIENT_HEIGHT - 40;
+  act(() => {
+    scroller.dispatchEvent(new WheelEvent('wheel', { deltaY: -40, bubbles: true }));
+  });
+  scroller.appendChild(document.createElement('p'));
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  scrollTo(scroller, scrollHeight - CLIENT_HEIGHT - 40);
+
+  expect(scroller.scrollTop).toBe(scrollHeight - CLIENT_HEIGHT - 40);
+});

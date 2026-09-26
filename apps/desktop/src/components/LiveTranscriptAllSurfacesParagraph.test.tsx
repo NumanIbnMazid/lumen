@@ -2424,6 +2424,24 @@ describe('the main window keeps following the newest line (LUM-0294)', () => {
     expect(scroller.scrollTop).toBe(scrollHeight - CLIENT_HEIGHT);
   });
 
+  it('keeps a short upward trackpad scroll instead of pulling the reader back', () => {
+    const scroller = renderHome(30);
+    Object.defineProperties(scroller, {
+      clientHeight: { configurable: true, get: () => CLIENT_HEIGHT },
+      scrollHeight: { configurable: true, get: () => scrollHeight },
+    });
+    scrollTo(scroller, scrollHeight - CLIENT_HEIGHT);
+    // 40 px up: past the 24 px wheel rule, short of the old 96 px one.
+    scroller.scrollTop = scrollHeight - CLIENT_HEIGHT - 40;
+    act(() => {
+      scroller.dispatchEvent(new WheelEvent('wheel', { deltaY: -40, bubbles: true }));
+    });
+    scrollTo(scroller, scrollHeight - CLIENT_HEIGHT - 40);
+
+    expect(container.textContent).toContain('New captions below');
+    expect(scroller.scrollTop).toBe(scrollHeight - CLIENT_HEIGHT - 40);
+  });
+
   it('still offers "New captions below" when the reader scrolls up', () => {
     const scroller = renderHome(30);
     Object.defineProperties(scroller, {

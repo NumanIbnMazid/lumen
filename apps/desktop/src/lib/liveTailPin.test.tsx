@@ -4,6 +4,7 @@ import { createRoot } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   LIVE_TAIL_LEFT_BOTTOM_PX,
+  LIVE_TAIL_READER_LEFT_PX,
   type LiveTailScrollSignals,
   READER_SCROLL_INTENT_MS,
   judgeLiveTailScroll,
@@ -40,9 +41,17 @@ describe('judgeLiveTailScroll', () => {
     ).toEqual({ pinned: false, repin: false });
   });
 
-  it('does not fight a reader who is part-way up', () => {
+  it('stops following after a short reader scroll, and ignores a nudge', () => {
+    // One arrow-key press or a short trackpad flick moves about 40 px.
     expect(
       judgeLiveTailScroll(true, { distancePx: 40, readerActive: true, contentChanged: true })
+    ).toEqual({ pinned: false, repin: false });
+    expect(
+      judgeLiveTailScroll(true, {
+        distancePx: LIVE_TAIL_READER_LEFT_PX,
+        readerActive: true,
+        contentChanged: false,
+      })
     ).toEqual({ pinned: true, repin: false });
   });
 
@@ -109,6 +118,25 @@ describe('useLiveTailScrollSignals', () => {
     expect(take().readerActive).toBe(true);
     now += 2;
     expect(take().readerActive).toBe(false);
+  });
+
+  it('hears scroll keys anywhere in the window, but not typing', () => {
+    let now = 5_000;
+    vi.spyOn(performance, 'now').mockImplementation(() => now);
+    const { take } = mountSignals();
+    const field = document.createElement('textarea');
+    document.body.appendChild(field);
+    try {
+      field.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowUp', bubbles: true }));
+      document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'a', bubbles: true }));
+      expect(take().readerActive).toBe(false);
+      document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowUp', bubbles: true }));
+      expect(take().readerActive).toBe(true);
+      now += READER_SCROLL_INTENT_MS + 1;
+      expect(take().readerActive).toBe(false);
+    } finally {
+      field.remove();
+    }
   });
 
   it('holds the reader flag while the pointer is down on the list', () => {

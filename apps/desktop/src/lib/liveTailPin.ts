@@ -27,7 +27,17 @@ import { type RefObject, useCallback, useEffect, useRef } from 'react';
 
 /** At or within this many px of the bottom the view is at the newest line. */
 export const LIVE_TAIL_AT_BOTTOM_PX = 8;
-/** A reader scroll that leaves the view this far from the bottom stops following. */
+/**
+ * A scroll the reader made that leaves the view more than this far from the
+ * bottom stops following — the same bar the wheel handlers use, so a short
+ * trackpad flick or one arrow-key press up is enough.
+ */
+export const LIVE_TAIL_READER_LEFT_PX = 24;
+/**
+ * A scroll with no input behind it, on a list that did not change, stops
+ * following only this far from the bottom (assistive technology scrolls
+ * without an input event this code can see).
+ */
 export const LIVE_TAIL_LEFT_BOTTOM_PX = 96;
 /** How long after a scroll input a scroll event is still attributed to the reader. */
 export const READER_SCROLL_INTENT_MS = 1_000;
@@ -54,9 +64,10 @@ export function judgeLiveTailScroll(
 ): LiveTailScrollVerdict {
   if (observation.distancePx <= LIVE_TAIL_AT_BOTTOM_PX) return { pinned: true, repin: false };
   if (!pinned) return { pinned: false, repin: false };
-  if (!observation.readerActive && observation.contentChanged) {
-    return { pinned: true, repin: true };
+  if (observation.readerActive) {
+    return { pinned: observation.distancePx <= LIVE_TAIL_READER_LEFT_PX, repin: false };
   }
+  if (observation.contentChanged) return { pinned: true, repin: true };
   if (observation.distancePx >= LIVE_TAIL_LEFT_BOTTOM_PX) return { pinned: false, repin: false };
   return { pinned: true, repin: false };
 }
@@ -67,11 +78,32 @@ export interface LiveTailScrollSignals {
   contentChanged: boolean;
 }
 
+/** Keys that scroll a list. Pressed outside a text field, they count as the reader scrolling. */
+const SCROLL_KEYS: ReadonlySet<string> = new Set([
+  'ArrowUp',
+  'ArrowDown',
+  'PageUp',
+  'PageDown',
+  'Home',
+  'End',
+  ' ',
+  'Spacebar',
+]);
+
+function isTextEntry(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  if (target.isContentEditable) return true;
+  return target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement;
+}
+
 /**
  * Records, for one scroll container, whether the reader is using a scroll
  * input and whether the list's content changed. The returned function reads
  * both and resets the content flag, so call it once per handled scroll event —
  * including one a surface then ignores as its own programmatic scroll.
+ *
+ * Scroll keys are heard on the window: the caption list is not focusable, so
+ * a key that scrolls it is delivered to whatever element has focus.
  */
 export function useLiveTailScrollSignals(
   scrollRef: RefObject<HTMLElement | null>
@@ -95,13 +127,17 @@ export function useLiveTailScrollSignals(
       pointerHeldRef.current = false;
       noteInput();
     };
-    const inputEvents = ['wheel', 'touchstart', 'touchmove', 'keydown', 'focusin'] as const;
+    const scrollKey = (event: KeyboardEvent) => {
+      if (SCROLL_KEYS.has(event.key) && !isTextEntry(event.target)) noteInput();
+    };
+    const inputEvents = ['wheel', 'touchstart', 'touchmove', 'focusin'] as const;
     for (const type of inputEvents) {
       element.addEventListener(type, noteInput, { passive: true });
     }
     element.addEventListener('pointerdown', pointerDown, { passive: true });
     window.addEventListener('pointerup', pointerUp, { passive: true });
     window.addEventListener('pointercancel', pointerUp, { passive: true });
+    window.addEventListener('keydown', scrollKey, { passive: true });
     const observer = new MutationObserver(() => {
       contentChangedRef.current = true;
     });
@@ -116,6 +152,7 @@ export function useLiveTailScrollSignals(
       element.removeEventListener('pointerdown', pointerDown);
       window.removeEventListener('pointerup', pointerUp);
       window.removeEventListener('pointercancel', pointerUp);
+      window.removeEventListener('keydown', scrollKey);
       observer.disconnect();
     };
   }, [scrollRef]);
