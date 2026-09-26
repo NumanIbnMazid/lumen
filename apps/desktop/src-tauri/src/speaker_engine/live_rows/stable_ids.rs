@@ -13,11 +13,20 @@
 //!    cluster greedily grabbing the id it overlaps most. A cluster with no
 //!    shared rows can still recover an id through the library profile both
 //!    carry. Anything left over is a new person and gets a new id.
-//! 2. **Hysteresis.** A row that already shows a speaker changes only when two
-//!    consecutive passes agree on the new one. A single pass that wobbles
-//!    across a decision boundary therefore never reaches the screen. A row that
-//!    showed nobody takes the first answer immediately, because making a reader
-//!    wait for a name costs more than a rare later correction.
+//! 2. **Hysteresis.** A row shows its first speaker, or changes the one it
+//!    shows, only when several consecutive passes agree (see
+//!    [`PASSES_TO_FIRST_SHOW`] and [`PASSES_TO_CHANGE`]); going back to a
+//!    speaker the row already showed takes longer still. A pass that wobbles
+//!    across a decision boundary therefore never reaches the screen.
+//!
+//!    A row once took its first answer at once, on the reasoning that a wait
+//!    for a name costs more than a rare correction. Measured with nobody
+//!    enrolled (LUM-0296), the correction was not rare: one line in five was
+//!    first shown with the wrong speaker — a new voice's opening words shown
+//!    as the most similar voice already known, until its own group formed two
+//!    to three seconds later — and 13 changes went back to a speaker a line had
+//!    already shown. The owner's rule is that a line with nobody's name is
+//!    better than a line with somebody else's.
 //!
 //! Merges are the one change applied at once: when every row of an id moves
 //! into another id's cluster, the two were one person all along, and showing
@@ -28,8 +37,29 @@
 use std::collections::HashMap;
 
 /// How many consecutive passes must agree before a row that already shows a
-/// speaker is repainted with a different one.
-pub(crate) const PASSES_TO_CHANGE: u8 = 2;
+/// speaker is repainted with a different one. Three rather than two: with two,
+/// the offline benchmark (native runs 5 and 7 and the AMI meeting on three
+/// vendors, with and without a library) showed lines swinging between two
+/// speakers; together with [`PASSES_TO_RETURN`] and [`PASSES_TO_CHANGE_SETTLED`]
+/// three removed 60% of those returns.
+pub(crate) const PASSES_TO_CHANGE: u8 = 3;
+
+/// Consecutive passes that must propose the same speaker before a row that
+/// shows nobody shows it — about two seconds at one pass a second.
+///
+/// Measured (LUM-0296, same benchmark): of the lines first shown with the wrong
+/// speaker, about 40% were corrected within two seconds. Waiting for three
+/// agreeing passes instead of one cut all later speaker changes by 46% and
+/// wrong first names by 27%, left final accuracy unchanged on every leg, and
+/// moved the median time to a first name from about 0.85 s to 2.6 s. The
+/// wrong first names that remain are the pass being confidently wrong for
+/// longer than any wait a reader would accept; they are corrected later.
+pub(crate) const PASSES_TO_FIRST_SHOW: u8 = 3;
+
+/// Passes needed to put a row back on a speaker it already showed. A line that
+/// went A → B and is now proposed A again is the pass oscillating, not new
+/// evidence, so it needs the settled-row count.
+pub(crate) const PASSES_TO_RETURN: u8 = 6;
 
 /// Maximum-weight bipartite assignment between `weights.len()` rows and
 /// `weights[0].len()` columns (Kuhn–Munkres with potentials, O(n³)).
@@ -325,6 +355,37 @@ pub(crate) struct RowDisplay {
     pub pending: Option<(Option<String>, u8)>,
     /// How many times the displayed speaker has changed after first display.
     pub changes: u32,
+    /// Speakers this row showed before the one it shows now.
+    pub shown_before: Vec<String>,
+}
+
+/// When a live row first shows a speaker, and when a shown speaker may change.
+/// The defaults are the shipped rules; the offline evaluator overrides them to
+/// measure alternatives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DisplayRules {
+    /// Consecutive passes that must propose the same speaker before a row that
+    /// shows nobody shows it.
+    pub first_passes: u8,
+    /// Consecutive passes that must agree before a shown speaker changes.
+    pub change_passes: u8,
+    /// The same, once the row has been on screen [`DisplayRules::settled_after_ms`].
+    pub settled_change_passes: u8,
+    pub settled_after_ms: i64,
+    /// Passes needed to go back to a speaker the row already showed.
+    pub return_passes: u8,
+}
+
+impl Default for DisplayRules {
+    fn default() -> Self {
+        Self {
+            first_passes: PASSES_TO_FIRST_SHOW,
+            change_passes: PASSES_TO_CHANGE,
+            settled_change_passes: PASSES_TO_CHANGE_SETTLED,
+            settled_after_ms: SETTLED_AFTER_MS,
+            return_passes: PASSES_TO_RETURN,
+        }
+    }
 }
 
 /// A unit shorter than this, whose turn is still growing, has not said enough
@@ -342,7 +403,7 @@ pub(crate) const MAX_PENDING_MS: i64 = 4_000;
 /// [`PASSES_TO_CHANGE_SETTLED`] passes agree, because a late re-split of old
 /// rows was the other measured source of names jumping around.
 pub(crate) const SETTLED_AFTER_MS: i64 = 15_000;
-pub(crate) const PASSES_TO_CHANGE_SETTLED: u8 = 4;
+pub(crate) const PASSES_TO_CHANGE_SETTLED: u8 = 6;
 
 /// Passes in a row that must find no speaker for a row, with its audio in
 /// hand, before a speaker it shows is taken away. A pass that cannot place a
@@ -370,6 +431,15 @@ pub(crate) struct Settle<'a> {
     /// Every unit under the row was heard this pass. Without its audio a pass
     /// that finds no speaker has learned nothing, so what the row shows stays.
     pub heard: bool,
+    pub rules: DisplayRules,
+}
+
+fn remember_shown(row: &mut RowDisplay) {
+    if let Some(shown) = row.displayed.as_ref() {
+        if !row.shown_before.contains(shown) {
+            row.shown_before.push(shown.clone());
+        }
+    }
 }
 
 /// Decide what a row shows after this pass. Returns true when the displayed
@@ -385,14 +455,25 @@ pub(crate) fn settle_row(row: &mut RowDisplay, s: Settle<'_>) -> bool {
         return false;
     }
     if current.is_none() {
-        if s.candidate.is_some() && (s.mature || s.final_pass || s.age_ms >= MAX_PENDING_MS) {
-            row.displayed = s.candidate.map(str::to_owned);
+        let Some(candidate) = s.candidate else {
+            row.pending = None;
+            return false;
+        };
+        let count = match &row.pending {
+            Some((Some(pending), count)) if pending == candidate => count.saturating_add(1),
+            _ => 1,
+        };
+        let agreed = count >= s.rules.first_passes;
+        if s.final_pass || (agreed && (s.mature || s.age_ms >= MAX_PENDING_MS)) {
+            row.displayed = Some(candidate.to_owned());
             row.pending = None;
             return true;
         }
+        row.pending = Some((Some(candidate.to_owned()), count));
         return false;
     }
     if s.absorbed_into.is_some() && s.absorbed_into == s.candidate {
+        remember_shown(row);
         row.displayed = s.candidate.map(str::to_owned);
         row.pending = None;
         row.changes = row.changes.saturating_add(1);
@@ -410,10 +491,20 @@ pub(crate) fn settle_row(row: &mut RowDisplay, s: Settle<'_>) -> bool {
         }
     } else if s.final_pass {
         1
-    } else if s.age_ms >= SETTLED_AFTER_MS {
-        PASSES_TO_CHANGE_SETTLED
     } else {
-        PASSES_TO_CHANGE
+        let base = if s.age_ms >= s.rules.settled_after_ms {
+            s.rules.settled_change_passes
+        } else {
+            s.rules.change_passes
+        };
+        let returning = s
+            .candidate
+            .is_some_and(|id| row.shown_before.iter().any(|shown| shown == id));
+        if returning {
+            base.max(s.rules.return_passes)
+        } else {
+            base
+        }
     };
     let proposal = s.candidate.map(str::to_owned);
     let count = match &row.pending {
@@ -421,6 +512,7 @@ pub(crate) fn settle_row(row: &mut RowDisplay, s: Settle<'_>) -> bool {
         _ => 1,
     };
     if count >= needed {
+        remember_shown(row);
         row.displayed = proposal;
         row.pending = None;
         row.changes = row.changes.saturating_add(1);
@@ -696,29 +788,91 @@ mod tests {
                 age_ms: 0,
                 final_pass: false,
                 heard: true,
+                rules: DisplayRules::default(),
             },
         )
     }
 
     #[test]
-    fn a_row_without_a_speaker_takes_the_first_answer_immediately() {
+    fn a_row_without_a_speaker_shows_one_once_passes_agree() {
         let mut r = RowDisplay::default();
+        for _ in 1..PASSES_TO_FIRST_SHOW {
+            assert!(!settle(&mut r, Some("A"), None, false));
+            assert_eq!(r.displayed, None);
+        }
         assert!(settle(&mut r, Some("A"), None, false));
         assert_eq!(r.displayed.as_deref(), Some("A"));
         assert_eq!(r.changes, 0);
     }
 
     #[test]
-    fn a_shown_speaker_changes_only_after_two_agreeing_passes() {
+    fn a_first_answer_that_wavers_starts_counting_again() {
+        // A new voice's opening line is proposed as the nearest known voice,
+        // then as its own once its group forms (LUM-0296): only the second
+        // answer, once it holds, may reach the screen.
+        let mut r = RowDisplay::default();
+        assert!(!settle(&mut r, Some("A"), None, false));
+        assert!(!settle(&mut r, Some("A"), None, false));
+        for _ in 1..PASSES_TO_FIRST_SHOW {
+            assert!(!settle(&mut r, Some("B"), None, false));
+        }
+        assert!(settle(&mut r, Some("B"), None, false));
+        assert_eq!(r.displayed.as_deref(), Some("B"));
+        assert!(r.shown_before.is_empty());
+    }
+
+    #[test]
+    fn the_final_pass_shows_a_first_answer_at_once() {
+        let mut r = RowDisplay::default();
+        assert!(settle_row(
+            &mut r,
+            Settle {
+                candidate: Some("A"),
+                final_pass: true,
+                ..Settle::default()
+            }
+        ));
+        assert_eq!(r.displayed.as_deref(), Some("A"));
+    }
+
+    #[test]
+    fn a_shown_speaker_changes_only_after_agreeing_passes() {
         let mut r = RowDisplay {
             displayed: Some("A".into()),
             ..Default::default()
         };
-        assert!(!settle(&mut r, Some("B"), None, false));
-        assert_eq!(r.displayed.as_deref(), Some("A"));
+        for _ in 1..PASSES_TO_CHANGE {
+            assert!(!settle(&mut r, Some("B"), None, false));
+            assert_eq!(r.displayed.as_deref(), Some("A"));
+        }
         assert!(settle(&mut r, Some("B"), None, false));
         assert_eq!(r.displayed.as_deref(), Some("B"));
         assert_eq!(r.changes, 1);
+        assert_eq!(r.shown_before, vec!["A".to_string()]);
+    }
+
+    #[test]
+    fn going_back_to_a_speaker_the_row_showed_takes_longer() {
+        let mut r = RowDisplay {
+            displayed: Some("B".into()),
+            shown_before: vec!["A".into()],
+            ..Default::default()
+        };
+        for _ in 1..PASSES_TO_RETURN {
+            assert!(!settle(&mut r, Some("A"), None, false));
+        }
+        assert!(settle(&mut r, Some("A"), None, false));
+        assert_eq!(r.displayed.as_deref(), Some("A"));
+        // A speaker the row never showed still needs only the ordinary count.
+        let mut fresh = RowDisplay {
+            displayed: Some("B".into()),
+            shown_before: vec!["A".into()],
+            ..Default::default()
+        };
+        for _ in 1..PASSES_TO_CHANGE {
+            assert!(!settle(&mut fresh, Some("C"), None, false));
+        }
+        assert!(settle(&mut fresh, Some("C"), None, false));
     }
 
     #[test]
@@ -795,9 +949,14 @@ mod tests {
     #[test]
     fn an_immature_unit_waits_until_it_matures_or_has_waited_long_enough() {
         let mut r = RowDisplay::default();
+        // Maturity on its own: agreement is covered above.
         let young = Settle {
             candidate: Some("A"),
             age_ms: 500,
+            rules: DisplayRules {
+                first_passes: 1,
+                ..DisplayRules::default()
+            },
             ..Settle::default()
         };
         assert!(!settle_row(&mut r, young));

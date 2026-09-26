@@ -158,6 +158,29 @@ fn env(key: &str) -> Option<String> {
     std::env::var(key).ok().filter(|v| !v.trim().is_empty())
 }
 
+/// `LUMEN_LRA_FIRST_PASSES`, `…_CHANGE_PASSES`, `…_SETTLED_PASSES`,
+/// `…_SETTLED_MS`, `…_RETURN_PASSES` override the live display rules.
+fn display_rules_from_env() -> super::stable_ids::DisplayRules {
+    let mut rules = super::stable_ids::DisplayRules::default();
+    let num = |key: &str| env(key).map(|v| v.parse::<i64>().expect(key));
+    if let Some(v) = num("LUMEN_LRA_FIRST_PASSES") {
+        rules.first_passes = v as u8;
+    }
+    if let Some(v) = num("LUMEN_LRA_CHANGE_PASSES") {
+        rules.change_passes = v as u8;
+    }
+    if let Some(v) = num("LUMEN_LRA_SETTLED_PASSES") {
+        rules.settled_change_passes = v as u8;
+    }
+    if let Some(v) = num("LUMEN_LRA_SETTLED_MS") {
+        rules.settled_after_ms = v;
+    }
+    if let Some(v) = num("LUMEN_LRA_RETURN_PASSES") {
+        rules.return_passes = v as u8;
+    }
+    rules
+}
+
 pub(super) fn load_capture_rows(path: &Path) -> Vec<ReplayRow> {
     let bytes = std::fs::read(path).expect("capture evidence");
     let value: serde_json::Value = serde_json::from_slice(&bytes).expect("capture json");
@@ -259,6 +282,8 @@ pub(super) struct Replay {
     /// `(time, per-row displayed id)` after each pass; rows not yet committed
     /// are absent from the map.
     pub snapshots: Vec<(i64, HashMap<usize, Option<String>>)>,
+    /// Per pass, per committed row: the reason and score its first unit was placed by.
+    pub verdicts: Vec<Vec<Option<(&'static str, f32)>>>,
     /// Automatic library name per id, after each pass.
     pub names: Vec<HashMap<String, String>>,
     pub arrival: Vec<i64>,
@@ -286,6 +311,7 @@ pub(super) fn replay(
         Vec<crate::speaker_engine::segmentation::SegmentedTurn>,
     > = HashMap::new();
     let mut a = LiveRowAttributor::new(opts);
+    a.set_display_rules(display_rules_from_env());
     let mut builder = UnitBuilder::new(policy);
     let mut next_id = 0u32;
     let mut mint = || {
@@ -296,6 +322,7 @@ pub(super) fn replay(
     let mut observed_ends: HashMap<usize, i64> = HashMap::new();
     let mut committed = 0usize;
     let mut snapshots = Vec::new();
+    let mut verdict_log: Vec<Vec<Option<(&'static str, f32)>>> = Vec::new();
     let mut name_log = Vec::new();
     let mut refused = 0usize;
     let mut absorbed = Vec::new();
@@ -395,6 +422,11 @@ pub(super) fn replay(
                 (i, row.display.displayed.clone())
             })
             .collect();
+        verdict_log.push(
+            (0..committed)
+                .map(|i| a.debug_verdicts.get(&i.to_string()).copied())
+                .collect::<Vec<_>>(),
+        );
         snapshots.push((if stop { last } else { t }, snapshot));
         name_log.push(names.clone());
         if stop {
@@ -412,6 +444,7 @@ pub(super) fn replay(
     Replay {
         passes: snapshots.len(),
         snapshots,
+        verdicts: verdict_log,
         names: name_log,
         arrival: rows.iter().map(|r| r.arrival_ms).collect(),
         final_display,
@@ -675,8 +708,18 @@ fn live_row_attribution_replay() {
                         }
                     }
                 }
+                let trace: Vec<_> = result
+                    .snapshots
+                    .iter()
+                    .zip(&result.verdicts)
+                    .filter_map(|((t, snap), verdicts)| {
+                        let now = snap.get(&i)?;
+                        let (reason, score) = verdicts.get(i).copied().flatten().unwrap_or(("none", 0.0));
+                        Some(serde_json::json!([t, now, reason, score]))
+                    })
+                    .collect();
                 serde_json::json!({"start_ms": r.start_ms, "end_ms": r.end_ms, "arrival_ms": r.arrival_ms,
-                    "turn": r.turn, "speaker_id": shown, "history": history})
+                    "turn": r.turn, "speaker_id": shown, "history": history, "trace": trace})
             })
             .collect();
         let speakers: Vec<_> = result
