@@ -615,7 +615,21 @@ pub fn stop_recording(
             // saved, encrypted and complete; a re-derivation that cannot run
             // leaves the live engine's answer in place, which is exactly what
             // shipped before this existed.
-            if std::env::var("LUMEN_SKIP_POST_STOP_REDERIVE").as_deref() != Ok("1") {
+            // Skipped only when the live row attributor's final pass landed
+            // while Stop waited, re-clustered every row of the meeting, and no
+            // row arrived after it. The saved rows are then what the reader
+            // watched at Stop, decided by the same decision function over the
+            // whole meeting (with turn-sized units rather than one per row);
+            // re-deriving here would silently change them after the fact. A
+            // failed, late or windowed final pass, or a row committed after
+            // it, leaves this pass as the safety net it has always been.
+            let saved_by_live_rows = live_transcript.row_attribution_finished();
+            if saved_by_live_rows {
+                log::info!(
+                    "[lumen] post-stop speaker pass skipped for {meeting_id}: the live row \
+                     attributor's final pass already decided every row"
+                );
+            } else if std::env::var("LUMEN_SKIP_POST_STOP_REDERIVE").as_deref() != Ok("1") {
                 match crate::speaker_rederivation::try_begin(&meeting_id) {
                     None => log::info!(
                         "[lumen] post-stop speaker pass skipped for {meeting_id}: already running"

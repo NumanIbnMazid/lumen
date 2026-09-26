@@ -284,6 +284,13 @@ export const AUTO_HEAL_REASONS: ReadonlySet<string> = new Set([
   // them (`LOCAL_FIRST_RELABEL` in live_transcript_buffer.rs).
   'local_first_relabel',
   'acoustic_source_corrected',
+  // The live row attributor's correction of a speaker it had already shown
+  // (`LOCAL_ROW_RELABEL` in live_transcript_buffer/row_attribution.rs); its
+  // first answer on a row (`local_row_attribution`) is not a correction.
+  'local_row_relabel',
+  // The same attributor finding two of its speakers were one person and moving
+  // one's rows onto the other (`LOCAL_ROW_MERGE`).
+  'local_row_merge',
 ]);
 
 /**

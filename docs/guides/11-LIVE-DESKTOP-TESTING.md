@@ -708,6 +708,54 @@ or a person’s name. Record the provider, identity mode and verification lane i
 every result. Missing credentials or native permissions are explicit untested
 conditions, never a pass.
 
+#### Live speaker names come from each turn's own audio (LUM-0287)
+
+When speaker diarization is set to **Local acoustic engine** (the default),
+live speaker names are decided by the live row attributor, not the older
+4-second grid. Each transcript turn is judged from its own audio and everyone
+heard so far is re-grouped about once a second. What an operator should see:
+
+- `[lumen] live row attribution starting` in the log when recording starts,
+  then `[live-rows] live row attribution active` once the attributor has loaded
+  the speaker model on its own thread (normally well under a second; on a first
+  run it waits for the model download). Until that second line, and for the
+  whole session if it never appears, the older grid writers name the rows.
+  `[live-rows] attributor stopped unexpectedly` means the attributor died and
+  the grid took over again for the rest of the meeting.
+- The in-progress caption at the bottom carries no speaker of its own. Words
+  that continue the turn on screen join that turn and show its speaker. A
+  caption the turn tracker treats as a new turn has no name until its line is
+  committed and the attributor has heard about 1.5 s of it (at most 4 s) — so a
+  new person's first line may read `Unknown speaker` briefly. Check that a
+  person who simply keeps talking never flashes `Unknown speaker`.
+- A name, once shown, changes only when two passes in a row agree (four once
+  the line is 15 s old), and is taken away only after five passes in a row find
+  no speaker for it with its audio in hand. Names should not flip or blink. A
+  name the engine corrects carries the small auto-corrected mark.
+- One enrolled person appears once in the speaker list, even when their voice
+  sounds different at times (for example over a poor connection).
+- Somebody who stays quiet for a long stretch (beyond the roughly 700 turns
+  one pass re-groups — fewer with a large voice library or on a machine where
+  passes run slow) comes back under the same speaker, recognised by their
+  voice, rather than as a new "Speaker N".
+- Renaming a speaker during the meeting keeps their later lines under the new
+  name. Moving a line to another speaker by hand is never undone by an
+  automatic merge.
+- At Stop, the final pass runs before the transcript is saved. When it landed
+  in time, covered the whole meeting and no line arrived after it, the log says
+  `post-stop speaker pass skipped … the live row attributor's final pass already
+  decided every row`, and the saved transcript shows the speakers the live view
+  showed last. Otherwise the older post-stop pass runs as the safety net and
+  says so.
+- A saved transcript never shows the green `Live` badge or a blinking typing
+  cursor, including on the line under the playback head.
+
+To compare against the old grid path on the same fixture, start the app with
+`LUMEN_LIVE_ROW_ATTRIBUTION=0`. The headless replay uses
+`LUMEN_LIVE_REPLAY_ROW_ATTRIBUTION=1` to run the attributor through the real
+buffer and worker, and `LUMEN_LIVE_REPLAY_DUMP=<path>` to write its terminal
+rows for scoring.
+
 #### Driving record → stop with no Accessibility grant (LUM-0286)
 
 Pressing Record needed `ax-press.swift`, which needs macOS Accessibility — a

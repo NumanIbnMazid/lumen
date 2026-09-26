@@ -260,6 +260,10 @@ impl LiveTranscriptBuffer {
         refused_cluster: &str,
         revision: (u64, u64),
     ) -> bool {
+        // The live row attributor owns row speakers; the grid only builds its timeline.
+        if self.grid_row_writers_retired() {
+            return false;
+        }
         if !std::ptr::eq(transition.epoch, &self.speaker_state_transition_epoch)
             || receipt.session_id != self.source_session_id
             || refused_cluster != receipt.speaker_id
@@ -327,6 +331,10 @@ impl LiveTranscriptBuffer {
         owned: (i64, i64),
         revisions: SourceCorrectionContext,
     ) -> bool {
+        // The live row attributor owns row speakers; the grid only builds its timeline.
+        if self.grid_row_writers_retired() {
+            return false;
+        }
         if !std::ptr::eq(transition.epoch, &self.speaker_state_transition_epoch)
             || receipt.session_id != self.source_session_id
             || !receipt.owns_exactly(owned.0, owned.1)
@@ -429,6 +437,10 @@ impl LiveTranscriptBuffer {
         embedding: &[f32],
         lane: SourceCorrectionLane,
     ) -> bool {
+        // The live row attributor owns row speakers; the grid only builds its timeline.
+        if self.grid_row_writers_retired() {
+            return false;
+        }
         if !receipt.uncertain {
             return false;
         }

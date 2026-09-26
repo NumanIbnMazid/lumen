@@ -1,0 +1,701 @@
+//! The buffer's side of live row attribution
+//! ([`crate::speaker_engine::live_rows`]).
+//!
+//! When it is active, the attributor is the only automatic writer of a row's
+//! speaker. The grid keeps running because turn membership and caption
+//! boundaries read its local timeline, but every grid writer that would put
+//! its own answer on a row returns early (see `grid_row_writers_retired`).
+//! Two writers fighting over one row is exactly the "names keep changing"
+//! symptom this replaces.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+
+use super::{LiveTranscriptBuffer, LiveTranscriptSegment};
+
+/// First speaker the attributor gives a row.
+pub(crate) const LOCAL_ROW_ATTRIBUTION: &str = "local_row_attribution";
+/// The attributor changed a speaker it had already shown — an automatic
+/// correction the reader may notice, so the frontend marks it.
+pub(crate) const LOCAL_ROW_RELABEL: &str = "local_row_relabel";
+/// The attributor found two of its speakers were one person and moved the
+/// rows of one onto the other. Automatic, local, and a correction the reader
+/// may notice — the name says all three for the code that classifies reasons.
+pub(crate) const LOCAL_ROW_MERGE: &str = "local_row_merge";
+
+/// Whether a reason is one of the attributor's own automatic writes.
+pub(crate) fn is_row_attribution_reason(reason: Option<&str>) -> bool {
+    matches!(
+        reason,
+        Some(LOCAL_ROW_ATTRIBUTION | LOCAL_ROW_RELABEL | LOCAL_ROW_MERGE)
+    )
+}
+
+/// How far back a new row looks for the earlier rows of its turn. A turn's
+/// rows are the newest ones; this only bounds the scan.
+const TURN_LOOKBACK_ROWS: usize = 256;
+
+/// One committed final, as the attributor needs it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RowCommit {
+    pub id: String,
+    pub start_ms: i64,
+    pub end_ms: i64,
+    pub turn_key: Option<String>,
+    /// The speaker the row already shows: the turn's speaker it continues.
+    pub speaker_id: Option<String>,
+}
+
+/// A row's current owner as the buffer holds it, for reconciling the
+/// attributor with corrections made elsewhere.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RowOwner {
+    pub id: String,
+    pub speaker_id: Option<String>,
+    /// A reader's correction (any `manual…` reason) or a source-locked row.
+    pub locked: bool,
+}
+
+/// What [`LiveTranscriptBuffer::apply_row_attribution`] changed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct RowAttributionApply {
+    /// Rows whose speaker changed.
+    pub changed: usize,
+    /// Of those, rows that already showed a different speaker.
+    pub relabeled: usize,
+}
+
+/// What Stop's request for the attributor's final pass came back with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FinalPass {
+    /// It did not land while Stop waited, or no attributor could run it.
+    Missed,
+    /// It landed, but re-clustered only the recent part of a long meeting.
+    Partial,
+    /// It landed and decided every row of the meeting.
+    Whole,
+}
+
+/// How Stop asks the attributor for its final pass.
+pub(crate) type RowAttributionStop = Box<dyn Fn(std::time::Duration) -> FinalPass + Send + Sync>;
+
+/// Session state the buffer keeps for the attributor.
+#[derive(Default)]
+pub(crate) struct RowAttributionHook {
+    active: AtomicBool,
+    finished: AtomicBool,
+    /// Stop has asked for the final pass; an attributor still loading its
+    /// model must not take over after that.
+    stopping: AtomicBool,
+    commits: Mutex<Vec<RowCommit>>,
+    stop: Mutex<Option<RowAttributionStop>>,
+}
+
+/// A row the pass may never change: the reader decided it, or a source lock
+/// protects it.
+pub(crate) fn row_is_locked(row: &LiveTranscriptSegment) -> bool {
+    row.source_attribution_locked
+        || row
+            .speaker_update_reason
+            .as_deref()
+            .is_some_and(|reason| reason.starts_with("manual"))
+}
+
+impl LiveTranscriptBuffer {
+    /// Make the live attributor the owner of automatic row speakers for this
+    /// session. Only meaningful with local-first attribution.
+    #[cfg(test)]
+    pub(crate) fn enable_row_attribution(&self) {
+        self.row_attribution.active.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn row_attribution_active(&self) -> bool {
+        self.row_attribution.active.load(Ordering::Acquire)
+    }
+
+    /// Hand automatic row speakers back to the grid writers: the attributor
+    /// stopped unexpectedly, and a meeting with no writer at all would leave
+    /// every later row unnamed.
+    pub(crate) fn disable_row_attribution(&self) {
+        self.row_attribution.active.store(false, Ordering::Release);
+    }
+
+    /// The grid still builds its local timeline, but none of its writers may
+    /// put a speaker on a row while the attributor owns them.
+    pub(crate) fn grid_row_writers_retired(&self) -> bool {
+        self.local_first() && self.row_attribution_active()
+    }
+
+    /// The attributor's final pass decided every row of the meeting while Stop
+    /// waited, and no row arrived after it, so the saved transcript already
+    /// carries its answer and the post-stop re-derivation has nothing to add.
+    pub(crate) fn row_attribution_finished(&self) -> bool {
+        self.row_attribution.finished.load(Ordering::Acquire)
+            && self
+                .row_attribution
+                .commits
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty()
+    }
+
+    /// Hand row speakers to a running attributor: register how Stop asks for
+    /// its final pass, retire the grid writers, and give the attributor every
+    /// row already committed — with the speaker each shows — so its final pass
+    /// decides the whole meeting, not only what came after it loaded. Refused
+    /// once Stop has begun, so an attributor that finished loading too late
+    /// never takes over a meeting that is already ending.
+    pub(crate) fn install_row_attribution(&self, stop: RowAttributionStop) -> bool {
+        {
+            let mut slot = self
+                .row_attribution
+                .stop
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if self.row_attribution.stopping.load(Ordering::Acquire) {
+                return false;
+            }
+            *slot = Some(stop);
+            self.row_attribution.active.store(true, Ordering::Release);
+        }
+        // Rows are read after the switch, and never under the queue's lock (the
+        // commit path queues while holding the segments lock). A row committed
+        // in between is both queued and read here; it is adopted once, in
+        // commit order, ahead of anything newer.
+        let adopted: Vec<RowCommit> = self
+            .segments
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|row| RowCommit {
+                id: row.id.clone(),
+                start_ms: row.start_ms,
+                end_ms: row.end_ms,
+                turn_key: row.turn_key.as_deref().map(str::to_owned),
+                speaker_id: row.speaker_id.clone(),
+            })
+            .collect();
+        if !adopted.is_empty() {
+            let ids: std::collections::HashSet<String> =
+                adopted.iter().map(|c| c.id.clone()).collect();
+            let mut queue = self
+                .row_attribution
+                .commits
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let newer: Vec<RowCommit> = std::mem::take(&mut *queue)
+                .into_iter()
+                .filter(|c| !ids.contains(&c.id))
+                .collect();
+            *queue = adopted;
+            queue.extend(newer);
+        }
+        true
+    }
+
+    /// Stop has asked for the final pass (whether or not an attributor ran).
+    pub(crate) fn row_attribution_stopping(&self) -> bool {
+        self.row_attribution.stopping.load(Ordering::Acquire)
+    }
+
+    /// Register how Stop asks the attributor for its final pass. The callback
+    /// returns whether the pass completed before the deadline.
+    #[cfg(test)]
+    pub(crate) fn set_row_attribution_stop(&self, stop: RowAttributionStop) {
+        *self
+            .row_attribution
+            .stop
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(stop);
+    }
+
+    /// Run the attributor's final pass. `true` when it landed (whole or
+    /// windowed), or when no attributor is attached to this session: the
+    /// acoustic drain is then complete. Only a pass over the whole meeting
+    /// marks the session finished, which is what lets Stop skip the post-stop
+    /// pass. Decided here, on the thread that is waiting, never by the
+    /// attributor: a final pass that finishes after Stop gave up must not
+    /// count.
+    pub(crate) fn finish_row_attribution(&self, timeout: std::time::Duration) -> bool {
+        let stop = {
+            let mut slot = self
+                .row_attribution
+                .stop
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            self.row_attribution.stopping.store(true, Ordering::Release);
+            slot.take()
+        };
+        match stop {
+            Some(stop) => match stop(timeout) {
+                FinalPass::Whole => {
+                    self.row_attribution.finished.store(true, Ordering::Release);
+                    true
+                }
+                FinalPass::Partial => true,
+                FinalPass::Missed => false,
+            },
+            None => true,
+        }
+    }
+
+    pub(super) fn queue_row_attribution_commit(&self, row: &LiveTranscriptSegment) {
+        if !self.grid_row_writers_retired() {
+            return;
+        }
+        self.row_attribution
+            .commits
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(RowCommit {
+                id: row.id.clone(),
+                start_ms: row.start_ms,
+                end_ms: row.end_ms,
+                turn_key: row.turn_key.as_deref().map(str::to_owned),
+                speaker_id: row.speaker_id.clone(),
+            });
+    }
+
+    /// The speaker the attributor currently shows on the newest earlier row of
+    /// this row's turn, if that row carries the attributor's own answer. A
+    /// reader's correction on it is theirs, not an answer to spread, and an
+    /// older row's speaker is not what the turn shows now.
+    pub(super) fn row_attribution_turn_speaker(
+        &self,
+        row: &LiveTranscriptSegment,
+    ) -> Option<String> {
+        let turn = row.turn_key.as_deref()?;
+        let segments = self.segments.read().unwrap_or_else(|e| e.into_inner());
+        let newest = segments
+            .iter()
+            .rev()
+            .take(TURN_LOOKBACK_ROWS)
+            .find(|other| other.id != row.id && other.turn_key.as_deref() == Some(turn))?;
+        is_row_attribution_reason(newest.speaker_update_reason.as_deref())
+            .then(|| newest.speaker_id.clone())
+            .flatten()
+    }
+
+    pub(crate) fn take_row_attribution_commits(&self) -> Vec<RowCommit> {
+        std::mem::take(
+            &mut *self
+                .row_attribution
+                .commits
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        )
+    }
+
+    /// Every row's current owner, oldest first.
+    #[cfg(test)]
+    pub(crate) fn row_owners(&self) -> Vec<RowOwner> {
+        self.row_owners_since(None).0
+    }
+
+    /// The owners of rows whose speaker changed after `after` (a
+    /// `speaker_updated_at` value), oldest first, and the newest such value
+    /// seen. Every speaker writer stamps that field from one forward-only
+    /// clock, so a caller that passes back the returned value sees each change
+    /// once without copying every row of a long meeting every second.
+    pub(crate) fn row_owners_since(&self, after: Option<i64>) -> (Vec<RowOwner>, Option<i64>) {
+        let segments = self.segments.read().unwrap_or_else(|e| e.into_inner());
+        // A first read sees every row; after it, only rows stamped later. The
+        // floor matters when no row has changed speaker yet.
+        let mut newest = Some(after.unwrap_or(i64::MIN));
+        let owners = segments
+            .iter()
+            .filter(|row| match (after, row.speaker_updated_at) {
+                (None, _) => true,
+                (Some(after), Some(at)) => at > after,
+                (Some(_), None) => false,
+            })
+            .map(|row| {
+                newest = newest.max(row.speaker_updated_at);
+                RowOwner {
+                    id: row.id.clone(),
+                    speaker_id: row.speaker_id.clone(),
+                    locked: row_is_locked(row),
+                }
+            })
+            .collect();
+        (owners, newest)
+    }
+
+    /// Speakers a reader named, with the library profile each was linked to.
+    pub(crate) fn row_attribution_manual_ids(
+        &self,
+    ) -> std::collections::HashMap<String, Option<String>> {
+        self.engine.live_row_manual_ids()
+    }
+
+    /// Put the attributor's answer on rows. Corrected and source-locked rows
+    /// are skipped however the pass decided, so a correction that lands
+    /// between a pass and its apply still wins.
+    pub(crate) fn apply_row_attribution(
+        &self,
+        changes: &[(String, Option<String>)],
+    ) -> RowAttributionApply {
+        let mut applied = RowAttributionApply::default();
+        if changes.is_empty() || !self.grid_row_writers_retired() {
+            return applied;
+        }
+        let Some(_transition) = self.begin_speaker_state_transition() else {
+            return applied;
+        };
+        let now = self.next_live_update_ms();
+        let Some(mut segments) = self.segments_write() else {
+            return applied;
+        };
+        for (id, speaker) in changes {
+            let Some(row) = segments.iter_mut().find(|row| row.id == *id) else {
+                continue;
+            };
+            if row_is_locked(row) || row.speaker_id == *speaker {
+                continue;
+            }
+            let relabel = row.speaker_id.is_some();
+            if !Self::advance_automatic_row_speaker_revision(row) {
+                continue;
+            }
+            row.speaker_id.clone_from(speaker);
+            row.speaker_updated_at = Some(now);
+            row.speaker_update_reason = Some(
+                if relabel {
+                    LOCAL_ROW_RELABEL
+                } else {
+                    LOCAL_ROW_ATTRIBUTION
+                }
+                .to_string(),
+            );
+            applied.changed += 1;
+            if relabel {
+                applied.relabeled += 1;
+            }
+        }
+        applied
+    }
+
+    /// The voice library as the attributor's pass sees it.
+    pub(crate) fn row_attribution_library(
+        &self,
+    ) -> crate::speaker_engine::live_rows::engine_ops::LiveRowLibrary {
+        self.engine.live_row_library()
+    }
+
+    pub(crate) fn speaker_exists(&self, cluster_id: &str) -> bool {
+        self.engine.contains_cluster(cluster_id)
+    }
+
+    /// A new anonymous speaker for the attributor.
+    pub(crate) fn create_row_attribution_speaker(&self) -> Option<String> {
+        let _transition = self.begin_speaker_state_transition()?;
+        self.engine.create_live_row_cluster()
+    }
+
+    /// Record the voice the attributor judged a speaker's rows by.
+    pub(crate) fn record_row_attribution_evidence(
+        &self,
+        cluster_id: &str,
+        centroid: &[f32],
+        observations: u32,
+    ) {
+        self.engine
+            .set_live_row_evidence(cluster_id, centroid, observations);
+    }
+
+    /// Name or unname an automatic speaker from the library.
+    pub(crate) fn name_row_attribution_speaker(
+        &self,
+        cluster_id: &str,
+        profile: Option<&str>,
+    ) -> bool {
+        let Some(_transition) = self.begin_speaker_state_transition() else {
+            return false;
+        };
+        self.engine.set_live_row_name(cluster_id, profile)
+    }
+
+    /// Fold one automatic speaker into another and move its rows, in one
+    /// speaker-state transition so no reader sees the engine merged while the
+    /// rows still point at the old speaker. Refused while any row a reader
+    /// decided shows `from`: the merge would move that row and undo them.
+    pub(crate) fn absorb_row_attribution_speaker(&self, from: &str, into: &str) -> bool {
+        let Some(_transition) = self.begin_speaker_state_transition() else {
+            return false;
+        };
+        let decided_by_reader = self
+            .segments
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|row| row.speaker_id.as_deref() == Some(from) && row_is_locked(row));
+        if decided_by_reader {
+            return false;
+        }
+        match self.engine.absorb_live_row_cluster(from, into) {
+            Some(effect) => {
+                self.apply_merge_effects(&[effect]);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Speaker for an in-flight caption. While the attributor owns rows a
+    /// caption carries no speaker of its own: the grid's instantaneous guess
+    /// would flash one name on the tail and another on the committed row.
+    pub(crate) fn partial_speaker_at(&self, start_ms: i64, end_ms: i64) -> Option<String> {
+        if self.grid_row_writers_retired() {
+            return None;
+        }
+        self.local_speaker_at(start_ms, end_ms)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn buffer_with_rows() -> (LiveTranscriptBuffer, Vec<String>) {
+        let b = LiveTranscriptBuffer::new("m".into());
+        b.set_local_first(true);
+        b.enable_row_attribution();
+        let mut ids = Vec::new();
+        for (s, e) in [(0, 2_000), (2_000, 4_000), (4_000, 6_000)] {
+            let (row, _) = b.push_final_segment(s, e, format!("turn {s}"), None, None, None);
+            ids.push(row.id);
+        }
+        (b, ids)
+    }
+
+    #[test]
+    fn committed_rows_reach_the_attributor_without_a_grid_speaker() {
+        let (b, ids) = buffer_with_rows();
+        let commits = b.take_row_attribution_commits();
+        assert_eq!(
+            commits.iter().map(|c| c.id.clone()).collect::<Vec<_>>(),
+            ids
+        );
+        assert!(commits.iter().all(|c| c.turn_key.is_some()));
+        assert!(b.take_row_attribution_commits().is_empty());
+        assert!(b.row_owners().iter().all(|o| o.speaker_id.is_none()));
+    }
+
+    #[test]
+    fn apply_writes_first_answers_and_marks_later_changes_as_relabels() {
+        let (b, ids) = buffer_with_rows();
+        let first = b.apply_row_attribution(&[
+            (ids[0].clone(), Some("A".into())),
+            (ids[1].clone(), Some("B".into())),
+        ]);
+        assert_eq!(
+            first,
+            RowAttributionApply {
+                changed: 2,
+                relabeled: 0
+            }
+        );
+        let again = b.apply_row_attribution(&[(ids[0].clone(), Some("A".into()))]);
+        assert_eq!(again.changed, 0);
+        let moved = b.apply_row_attribution(&[(ids[1].clone(), Some("A".into()))]);
+        assert_eq!(
+            moved,
+            RowAttributionApply {
+                changed: 1,
+                relabeled: 1
+            }
+        );
+        let rows = b.snapshot_segments();
+        assert_eq!(rows[1].speaker_id.as_deref(), Some("A"));
+        assert_eq!(
+            rows[1].speaker_update_reason.as_deref(),
+            Some(LOCAL_ROW_RELABEL)
+        );
+        assert_eq!(
+            rows[0].speaker_update_reason.as_deref(),
+            Some(LOCAL_ROW_ATTRIBUTION)
+        );
+    }
+
+    #[test]
+    fn a_reader_correction_is_never_overwritten() {
+        let (b, ids) = buffer_with_rows();
+        b.apply_row_attribution(&[(ids[0].clone(), Some("A".into()))]);
+        assert!(b.assign_segment_speaker(&ids[0], "M", "manual_reassign"));
+        let applied = b.apply_row_attribution(&[(ids[0].clone(), Some("A".into()))]);
+        assert_eq!(applied.changed, 0);
+        assert_eq!(b.snapshot_segments()[0].speaker_id.as_deref(), Some("M"));
+        let owners = b.row_owners();
+        assert!(owners[0].locked);
+        assert!(!owners[1].locked);
+    }
+
+    #[test]
+    fn a_row_continuing_a_named_turn_shows_that_speaker_at_commit() {
+        let b = LiveTranscriptBuffer::new("m".into());
+        b.set_local_first(true);
+        b.enable_row_attribution();
+        let (first, _) = b.push_final_segment(0, 900, "one".into(), None, None, None);
+        assert_eq!(
+            first.speaker_id, None,
+            "a new turn waits for the attributor"
+        );
+        b.apply_row_attribution(&[(first.id.clone(), Some("A".into()))]);
+        let (second, _) = b.push_final_segment(900, 1_800, "two".into(), None, None, None);
+        assert_eq!(second.turn_key, first.turn_key);
+        assert_eq!(second.speaker_id.as_deref(), Some("A"));
+        assert_eq!(
+            b.snapshot_segments()[1].speaker_update_reason.as_deref(),
+            Some(LOCAL_ROW_ATTRIBUTION)
+        );
+        // A reader's correction is theirs, not an automatic answer to spread.
+        assert!(b.assign_segment_speaker(&first.id, "M", "manual_reassign"));
+        assert!(b.assign_segment_speaker(&second.id, "M", "manual_reassign"));
+        let (third, _) = b.push_final_segment(1_800, 2_600, "three".into(), None, None, None);
+        assert_eq!(third.turn_key, first.turn_key);
+        assert_eq!(third.speaker_id, None);
+    }
+
+    #[test]
+    fn a_turn_inherits_only_its_newest_rows_automatic_speaker() {
+        let b = LiveTranscriptBuffer::new("m".into());
+        b.set_local_first(true);
+        b.enable_row_attribution();
+        let (first, _) = b.push_final_segment(0, 900, "one".into(), None, None, None);
+        b.apply_row_attribution(&[(first.id.clone(), Some("A".into()))]);
+        let (second, _) = b.push_final_segment(900, 1_800, "two".into(), None, None, None);
+        assert_eq!(second.speaker_id.as_deref(), Some("A"));
+        // The reader moved the newest row to M. The next row of the turn does
+        // not reach past that correction for the older automatic speaker.
+        assert!(b.assign_segment_speaker(&second.id, "M", "manual_reassign"));
+        let (third, _) = b.push_final_segment(1_800, 2_600, "three".into(), None, None, None);
+        assert_eq!(third.turn_key, first.turn_key);
+        assert_eq!(third.speaker_id, None);
+        let commits = b.take_row_attribution_commits();
+        assert_eq!(commits[1].speaker_id.as_deref(), Some("A"));
+        assert_eq!(commits[2].speaker_id, None);
+    }
+
+    #[test]
+    fn stop_counts_the_final_pass_only_if_it_landed_and_nothing_came_after() {
+        let b = LiveTranscriptBuffer::new("m".into());
+        b.set_local_first(true);
+        assert!(b.install_row_attribution(Box::new(|_| FinalPass::Missed)));
+        assert!(!b.finish_row_attribution(std::time::Duration::from_millis(1)));
+        assert!(
+            !b.row_attribution_finished(),
+            "a pass Stop gave up on does not count"
+        );
+
+        let b = LiveTranscriptBuffer::new("m".into());
+        b.set_local_first(true);
+        assert!(b.install_row_attribution(Box::new(|_| FinalPass::Whole)));
+        assert!(b.finish_row_attribution(std::time::Duration::from_millis(1)));
+        assert!(b.row_attribution_finished());
+        // A final committed after the final pass reached no attributor, so the
+        // post-stop pass must still run.
+        b.push_final_segment(0, 900, "late".into(), None, None, None);
+        assert!(!b.row_attribution_finished());
+    }
+
+    #[test]
+    fn rows_committed_before_the_attributor_took_over_are_adopted() {
+        let b = LiveTranscriptBuffer::new("m".into());
+        b.set_local_first(true);
+        let (early, _) = b.push_final_segment(0, 900, "before".into(), None, None, None);
+        assert!(
+            b.take_row_attribution_commits().is_empty(),
+            "the grid owned it then"
+        );
+        assert!(b.install_row_attribution(Box::new(|_| FinalPass::Whole)));
+        let (late, _) = b.push_final_segment(900, 1_800, "after".into(), None, None, None);
+        let commits = b.take_row_attribution_commits();
+        assert_eq!(
+            commits.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),
+            vec![early.id.as_str(), late.id.as_str()],
+            "every row reaches the attributor, oldest first, once"
+        );
+    }
+
+    #[test]
+    fn a_windowed_final_pass_completes_the_drain_but_keeps_the_post_stop_pass() {
+        let b = LiveTranscriptBuffer::new("m".into());
+        b.set_local_first(true);
+        assert!(b.install_row_attribution(Box::new(|_| FinalPass::Partial)));
+        assert!(
+            b.finish_row_attribution(std::time::Duration::from_millis(1)),
+            "the drain is complete: a long meeting is not a failed Stop"
+        );
+        assert!(!b.row_attribution_finished());
+    }
+
+    #[test]
+    fn an_attributor_ready_after_stop_began_never_takes_over() {
+        let b = LiveTranscriptBuffer::new("m".into());
+        b.set_local_first(true);
+        assert!(b.finish_row_attribution(std::time::Duration::from_millis(1)));
+        assert!(b.row_attribution_stopping());
+        assert!(!b.install_row_attribution(Box::new(|_| FinalPass::Whole)));
+        assert!(!b.grid_row_writers_retired());
+    }
+
+    #[test]
+    fn an_automatic_merge_never_moves_a_row_a_reader_decided() {
+        let b = LiveTranscriptBuffer::new("m".into());
+        b.set_local_first(true);
+        b.enable_row_attribution();
+        let a = b.create_row_attribution_speaker().unwrap();
+        let s2 = b.create_row_attribution_speaker().unwrap();
+        let (row, _) = b.push_final_segment(0, 900, "one".into(), None, None, None);
+        assert!(b.assign_segment_speaker(&row.id, &s2, "manual_reassign"));
+        assert!(!b.absorb_row_attribution_speaker(&s2, &a));
+        let rows = b.snapshot_segments();
+        assert_eq!(rows[0].speaker_id.as_deref(), Some(s2.as_str()));
+        assert_eq!(
+            rows[0].speaker_update_reason.as_deref(),
+            Some("manual_reassign")
+        );
+        // Control: with no reader's row on it, the merge goes ahead.
+        let s3 = b.create_row_attribution_speaker().unwrap();
+        assert!(b.absorb_row_attribution_speaker(&s3, &a));
+    }
+
+    #[test]
+    fn owners_can_be_read_as_changes_since_the_last_read() {
+        let (b, ids) = buffer_with_rows();
+        let (all, newest) = b.row_owners_since(None);
+        assert_eq!(all.len(), 3);
+        let (none, same) = b.row_owners_since(newest);
+        assert!(none.is_empty());
+        assert_eq!(same, newest);
+        b.apply_row_attribution(&[(ids[1].clone(), Some("A".into()))]);
+        let (changed, _) = b.row_owners_since(newest);
+        assert_eq!(changed.len(), 1);
+        assert_eq!(changed[0].id, ids[1]);
+    }
+
+    #[test]
+    fn nothing_is_queued_or_written_when_the_attributor_is_off() {
+        let b = LiveTranscriptBuffer::new("m".into());
+        b.set_local_first(true);
+        let (row, _) = b.push_final_segment(0, 2_000, "x".into(), None, None, None);
+        assert!(b.take_row_attribution_commits().is_empty());
+        let applied = b.apply_row_attribution(&[(row.id, Some("A".into()))]);
+        assert_eq!(applied.changed, 0);
+    }
+
+    #[test]
+    fn the_stop_callback_runs_once() {
+        let b = LiveTranscriptBuffer::new("m".into());
+        assert!(b.finish_row_attribution(std::time::Duration::from_millis(1)));
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = calls.clone();
+        b.set_row_attribution_stop(Box::new(move |_| {
+            seen.fetch_add(1, Ordering::SeqCst);
+            FinalPass::Missed
+        }));
+        assert!(!b.finish_row_attribution(std::time::Duration::from_millis(1)));
+        assert!(b.finish_row_attribution(std::time::Duration::from_millis(1)));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+}

@@ -1,10 +1,10 @@
 # LUM-0291 — Review and integrate the open pull requests
 
-**Status:** In Progress
+**Status:** In Review
 **Issue:** #424
 **Created:** 2026-09-09
-**Updated:** 2026-09-14
-**Landed:**
+**Updated:** 2026-09-26
+**Landed:** commit 03c5e26ecdb88e57350ea8aa1c4915adaf2ad9f4 (last of the six PRs, #423, 2026-09-26)
 **Owner:** Numan Ibn Mazid
 **Track:** operations
 **Priority:** P0
@@ -65,3 +65,8 @@ provider, speaker and live/saved UI work, with 11 frozen quality failures still
 open. Native replay was interrupted by human controls and remains unscored,
 with cleanup coordination unanswered. Audited live-rate creation and curated
 Plumbline records are pushed. No full speaker/native acceptance is claimed.
+
+## All six pull requests merged — 2026-09-26
+Every PR in scope is now on `main`: #349, #348, #345, #347, #418 (commit 447b13c7) and #423 (commit 03c5e26e). Each merge followed the recorded local-verification protocol: an independent review, a clean-commit `pnpm ci:parity` pass on the exact merged tree, the owner's written authorization quoted on the PR, and the coverage gaps listed. #423 was rebased onto the reviewed #418 with #418's safety behaviour as the baseline in every conflict; its speaker results were measured identical before and after the rebase.
+
+**Why In Review, not Done.** Two parts of the original scope still need a real run: native desktop verification (blocked on this machine — macOS Accessibility for the automation host and an unreachable test database; see LUM-0287), and the two-device QA for #345/#347, tracked in LUM-0269 and LUM-0264. Hosted CI is re-run under #390 once billing is restored.

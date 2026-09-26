@@ -1339,4 +1339,14 @@ describe('isAutoHealedSentence (LUM-0101 G2)', () => {
       )
     ).toBe(false);
   });
+
+  it("flags the live row attributor's corrections but not its first answer", () => {
+    const flagged = (reason: string) =>
+      isAutoHealedSentence(
+        S({ id: 'a', startMs: 0, endMs: 1, text: 'x', speakerUpdateReason: reason })
+      );
+    expect(flagged('local_row_relabel')).toBe(true);
+    expect(flagged('local_row_merge')).toBe(true);
+    expect(flagged('local_row_attribution')).toBe(false);
+  });
 });

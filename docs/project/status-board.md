@@ -6,13 +6,13 @@ This board is a compact status index. Detailed scope, acceptance criteria, and v
 
 **Rule:** Update the ticket, GitHub issue, Project fields, and this board together whenever status changes.
 
-## In Progress — Review and integration of open PRs — 2026-09-09
+## In Review — Review and integration of open PRs — 2026-09-26
 
 | Ticket | Status | Priority | Outcome |
 | --- | --- | --- | --- |
-| [LUM-0291](./tickets/operations/LUM-0291-review-and-integrate-open-pull-requests.md) | In Progress | P0 | Four PRs landed (#345, #347, #348, #349); #418 is independently reviewed and #423 remains in progress. |
+| [LUM-0291](./tickets/operations/LUM-0291-review-and-integrate-open-pull-requests.md) | In Review | P0 | All six PRs merged (#349, #348, #345, #347, #418, #423); native verification and two-device QA pending. |
 
-Tracked in #424. Owner authorized billing-blocked CI override. Independent reviews found sync key/cursor, test isolation and saved-speaker issues; repairs precede merges.
+Tracked in #424. All six PRs are on `main`; each merge followed the owner-authorized recorded local-verification protocol (independent review, clean-commit `pnpm ci:parity` pass, coverage gaps recorded) because hosted CI is billing-blocked. Remaining before Done: native desktop verification (blocked on this machine; see LUM-0287), two-device QA for #345/#347 (LUM-0269, LUM-0264), and the hosted CI re-run under #390.
 
 ## In Review — Encrypted transcript recovery — 2026-09-14
 
@@ -21,22 +21,22 @@ Tracked in #424. Owner authorized billing-blocked CI override. Independent revie
 | [LUM-0269](./tickets/cloud-platform/LUM-0269-a-reinstall-loses-every-transcript.md) | In Review | P0 | Encrypted transcript recovery landed in #345; real two-device restoration awaits QA. |
 | [LUM-0264](./tickets/cloud/LUM-0264-folders-and-tags-never-leave-this-device.md) | In Review | P1 | Folder/tag convergence landed in #347; real two-device account QA remains. |
 
-## In Progress — Configurable diarization and new speech providers — 2026-09-08
+## In Review — Configurable diarization and new speech providers — 2026-09-26
 
 | Ticket | Status | Priority | Outcome |
 | --- | --- | --- | --- |
-| [LUM-0288](./tickets/cloud-platform/LUM-0288-configurable-diarization-preserves-identities.md) | In Progress | P0 | Local and vendor diarization share permanent speaker identities and corrections. |
-| [LUM-0289](./tickets/cloud-platform/LUM-0289-assemblyai-live-transcription-diarization.md) | In Progress | P0 | AssemblyAI live transcription and diarization through managed routing. |
+| [LUM-0288](./tickets/cloud-platform/LUM-0288-configurable-diarization-preserves-identities.md) | In Review | P0 | Landed with PR #423 (commit 03c5e26e): local and provider diarization share permanent identities; native switch check pending. |
+| [LUM-0289](./tickets/cloud-platform/LUM-0289-assemblyai-live-transcription-diarization.md) | In Review | P0 | Landed with PR #423 (commit 03c5e26e): managed AssemblyAI live transcription and diarization; native managed check pending. |
 
-Tracked in #420 and #421; [draft PR #423](https://github.com/NumanIbnMazid/lumen/pull/423) is based on the existing PR #418 branch. This extends reliability repair #419. Provider, identity, caption, admin inheritance and partial-unknown repairs are published. AssemblyAI direct and headless native tests completed, exposing remaining speaker-count and attribution gaps. The final driven Soniox desktop recording saved consistent rows and document, with zero word errors but four assigned voices against five references. Fourteen TypeScript and one Rust assertion still fail; hosted speaker CI is billing-blocked. No accuracy acceptance or main merge is claimed.
+Tracked in #420 and #421. Landed with PR #423 as commit 03c5e26e. Remaining before Done: managed native runs in the app that switch diarization modes across recordings (profiles and corrections intact) and exercise AssemblyAI end to end; blocked on this machine (macOS Accessibility and an unreachable test database; see LUM-0287).
 
-## In Progress — Muse live provider verification — 2026-09-09
+## In Review — Muse live provider verification — 2026-09-26
 
 | Ticket | Status | Priority | Outcome |
 | --- | --- | --- | --- |
-| [LUM-0290](./tickets/cloud-platform/LUM-0290-meta-muse-speech-to-text.md) | In Progress | P0 | Meta Muse speech-to-text through its documented API. |
+| [LUM-0290](./tickets/cloud-platform/LUM-0290-meta-muse-speech-to-text.md) | In Review | P0 | Landed with PR #423 (commit 03c5e26e): Meta Muse through the managed relay; native managed check pending. |
 
-Tracked in #422 and draft PR #423. The adapter and reviewed protocol tests are implemented. The owner has configured the key and macOS permissions; both preflights passed and real-service verification resumes. The owner authorized review and merge of all six open PRs using local verification while hosted CI is billing-blocked.
+Tracked in #422. Landed with PR #423 as commit 03c5e26e; a direct probe against the real Muse service passed on 2026-09-09. Remaining before Done: a managed native run with provider switching and preserved speaker profiles, blocked on this machine (see LUM-0287).
 
 ## Live speaker reliability across vendors — 2026-09-05
 
@@ -418,6 +418,8 @@ this queue true at once.
 
 | Ticket | Title | Track | Priority | Issue |
 | --- | --- | --- | --- | --- |
+| [LUM-0292](./tickets/desktop-quality/LUM-0292-live-speaker-units-hold-one-person.md) | Live speaker units that hold one person each (live turns follow the grid's timing: the same Speechmatics lines scored 85–91% across runs) | desktop-quality | P1 | #425 |
+| [LUM-0293](./tickets/desktop-quality/LUM-0293-stop-discarded-grid-work.md) | Stop the grid's discarded work while the live attributor owns rows (source crops and Soniox boundary planning; CPU only) | desktop-quality | P2 | #426 |
 | [LUM-0284](./tickets/desktop-quality/LUM-0284-simultaneous-speech-is-forced-into-a-single-speaker.md) | Simultaneous speech is forced into a single speaker (13.7-16.4% of speech filed under a non-dominant speaker on AMI; every multi-speaker row is simultaneous, so no split can fix it) | desktop-quality | P1 | #401 |
 | [LUM-0282](./tickets/operations/LUM-0282-re-run-ci-on-the-locally-verified-commits.md) | Re-run CI on the commits verified only by local parity (hosted CI is billing-blocked; local parity cannot see Linux-only failures, and LUM-0281 was exactly one) | operations | P1 | https://github.com/NumanIbnMazid/lumen/issues/390 |
 | [LUM-0279](./tickets/desktop-quality/LUM-0279-a-speaker-label-changes-in-the-middle-of-a-sentence.md) | A speaker label changes in the middle of a sentence (corrected: ~90% of residual breaks are unowned rows, not label changes, and every real label change measured was a genuine speaker change) | desktop-quality | P3 | #385 |

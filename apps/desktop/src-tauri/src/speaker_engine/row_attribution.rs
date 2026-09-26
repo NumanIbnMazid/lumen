@@ -70,8 +70,12 @@ use std::collections::BTreeMap;
 
 use super::embedder::SpeakerEmbedder;
 
+#[path = "row_attribution/linkage.rs"]
+mod linkage;
 #[path = "row_attribution/local_separation.rs"]
 mod local_separation;
+
+use linkage::average_linkage_matrix_cancellable;
 
 /// Sample rate every input here is expected to be at. Callers resample first.
 pub const SAMPLE_RATE: usize = 16_000;
@@ -321,6 +325,9 @@ pub struct Opts {
     pub library_margin: f32,
     pub library_similarity: f32,
     pub neighbour_fill_gap_ms: i64,
+    /// Let a decisive library match keep two voices apart. See
+    /// [`decisive_profile`].
+    pub library_separates: bool,
 }
 
 impl Default for Opts {
@@ -337,6 +344,7 @@ impl Default for Opts {
             library_margin: MIN_LIBRARY_MARGIN,
             library_similarity: MIN_LIBRARY_SIMILARITY,
             neighbour_fill_gap_ms: NEIGHBOUR_FILL_GAP_MS,
+            library_separates: true,
         }
     }
 }
@@ -566,77 +574,6 @@ pub fn average_linkage_matrix(
     .expect("test matrix must fit the attribution budget")
 }
 
-fn average_linkage_matrix_cancellable(
-    sim: &[Vec<f32>],
-    threshold: f32,
-    cannot_link: impl Fn(usize, usize) -> bool,
-    work: &mut AttributionWork<'_>,
-) -> Result<Vec<usize>, String> {
-    let n = sim.len();
-    if n == 0 {
-        return Ok(Vec::new());
-    }
-    work.spend(0)?;
-    work.spend(n.saturating_mul(n))?;
-    if n > MAX_ATTRIBUTION_ROWS || sim.iter().any(|row| row.len() != n) {
-        return Err(ATTRIBUTION_LIMIT.into());
-    }
-    let mut blocked = vec![vec![false; n]; n];
-    for (i, row) in blocked.iter_mut().enumerate() {
-        work.spend(0)?;
-        for (j, cell) in row.iter_mut().enumerate() {
-            *cell = i != j && cannot_link(i, j);
-        }
-    }
-    let mut members: Vec<Vec<usize>> = (0..n).map(|i| vec![i]).collect();
-    loop {
-        work.spend(0)?;
-        let mut best = f32::NEG_INFINITY;
-        let mut pair = None;
-        for a in 0..members.len() {
-            for b in (a + 1)..members.len() {
-                work.spend(
-                    members[a]
-                        .len()
-                        .saturating_mul(members[b].len())
-                        .saturating_mul(2),
-                )?;
-                if members[a]
-                    .iter()
-                    .any(|&i| members[b].iter().any(|&j| blocked[i][j]))
-                {
-                    continue;
-                }
-                let mut acc = 0.0f32;
-                for &i in &members[a] {
-                    for &j in &members[b] {
-                        acc += sim[i][j];
-                    }
-                }
-                let avg = acc / (members[a].len() * members[b].len()) as f32;
-                if avg > best {
-                    best = avg;
-                    pair = Some((a, b));
-                }
-            }
-        }
-        match pair {
-            Some((a, b)) if best >= threshold => {
-                let moved = members.remove(b);
-                members[a].extend(moved);
-            }
-            _ => break,
-        }
-    }
-    let mut labels = vec![0usize; n];
-    for (c, mem) in members.iter().enumerate() {
-        for &i in mem {
-            labels[i] = c;
-        }
-    }
-    Ok(labels)
-}
-
 /// The pass.
 ///
 /// `pcm16k` is the whole meeting at 16 kHz mono. `rows` are the transcript rows
@@ -734,6 +671,81 @@ struct Observed {
     index: usize,
     embedding: Vec<f32>,
     voiced: usize,
+}
+
+/// One row's own acoustic evidence: everything the pass needs from its audio.
+///
+/// It depends on nothing but that row's samples, so a live caller computes it
+/// once when the row's audio arrives and reuses it on every later pass instead
+/// of re-reading audio the capture buffer may already have released.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RowObservation {
+    pub embedding: Vec<f32>,
+    /// Samples the embedding was computed from.
+    pub voiced: usize,
+}
+
+/// Observe one row's samples exactly as the pass observes a row: the same
+/// floor, the same explicit-floor embedder entry point. `None` when the row is
+/// too short to embed or the embedder refuses it.
+pub fn observe_row_samples(
+    samples: &[f32],
+    embedder: &SpeakerEmbedder,
+    opts: Opts,
+) -> Option<RowObservation> {
+    if samples.len() < opts.min_voiced_samples {
+        return None;
+    }
+    match embedder.embed_samples_16k(samples, opts.min_voiced_samples) {
+        // A vector with a non-finite component or no length is not a voice:
+        // admitted, it would spoil every comparison that touches it (LUM-0199).
+        Ok(Some(embedding)) if super::is_usable_embedding(&embedding) => Some(RowObservation {
+            embedding,
+            voiced: samples.len(),
+        }),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+/// Row pairs the segmentation model heard as two different local speakers
+/// inside one context — the same evidence the saved pass collects before it
+/// clusters. `samples` is how much audio exists; contexts past it are skipped
+/// or truncated, so a live caller can ask again as audio arrives.
+pub fn local_separations(
+    rows: &[AttributionRow],
+    samples: usize,
+    segment: impl FnMut(usize, usize) -> Result<Vec<super::segmentation::SegmentedTurn>, String>,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Vec<(usize, usize)>, String> {
+    local_separation::collect(rows, samples, segment, cancelled)
+}
+
+/// The pass over observations computed earlier — [`attribute_rows_with_library_evidence`]
+/// without the audio. `observations[i]` belongs to `rows[i]`.
+pub fn attribute_observations(
+    rows: &[AttributionRow],
+    observations: &[Option<RowObservation>],
+    library: LibraryEvidence<'_>,
+    separations: &[(usize, usize)],
+    opts: Opts,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Vec<RowVerdict>, String> {
+    if observations.len() != rows.len() {
+        return Err(ATTRIBUTION_LIMIT.into());
+    }
+    let observed: Vec<Observed> = observations
+        .iter()
+        .enumerate()
+        .filter_map(|(index, o)| {
+            o.as_ref().map(|o| Observed {
+                index,
+                embedding: o.embedding.clone(),
+                voiced: o.voiced,
+            })
+        })
+        .collect();
+    attribute_observed_rows_cancellable(rows, library, opts, &observed, separations, cancelled)
 }
 
 #[cfg(test)]
@@ -923,6 +935,24 @@ fn attribute_observed_rows_cancellable(
         let (a, b) = (observed[a].index, observed[b].index);
         rows_overlap(&rows[a], &rows[b]) || corroborated.conflicts(a, b)
     };
+    // Which enrolled person each observation decisively is, when the library
+    // says so and no correction rejects that person for it. Two enrolments of
+    // one voice are one person: without grouping them, a speaker enrolled
+    // twice was split in two, their names alternating row by row.
+    work.spend(library.len().saturating_mul(library.len()))?;
+    let person = duplicate_profile_groups(library);
+    let observed_voice: Vec<Option<usize>> = observed
+        .iter()
+        .map(|o| {
+            if !opts.library_separates || library.is_empty() {
+                return None;
+            }
+            decisive_profile(&o.embedding, library, opts)
+                .filter(|&p| !row_rejected[o.index][positive_rejection_indices[p]])
+                .map(|p| person[p])
+        })
+        .collect();
+    let voices_differ = |a: usize, b: usize| matches!((observed_voice[a], observed_voice[b]), (Some(x), Some(y)) if x != y);
 
     // ---- 3. stage 1: found the speaker set from rows long enough to trust ---
     //
@@ -984,7 +1014,10 @@ fn attribute_observed_rows_cancellable(
     let founder_labels = average_linkage_matrix_cancellable(
         &founder_sim,
         opts.found_z,
-        |i, j| cannot_link(founder_set[i], founder_set[j]),
+        |i, j| {
+            cannot_link(founder_set[i], founder_set[j])
+                || voices_differ(founder_set[i], founder_set[j])
+        },
         &mut work,
     )?;
     let mut cluster_count = founder_labels.iter().copied().max().map_or(0, |m| m + 1);
@@ -1051,6 +1084,17 @@ fn attribute_observed_rows_cancellable(
     let mut refused_profiles: Vec<std::collections::BTreeSet<String>> =
         vec![Default::default(); rows.len()];
     let mut residual: Vec<usize> = Vec::new();
+    // The enrolled person each founded cluster decisively is, if any. A short
+    // row that is decisively somebody else is not recognised into it.
+    let cluster_voice: Vec<Option<usize>> = centroids
+        .iter()
+        .map(|centroid| {
+            (opts.library_separates && !library.is_empty() && !centroid.is_empty())
+                .then(|| decisive_profile(centroid, library, opts))
+                .flatten()
+                .map(|p| person[p])
+        })
+        .collect();
     for (k, o) in observed.iter().enumerate() {
         work.spend(0)?;
         if verdicts[o.index].reason == Reason::Locked || founder_set.contains(&k) {
@@ -1063,8 +1107,11 @@ fn attribute_observed_rows_cancellable(
         };
         let margin = score - runner.map_or(f32::NEG_INFINITY, |(_, s)| s);
         work.spend(rows.len())?;
+        let another_person =
+            matches!((observed_voice[k], cluster_voice[c]), (Some(x), Some(y)) if x != y);
         if score >= opts.assign_z
             && margin >= opts.assign_z_margin
+            && !another_person
             && row_can_join_cluster(rows, o.index, c, &verdicts, &corroborated)
         {
             verdicts[o.index].cluster = Some(c);
@@ -1560,6 +1607,59 @@ fn row_can_join_cluster(
     })
 }
 
+/// The enrolled profile an embedding decisively matches, by the same test the
+/// naming step applies to a cluster: similar enough on its own, and clear of
+/// the runner-up by the library margin (a runner-up that is the winner's own
+/// voice is not a rival).
+///
+/// Two observations that decisively match DIFFERENT enrolled people are two
+/// people, however alike they sound to each other. Two synthetic voices on the
+/// held-out fixture score as one speaker at the founding bar when cut into
+/// ~1.4 s vendor rows, and the library, which names both correctly on their
+/// own, was only consulted after they had been merged.
+fn decisive_profile(embedding: &[f32], library: &[LibraryProfile], opts: Opts) -> Option<usize> {
+    let mut scored: Vec<(f32, usize)> = library
+        .iter()
+        .enumerate()
+        .map(|(p, (_, profile))| (cosine(embedding, profile), p))
+        .collect();
+    scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let &(score, winner) = scored.first()?;
+    if score < opts.library_similarity {
+        return None;
+    }
+    let rival = scored
+        .iter()
+        .skip(1)
+        .find(|&&(_, p)| cosine(&library[winner].1, &library[p].1) < DUPLICATE_PROFILE_COSINE)
+        .map_or(-1.0, |&(s, _)| s);
+    (score - rival >= opts.library_margin).then_some(winner)
+}
+
+/// For each library profile, one index shared by every enrolment of the same
+/// voice: profiles at or above [`DUPLICATE_PROFILE_COSINE`] to each other,
+/// transitively. The naming step already treats such a runner-up as the same
+/// person; this lets the library's separations agree with it.
+fn duplicate_profile_groups(library: &[LibraryProfile]) -> Vec<usize> {
+    fn root(parent: &mut [usize], mut p: usize) -> usize {
+        while parent[p] != p {
+            parent[p] = parent[parent[p]];
+            p = parent[p];
+        }
+        p
+    }
+    let mut parent: Vec<usize> = (0..library.len()).collect();
+    for a in 0..library.len() {
+        for b in a + 1..library.len() {
+            if cosine(&library[a].1, &library[b].1) >= DUPLICATE_PROFILE_COSINE {
+                let (ra, rb) = (root(&mut parent, a), root(&mut parent, b));
+                parent[ra.max(rb)] = ra.min(rb);
+            }
+        }
+    }
+    (0..library.len()).map(|p| root(&mut parent, p)).collect()
+}
+
 /// A cluster and how well it fits, when one fits at all.
 type ClusterFit = Option<(usize, f32)>;
 
@@ -1735,3 +1835,7 @@ mod saved_safety_tests;
 #[cfg(test)]
 #[path = "row_attribution/integration_review_tests.rs"]
 mod integration_review_tests;
+
+#[cfg(test)]
+#[path = "row_attribution/linkage_tests.rs"]
+mod linkage_tests;
