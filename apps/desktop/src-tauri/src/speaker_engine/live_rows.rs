@@ -84,6 +84,12 @@ pub(crate) struct Row {
     /// The reader's own correction: a session speaker id, or `Some(None)` for
     /// "nobody I can name". Never changed by a pass.
     pub locked: Option<Option<String>>,
+    /// The correction says whose voice this is (a rename, or a merge into a
+    /// surviving speaker), so it votes for the id the row's cluster carries. A
+    /// correction that moved the row away from a speaker who still exists (a
+    /// reader splitting two people) does not: a few moved lines must not
+    /// carry the rest of that voice's lines with them.
+    pub lock_votes: bool,
 }
 
 /// What one pass changed, for the caller to publish.
@@ -248,6 +254,7 @@ impl LiveRowAttributor {
                     },
                     committed_ms,
                     locked: None,
+                    lock_votes: false,
                 });
             }
         }
@@ -255,13 +262,14 @@ impl LiveRowAttributor {
 
     /// The reader corrected a row. `speaker` is a session id, or `None` for an
     /// explicit "unknown". The row shows it at once and no pass changes it.
-    pub(crate) fn lock_row(&mut self, id: &str, speaker: Option<String>) -> bool {
+    pub(crate) fn lock_row(&mut self, id: &str, speaker: Option<String>, votes: bool) -> bool {
         let Some(&i) = self.row_index.get(id) else {
             return false;
         };
         let row = &mut self.rows[i];
         row.display.displayed = speaker.clone();
         row.display.pending = None;
+        row.lock_votes = votes && speaker.is_some();
         row.locked = Some(speaker);
         true
     }
@@ -274,6 +282,7 @@ impl LiveRowAttributor {
         };
         let row = &mut self.rows[i];
         row.locked = None;
+        row.lock_votes = false;
         row.display.displayed = speaker;
         row.display.pending = None;
         true
@@ -518,7 +527,11 @@ impl LiveRowAttributor {
             .filter(|(_, inside)| **inside)
             .map(|((row, cluster), _)| PassRow {
                 weight: (row.end_ms - row.start_ms).max(1) as f64,
-                cluster: *cluster,
+                cluster: if row.locked.is_some() && !row.lock_votes {
+                    None
+                } else {
+                    *cluster
+                },
                 displayed: row.display.displayed.clone(),
                 locked: row.locked.is_some(),
             })
@@ -994,8 +1007,8 @@ mod tests {
             &[verdict(Some(0), None), verdict(Some(0), None)],
             &mut mint,
         );
-        assert!(a.lock_row("r1", Some("M1".into())));
-        assert!(a.lock_row("r2", None));
+        assert!(a.lock_row("r1", Some("M1".into()), false));
+        assert!(a.lock_row("r2", None, false));
         // A correction to a speaker still lends its audio to the pass; only
         // "nobody" takes a unit out of it.
         assert_eq!(a.units_marked_nobody(), vec![false, false, true]);
@@ -1026,8 +1039,8 @@ mod tests {
             &[verdict(Some(0), None), verdict(Some(0), None)],
             &mut mint,
         );
-        assert!(a.lock_row("r0", Some("S1".into())));
-        assert!(a.lock_row("r1", Some("S1".into())));
+        assert!(a.lock_row("r0", Some("S1".into()), true));
+        assert!(a.lock_row("r1", Some("S1".into()), true));
         let u = a.push_unit(6000, 9000);
         a.commit_row("r2", 6000, 9000, vec![(u, 3000)], 9000, None);
         let out = a.settle(
@@ -1045,6 +1058,29 @@ mod tests {
         assert_eq!(
             out.changed_rows,
             vec![("r2".to_string(), Some("S1".to_string()))]
+        );
+    }
+
+    #[test]
+    fn lines_a_reader_moved_to_someone_else_do_not_carry_the_voice_with_them() {
+        // One voice shown as S1. The reader moves the two longest lines to M1
+        // (splitting what they hear as two people), while the pass still puts
+        // them in S1's cluster. S1's own lines stay S1.
+        let mut a = attributor(&[(0, 5000), (5000, 10_000), (10_000, 12_000)]);
+        let mut mint = minter();
+        let all = [
+            verdict(Some(0), None),
+            verdict(Some(0), None),
+            verdict(Some(0), None),
+        ];
+        a.settle(20_000, false, 0, &all, &mut mint);
+        assert!(a.lock_row("r0", Some("M1".into()), false));
+        assert!(a.lock_row("r1", Some("M1".into()), false));
+        let out = a.settle(20_000, false, 0, &all, &mut mint);
+        assert!(out.changed_rows.is_empty(), "{:?}", out.changed_rows);
+        assert_eq!(
+            a.row("r2").unwrap().display.displayed.as_deref(),
+            Some("S1")
         );
     }
 

@@ -11,7 +11,7 @@ mod provider_revision;
 mod row_attribution;
 mod source_identity;
 pub(crate) use provider_revision::ProviderSpeakerSpan;
-pub(crate) use row_attribution::{RowCommit, RowOwner, LOCAL_ROW_MERGE};
+pub(crate) use row_attribution::{FinalPass, RowCommit, RowOwner, LOCAL_ROW_MERGE};
 pub(crate) use source_identity::{AcousticSourceReceipt, SourceCorrectionLane};
 
 use std::{

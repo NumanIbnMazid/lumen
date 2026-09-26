@@ -65,10 +65,19 @@ pub(crate) struct RowAttributionApply {
     pub relabeled: usize,
 }
 
-/// How Stop asks the attributor for its final pass. Returns whether the final
-/// pass was put on the rows while Stop was still waiting and covered the whole
-/// meeting — only then does the saved transcript need nothing more.
-pub(crate) type RowAttributionStop = Box<dyn Fn(std::time::Duration) -> bool + Send + Sync>;
+/// What Stop's request for the attributor's final pass came back with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FinalPass {
+    /// It did not land while Stop waited, or no attributor could run it.
+    Missed,
+    /// It landed, but re-clustered only the recent part of a long meeting.
+    Partial,
+    /// It landed and decided every row of the meeting.
+    Whole,
+}
+
+/// How Stop asks the attributor for its final pass.
+pub(crate) type RowAttributionStop = Box<dyn Fn(std::time::Duration) -> FinalPass + Send + Sync>;
 
 /// Session state the buffer keeps for the attributor.
 #[derive(Default)]
@@ -200,10 +209,13 @@ impl LiveTranscriptBuffer {
             .unwrap_or_else(|e| e.into_inner()) = Some(stop);
     }
 
-    /// Run the attributor's final pass. `true` when it completed, or when no
-    /// attributor is attached to this session. Decided here, on the thread
-    /// that is waiting, never by the attributor: a final pass that finishes
-    /// after Stop gave up must not count.
+    /// Run the attributor's final pass. `true` when it landed (whole or
+    /// windowed), or when no attributor is attached to this session: the
+    /// acoustic drain is then complete. Only a pass over the whole meeting
+    /// marks the session finished, which is what lets Stop skip the post-stop
+    /// pass. Decided here, on the thread that is waiting, never by the
+    /// attributor: a final pass that finishes after Stop gave up must not
+    /// count.
     pub(crate) fn finish_row_attribution(&self, timeout: std::time::Duration) -> bool {
         let stop = {
             let mut slot = self
@@ -215,13 +227,14 @@ impl LiveTranscriptBuffer {
             slot.take()
         };
         match stop {
-            Some(stop) => {
-                let completed = stop(timeout);
-                if completed {
+            Some(stop) => match stop(timeout) {
+                FinalPass::Whole => {
                     self.row_attribution.finished.store(true, Ordering::Release);
+                    true
                 }
-                completed
-            }
+                FinalPass::Partial => true,
+                FinalPass::Missed => false,
+            },
             None => true,
         }
     }
@@ -567,7 +580,7 @@ mod tests {
     fn stop_counts_the_final_pass_only_if_it_landed_and_nothing_came_after() {
         let b = LiveTranscriptBuffer::new("m".into());
         b.set_local_first(true);
-        assert!(b.install_row_attribution(Box::new(|_| false)));
+        assert!(b.install_row_attribution(Box::new(|_| FinalPass::Missed)));
         assert!(!b.finish_row_attribution(std::time::Duration::from_millis(1)));
         assert!(
             !b.row_attribution_finished(),
@@ -576,7 +589,7 @@ mod tests {
 
         let b = LiveTranscriptBuffer::new("m".into());
         b.set_local_first(true);
-        assert!(b.install_row_attribution(Box::new(|_| true)));
+        assert!(b.install_row_attribution(Box::new(|_| FinalPass::Whole)));
         assert!(b.finish_row_attribution(std::time::Duration::from_millis(1)));
         assert!(b.row_attribution_finished());
         // A final committed after the final pass reached no attributor, so the
@@ -594,7 +607,7 @@ mod tests {
             b.take_row_attribution_commits().is_empty(),
             "the grid owned it then"
         );
-        assert!(b.install_row_attribution(Box::new(|_| true)));
+        assert!(b.install_row_attribution(Box::new(|_| FinalPass::Whole)));
         let (late, _) = b.push_final_segment(900, 1_800, "after".into(), None, None, None);
         let commits = b.take_row_attribution_commits();
         assert_eq!(
@@ -605,12 +618,24 @@ mod tests {
     }
 
     #[test]
+    fn a_windowed_final_pass_completes_the_drain_but_keeps_the_post_stop_pass() {
+        let b = LiveTranscriptBuffer::new("m".into());
+        b.set_local_first(true);
+        assert!(b.install_row_attribution(Box::new(|_| FinalPass::Partial)));
+        assert!(
+            b.finish_row_attribution(std::time::Duration::from_millis(1)),
+            "the drain is complete: a long meeting is not a failed Stop"
+        );
+        assert!(!b.row_attribution_finished());
+    }
+
+    #[test]
     fn an_attributor_ready_after_stop_began_never_takes_over() {
         let b = LiveTranscriptBuffer::new("m".into());
         b.set_local_first(true);
         assert!(b.finish_row_attribution(std::time::Duration::from_millis(1)));
         assert!(b.row_attribution_stopping());
-        assert!(!b.install_row_attribution(Box::new(|_| true)));
+        assert!(!b.install_row_attribution(Box::new(|_| FinalPass::Whole)));
         assert!(!b.grid_row_writers_retired());
     }
 
@@ -667,7 +692,7 @@ mod tests {
         let seen = calls.clone();
         b.set_row_attribution_stop(Box::new(move |_| {
             seen.fetch_add(1, Ordering::SeqCst);
-            false
+            FinalPass::Missed
         }));
         assert!(!b.finish_row_attribution(std::time::Duration::from_millis(1)));
         assert!(b.finish_row_attribution(std::time::Duration::from_millis(1)));

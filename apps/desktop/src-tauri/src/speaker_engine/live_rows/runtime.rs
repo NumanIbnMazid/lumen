@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use super::{LiveRowAttributor, PassOutcome};
-use crate::live_transcript_buffer::{LiveTranscriptBuffer, RowCommit, RowOwner};
+use crate::live_transcript_buffer::{FinalPass, LiveTranscriptBuffer, RowCommit, RowOwner};
 use crate::speaker_engine::embedder::{self, SpeakerEmbedder};
 use crate::speaker_engine::row_attribution::{self, LibraryEvidence, Opts};
 use crate::speaker_engine::turn_audio::TurnAudioTap;
@@ -47,9 +47,9 @@ enum Message {
 
 /// Stop's request for the final pass.
 struct FinalRequest {
-    /// Told whether the final pass was put on the rows while Stop still waited
-    /// and decided every row of the meeting.
-    done: mpsc::Sender<bool>,
+    /// Told whether the final pass was put on the rows while Stop still
+    /// waited, and whether it covered the whole meeting.
+    done: mpsc::Sender<FinalPass>,
     /// True while Stop waits. The final pass is published only while holding
     /// this lock with the flag still set, and Stop clears it under the lock
     /// when it gives up — so an answer that arrives late is dropped instead of
@@ -178,8 +178,21 @@ impl Session {
             };
             if owner.locked {
                 if row.locked.as_ref() != Some(&owner.speaker_id) {
+                    // A correction confirms a voice when it keeps the row's
+                    // speaker (a rename) or re-points it from a speaker that
+                    // no longer exists (a merge). Moving it away from a
+                    // speaker who still exists is a split, which must not
+                    // pull that speaker's other lines along.
+                    let shown = row.display.displayed.clone();
+                    let merged_away = shown.as_deref().is_some_and(|id| !exists(id));
+                    let votes = shown == owner.speaker_id || merged_away;
+                    if let (true, Some(from), Some(to)) =
+                        (merged_away, shown.as_ref(), owner.speaker_id.as_ref())
+                    {
+                        renames.push((from.clone(), to.clone()));
+                    }
                     self.attributor
-                        .lock_row(&owner.id, owner.speaker_id.clone());
+                        .lock_row(&owner.id, owner.speaker_id.clone(), votes);
                 }
                 continue;
             }
@@ -254,7 +267,7 @@ struct FinishHandle {
 }
 
 impl FinishHandle {
-    fn finish(&self, timeout: Duration) -> bool {
+    fn finish(&self, timeout: Duration) -> FinalPass {
         let (done, done_rx) = mpsc::channel();
         let waiting = Arc::new(Mutex::new(true));
         let request = FinalRequest {
@@ -262,16 +275,16 @@ impl FinishHandle {
             waiting: Arc::clone(&waiting),
         };
         if self.tx.send(Message::Finish(request)).is_err() {
-            return false;
+            return FinalPass::Missed;
         }
-        if let Ok(completed) = done_rx.recv_timeout(timeout) {
-            return completed;
+        if let Ok(result) = done_rx.recv_timeout(timeout) {
+            return result;
         }
         // Give up. If the attributor is publishing right now this waits for
         // those few in-memory writes and reports them; otherwise its answer,
         // whenever it comes, is dropped.
         *waiting.lock().unwrap_or_else(|e| e.into_inner()) = false;
-        done_rx.try_recv().unwrap_or(false)
+        done_rx.try_recv().unwrap_or(FinalPass::Missed)
     }
 }
 
@@ -395,7 +408,7 @@ fn run(
         };
         let Some(buf) = buffer.upgrade() else {
             if let Some(request) = request {
-                let _ = request.done.send(false);
+                let _ = request.done.send(FinalPass::Missed);
             }
             return;
         };
@@ -405,9 +418,9 @@ fn run(
             }
             continue;
         };
-        let completed = match tick(&mut session, &buf, &tap, &embedder, true) {
-            Tick::Idle => true,
-            Tick::Refused => false,
+        let result = match tick(&mut session, &buf, &tap, &embedder, true) {
+            Tick::Idle => FinalPass::Whole,
+            Tick::Refused => FinalPass::Missed,
             Tick::Pass(outcome) => {
                 let waiting = request.waiting.lock().unwrap_or_else(|e| e.into_inner());
                 if !*waiting {
@@ -416,13 +429,16 @@ fn run(
                 publish(&buf, &outcome);
                 // Rows before a bounded window kept what they showed; the
                 // whole-meeting pass after Stop still has something to add.
-                let _ = request
-                    .done
-                    .send(session.attributor.last_pass_covered_all());
+                let result = if session.attributor.last_pass_covered_all() {
+                    FinalPass::Whole
+                } else {
+                    FinalPass::Partial
+                };
+                let _ = request.done.send(result);
                 return;
             }
         };
-        let _ = request.done.send(completed);
+        let _ = request.done.send(result);
         return;
     }
 }
@@ -635,7 +651,7 @@ mod tests {
             if !*waiting {
                 return false;
             }
-            let _ = request.done.send(true);
+            let _ = request.done.send(FinalPass::Whole);
             true
         });
         (FinishHandle { tx }, thread)
@@ -644,14 +660,14 @@ mod tests {
     #[test]
     fn a_final_pass_in_time_counts() {
         let (handle, thread) = fake_attributor(Duration::from_millis(1));
-        assert!(handle.finish(Duration::from_secs(5)));
+        assert_eq!(handle.finish(Duration::from_secs(5)), FinalPass::Whole);
         assert!(thread.join().unwrap(), "it published");
     }
 
     #[test]
     fn a_final_pass_after_stop_gave_up_is_dropped_not_published() {
         let (handle, thread) = fake_attributor(Duration::from_millis(300));
-        assert!(!handle.finish(Duration::from_millis(20)));
+        assert_eq!(handle.finish(Duration::from_millis(20)), FinalPass::Missed);
         assert!(
             !thread.join().unwrap(),
             "a late answer must not reach the rows"
@@ -662,14 +678,17 @@ mod tests {
     fn a_dead_attributor_reports_no_final_pass() {
         let (tx, rx) = mpsc::channel::<Message>();
         drop(rx);
-        assert!(!FinishHandle { tx }.finish(Duration::from_millis(10)));
+        assert_eq!(
+            FinishHandle { tx }.finish(Duration::from_millis(10)),
+            FinalPass::Missed
+        );
     }
 
     #[test]
     fn a_crashed_attributor_hands_rows_back_to_the_grid() {
         let buffer = Arc::new(LiveTranscriptBuffer::new("m".into()));
         buffer.set_local_first(true);
-        assert!(buffer.install_row_attribution(Box::new(|_| true)));
+        assert!(buffer.install_row_attribution(Box::new(|_| FinalPass::Whole)));
         assert!(buffer.grid_row_writers_retired());
         let weak = Arc::downgrade(&buffer);
         let crashed = std::thread::spawn(move || {
