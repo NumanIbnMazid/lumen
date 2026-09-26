@@ -172,6 +172,7 @@ interface TranscriptStore {
   /** `isActive=true` (live) wins; the store keeps the fastest cadence across consumers. */
   activeRefcount: number;
   pollTimer: ReturnType<typeof setInterval> | null;
+  /** The interval `pollTimer` runs at; `null` while no timer runs (idle or hidden). */
   pollIntervalMs: number | null;
   unlistens: Array<() => void>;
   /** Latched timestamp of the last cloud sync we already reconciled against. */
@@ -614,15 +615,23 @@ function applyPartial(store: TranscriptStore, payload: TranscriptSegment): void 
 }
 
 function setPollInterval(store: TranscriptStore, ms: number | null): void {
-  if (store.pollIntervalMs === ms) return;
-  store.pollIntervalMs = ms;
+  // Record only an interval that is actually running. The recording window is
+  // built hidden at launch, so its store asks for the live poll before the
+  // window is shown; remembering that request as "already polling" made the
+  // call on becoming visible a no-op, and that window never polled at all —
+  // a name the engine gave a line on screen then waited for an unrelated full
+  // refresh (LUM-0295).
+  const armed =
+    ms != null && typeof document !== 'undefined' && document.visibilityState === 'visible'
+      ? ms
+      : null;
+  if (store.pollIntervalMs === armed) return;
+  store.pollIntervalMs = armed;
   if (store.pollTimer) {
     clearInterval(store.pollTimer);
     store.pollTimer = null;
   }
-  if (ms != null && typeof document !== 'undefined' && document.visibilityState === 'visible') {
-    store.pollTimer = setInterval(() => pollDelta(store), ms);
-  }
+  if (armed != null) store.pollTimer = setInterval(() => pollDelta(store), armed);
 }
 
 function recomputePollInterval(store: TranscriptStore): void {

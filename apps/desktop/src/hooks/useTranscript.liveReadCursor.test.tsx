@@ -169,3 +169,38 @@ it('keeps the saved-transcript poll on the newest cursor', async () => {
   expect(sinceCursors.length).toBeGreaterThan(0);
   expect(sinceCursors.every((cursor) => cursor >= 1_000)).toBe(true);
 }, 10_000);
+
+it('starts the live poll when a window built hidden is shown (the recording window)', async () => {
+  let visibility: DocumentVisibilityState = 'hidden';
+  const descriptor = Object.getOwnPropertyDescriptor(Document.prototype, 'visibilityState');
+  Object.defineProperty(document, 'visibilityState', {
+    configurable: true,
+    get: () => visibility,
+  });
+  try {
+    backend.push(row(1, 1_000));
+    act(() => root.render(<Probe live />));
+    await flush(20);
+    const first = backend[0];
+    if (!first) throw new Error('missing first row');
+    first.speaker_id = 'cluster-a';
+    first.speaker_updated_at = 1_500;
+    first.speaker_update_reason = 'local_row_attribution';
+    await flush(500);
+    // Hidden: no poll ran, so the name is not on screen yet.
+    expect(sinceCursors).toHaveLength(0);
+
+    visibility = 'visible';
+    act(() => {
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    await flush(500);
+
+    expect(sinceCursors.length).toBeGreaterThan(0);
+    expect(speakerOf('live-row-1')).toBe('cluster-a');
+  } finally {
+    // biome-ignore lint/performance/noDelete: restore the prototype getter
+    delete (document as unknown as Record<string, unknown>).visibilityState;
+    if (descriptor) Object.defineProperty(Document.prototype, 'visibilityState', descriptor);
+  }
+});
