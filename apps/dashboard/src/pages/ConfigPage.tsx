@@ -11,6 +11,7 @@ import { PageHeader } from '../components/ui/PageHeader.js';
 import { Spinner } from '../components/ui/Spinner.js';
 import { useAdminData } from '../hooks/useAdminData.js';
 import { resetGlobalConfig, updateGlobalConfig } from '../lib/admin-api.js';
+import { speakerIdentitySourcePatch } from '../lib/speaker-identity-patch.js';
 
 export function ConfigPage() {
   const { data, loading, reload } = useAdminData();
@@ -62,9 +63,7 @@ export function ConfigPage() {
         ...(val('localContextAdvanceMs')
           ? { localContextAdvanceMs: Number(val('localContextAdvanceMs')) }
           : {}),
-        ...(val('speakerIdentitySource')
-          ? { speakerIdentitySource: val('speakerIdentitySource') as 'vendor' | 'local' }
-          : {}),
+        ...speakerIdentitySourcePatch(val('speakerIdentitySource'), cfg.speakerIdentitySource),
         sonioxEndpointing: {
           enabled: endpointEnabled,
           latencyAdjustmentLevel: Number(endpointVal('latencyAdjustmentLevel', 2)),
@@ -284,16 +283,17 @@ export function ConfigPage() {
             />
           </FormField>
           <FormField
-            label="Speaker identity source"
-            hint="Local is the DER-gated default and consolidates vendor label churn on device. Select vendor only as an immediate rollback to raw cloud diarization labels."
+            label="Speaker diarization"
+            hint="Choose who separates speakers, independently of the transcription provider. Saved voice profiles and confirmed names are shared across both modes. Applies to new recordings."
           >
             <Select
+              aria-label="Speaker diarization"
               value={val('speakerIdentitySource')}
               onChange={(e) => setDraft((d) => ({ ...d, speakerIdentitySource: e.target.value }))}
             >
               <option value="">— plan default —</option>
-              <option value="local">Local acoustic engine (recommended)</option>
-              <option value="vendor">Vendor diarization labels (rollback)</option>
+              <option value="local">Local acoustic engine</option>
+              <option value="vendor">Speech provider</option>
             </Select>
           </FormField>
           <FormField

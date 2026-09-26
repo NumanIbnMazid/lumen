@@ -29,6 +29,8 @@ pub mod embedder;
 pub mod embedding_worker;
 pub mod fbank;
 pub mod gates;
+mod library_match;
+mod library_seed;
 pub mod offline_enroll;
 pub mod reference_cohort;
 pub mod row_attribution;
@@ -41,6 +43,7 @@ use std::ops::{Deref, DerefMut};
 use std::sync::{RwLock, RwLockWriteGuard};
 
 use crate::db::SpeakerRow;
+use library_match::{BorrowedLibraryMatch, LibraryMatchContext, LibraryMatchScratch};
 
 /// Speechmatics enrollment wire-label prefix: `lumen-{voice_profile_id}`.
 pub const ENROLLMENT_WIRE_LABEL_PREFIX: &str = "lumen-";
@@ -222,6 +225,13 @@ pub struct ClusterRowEvidence {
     pub duration_ms: i64,
 }
 
+/// The refusal and its version are captured under the same engine lock.
+#[derive(Debug)]
+pub(crate) struct SourceIdentityConflict {
+    pub(crate) cluster_id: String,
+    pub(crate) revision: (u64, u64),
+}
+
 /// Outcome of feeding a turn embedding to a label (LUM-0055).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TurnEmbeddingOutcome {
@@ -230,6 +240,12 @@ pub struct TurnEmbeddingOutcome {
     /// A fresh cluster was forked: the audio says this label now carries a
     /// different physical voice than the cluster's established centroid.
     pub forked: bool,
+}
+
+pub(crate) enum SourceIdentityDecision {
+    Retain,
+    Assign(String),
+    Withdraw,
 }
 
 /// Verdict of an acoustic voice-library match for a cluster (LUM-0055
@@ -311,9 +327,42 @@ pub(crate) const MAX_ROUTED_LABELS: usize = 256;
 pub(crate) const MAX_FORK_DIVERGENCE_STREAKS: usize = 256;
 pub(crate) const MAX_ENGINE_KEY_BYTES: usize = 64;
 pub(crate) const MAX_BOUNDARY_ENGINE_PROJECTION_BYTES: usize = 384 * 1024;
+/// Fixed numeric matcher scratch reserved before any planner engine read lock.
+pub(crate) const MAX_BOUNDARY_LIBRARY_SCRATCH_BYTES: usize = 64 * 1024;
 
 fn bounded_engine_key(value: &str) -> bool {
     !value.is_empty() && value.len() <= MAX_ENGINE_KEY_BYTES && value.is_ascii()
+}
+
+/// Admission only for bounded planner reads; the library itself is retained.
+/// Check borrowed keys before any matcher hashes them repeatedly.
+fn boundary_library_key_work<'a>(
+    st: &EngineState,
+    candidates: impl Iterator<Item = &'a str>,
+) -> Result<usize, BoundaryPlanError> {
+    let mut work = st.profile_embeddings.capacity();
+    for key in st.profile_embeddings.keys() {
+        if key.len() > MAX_ENGINE_KEY_BYTES {
+            return Err(BoundaryPlanError::OverCapacity);
+        }
+        work = work.saturating_add(key.len());
+    }
+    for id in candidates {
+        if id.len() > MAX_ENGINE_KEY_BYTES {
+            return Err(BoundaryPlanError::OverCapacity);
+        }
+        work = work.saturating_add(1);
+        if let Some(profile) = st.clusters.get(id).and_then(|c| c.identity.profile_id()) {
+            if profile.len() > MAX_ENGINE_KEY_BYTES {
+                return Err(BoundaryPlanError::OverCapacity);
+            }
+            work = work.saturating_add(profile.len());
+        }
+    }
+    if work > 800_000 {
+        return Err(BoundaryPlanError::OverCapacity);
+    }
+    Ok(work)
 }
 
 struct EngineState {
@@ -321,6 +370,7 @@ struct EngineState {
     global_write_epoch: u64,
     /// Non-wrapping dependency epoch for acoustic assignment inputs only.
     acoustic_assignment_epoch: u64,
+    library_identity_epoch: u64,
     clusters: HashMap<String, Cluster>,
     alias_index: HashMap<String, String>,
     /// Labels whose alias was explicitly re-pointed (line correction or
@@ -361,6 +411,8 @@ struct EngineState {
     /// learning): embeddings the user asserted are NOT this profile's voice.
     /// Seeded from the DB at session start; grown by corrections.
     profile_negatives: HashMap<String, Vec<Vec<f32>>>,
+    /// Bounded session corrections survive stale refreshes and persistence drains.
+    session_profile_negatives: HashMap<String, Vec<Vec<f32>>>,
     /// Correction-time negatives awaiting persistence — drained by the
     /// caller (pipeline) which owns DB I/O.
     pending_negative_persist: Vec<(String, Vec<f32>)>,
@@ -381,6 +433,7 @@ struct EngineWriteGuard<'a> {
     state: RwLockWriteGuard<'a, EngineState>,
     next_global_epoch: u64,
     next_assignment_epoch: Option<u64>,
+    next_library_identity_epoch: Option<u64>,
 }
 
 impl Deref for EngineWriteGuard<'_> {
@@ -400,6 +453,9 @@ impl DerefMut for EngineWriteGuard<'_> {
 impl Drop for EngineWriteGuard<'_> {
     fn drop(&mut self) {
         self.state.global_write_epoch = self.next_global_epoch;
+        if let Some(next) = self.next_library_identity_epoch {
+            self.state.library_identity_epoch = next;
+        }
         if let Some(next) = self.next_assignment_epoch {
             self.state.acoustic_assignment_epoch = next;
         }
@@ -481,6 +537,7 @@ pub(crate) struct BoundaryAcousticCandidate {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct BoundaryEngineProjection {
     pub(crate) assignment_epoch: u64,
+    pub(crate) library_identity_epoch: u64,
     pub(crate) next_acoustic_ordinal: u32,
     pub(crate) candidates: Vec<BoundaryAcousticCandidate>,
     pub(crate) cluster_count: usize,
@@ -506,7 +563,7 @@ enum BoundaryEngineOperation {
     },
     Insert {
         id: String,
-        cluster: Cluster,
+        cluster: Box<Option<Cluster>>,
         alias_label: String,
         alias_target: String,
     },
@@ -515,6 +572,7 @@ enum BoundaryEngineOperation {
 #[derive(Debug)]
 pub(crate) struct BoundaryEnginePlan {
     expected_assignment_epoch: u64,
+    expected_library_identity_epoch: u64,
     expected_next_acoustic_ordinal: u32,
     planned_next_acoustic_ordinal: u32,
     expected_cluster_count: usize,
@@ -538,17 +596,20 @@ pub(crate) struct SealedBoundaryEngineCommit<'a> {
     plan: BoundaryEnginePlan,
     next_global_epoch: u64,
     next_assignment_epoch: u64,
+    next_library_identity_epoch: u64,
     applied: bool,
 }
 
 pub(crate) struct BoundaryEngineGarbage {
     displaced_pending_voices: Option<Vec<Vec<f32>>>,
+    retired_insert_boxes: [Option<Box<Option<Cluster>>>; 2],
 }
 
 impl BoundaryEngineGarbage {
     fn empty() -> Self {
         Self {
             displaced_pending_voices: None,
+            retired_insert_boxes: std::array::from_fn(|_| None),
         }
     }
 }
@@ -586,8 +647,7 @@ impl SealedBoundaryEngineCommit<'_> {
         }
         let mut garbage = BoundaryEngineGarbage::empty();
         let mut operation_count = 0usize;
-        #[allow(clippy::unused_enumerate_index)]
-        for (_index, operation) in self.plan.operations.iter_mut().enumerate() {
+        for (index, operation) in self.plan.operations.iter_mut().enumerate() {
             let Some(operation) = operation.take() else {
                 continue;
             };
@@ -610,21 +670,27 @@ impl SealedBoundaryEngineCommit<'_> {
                 }
                 BoundaryEngineOperation::Insert {
                     id,
-                    cluster,
+                    mut cluster,
                     alias_label,
                     alias_target,
                 } => {
-                    debug_assert!(self.state.clusters.insert(id, cluster).is_none());
-                    debug_assert!(self
-                        .state
-                        .alias_index
-                        .insert(alias_label, alias_target)
-                        .is_none());
+                    let previous_cluster = self.state.clusters.insert(
+                        id,
+                        cluster
+                            .take()
+                            .expect("sealed insertion cluster prevalidated"),
+                    );
+                    let previous_alias = self.state.alias_index.insert(alias_label, alias_target);
+                    debug_assert!(previous_cluster.is_none());
+                    debug_assert!(previous_alias.is_none());
+                    // The allocation belongs to planning; retire its empty
+                    // owner after the coordinator releases every commit lock.
+                    garbage.retired_insert_boxes[index] = Some(cluster);
                 }
             }
             #[cfg(test)]
             {
-                allocation_marks[_index + 1] =
+                allocation_marks[index + 1] =
                     crate::live_transcript_buffer::boundary_commit_allocations::count();
             }
         }
@@ -662,6 +728,7 @@ impl Drop for SealedBoundaryEngineCommit<'_> {
         if self.applied {
             self.state.global_write_epoch = self.next_global_epoch;
             self.state.acoustic_assignment_epoch = self.next_assignment_epoch;
+            self.state.library_identity_epoch = self.next_library_identity_epoch;
         }
     }
 }
@@ -827,6 +894,7 @@ impl SpeakerEngine {
             state: RwLock::new(EngineState {
                 global_write_epoch: 0,
                 acoustic_assignment_epoch: 0,
+                library_identity_epoch: 0,
                 clusters: HashMap::with_capacity(MAX_SESSION_CLUSTERS),
                 alias_index: HashMap::with_capacity(MAX_ALIAS_ENTRIES),
                 routed_labels: HashSet::with_capacity(MAX_ROUTED_LABELS),
@@ -839,6 +907,7 @@ impl SpeakerEngine {
                 profile_embeddings: HashMap::new(),
                 profile_names: HashMap::new(),
                 profile_negatives: HashMap::new(),
+                session_profile_negatives: HashMap::new(),
                 pending_negative_persist: Vec::new(),
                 acoustic_enrolled: HashSet::new(),
             }),
@@ -855,7 +924,7 @@ impl SpeakerEngine {
         self.state.write().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn write_checked(&self, assignment: bool) -> Option<EngineWriteGuard<'_>> {
+    fn write_checked(&self, assignment: bool, library: bool) -> Option<EngineWriteGuard<'_>> {
         let state = self.state_write_lock();
         if state.clusters.len() > MAX_SESSION_CLUSTERS {
             return None;
@@ -866,19 +935,29 @@ impl SpeakerEngine {
         } else {
             None
         };
+        let next_library_identity_epoch = if assignment || library {
+            Some(state.library_identity_epoch.checked_add(1)?)
+        } else {
+            None
+        };
         Some(EngineWriteGuard {
             state,
             next_global_epoch,
             next_assignment_epoch,
+            next_library_identity_epoch,
         })
     }
 
     fn write_assignment(&self) -> Option<EngineWriteGuard<'_>> {
-        self.write_checked(true)
+        self.write_checked(true, true)
     }
 
     fn write_metadata(&self) -> Option<EngineWriteGuard<'_>> {
-        self.write_checked(false)
+        self.write_checked(false, false)
+    }
+
+    fn write_library(&self) -> Option<EngineWriteGuard<'_>> {
+        self.write_checked(false, true)
     }
 
     /// Legacy databases may contain sessions produced before the hard cluster
@@ -887,6 +966,29 @@ impl SpeakerEngine {
     /// is not a special case.
     fn legacy_cluster_state_over_capacity(&self) -> bool {
         self.read().clusters.len() > MAX_SESSION_CLUSTERS
+    }
+
+    /// Restore a historical centroid for migration/withdrawal regression tests.
+    /// Live callers must use admission-checked observation APIs.
+    #[cfg(test)]
+    pub(crate) fn restore_historical_embedding_for_test(
+        &self,
+        id: &str,
+        mut embedding: Vec<f32>,
+        observations: u32,
+    ) {
+        assert!(observations > 0 && is_usable_embedding(&embedding));
+        l2_normalize(&mut embedding);
+        let mut st = self.write_assignment().unwrap();
+        let c = st.clusters.get_mut(id).unwrap();
+        c.embedding = Some(embedding);
+        c.embedding_count = observations;
+    }
+
+    /// Nonallocating dependency check for the prepared late row transaction.
+    pub(crate) fn acoustic_assignment_epoch(&self) -> (u64, u64) {
+        let st = self.read();
+        (st.acoustic_assignment_epoch, st.library_identity_epoch)
     }
 
     pub(crate) fn snapshot_local_boundary_candidates(
@@ -948,6 +1050,7 @@ impl SpeakerEngine {
         );
         Ok(BoundaryEngineProjection {
             assignment_epoch: state.acoustic_assignment_epoch,
+            library_identity_epoch: state.library_identity_epoch,
             next_acoustic_ordinal: state.next_acoustic_ordinal,
             candidates,
             cluster_count: state.clusters.len(),
@@ -973,6 +1076,11 @@ impl SpeakerEngine {
             self.match_threshold,
             inputs,
             cancelled,
+            &mut |assignment, library, candidates, input, visits| {
+                self.boundary_library_eligibility(
+                    assignment, library, candidates, input, visits, cancelled,
+                )
+            },
         )
     }
 
@@ -985,6 +1093,13 @@ impl SpeakerEngine {
         match_threshold: f32,
         inputs: [Option<BoundaryEmbeddingInput>; 2],
         cancelled: &dyn crate::live_transcript_buffer::BoundaryCancellation,
+        guard: &mut impl FnMut(
+            u64,
+            u64,
+            &[BoundaryAcousticCandidate],
+            &BoundaryEmbeddingInput,
+            &mut usize,
+        ) -> Result<[bool; MAX_SESSION_CLUSTERS], BoundaryPlanError>,
     ) -> Result<BoundaryEnginePlan, BoundaryPlanError> {
         if inputs.iter().all(Option::is_none) {
             return Err(BoundaryPlanError::UnsupportedEmbedding);
@@ -1012,6 +1127,13 @@ impl SpeakerEngine {
                 return Err(BoundaryPlanError::UnsupportedEmbedding);
             }
             l2_normalize(input.embedding.as_mut_slice());
+            let allowed = guard(
+                projection.assignment_epoch,
+                projection.library_identity_epoch,
+                &simulated,
+                &input,
+                &mut primitive_visits,
+            )?;
             let mut best: Option<(f32, usize)> = None;
             for (candidate_index, candidate) in simulated.iter().enumerate() {
                 primitive_visits = primitive_visits
@@ -1022,6 +1144,9 @@ impl SpeakerEngine {
                 }
                 if primitive_visits % 64 == 0 && cancelled.cancelled() {
                     return Err(BoundaryPlanError::Cancelled);
+                }
+                if !allowed[candidate_index] {
+                    continue;
                 }
                 if candidate.centroid.as_slice().len() != input.embedding.as_slice().len() {
                     continue;
@@ -1050,6 +1175,15 @@ impl SpeakerEngine {
                         candidate.observations = count
                             .checked_add(1)
                             .ok_or(BoundaryPlanError::RevisionExhausted)?;
+                        if let Some(created) = inserts
+                            .iter_mut()
+                            .flatten()
+                            .find(|c| c.id == candidate.id.as_str())
+                        {
+                            created.embedding = Some(candidate.centroid.to_vec());
+                            created.embedding_count = candidate.observations;
+                            continue;
+                        }
                         if let Some(existing) = replacements
                             .iter_mut()
                             .flatten()
@@ -1157,12 +1291,14 @@ impl SpeakerEngine {
                 id: id.clone(),
                 alias_label: cluster.label.clone(),
                 alias_target: id,
-                cluster,
+                cluster: Box::new(Some(cluster)),
             });
             operation_index += 1;
         }
         let owned_bytes = projection
             .bytes
+            .saturating_add(insert_count * std::mem::size_of::<Option<Cluster>>())
+            .saturating_add(MAX_BOUNDARY_LIBRARY_SCRATCH_BYTES)
             .saturating_add(
                 simulated
                     .iter()
@@ -1184,6 +1320,7 @@ impl SpeakerEngine {
         }
         Ok(BoundaryEnginePlan {
             expected_assignment_epoch: projection.assignment_epoch,
+            expected_library_identity_epoch: projection.library_identity_epoch,
             expected_next_acoustic_ordinal: projection.next_acoustic_ordinal,
             planned_next_acoustic_ordinal: next_acoustic_ordinal,
             expected_cluster_count: projection.cluster_count,
@@ -1216,6 +1353,7 @@ impl SpeakerEngine {
             .checked_add(1)
             .ok_or(BoundaryCommitError::Exhausted)?;
         if state.acoustic_assignment_epoch != plan.expected_assignment_epoch
+            || state.library_identity_epoch != plan.expected_library_identity_epoch
             || state.next_acoustic_ordinal != plan.expected_next_acoustic_ordinal
             || state.clusters.len() != plan.expected_cluster_count
             || state.alias_index.len() != plan.expected_alias_count
@@ -1251,11 +1389,16 @@ impl SpeakerEngine {
                 _ => {}
             }
         }
+        let next_library_identity_epoch = state
+            .library_identity_epoch
+            .checked_add(1)
+            .ok_or(BoundaryCommitError::Exhausted)?;
         Ok(SealedBoundaryEngineCommit {
             state,
             plan,
             next_global_epoch,
             next_assignment_epoch,
+            next_library_identity_epoch,
             applied: false,
         })
     }
@@ -1582,11 +1725,21 @@ impl SpeakerEngine {
     ///
     /// Never creates a cluster for an unseen label: embeddings trail finals,
     /// so a missing label means the turn was already superseded.
+    #[cfg(test)]
     pub fn observe_turn_embedding(
         &self,
         label: &str,
         embedding: &[f32],
     ) -> Option<TurnEmbeddingOutcome> {
+        self.observe_turn_embedding_with_conflict(label, embedding)?
+            .ok()
+    }
+
+    pub(crate) fn observe_turn_embedding_with_conflict(
+        &self,
+        label: &str,
+        embedding: &[f32],
+    ) -> Option<Result<TurnEmbeddingOutcome, SourceIdentityConflict>> {
         if self.legacy_cluster_state_over_capacity() || !is_usable_embedding(embedding) {
             return None;
         }
@@ -1596,17 +1749,31 @@ impl SpeakerEngine {
 
         let mut st = self.write_assignment()?;
         let label_key = label.trim().to_string();
+        let incoming_profile = self.confident_incoming_profile(&st, &incoming);
+        let refused = st.clusters.get(&cluster_id).is_some_and(|c| {
+            !self.library_allows_cluster_observation(&st, c, &incoming, incoming_profile.as_deref())
+        });
+        if refused
+            && (st.routed_labels.contains(&label_key)
+                || st
+                    .clusters
+                    .get(&cluster_id)
+                    .is_some_and(|c| matches!(c.identity, Identity::Manual { .. })))
+        {
+            return None;
+        }
         let divergent = !st.routed_labels.contains(&label_key)
             && st.clusters.get(&cluster_id).is_some_and(|c| {
-                c.embedding.as_deref().is_some_and(|centroid| {
-                    gates::should_fork_on_embedding(
-                        gates::CentroidEvidence {
-                            centroid,
-                            count: c.embedding_count,
-                        },
-                        &incoming,
-                    )
-                })
+                refused
+                    || c.embedding.as_deref().is_some_and(|centroid| {
+                        gates::should_fork_on_embedding(
+                            gates::CentroidEvidence {
+                                centroid,
+                                count: c.embedding_count,
+                            },
+                            &incoming,
+                        )
+                    })
             });
 
         if divergent {
@@ -1622,10 +1789,16 @@ impl SpeakerEngine {
                      (streak {streak} < {}); centroid untouched",
                     gates::MIN_CONSECUTIVE_DIVERGENT_TURNS_FOR_FORK,
                 );
-                return Some(TurnEmbeddingOutcome {
+                if refused {
+                    return Some(Err(SourceIdentityConflict {
+                        cluster_id,
+                        revision: (st.next_assignment_epoch?, st.next_library_identity_epoch?),
+                    }));
+                }
+                return Some(Ok(TurnEmbeddingOutcome {
                     cluster_id,
                     forked: false,
-                });
+                }));
             }
             st.fork_divergence_streak.remove(&label_key);
             let fork_label = Self::next_fork_label(&st)?;
@@ -1645,10 +1818,10 @@ impl SpeakerEngine {
                  distinct from the cluster centroid — vendor writing two voices \
                  under one label)",
             );
-            return Some(TurnEmbeddingOutcome {
+            return Some(Ok(TurnEmbeddingOutcome {
                 cluster_id: fork_id,
                 forked: true,
-            });
+            }));
         }
         // Same-voice (or unsure) turn: any divergence streak is broken.
         st.fork_divergence_streak.remove(&label_key);
@@ -1678,10 +1851,10 @@ impl SpeakerEngine {
                 return None;
             }
         }
-        Some(TurnEmbeddingOutcome {
+        Some(Ok(TurnEmbeddingOutcome {
             cluster_id,
             forked: false,
-        })
+        }))
     }
 
     /// Acoustic-first assignment (LUM-0066) for a turn that has NO usable
@@ -1716,6 +1889,7 @@ impl SpeakerEngine {
     /// The legacy ungated entry point stays: it is the baseline the offline
     /// sweep and most engine tests are written against. Live paths (the
     /// embedding worker, and the offline legs that model it) use this one.
+    #[cfg(test)]
     pub fn assign_turn_acoustically_corroborated(&self, embedding: &[f32]) -> AcousticAssignment {
         match self.assign_turn_acoustically_inner(embedding, false, false, true) {
             InnerAssignment::Matched(id) => AcousticAssignment::Matched(id),
@@ -1997,6 +2171,12 @@ impl SpeakerEngine {
         let Some(mut st) = self.write_assignment() else {
             return false;
         };
+        let profile = self.confident_incoming_profile(&st, &incoming);
+        if st.clusters.get(cluster_id).is_some_and(|cluster| {
+            !self.library_allows_cluster_observation(&st, cluster, &incoming, profile.as_deref())
+        }) {
+            return false;
+        }
         let Some(cluster) = st.clusters.get_mut(cluster_id) else {
             return false;
         };
@@ -2033,6 +2213,395 @@ impl SpeakerEngine {
         true
     }
 
+    /// A clean re-extraction is evidence about one source, not a second
+    /// independent observation to add to the meeting centroid.
+    pub(crate) fn source_identity_decision(
+        &self,
+        previous: &str,
+        incoming: &[f32],
+        expected: (u64, u64),
+    ) -> Option<SourceIdentityDecision> {
+        if self.legacy_cluster_state_over_capacity() || !is_usable_embedding(incoming) {
+            return None;
+        }
+        let state = self.read();
+        if (
+            state.acoustic_assignment_epoch,
+            state.library_identity_epoch,
+        ) != expected
+        {
+            return None;
+        }
+        let old = state.clusters.get(previous)?;
+        if matches!(old.identity, Identity::Manual { .. }) {
+            return None;
+        }
+        // A dimension mismatch is malformed evidence, not an unfamiliar voice.
+        // The matcher reports dissimilarity for it, which must not withdraw an
+        // otherwise valid source identity.
+        if old.embedding.as_ref()?.len() != incoming.len() {
+            return None;
+        }
+        // This is the actual naming verdict, including cohort normalization,
+        // negatives and duplicate profiles. The stronger incoming-veto helper
+        // serves a different question and must not add a second raw floor here.
+        let source_match = |embedding: &[f32]| {
+            self.acoustic_library_match_embedding(
+                &state,
+                embedding,
+                1,
+                state
+                    .profile_embeddings
+                    .iter()
+                    .map(|(id, vector)| (id.as_str(), vector.as_slice())),
+                state.profile_embeddings.len(),
+            )
+        };
+        let source_profile = |embedding: &[f32]| match source_match(embedding) {
+            LibraryMatchVerdict::Match { profile_id, .. } => Some(profile_id),
+            _ => None,
+        };
+        let old_profile = old
+            .identity
+            .profile_id()
+            .map(str::to_string)
+            .or_else(|| source_profile(old.embedding.as_deref()?))?;
+        let incoming_profile = match source_match(incoming) {
+            LibraryMatchVerdict::Match { profile_id, .. } => profile_id,
+            LibraryMatchVerdict::Unknown => return Some(SourceIdentityDecision::Withdraw),
+            LibraryMatchVerdict::NoEvidence => return None,
+        };
+        if incoming_profile == old_profile
+            || gates::cosine_similarity(
+                state.profile_embeddings.get(&incoming_profile)?,
+                state.profile_embeddings.get(&old_profile)?,
+            ) >= gates::MIN_COSINE_FOR_DUPLICATE_PROFILES
+        {
+            return Some(SourceIdentityDecision::Retain);
+        }
+        let target = state
+            .clusters
+            .values()
+            .filter_map(|candidate| {
+                if candidate.id == previous {
+                    return None;
+                }
+                let centroid = candidate.embedding.as_deref()?;
+                let profile = candidate
+                    .identity
+                    .profile_id()
+                    .map(str::to_string)
+                    .or_else(|| source_profile(centroid))?;
+                if profile != incoming_profile
+                    || !self.library_allows_cluster_observation(
+                        &state,
+                        candidate,
+                        incoming,
+                        Some(&incoming_profile),
+                    )
+                {
+                    return None;
+                }
+                let cosine = gates::cosine_similarity(centroid, incoming);
+                // The incoming crop already passed the complete single-
+                // observation library matcher. Reuse ordinary existing-cluster
+                // admission here; the naming floor is not a second pairwise
+                // requirement between two different utterances of that voice.
+                (cosine >= self.match_threshold).then_some((candidate.id.as_str(), cosine))
+            })
+            .max_by(|a, b| a.1.total_cmp(&b.1).then_with(|| b.0.cmp(a.0)))
+            .map(|(id, _)| id.to_string());
+        Some(
+            target
+                .map(SourceIdentityDecision::Assign)
+                .unwrap_or(SourceIdentityDecision::Withdraw),
+        )
+    }
+
+    pub(crate) fn with_source_identity_revision<T>(
+        &self,
+        expected: (u64, u64),
+        previous: &str,
+        operation: impl FnOnce() -> T,
+    ) -> Option<T> {
+        let state = self.read();
+        if (
+            state.acoustic_assignment_epoch,
+            state.library_identity_epoch,
+        ) != expected
+            || state
+                .clusters
+                .get(previous)
+                .is_none_or(|cluster| matches!(cluster.identity, Identity::Manual { .. }))
+        {
+            return None;
+        }
+        Some(operation())
+    }
+
+    /// Reuse an independently resolved same-window sibling for a turn whose
+    /// embedding crossed voices or is mostly borrowed. Never learns from audio.
+    pub(crate) fn bind_borrowed_sibling(&self, cluster_id: &str) -> bool {
+        let st = self.read();
+        st.clusters.len() <= MAX_SESSION_CLUSTERS && st.clusters.contains_key(cluster_id)
+    }
+
+    fn confident_incoming_profile(&self, st: &EngineState, embedding: &[f32]) -> Option<String> {
+        match self.acoustic_library_match_embedding(
+            st,
+            embedding,
+            1,
+            st.profile_embeddings
+                .iter()
+                .map(|(id, vector)| (id.as_str(), vector.as_slice())),
+            st.profile_embeddings.len(),
+        ) {
+            LibraryMatchVerdict::Match {
+                profile_id, cosine, ..
+            } if cosine
+                >= self
+                    .match_threshold
+                    .max(gates::MIN_ACOUSTIC_COSINE_FOR_SINGLE_OBS_MATCH) =>
+            {
+                Some(profile_id)
+            }
+            _ => None,
+        }
+    }
+
+    fn confident_profile_borrowed<'a>(
+        &self,
+        st: &'a EngineState,
+        embedding: &[f32],
+        scratch: &mut LibraryMatchScratch,
+    ) -> Option<&'a str> {
+        match self.acoustic_library_match_borrowed(
+            st,
+            embedding,
+            1,
+            st.profile_embeddings
+                .iter()
+                .map(|(id, vector)| (id.as_str(), vector.as_slice())),
+            st.profile_embeddings.len(),
+            scratch,
+        ) {
+            BorrowedLibraryMatch::Match {
+                profile_id, cosine, ..
+            } if cosine
+                >= self
+                    .match_threshold
+                    .max(gates::MIN_ACOUSTIC_COSINE_FOR_SINGLE_OBS_MATCH) =>
+            {
+                Some(profile_id)
+            }
+            _ => None,
+        }
+    }
+
+    /// Independent complete library verdicts can distinguish two voices even
+    /// when their pairwise cosine lies in the acoustic clustering gray zone.
+    pub(crate) fn trusted_distinct_library_profiles(
+        &self,
+        a: &str,
+        b: &str,
+        visits: &mut usize,
+    ) -> bool {
+        let st = self.read();
+        let references =
+            reference_cohort::reference_cohort_for(embedder::EMBEDDING_MODEL_TAG).len();
+        let capacity =
+            (MAX_BOUNDARY_LIBRARY_SCRATCH_BYTES / size_of::<f32>()).saturating_sub(references) / 2;
+        let cost = st
+            .profile_embeddings
+            .capacity()
+            .saturating_mul(8)
+            .saturating_add(st.clusters.capacity().saturating_mul(4))
+            .saturating_add(references.saturating_mul(4))
+            .saturating_add(96);
+        if st.clusters.len() > MAX_SESSION_CLUSTERS
+            || st.profile_embeddings.len() > capacity
+            || visits.saturating_add(cost) > 800_000
+        {
+            return false;
+        }
+        let Ok(key_work) = boundary_library_key_work(&st, [a, b].into_iter()) else {
+            return false;
+        };
+        if visits.saturating_add(cost).saturating_add(key_work) > 800_000 {
+            return false;
+        }
+        *visits += cost + key_work;
+        let (Some(a), Some(b)) = (st.clusters.get(a), st.clusters.get(b)) else {
+            return false;
+        };
+        if matches!(a.identity, Identity::Manual { .. })
+            || matches!(b.identity, Identity::Manual { .. })
+        {
+            return false;
+        }
+        let (Some(a), Some(b)) = (a.embedding.as_deref(), b.embedding.as_deref()) else {
+            return false;
+        };
+        let mut scratch = LibraryMatchScratch::new(st.profile_embeddings.len());
+        let (Some(pa), Some(pb)) = (
+            self.confident_profile_borrowed(&st, a, &mut scratch),
+            self.confident_profile_borrowed(&st, b, &mut scratch),
+        ) else {
+            return false;
+        };
+        pa != pb
+            && match (st.profile_embeddings.get(pa), st.profile_embeddings.get(pb)) {
+                (Some(a), Some(b)) => {
+                    gates::cosine_similarity(a, b) < gates::MIN_COSINE_FOR_DUPLICATE_PROFILES
+                }
+                _ => false,
+            }
+    }
+
+    fn library_allows_cluster_observation(
+        &self,
+        st: &EngineState,
+        cluster: &Cluster,
+        incoming: &[f32],
+        incoming_profile: Option<&str>,
+    ) -> bool {
+        let mut scratch = LibraryMatchScratch::new(st.profile_embeddings.len());
+        self.library_allows_observation(
+            st,
+            (cluster.identity.profile_id(), cluster.embedding.as_deref()),
+            incoming,
+            incoming_profile,
+            &mut scratch,
+        )
+    }
+
+    fn library_allows_observation(
+        &self,
+        st: &EngineState,
+        (own_profile, centroid): (Option<&str>, Option<&[f32]>),
+        incoming: &[f32],
+        incoming_profile: Option<&str>,
+        scratch: &mut LibraryMatchScratch,
+    ) -> bool {
+        let acoustic_profile = if own_profile.is_none() {
+            centroid.and_then(|embedding| self.confident_profile_borrowed(st, embedding, scratch))
+        } else {
+            None
+        };
+        let own_profile = own_profile.or(acoustic_profile);
+        if own_profile
+            .and_then(|id| st.profile_negatives.get(id))
+            .is_some_and(|negatives| {
+                gates::negative_evidence_blocks_match(incoming, negatives, self.match_threshold)
+            })
+        {
+            return false;
+        }
+        if let Some(stored) = own_profile.and_then(|id| st.profile_embeddings.get(id)) {
+            if gates::cosine_similarity(incoming, stored) < self.match_threshold {
+                return false;
+            }
+        }
+        let (Some(incoming_profile), Some(own_profile)) = (incoming_profile, own_profile) else {
+            return true;
+        };
+        own_profile == incoming_profile
+            || match (
+                st.profile_embeddings.get(own_profile),
+                st.profile_embeddings.get(incoming_profile),
+            ) {
+                (Some(a), Some(b)) => {
+                    gates::cosine_similarity(a, b) >= gates::MIN_COSINE_FOR_DUPLICATE_PROFILES
+                }
+                _ => false,
+            }
+    }
+
+    /// Evaluate one simulated input with exact library policy. Only the fixed
+    /// eligibility mask escapes the read lock; names and profile vectors do not.
+    pub(crate) fn boundary_library_eligibility(
+        &self,
+        assignment_epoch: u64,
+        library_epoch: u64,
+        candidates: &[BoundaryAcousticCandidate],
+        input: &BoundaryEmbeddingInput,
+        visits: &mut usize,
+        cancelled: &dyn crate::live_transcript_buffer::BoundaryCancellation,
+    ) -> Result<[bool; MAX_SESSION_CLUSTERS], BoundaryPlanError> {
+        let references =
+            reference_cohort::reference_cohort_for(embedder::EMBEDDING_MODEL_TAG).len();
+        let capacity =
+            (MAX_BOUNDARY_LIBRARY_SCRATCH_BYTES / size_of::<f32>()).saturating_sub(references) / 2;
+        let mut scratch = LibraryMatchScratch::new(capacity);
+        let mut allowed = [false; MAX_SESSION_CLUSTERS];
+        if candidates.len() > allowed.len() || cancelled.cancelled() {
+            return Err(BoundaryPlanError::Cancelled);
+        }
+        let state = self.read();
+        #[cfg(test)]
+        let lock_allocations_before =
+            crate::live_transcript_buffer::boundary_commit_allocations::counts();
+        if state.acoustic_assignment_epoch != assignment_epoch
+            || state.library_identity_epoch != library_epoch
+        {
+            return Err(BoundaryPlanError::RevisionExhausted);
+        }
+        if state.profile_embeddings.is_empty() && state.profile_negatives.is_empty() {
+            allowed[..candidates.len()].fill(true);
+            *visits = visits.saturating_add(1);
+            #[cfg(test)]
+            crate::live_transcript_buffer::boundary_planner_test_metrics::record_engine_lock(
+                lock_allocations_before,
+            );
+            return Ok(allowed);
+        }
+        // Capacity includes empty hash buckets. Each exact matcher visits the
+        // library twice, duplicate pairs, reference pairs, two negative buckets
+        // (bounded to 16 each), and at most two meeting-roster scans. Reserve the
+        // worst case before scanning so exhaustion never means "Unknown".
+        let per_match = state
+            .profile_embeddings
+            .capacity()
+            .saturating_mul(4)
+            .saturating_add(references.saturating_mul(2))
+            .saturating_add(state.clusters.capacity().saturating_mul(2))
+            .saturating_add(48);
+        let cost = per_match
+            .saturating_mul(candidates.len().saturating_add(1))
+            .saturating_add(candidates.len().saturating_mul(20));
+        if state.profile_embeddings.len() > capacity || visits.saturating_add(cost) > 800_000 {
+            return Err(BoundaryPlanError::OverCapacity);
+        }
+        let key_work = boundary_library_key_work(&state, candidates.iter().map(|c| c.id.as_str()))?;
+        if visits.saturating_add(cost).saturating_add(key_work) > 800_000 {
+            return Err(BoundaryPlanError::OverCapacity);
+        }
+        *visits += cost + key_work;
+        let incoming =
+            self.confident_profile_borrowed(&state, input.embedding.as_slice(), &mut scratch);
+        for (index, candidate) in candidates.iter().enumerate() {
+            if cancelled.cancelled() {
+                return Err(BoundaryPlanError::Cancelled);
+            }
+            let own = state
+                .clusters
+                .get(candidate.id.as_str())
+                .and_then(|cluster| cluster.identity.profile_id());
+            allowed[index] = self.library_allows_observation(
+                &state,
+                (own, Some(candidate.centroid.as_slice())),
+                input.embedding.as_slice(),
+                incoming,
+                &mut scratch,
+            );
+        }
+        #[cfg(test)]
+        crate::live_transcript_buffer::boundary_planner_test_metrics::record_engine_lock(
+            lock_allocations_before,
+        );
+        Ok(allowed)
+    }
+
     /// `padded_window` is the one fact both asymmetries hang off: the embedder
     /// saw audio that reaches past the run's own speech, so part of the vector is
     /// somebody else. Such evidence may match (a wrong match costs one row) but
@@ -2056,6 +2625,38 @@ impl SpeakerEngine {
         cannot_link: bool,
         gate_unpadded: bool,
     ) -> InnerAssignment {
+        self.assign_turn_acoustically_excluding(
+            embedding,
+            padded_window,
+            cannot_link,
+            gate_unpadded,
+            &[],
+        )
+    }
+
+    pub(crate) fn assign_corroborated_excluding(
+        &self,
+        embedding: &[f32],
+        excluded: &[&str],
+    ) -> AcousticAssignment {
+        match self.assign_turn_acoustically_excluding(embedding, false, false, true, excluded) {
+            InnerAssignment::Matched(id) => AcousticAssignment::Matched(id),
+            InnerAssignment::Originated(id) => AcousticAssignment::Originated(id),
+            InnerAssignment::Refused { remembered: true } => {
+                AcousticAssignment::PendingFirstSighting
+            }
+            InnerAssignment::Refused { remembered: false } => AcousticAssignment::Refused,
+        }
+    }
+
+    fn assign_turn_acoustically_excluding(
+        &self,
+        embedding: &[f32],
+        padded_window: bool,
+        cannot_link: bool,
+        gate_unpadded: bool,
+        excluded: &[&str],
+    ) -> InnerAssignment {
         if self.legacy_cluster_state_over_capacity() || !is_usable_embedding(embedding) {
             return InnerAssignment::Refused { remembered: false };
         }
@@ -2065,11 +2666,23 @@ impl SpeakerEngine {
         let Some(mut st) = self.write_assignment() else {
             return InnerAssignment::Refused { remembered: false };
         };
+        let incoming_profile = self.confident_incoming_profile(&st, &incoming);
         // Nearest existing cluster by centroid cosine, and the similarity to
         // every other cluster — that spread is this turn's own noise floor.
         let mut best: Option<(f32, String)> = None;
         let mut cohort: Vec<f32> = Vec::new();
         for c in st.clusters.values() {
+            if excluded.contains(&c.id.as_str()) {
+                continue;
+            }
+            if !self.library_allows_cluster_observation(
+                &st,
+                c,
+                &incoming,
+                incoming_profile.as_deref(),
+            ) {
+                continue;
+            }
             let Some(centroid) = c.embedding.as_deref() else {
                 continue;
             };
@@ -2199,8 +2812,13 @@ impl SpeakerEngine {
         // `attribute_turn_with_cannot_link`).
         let nearest = best.as_ref().map(|(cosine, _)| *cosine).unwrap_or(-1.0);
         if padded_window || gate_unpadded {
-            let distinct = nearest < gates::MAX_ACOUSTIC_COSINE_FOR_DISTINCT;
-            let corroborated = distinct && (cannot_link || st.corroborate_pending_voice(&incoming));
+            // A separately enrolled voice is independent corroboration. It
+            // must clear the complete library matcher and the stricter single
+            // observation floor; borrowed neighbour audio cannot use this door.
+            let enrolled = !padded_window && incoming_profile.is_some();
+            let distinct = enrolled || nearest < gates::MAX_ACOUSTIC_COSINE_FOR_DISTINCT;
+            let corroborated =
+                distinct && (enrolled || cannot_link || st.corroborate_pending_voice(&incoming));
             if !distinct || !corroborated {
                 #[cfg(test)]
                 record_assignment(AssignmentTrace {
@@ -2301,7 +2919,7 @@ impl SpeakerEngine {
         &self,
         st: &EngineState,
         cluster_id: &str,
-        candidates: impl Iterator<Item = (&'a str, &'a [f32])>,
+        candidates: impl Iterator<Item = (&'a str, &'a [f32])> + Clone,
         candidate_count: usize,
     ) -> LibraryMatchVerdict {
         let Some(c) = st.clusters.get(cluster_id) else {
@@ -2310,225 +2928,82 @@ impl SpeakerEngine {
         let Some(centroid) = c.embedding.as_deref() else {
             return LibraryMatchVerdict::NoEvidence;
         };
-        if candidate_count == 0 {
-            return LibraryMatchVerdict::NoEvidence;
-        }
-        // A cluster below authority (1 turn) may still be NAMED immediately when
-        // its single embedding matches an enrolled voice with high confidence
-        // (LUM-0073) — this removes the ~2-turn "why isn't the name showing yet"
-        // lag for known voices. Below the confident bar it waits for the second
-        // turn. `c.embedding` implies count >= 1, so count == 0 never reaches here.
-        let single_obs = c.embedding_count < gates::MIN_EMBEDDING_OBSERVATIONS_FOR_AUTHORITY;
-        let effective_floor = if single_obs {
-            self.match_threshold
-                .max(gates::MIN_ACOUSTIC_COSINE_FOR_SINGLE_OBS_MATCH)
-        } else {
-            self.match_threshold
-        };
-
-        let mut best: Option<(f32, &str)> = None;
-        let mut second: f32 = -1.0;
-        let mut second_profile: Option<&str> = None;
-        // Every similarity is kept, not just the top two: they are the impostor
-        // cohort that turns an absolute cosine into a scale-free decision
-        // (LUM-0245). Computing them is free — the scan already visits each.
-        let mut all: Vec<(f32, &str)> = Vec::with_capacity(candidate_count);
-        for (profile_id, stored) in candidates {
-            let cos = gates::cosine_similarity(centroid, stored);
-            all.push((cos, profile_id));
-            match best {
-                Some((b, bp)) if cos > b => {
-                    second = b;
-                    second_profile = Some(bp);
-                    best = Some((cos, profile_id));
-                }
-                Some(_) => {
-                    if cos > second {
-                        second = cos;
-                        second_profile = Some(profile_id);
-                    }
-                }
-                None => best = Some((cos, profile_id)),
-            }
-        }
-        let Some((best_cos, best_profile)) = best else {
-            return LibraryMatchVerdict::NoEvidence;
-        };
-
-        // Continuous learning (LUM-0025): a past correction saying "this
-        // voice is NOT that profile" blocks a repeat of the same mistake.
-        if let Some(negatives) = st.profile_negatives.get(best_profile) {
-            if gates::negative_evidence_blocks_match(centroid, negatives, self.match_threshold) {
-                return LibraryMatchVerdict::Unknown;
-            }
-        }
-
-        // Two enrolled profiles that are each other's near-duplicate are one
-        // person enrolled twice, so the runner-up margin has no choice to
-        // refuse between them (LUM-0245).
-        // When the two candidates ARE the same person enrolled twice, which of
-        // the two names gets printed is decided by whichever vector scored a
-        // hair higher — noise, between profiles that are 0.97 alike. Left
-        // alone, one voice could be printed under both names inside a single
-        // meeting, which is the "same person, two speakers" shape this ticket
-        // exists to remove.
-        //
-        // So when a duplicate is already established on a cluster in THIS
-        // meeting, that one wins. The library keeps both entries (merging them
-        // is the owner's call, not the engine's); the meeting stays internally
-        // consistent, and the existing heal can then fold the new cluster into
-        // the one already holding that voice.
-        let profile_already_in_meeting = |pid: &str| {
-            st.clusters
-                .values()
-                .any(|c| c.identity.profile_id() == Some(pid))
-        };
-        let runner_up_is_same_identity = second_profile.is_some_and(|sp| {
-            match (
-                st.profile_embeddings.get(best_profile),
-                st.profile_embeddings.get(sp),
-            ) {
-                (Some(a), Some(b)) => {
-                    gates::cosine_similarity(a, b) >= gates::MIN_COSINE_FOR_DUPLICATE_PROFILES
-                }
-                _ => false,
-            }
-        });
-
-        // The impostor cohort: every other enrolled voice, minus any that is a
-        // duplicate of the best (a duplicate is not an impostor and would
-        // inflate the noise floor this candidate is measured against).
-        let cohort: Vec<f32> = all
-            .iter()
-            .filter(|(_, pid)| *pid != best_profile)
-            .filter(|(_, pid)| {
-                match (
-                    st.profile_embeddings.get(best_profile),
-                    st.profile_embeddings.get(*pid),
-                ) {
-                    (Some(a), Some(b)) => {
-                        gates::cosine_similarity(a, b) < gates::MIN_COSINE_FOR_DUPLICATE_PROFILES
-                    }
-                    _ => true,
-                }
-            })
-            .map(|(cos, _)| *cos)
-            .collect();
-
-        // A small library cannot supply a noise floor: below
-        // `MIN_COHORT_FOR_NORMALISED_MATCH` there is nothing to estimate from
-        // and the decision falls back to the absolute-cosine gate this replaced.
-        // Measured on held-out audio at 1.3 s chunks, that fallback scores
-        // 58.3% correct with 4 enrolled voices against 96.7% with 20 — so
-        // somebody who has enrolled three colleagues gets the old behaviour,
-        // and most people start there.
-        //
-        // Pad with reference voices that ship with the app. They are impostors
-        // and nothing else: they widen the distribution the best score is
-        // judged against, and can never be matched, named, or taught to a
-        // cluster. Ignored outright when they belong to a different embedding
-        // model than the one in use.
-        let mut cohort = cohort;
-        if cohort.len() < gates::MIN_COHORT_FOR_NORMALISED_MATCH {
-            let references = reference_cohort::reference_cohort_for(embedder::EMBEDDING_MODEL_TAG);
-            let best_vector = st.profile_embeddings.get(best_profile);
-            cohort.extend(
-                references
-                    .iter()
-                    // An impostor cohort must contain only impostors. A
-                    // reference voice that resembles the candidate's OWN
-                    // enrolled profile is not one: it would raise the noise
-                    // floor with what is effectively the right answer and
-                    // suppress the very match it is meant to help judge. Rare
-                    // in the field and certain in a test whose fixtures come
-                    // from the same corpus as the references, which is how this
-                    // was found.
-                    .filter(|reference| {
-                        best_vector.is_none_or(|best| {
-                            gates::cosine_similarity(best, reference)
-                                < gates::MIN_COSINE_FOR_DUPLICATE_PROFILES
-                        })
-                    })
-                    .map(|reference| gates::cosine_similarity(centroid, reference)),
-            );
-        }
-
-        // Preferred path: decide where the best score sits relative to this
-        // candidate's OWN noise floor. The absolute-cosine gate below stays as
-        // the fallback for a roster too small to estimate that floor, and for
-        // the offline sweep's controlled candidate subsets.
-        let mut normalised = true;
-        let verdict = gates::cohort_normalised_match(
-            best_cos,
-            second,
-            &cohort,
+        self.acoustic_library_match_embedding(
+            st,
+            centroid,
             c.embedding_count,
-            gates::MAX_ACOUSTIC_COSINE_FOR_DISTINCT,
-            runner_up_is_same_identity,
+            candidates,
+            candidate_count,
         )
-        .unwrap_or_else(|| {
-            normalised = false;
-            if runner_up_is_same_identity {
-                gates::acoustic_match(best_cos, -1.0, effective_floor, 0.0)
-            } else {
-                gates::acoustic_match(
-                    best_cos,
-                    second,
-                    effective_floor,
-                    gates::MIN_ACOUSTIC_RUNNER_UP_MARGIN,
-                )
-            }
-        });
-        match verdict {
-            gates::AcousticVerdict::Match => {
-                let chosen = match second_profile {
-                    Some(sp)
-                        if runner_up_is_same_identity
-                            && !profile_already_in_meeting(best_profile)
-                            && profile_already_in_meeting(sp) =>
-                    {
-                        sp
-                    }
-                    _ => best_profile,
-                };
-                LibraryMatchVerdict::Match {
-                    profile_id: chosen.to_string(),
-                    cosine: best_cos,
-                    normalised,
-                }
-            }
-            // Routine Unknown decisions can repeat after every eligible turn.
-            // Keep this path silent: cluster and profile ids are linkable
-            // meeting/participant identifiers, while even identifier-free
-            // per-attempt diagnostics would be unbounded log amplification.
-            gates::AcousticVerdict::Unknown => LibraryMatchVerdict::Unknown,
+    }
+
+    fn acoustic_library_match_embedding<'a>(
+        &self,
+        st: &EngineState,
+        centroid: &[f32],
+        observations: u32,
+        candidates: impl Iterator<Item = (&'a str, &'a [f32])> + Clone,
+        candidate_count: usize,
+    ) -> LibraryMatchVerdict {
+        let mut scratch = LibraryMatchScratch::new(candidate_count);
+        match self.acoustic_library_match_borrowed(
+            st,
+            centroid,
+            observations,
+            candidates,
+            candidate_count,
+            &mut scratch,
+        ) {
+            BorrowedLibraryMatch::Match {
+                profile_id,
+                cosine,
+                normalised,
+            } => LibraryMatchVerdict::Match {
+                profile_id: profile_id.to_string(),
+                cosine,
+                normalised,
+            },
+            BorrowedLibraryMatch::Unknown => LibraryMatchVerdict::Unknown,
+            BorrowedLibraryMatch::NoEvidence => LibraryMatchVerdict::NoEvidence,
         }
+    }
+
+    fn acoustic_library_match_borrowed<'a>(
+        &self,
+        st: &EngineState,
+        centroid: &[f32],
+        observations: u32,
+        candidates: impl Iterator<Item = (&'a str, &'a [f32])> + Clone,
+        candidate_count: usize,
+        scratch: &mut LibraryMatchScratch,
+    ) -> BorrowedLibraryMatch<'a> {
+        LibraryMatchContext {
+            positives: &st.profile_embeddings,
+            negatives: &st.profile_negatives,
+            match_threshold: self.match_threshold,
+        }
+        .match_embedding(
+            centroid,
+            observations,
+            candidates,
+            candidate_count,
+            scratch,
+            |pid| {
+                st.clusters
+                    .values()
+                    .any(|c| c.identity.profile_id() == Some(pid))
+            },
+        )
     }
 
     /// Seed the canonical voice-library embeddings (one per profile) from
     /// the DB at session start. These power the D-SPK-2 veto in `recognize`
     /// and are the candidate set for [`Self::acoustic_library_match`].
     pub fn load_profile_embeddings(&self, embeddings: Vec<(String, Vec<f32>)>) {
-        let Some(mut st) = self.write_metadata() else {
+        let Some(mut st) = self.write_library() else {
             return;
         };
-        for (profile_id, mut emb) in embeddings {
-            // Profile vectors come from the database and from cross-device
-            // sync, so they are as untrusted as a turn embedding and get the
-            // same admission test (LUM-0199). An unusable one is dropped rather
-            // than stored inert: a profile that can never match is a person the
-            // user enrolled and will never be recognised as, and that is worth
-            // failing loudly in the logs.
-            if !is_usable_embedding(&emb) {
-                log::warn!(
-                    "[speaker-engine] profile '{profile_id}' has an unusable voice vector; \
-                     it cannot be matched until re-enrolled"
-                );
-                continue;
-            }
-            l2_normalize(&mut emb);
-            st.profile_embeddings.insert(profile_id, emb);
-        }
+        library_seed::seed_embeddings(&mut st, embeddings);
     }
 
     /// Number of enrolled voice-library profiles seeded into the engine — the
@@ -2543,14 +3018,7 @@ impl SpeakerEngine {
         let Some(mut st) = self.write_metadata() else {
             return;
         };
-        for (profile_id, name) in names {
-            let name = name.trim();
-            if profile_id.trim().is_empty() || name.is_empty() {
-                continue;
-            }
-            st.profile_names
-                .insert(profile_id.trim().to_string(), name.to_string());
-        }
+        library_seed::seed_names(&mut st, names);
     }
 
     /// A cluster is eligible for [`Self::apply_acoustic_recognition`] to
@@ -2592,55 +3060,16 @@ impl SpeakerEngine {
         None
     }
 
-    /// Vendor-agnostic acoustic recognition (LUM-0064): when a cluster's own
-    /// acoustic centroid confidently matches ONE enrolled profile, attach that
-    /// profile's name — regardless of vendor. This is what gives Soniox /
-    /// ElevenLabs / relay (which have no wire-echo recognition path) a way to
-    /// name known voices at all. Precision-first, and deliberately conservative:
-    ///
-    /// - only upgrades an eligible cluster ([`Self::eligible_for_acoustic_naming`]:
-    ///   `Anonymous`, or an `Auto` name still below authority — never a
-    ///   confirmed `Auto` name or a Manual/user assertion);
-    /// - only when the acoustic gate returns a confident `Match` (clears the
-    ///   cosine threshold, beats the runner-up, not blocked by negatives);
-    /// - respects one-profile-one-cluster (skips if the profile already lives
-    ///   on another cluster).
-    ///
-    /// A name attached while the cluster was still below
-    /// `gates::MIN_EMBEDDING_OBSERVATIONS_FOR_AUTHORITY` (LUM-0073's
-    /// single-observation shortcut) stays revisable: this function is called
-    /// again on the next turn's embedding and may confirm the same profile,
-    /// switch to a better-matching one, or withdraw to `Anonymous` when the
-    /// evidence no longer supports it (LUM-0231) — see
-    /// [`Cluster::auto_named_below_authority`].
-    ///
-    /// Returns the attached identity when a name was attached or changed (so
-    /// the caller can refresh the UI), else `None` — including when a thin
-    /// name was withdrawn, which is a removal, not an attachment.
-    /// Re-check a settled automatic name against the cluster's own, larger
-    /// centroid, and withdraw it when the audio now refutes it (LUM-0245).
-    ///
-    /// `eligible_for_acoustic_naming` re-checks only `Anonymous` clusters and
-    /// still-thin `Auto` ones, so an automatic name that reached authority used
-    /// to be frozen for the rest of the meeting no matter what arrived
-    /// afterwards. On field recordings three names survived to the end
-    /// scoring 0.361, 0.158 and 0.043 against the profile they carried — the
-    /// last is very nearly orthogonal.
-    ///
-    /// Two guards keep this a correction rather than a source of churn:
-    /// it only runs once the evidence behind the name has grown by half again
-    /// (so every re-check sees materially new audio, and at most one change can
-    /// happen per growth step), and it withdraws only below
-    /// [`gates::MIN_ACOUSTIC_COSINE_TO_RETAIN_AUTO_NAME`], which sits in the
-    /// empty quarter-unit gap between every supported name and every refuted
-    /// one. A `Manual` identity is a user assertion and is never touched.
-    ///
-    /// Returns true when a name was withdrawn — the caller may then re-resolve
-    /// the now-anonymous cluster in the same pass.
+    /// Revisit an automatic identity when its acoustic evidence has grown by
+    /// half. Withdraw a refuted match or one overtaken by a different profile
+    /// that clears the ordinary library gates, so this call can resolve it again.
+    /// Ambiguous alternatives retain a supported name; manual identities are
+    /// never changed. The observation count and identity are checked again under
+    /// the write lock before applying the read-side decision.
     fn withdraw_refuted_auto_name(&self, cluster_id: &str) -> bool {
         // Cheap read-only pre-check: the common case is "nothing to do", and it
         // must not take the write lock to discover that.
-        {
+        let (verified_profile, verified_count, verified_at, should_withdraw) = {
             let st = self.read();
             let Some(c) = st.clusters.get(cluster_id) else {
                 return false;
@@ -2672,18 +3101,28 @@ impl SpeakerEngine {
                 // refute the name with, so the name stands.
                 return false;
             };
-            if gates::cosine_similarity(centroid, stored)
-                >= gates::MIN_ACOUSTIC_COSINE_TO_RETAIN_AUTO_NAME
-            {
-                drop(st);
-                if let Some(mut w) = self.write_assignment() {
-                    if let Some(c) = w.clusters.get_mut(cluster_id) {
-                        c.auto_name_verified_at = c.embedding_count;
-                    }
-                }
-                return false;
-            }
-        }
+            let unsupported = gates::cosine_similarity(centroid, stored)
+                < gates::MIN_ACOUSTIC_COSINE_TO_RETAIN_AUTO_NAME;
+            // The retention floor alone cannot distinguish moderately similar
+            // voices. A different profile that clears every normal naming gate
+            // is evidence for correction even while the old profile clears it.
+            let challenger = matches!(
+                self.acoustic_library_match_iter(
+                    &st,
+                    cluster_id,
+                    st.profile_embeddings.iter().map(|(id, vector)| (id.as_str(), vector.as_slice())),
+                    st.profile_embeddings.len(),
+                ),
+                LibraryMatchVerdict::Match { profile_id: candidate, .. }
+                    if candidate != profile_id && st.profile_names.contains_key(&candidate)
+            );
+            (
+                profile_id.to_string(),
+                c.embedding_count,
+                c.auto_name_verified_at,
+                unsupported || challenger,
+            )
+        };
         let Some(mut st) = self.write_assignment() else {
             return false;
         };
@@ -2692,7 +3131,16 @@ impl SpeakerEngine {
         };
         // Re-verify under the write lock: the identity may have been confirmed,
         // corrected, or made Manual since the read above.
-        if !matches!(c.identity, Identity::Auto { .. }) || c.auto_named_below_authority {
+        if !matches!(c.identity, Identity::Auto { .. })
+            || c.auto_named_below_authority
+            || c.identity.profile_id() != Some(verified_profile.as_str())
+            || c.embedding_count != verified_count
+            || c.auto_name_verified_at != verified_at
+        {
+            return false;
+        }
+        if !should_withdraw {
+            c.auto_name_verified_at = c.embedding_count;
             return false;
         }
         c.identity = Identity::Anonymous;
@@ -2706,6 +3154,9 @@ impl SpeakerEngine {
         true
     }
 
+    /// Name a cluster using its acoustic centroid and the enrolled library.
+    /// Existing manual assertions are terminal. Automatic names can be revised
+    /// as evidence grows; removals without a replacement return `None` too.
     pub fn apply_acoustic_recognition(&self, cluster_id: &str) -> Option<AcousticRecognition> {
         if self.legacy_cluster_state_over_capacity() {
             return None;
@@ -2836,25 +3287,10 @@ impl SpeakerEngine {
 
     /// Seed negative acoustic examples persisted from earlier sessions.
     pub fn load_profile_negatives(&self, negatives: Vec<(String, Vec<f32>)>) {
-        let Some(mut st) = self.write_metadata() else {
+        let Some(mut st) = self.write_library() else {
             return;
         };
-        for (profile_id, mut emb) in negatives {
-            // The same admission test the positive profile vectors get. A
-            // negative is what blocks a wrong match from repeating, so an
-            // unusable one silently removes a correction the user already made
-            // (LUM-0199).
-            if !is_usable_embedding(&emb) {
-                log::warn!(
-                    "[speaker-engine] profile '{profile_id}' has an unusable negative example; \
-                     the correction it recorded cannot be enforced"
-                );
-                continue;
-            }
-            l2_normalize(&mut emb);
-            let bucket = st.profile_negatives.entry(profile_id).or_default();
-            push_negative_dedup(bucket, emb);
-        }
+        library_seed::seed_negatives(&mut st, negatives);
     }
 
     /// Record that `cluster_id`'s voice is NOT `wrong_profile_id` (the user
@@ -2869,7 +3305,7 @@ impl SpeakerEngine {
         if wrong_profile_id.is_empty() {
             return false;
         }
-        let Some(mut st) = self.write_metadata() else {
+        let Some(mut st) = self.write_library() else {
             return false;
         };
         let Some(centroid) = st
@@ -2881,6 +3317,11 @@ impl SpeakerEngine {
         };
         let mut normalized = centroid.clone();
         l2_normalize(&mut normalized);
+        let session_bucket = st
+            .session_profile_negatives
+            .entry(wrong_profile_id.to_string())
+            .or_default();
+        push_negative_dedup(session_bucket, normalized.clone());
         let bucket = st
             .profile_negatives
             .entry(wrong_profile_id.to_string())
@@ -2925,6 +3366,16 @@ impl SpeakerEngine {
                 .acoustic_enrolled
                 .insert((cluster_id.to_string(), profile_id.to_string()))
         })
+    }
+
+    /// Retry a reservation whose database write failed. Only the caller that
+    /// acquired the claim may release it; successful count-weighted saves keep it.
+    pub(crate) fn release_acoustic_enrollment(&self, cluster_id: &str, profile_id: &str) {
+        if let Some(mut state) = self.write_metadata() {
+            state
+                .acoustic_enrolled
+                .remove(&(cluster_id.trim().to_string(), profile_id.trim().to_string()));
+        }
     }
 
     fn centroid_evidence(c: &Cluster) -> Option<gates::CentroidEvidence<'_>> {
@@ -3165,6 +3616,16 @@ impl SpeakerEngine {
         let Some(mut st) = self.write_metadata() else {
             return false;
         };
+        let changed = st
+            .clusters
+            .get(cluster_id)
+            .is_some_and(|c| c.identity.profile_id() != Some(trimmed));
+        if changed {
+            let Some(next) = st.library_identity_epoch.checked_add(1) else {
+                return false;
+            };
+            st.next_library_identity_epoch = Some(next);
+        }
         let Some(c) = st.clusters.get_mut(cluster_id) else {
             return false;
         };
@@ -4130,6 +4591,59 @@ mod atomic_boundary_contract_tests {
     }
 
     #[test]
+    fn sealed_boundary_insert_commits_cluster_and_alias_without_debug_assertions() {
+        let engine = SpeakerEngine::new("boundary-insert-release-semantics".into());
+        let cancelled = std::sync::atomic::AtomicBool::new(false);
+        let inputs = [0, 1].map(|axis| {
+            Some(BoundaryEmbeddingInput {
+                embedding: FixedBoundaryEmbedding::from_slice(&basis(axis)).unwrap(),
+                padded: false,
+            })
+        });
+        let plan = engine
+            .plan_local_boundary_assignments(inputs, &cancelled)
+            .unwrap();
+        let expected = plan.result_cluster_ids();
+        let mut commit = engine.prepare_local_boundary_commit(plan).unwrap();
+        let (output, allocation) =
+            crate::live_transcript_buffer::boundary_commit_allocations::measure_detailed(|| {
+                commit.apply_prevalidated()
+            });
+        drop(commit);
+        println!(
+            "boundary-insert probe debug_assertions={}",
+            cfg!(debug_assertions)
+        );
+        assert_eq!(output.operation_count, 2);
+        assert_eq!(
+            engine.boundary_state_counts_for_test().clusters,
+            2,
+            "accepted inserts must mutate the engine in release builds too"
+        );
+        for (axis, id) in expected.into_iter().enumerate() {
+            let id = id.unwrap();
+            assert_eq!(
+                engine
+                    .cluster_id_for_label(&format!("A{}", axis + 1))
+                    .as_deref(),
+                Some(id.as_str())
+            );
+            let (embedding, observations) = engine.embedding_for_cluster(id.as_str()).unwrap();
+            assert_eq!(embedding, basis(axis));
+            assert_eq!(observations, 1);
+        }
+        assert_eq!(
+            allocation.allocations, 0,
+            "commit must allocate nothing under its locks"
+        );
+        assert_eq!(
+            allocation.deallocations, 0,
+            "commit must defer heap cleanup until its locks are released"
+        );
+        drop(output);
+    }
+
+    #[test]
     fn automatic_creation_stops_at_240_and_manual_reserve_ends_at_256() {
         let engine = SpeakerEngine::new("atomic-caps".into());
         for index in 0..MAX_AUTOMATIC_SESSION_CLUSTERS {
@@ -4318,6 +4832,9 @@ mod atomic_boundary_contract_tests {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod identity_continuity_tests;
 
 #[cfg(test)]
 mod der_eval;

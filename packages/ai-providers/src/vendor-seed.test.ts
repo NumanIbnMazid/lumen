@@ -18,9 +18,10 @@ describe('defaultVendorSeed', () => {
 
   const byId = new Map(seed.map((v) => [v.id, v]));
 
-  it('the two adapter-backed vendors are active; the rest are benchmark-only', () => {
+  it('deployed providers are active while unimplemented candidates stay benchmark-only', () => {
     expect(byId.get('speechmatics')?.status).toBe('active');
     expect(byId.get('assemblyai')?.status).toBe('active');
+    expect(byId.get('meta')?.status).toBe('active');
     expect(byId.get('deepgram')?.status).toBe('benchmark-only');
   });
 
@@ -31,10 +32,13 @@ describe('defaultVendorSeed', () => {
     // Soniox also provides scoped temporary keys, so live audio can use the
     // vendor's documented lowest-latency direct-stream path.
     expect(byId.get('soniox')?.authMode).toBe('temp-token');
+    expect(byId.get('assemblyai')?.authMode).toBe('server-proxy');
+    expect(byId.get('meta')?.authMode).toBe('server-proxy');
   });
 
-  it('encodes the Bengali wedge only where verified (Speechmatics)', () => {
+  it('distinguishes documented Bengali support from unsupported or unverified vendors', () => {
     expect(byId.get('speechmatics')?.supportsBengali).toBe(true);
+    expect(byId.get('meta')?.supportsBengali).toBe(true);
     // Unverified vendors do NOT claim Bengali.
     expect(byId.get('deepgram')?.supportsBengali).toBe(false);
     expect(byId.get('assemblyai')?.supportsBengali).toBe(false);
@@ -70,14 +74,14 @@ describe('validateRoutingPolicy', () => {
   });
 
   it("flags a vendor that doesn't advertise the routed capability", () => {
-    // assemblyai has no stt.live capability in the seed.
+    // Muse has a deployed live adapter, but no advertised batch capability.
     const bad: VendorRoutingPolicy = {
       version: 1,
       updatedAt: 1,
       routes: [
         {
-          capability: 'stt.live',
-          primaryVendorId: 'assemblyai',
+          capability: 'stt.batch',
+          primaryVendorId: 'meta',
           fallbackVendorIds: [],
           selectors: [],
           failoverAfterConsecutiveErrors: 3,
@@ -86,7 +90,7 @@ describe('validateRoutingPolicy', () => {
       ],
     };
     const problems = validateRoutingPolicy(bad, seed);
-    expect(problems.some((p) => /does not advertise 'stt.live'/.test(p))).toBe(true);
+    expect(problems.some((p) => /does not advertise 'stt.batch'/.test(p))).toBe(true);
   });
 
   it('flags routing to a non-active (benchmark-only) vendor', () => {
@@ -143,18 +147,35 @@ describe('validateRoutingPolicy', () => {
   });
 
   it.each([
-    ['phantom-live', "unknown vendor 'phantom-live'"],
-    ['deepgram', "vendor 'deepgram' is benchmark-only, not active"],
-    ['assemblyai', "vendor 'assemblyai' does not advertise 'stt.live'"],
-  ])('rejects an unsafe %s live canary', (vendorId, expectedProblem) => {
+    ['phantom-live', 'stt.live', "unknown vendor 'phantom-live'"],
+    ['deepgram', 'stt.live', "vendor 'deepgram' is benchmark-only, not active"],
+    ['meta', 'stt.batch', "vendor 'meta' does not advertise 'stt.batch'"],
+  ])('rejects an unsafe %s canary for %s', (vendorId, capability, expectedProblem) => {
     const bad = defaultRoutingPolicy(1);
-    const route = bad.routes.find((candidate) => candidate.capability === 'stt.live');
-    if (!route) throw new Error('default policy must contain stt.live');
+    const route = bad.routes.find((candidate) => candidate.capability === capability);
+    if (!route) throw new Error('default policy must contain the tested capability');
     route.canary = { vendorId, percent: 100 };
     expect(validateRoutingPolicy(bad, seed)).toEqual(
       expect.arrayContaining([expect.stringContaining(expectedProblem)])
     );
   });
+
+  it.each(['assemblyai', 'meta'])(
+    'accepts %s live speech and diarization capability routes',
+    (vendorId) => {
+      const candidate = defaultRoutingPolicy(1);
+      const live = candidate.routes.find((route) => route.capability === 'stt.live');
+      if (!live) throw new Error('default policy must contain stt.live');
+      live.primaryVendorId = vendorId;
+      live.fallbackVendorIds = [];
+      candidate.routes.push({ ...live, capability: 'diarization' });
+      expect(validateRoutingPolicy(candidate, seed)).toEqual([]);
+      expect(vendorsForCapability(seed, 'stt.live').map((vendor) => vendor.id)).toContain(vendorId);
+      expect(vendorsForCapability(seed, 'diarization').map((vendor) => vendor.id)).toContain(
+        vendorId
+      );
+    }
+  );
 });
 
 describe('language coverage', () => {

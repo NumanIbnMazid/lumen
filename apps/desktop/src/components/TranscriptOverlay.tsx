@@ -2,17 +2,12 @@ import { useCallback, useMemo, useRef } from 'react';
 import { useIncrementalGroupedSentences } from '../hooks/useIncrementalGroupedSentences.js';
 import { useTranscriptFinals, useTranscriptPartial } from '../hooks/useTranscript.js';
 import { distanceFromBottom } from '../lib/liveTranscriptScroll.js';
+import { formatRecordingClock as formatTime } from '../lib/sessionFormat.js';
 import { sentencesWithPartial } from '../lib/transcriptTailView.js';
 import { LiveTranscriptCaptionCore } from './LiveTranscriptCaptionCore.js';
 
 interface Props {
   meetingId: string | null;
-}
-
-function formatTime(ms: number): string {
-  const s = Math.floor(ms / 1000);
-  const m = Math.floor(s / 60);
-  return `${m.toString().padStart(2, '0')}:${(s % 60).toString().padStart(2, '0')}`;
 }
 
 export function TranscriptOverlay({ meetingId }: Props) {

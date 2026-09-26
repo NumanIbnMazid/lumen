@@ -16,6 +16,17 @@ const recordingState = {
   dismissSystemAudioWarning,
 };
 
+vi.mock('../hooks/useSessions.js', () => ({
+  useSession: () => ({
+    recordingPhase:
+      recordingState.status === 'idle'
+        ? 'saved'
+        : recordingState.status === 'stopping'
+          ? 'finalizing'
+          : recordingState.status,
+  }),
+}));
+
 vi.mock('../hooks/useRecording.js', () => ({
   useRecording: () => recordingState,
 }));
@@ -30,8 +41,13 @@ vi.mock('../lib/invokeWithFeedback.js', () => ({
  * (collapsed must not pay for a stream nobody is reading).
  */
 vi.mock('./LiveTranscript.js', () => ({
-  LiveTranscript: ({ meetingId }: { meetingId: string | null }) => (
-    <div data-testid="live-transcript-stub">{meetingId}</div>
+  LiveTranscript: ({
+    meetingId,
+    recordingPhase,
+  }: { meetingId: string | null; recordingPhase?: string }) => (
+    <div data-testid="live-transcript-stub" data-phase={recordingPhase}>
+      {meetingId}
+    </div>
   ),
 }));
 
@@ -441,4 +457,32 @@ describe('HomeLiveCaptions (LUM-0197)', () => {
     expect(container?.querySelector('[data-testid="home-live-captions"]')).not.toBeNull();
     expect(toggleButton().getAttribute('aria-expanded')).toBe('true');
   });
+});
+
+it('pauses the caption presentation without remounting or losing the disclosure choice', () => {
+  recordingState.status = 'recording';
+  recordingState.meetingId = 'test-session';
+  render();
+  const transcript = container?.querySelector('[data-testid="live-transcript-stub"]');
+  recordingState.status = 'paused';
+  render();
+  expect(toggleButton().textContent).toContain('Captions paused');
+  expect(container?.querySelector('[data-testid="live-transcript-stub"]')).toBe(transcript);
+  expect(transcript?.getAttribute('data-phase')).toBe('paused');
+  act(() => toggleButton().click());
+  recordingState.status = 'recording';
+  render();
+  expect(toggleButton().getAttribute('aria-expanded')).toBe('false');
+});
+
+it('keeps the expanded transcript visible while saving', () => {
+  recordingState.status = 'recording';
+  recordingState.meetingId = 'test-session';
+  render();
+  const transcript = container?.querySelector('[data-testid="live-transcript-stub"]');
+  recordingState.status = 'stopping';
+  render();
+  expect(toggleButton().textContent).toContain('Saving recording…');
+  expect(container?.querySelector('[data-testid="live-transcript-stub"]')).toBe(transcript);
+  expect(transcript?.getAttribute('data-phase')).toBe('finalizing');
 });

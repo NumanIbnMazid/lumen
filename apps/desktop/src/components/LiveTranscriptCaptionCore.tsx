@@ -22,6 +22,7 @@ import {
 import { speakerColor } from '../lib/transcript.js';
 import type { TranscriptParagraphLineViewModel } from '../lib/transcriptParagraphs.js';
 import { LiveTranscriptPartialLayer } from './LiveTranscriptPartialLayer.js';
+import { mixedOwnership } from './TranscriptOwnership.js';
 import type { TranscriptSentenceRowProps } from './TranscriptSentenceRow.js';
 import type { TranscriptSpeakerCorrectionUi } from './TranscriptSpeakerAssignMenu.js';
 
@@ -198,7 +199,10 @@ export const LiveTranscriptCaptionCore = memo(function LiveTranscriptCaptionCore
       const sentence = line.sentence;
       return {
         sentence,
-        speakerName: speakerName(sentence.speakerId),
+        speakerName: mixedOwnership(sentence)
+          ? 'Multiple speakers'
+          : speakerName(sentence.speakerId),
+        speakerNameForId: speakerName,
         color: color(sentence.speakerId),
         voiceTag: voiceTag(sentence.speakerId),
         displayMs: sentence.startMs,

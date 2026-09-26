@@ -92,6 +92,10 @@ test-data/
 .codex/
 .agents/
 
-# Plumbline run ledgers are local resumable runtime state. Track the governed
-# framework/configuration, but never publish run journals or machine paths.
-.plumbline/runs/
+# Publish reviewed run records; keep raw runtime state and credentials local.
+.plumbline/runs/*
+!.plumbline/runs/README.md
+!.plumbline/runs/*/
+.plumbline/runs/*/*
+!.plumbline/runs/*/published/
+!.plumbline/runs/*/published/**

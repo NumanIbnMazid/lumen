@@ -1,7 +1,7 @@
 import { SEED_RATE_CARDS } from '@lumen/billing-core';
 import { makeRateLookup } from '@lumen/billing-core';
 import type { UsageEvent } from '@lumen/shared-contracts';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { InMemoryStore } from '../db/memory.js';
 import { enrichUsageEventsForIngest, recomputeUsageRowCostUsd } from './usage-enrich.js';
 
@@ -94,6 +94,49 @@ describe('enrichUsageEventsForIngest — vendor/capability attribution (LUM-0043
     ]);
     // vendor comes from the client's actual route; capability is still authoritative from kind.
     expect(enriched?.metadata).toMatchObject({ vendorId: 'soniox', capability: 'stt.live' });
+  });
+
+  it.each(['meta', 'assemblyai'] as const)(
+    'reports missing live pricing for %s without substituting a vendor price',
+    async (vendorId) => {
+      await expect(
+        enrichUsageEventsForIngest(new InMemoryStore(), 'u1', [
+          baseEvent('stt.stream.tick', { metadata: { vendorId } }),
+        ])
+      ).rejects.toMatchObject({
+        name: 'MissingRateCardError',
+        vendorId,
+        sku: 'rt_standard',
+      });
+    }
+  );
+
+  it('uses a configured Muse live rate while preserving the usage facts', async () => {
+    const store = new InMemoryStore();
+    // Synthetic operator-supplied rate, not a published or seeded vendor price.
+    const configured = {
+      id: 'synthetic-meta-rate',
+      provider: 'meta',
+      sku: 'rt_standard',
+      unit: 'hour',
+      unitCostUsd: 0.72,
+      effectiveFrom: 0,
+      source: 'synthetic-test',
+      verifiedAt: 0,
+    } as const;
+    vi.spyOn(store, 'listRateCards').mockResolvedValue([...SEED_RATE_CARDS, configured]);
+    const original = baseEvent('stt.stream.tick', {
+      metadata: { vendorId: 'meta' },
+      billableSeconds: 120,
+    });
+    const [enriched] = await enrichUsageEventsForIngest(store, 'u1', [original]);
+    expect(enriched).toMatchObject({
+      clientEventId: original.clientEventId,
+      billableSeconds: 120,
+      estCostUsd: 0.024,
+      metadata: { vendorId: 'meta', capability: 'stt.live', channel: 'rt_standard' },
+    });
+    expect(original.estCostUsd).toBe(0);
   });
 
   it('costs a routed vendor at ITS rate card, not a hardcoded Speechmatics rate (LUM-0062)', async () => {

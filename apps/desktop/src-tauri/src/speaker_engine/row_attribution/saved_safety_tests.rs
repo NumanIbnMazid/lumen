@@ -32,6 +32,7 @@ fn decide(
         },
         Opts::default(),
         observed,
+        &[],
         &|| false,
     )
     .unwrap()
@@ -182,6 +183,7 @@ fn cancellation_during_pair_scoring_returns_no_verdicts() {
         },
         Opts::default(),
         &observed,
+        &[],
         &|| {
             calls.set(calls.get() + 1);
             calls.get() >= 7
@@ -237,6 +239,7 @@ fn saved_projection_and_planner_cannot_restore_a_rejected_profile() {
             confidence: None,
             speaker_id: Some(if i == 2 { "speaker-b" } else { "speaker-a" }.into()),
             turn_key: Some(format!("turn-{:032x}", i + 1)),
+            presentation: None,
             speaker_updated_at: None,
             speaker_update_reason: (i == 1).then(|| "manual_sentence_assign".into()),
             created_at: 0,
@@ -365,6 +368,7 @@ fn rejected_short_row_cannot_borrow_the_same_profile_from_neighbors() {
             },
             opts,
             &observed,
+            &[],
             &|| false,
         )
         .unwrap()
@@ -410,6 +414,7 @@ fn a_centroid_negative_blocks_a_name_even_when_individual_rows_do_not() {
             },
             opts,
             &observed,
+            &[],
             &|| false,
         )
         .unwrap()
@@ -491,6 +496,7 @@ fn assert_negative_only_snapshot_rejects_stored_name(old_model: Option<&str>, vo
                 .into(),
             ),
             turn_key: Some(format!("turn-{:032x}", index + 1)),
+            presentation: None,
             speaker_updated_at: None,
             speaker_update_reason: (index == 1).then(|| "manual_sentence_assign".into()),
             created_at: 0,

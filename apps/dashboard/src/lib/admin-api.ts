@@ -17,6 +17,7 @@ import type {
   Capability,
   ConfigRolloutJob,
   CreateConfigRolloutRequest,
+  CreateLiveRateCardRequest,
   EffectiveManagedConfig,
   ManualSpeechmaticsPortalSnapshotRequest,
   ManualVendorSnapshotRequest,
@@ -28,6 +29,7 @@ import type {
   RoutingPolicyChange,
   Subscription,
   TrialGrant,
+  UpdateGlobalConfigRequest,
   UsageAdjustmentTotals,
   UsageRollup,
   UserConfigOverrideRequest,
@@ -311,7 +313,7 @@ export function dismissPricingAlert(id: string) {
   return adminPost<{ ok: true }>(`/admin/pricing-alerts/${id}/dismiss`);
 }
 
-export function updateGlobalConfig(defaults: GlobalConfigDefaults) {
+export function updateGlobalConfig(defaults: UpdateGlobalConfigRequest) {
   return adminPut<{ defaults: GlobalConfigDefaults }>('/admin/config', defaults);
 }
 
@@ -711,6 +713,10 @@ export function deletePlanRevision(id: string) {
 
 export function deleteRateCard(id: string) {
   return adminDelete(`/admin/rate-cards/${encodeURIComponent(id)}`);
+}
+
+export function createLiveRateCard(body: CreateLiveRateCardRequest) {
+  return adminPost<{ card: ProviderRateCard }>('/admin/rate-cards', body);
 }
 
 export function deletePricingAlert(id: string) {

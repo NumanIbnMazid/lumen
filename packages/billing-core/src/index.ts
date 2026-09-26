@@ -83,6 +83,7 @@ export {
 
 export {
   DEFAULT_PLAN_REVISIONS,
+  MissingRateCardError,
   makeRateLookup,
   SEED_RATE_CARDS,
 } from './catalog.js';

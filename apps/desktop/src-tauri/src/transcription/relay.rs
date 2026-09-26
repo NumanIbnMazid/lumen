@@ -43,7 +43,9 @@ use crate::{
     audio::AudioRingBuffer,
     db::DbHandle,
     ipc::settings::LiveTranscriptUplinkSettings,
-    live_transcript_buffer::{BoundaryStability, LiveTranscriptBuffer, TurnEvidence, VendorEpoch},
+    live_transcript_buffer::{
+        BoundaryStability, LiveTranscriptBuffer, ProviderSpeakerSpan, TurnEvidence, VendorEpoch,
+    },
 };
 
 type WsSink = SplitSink<WebSocketStream<MaybeTlsStream<TcpStream>>, Message>;
@@ -63,6 +65,15 @@ const RELAY_READY_TIMEOUT: Duration = Duration::from_secs(12);
 /// receiving the multi-second burst that Soniox rejects or turns into stale
 /// captions. At normal live cadence (one frame every 20 ms) this adds no delay.
 const RELAY_RECOVERY_SPEED: f64 = 1.2;
+const RELAY_COMPLETION_TIMEOUT: Duration = Duration::from_secs(16);
+
+fn relay_recovery_speed(vendor: &str) -> f64 {
+    if vendor == "meta" {
+        1.0
+    } else {
+        RELAY_RECOVERY_SPEED
+    }
+}
 /// Coalesce the wire into ~100 ms batches, matching Soniox's own first-party
 /// examples and the direct adapter. One 20 ms frame per `Sink::send` meant one
 /// flush — and therefore one socket write — every 20 ms, which is five times
@@ -328,7 +339,7 @@ async fn stream_once<R: tauri::Runtime>(
             relay_ready: relay_ready_rx,
             stop_signal: stop_signal.clone(),
             pending_audio: Arc::clone(&pending_audio),
-            recovery_speed: RELAY_RECOVERY_SPEED,
+            recovery_speed: relay_recovery_speed(&streamer.vendor),
         },
     );
     tokio::pin!(send);
@@ -340,7 +351,7 @@ async fn stream_once<R: tauri::Runtime>(
             // valid tail finals whenever the vendor was a few seconds behind.
             if matches!(send_result, Ok(true))
                 && *stop_signal.borrow()
-                && tokio::time::timeout(Duration::from_millis(8_000), &mut recv)
+                && tokio::time::timeout(RELAY_COMPLETION_TIMEOUT, &mut recv)
                     .await
                     .is_err()
             {
@@ -775,6 +786,26 @@ async fn receive_loop<R: tauri::Runtime>(
             "speaker_boundary" => {
                 handle_speaker_boundary(live_buffer.as_deref(), vendor_epoch.as_ref(), &v)
             }
+            "speaker_revision" => {
+                if let (Some(buffer), Some(epoch), Some(source)) = (
+                    live_buffer.as_ref(),
+                    vendor_epoch.as_ref(),
+                    v.get("sourceTurnId").and_then(Value::as_str),
+                ) {
+                    if let Some(spans) = provider_speaker_spans(epoch, v.get("segments")) {
+                        if buffer.apply_provider_speaker_revision(epoch, source, spans) > 0 {
+                            for event in ["speaker-updated", "speaker-heal"] {
+                                let _ = emit_ordered_lossless(
+                                    &app,
+                                    Some(buffer.as_ref()),
+                                    event,
+                                    meeting_id.clone(),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
             "partial" => emit_partial(
                 &app,
                 &meeting_id,
@@ -818,32 +849,67 @@ async fn receive_loop<R: tauri::Runtime>(
                     v.get("progress"),
                 );
                 if let Some(buffer) = live_buffer.as_ref() {
-                    buffer.mark_stream_complete("relay_finished");
+                    buffer.complete_relay_stream();
                 }
                 return Ok(());
             }
             "error" => {
-                let m = v
-                    .get("message")
-                    .and_then(|m| m.as_str())
-                    .unwrap_or("relay error");
                 let code = v
                     .get("code")
                     .and_then(Value::as_str)
                     .map(|kind| {
                         let discriminator =
                             kind.rsplit_once(':').map_or(kind, |(_, suffix)| suffix);
-                        super::live_common::stable_stream_signal("relay", Some(discriminator))
+                        super::live_common::stable_stream_signal(
+                            vendor_epoch
+                                .as_ref()
+                                .map(|epoch| epoch.vendor.as_str())
+                                .unwrap_or("relay"),
+                            Some(discriminator),
+                        )
                     })
                     .unwrap_or_else(|| "relay:error".to_string());
                 if let Some(buffer) = live_buffer.as_ref() {
                     buffer.mark_stream_incomplete(&code);
                 }
-                return Err(format!("relay: {m}"));
+                return Err(format!("relay: {code}"));
             }
             _ => {}
         }
     }
+}
+
+fn provider_speaker_spans(
+    epoch: &VendorEpoch,
+    value: Option<&Value>,
+) -> Option<Vec<ProviderSpeakerSpan>> {
+    let raw = value?.as_array()?;
+    if raw.is_empty() || raw.len() > 512 {
+        return None;
+    }
+    let mut spans = Vec::with_capacity(raw.len());
+    let mut previous_end = None;
+    for span in raw {
+        let start = span.get("startMs")?.as_i64()?;
+        let end = span.get("endMs")?.as_i64()?;
+        if start < 0 || end <= start || previous_end.is_some_and(|previous| start < previous) {
+            return None;
+        }
+        previous_end = Some(end);
+        let speaker = match span.get("speaker") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(label)) => Some(
+                LiveTranscriptBuffer::validated_provider_label(epoch, Some(label))?.to_string(),
+            ),
+            _ => return None,
+        };
+        spans.push(ProviderSpeakerSpan {
+            start_ms: epoch.audio_origin_ms.checked_add(start)?,
+            end_ms: epoch.audio_origin_ms.checked_add(end)?,
+            speaker,
+        });
+    }
+    Some(spans)
 }
 
 fn emit_partial<R: tauri::Runtime>(
@@ -867,14 +933,17 @@ fn emit_partial<R: tauri::Runtime>(
         end_ms = buffer.normalize_provider_ms(epoch, end_ms);
     }
     let vendor_speaker = LiveTranscriptBuffer::validated_provider_label_for_vendor(
-        "relay",
+        vendor_epoch
+            .map(|epoch| epoch.vendor.as_str())
+            .unwrap_or("relay"),
         v.get("speaker").and_then(|s| s.as_str()),
     );
     let speaker_id = live_buffer.and_then(|buf| {
         if buf.local_first() {
             buf.local_speaker_at(start_ms, end_ms)
         } else {
-            vendor_speaker.and_then(|label| buf.observe_partial_label(label).map(|r| r.cluster_id))
+            LiveTranscriptBuffer::vendor_identity_label(vendor_epoch, vendor_speaker)
+                .and_then(|label| buf.observe_partial_label(&label).map(|r| r.cluster_id))
         }
     });
     let local_evidence = live_buffer.map(|buffer| buffer.local_range_evidence(start_ms, end_ms));
@@ -1081,7 +1150,9 @@ fn commit_final<R: tauri::Runtime>(
         .and_then(|l| l.as_str())
         .map(str::to_string);
     let speaker = LiveTranscriptBuffer::validated_provider_label_for_vendor(
-        "relay",
+        vendor_epoch
+            .map(|epoch| epoch.vendor.as_str())
+            .unwrap_or("relay"),
         v.get("speaker").and_then(|s| s.as_str()),
     );
     let confidence =
@@ -1110,7 +1181,7 @@ fn commit_final<R: tauri::Runtime>(
         // has to start telling the truth.
         continues_previous_word: false,
     });
-    let (row, is_new) = buf.push_final_segment_with_turn_evidence(
+    let (mut row, is_new) = buf.push_final_segment_with_turn_evidence(
         start_ms,
         end_ms,
         text.to_string(),
@@ -1120,6 +1191,18 @@ fn commit_final<R: tauri::Runtime>(
         lexical_evidence,
         turn_evidence.as_ref(),
     );
+    if let (Some(epoch), Some(source)) =
+        (vendor_epoch, v.get("sourceTurnId").and_then(Value::as_str))
+    {
+        buf.register_provider_source(epoch, source, &row.id);
+        if let Some(spans) = provider_speaker_spans(epoch, v.get("speakerSegments")) {
+            if buf.apply_provider_speaker_revision(epoch, source, spans) > 0 {
+                if let Some(updated) = buf.provider_revision_row(&row.id) {
+                    row = updated;
+                }
+            }
+        }
+    }
     if is_new {
         let _ = emit_ordered_lossless(
             app,
@@ -1154,6 +1237,7 @@ fn commit_final<R: tauri::Runtime>(
             language: language.unwrap_or_else(|| "en".to_string()),
             speaker_id: row.speaker_id,
             turn_key: row.turn_key,
+            presentation: row.presentation,
             owner_id,
             owner_provenance,
             assignment_reason,
@@ -1276,6 +1360,133 @@ mod tests {
     use std::sync::{Arc, Mutex as TestMutex};
     use std::time::Duration;
     use tauri::Listener;
+
+    #[test]
+    fn meta_mixed_final_keeps_text_unknown_without_word_timing_invention() {
+        let app = tauri::test::mock_app();
+        let buffer = Arc::new(LiveTranscriptBuffer::new("synthetic-meta-mixed".into()));
+        let epoch = buffer.begin_vendor_epoch("meta");
+        commit_final(
+            app.handle(),
+            buffer.meeting_id(),
+            Some(&buffer),
+            Some(&epoch),
+            &json!({
+                "t":"final","sourceTurnId":"meta:1","text":"whole transcript unchanged","startMs":0,"endMs":500,"speaker":"A","boundaryReason":"endpoint",
+                "speakerSegments":[{"startMs":0,"endMs":200,"speaker":"A"},{"startMs":200,"endMs":500}]
+            }),
+        );
+        let rows = buffer.snapshot_segments();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].text, "whole transcript unchanged");
+        assert!(rows[0].speaker_id.is_none());
+        assert!(buffer.snapshot_lexical_evidence().is_empty());
+        assert!(!buffer.provider_revision_allows_job(&rows[0].id));
+    }
+
+    #[test]
+    fn new_vendor_pacing_completion_and_revision_validation_follow_contract() {
+        assert_eq!(relay_recovery_speed("meta"), 1.0);
+        assert_eq!(relay_recovery_speed("assemblyai"), 1.2);
+        assert!(RELAY_COMPLETION_TIMEOUT >= Duration::from_secs(16));
+        let epoch = VendorEpoch {
+            vendor: "meta".into(),
+            sequence: 1,
+            audio_origin_ms: 1000,
+        };
+        let parsed = provider_speaker_spans(
+            &epoch,
+            Some(&json!([{"startMs":0,"endMs":100,"speaker":"ABC"}])),
+        )
+        .unwrap();
+        assert_eq!((parsed[0].start_ms, parsed[0].end_ms), (1000, 1100));
+        assert!(provider_speaker_spans(
+            &epoch,
+            Some(&json!([{"startMs":0,"endMs":100,"speaker":"UNKNOWN"}]))
+        )
+        .is_none());
+        assert!(provider_speaker_spans(
+            &epoch,
+            Some(&json!([{"startMs":0,"endMs":100},{"startMs":50,"endMs":200}]))
+        )
+        .is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn meta_error_classifications_survive_without_raw_error_text() {
+        for code in [
+            "request_rejected",
+            "backend_error",
+            "rate_limited",
+            "provider_error",
+        ] {
+            let app = tauri::test::mock_app();
+            let buffer = Arc::new(LiveTranscriptBuffer::new("synthetic-meta-error".into()));
+            let epoch = buffer.begin_vendor_epoch("meta");
+            let (websocket,vendor)=super::super::socket_test_support::scripted_provider_websocket(vec![json!({"t":"error","code":format!("meta:{code}"),"message":"synthetic untrusted error detail"})]).await;
+            let (_tx, rx) = websocket.split();
+            let (ready, _) = tokio::sync::watch::channel(false);
+            let error = receive_loop(
+                rx,
+                app.handle().clone(),
+                buffer.meeting_id().into(),
+                Some(buffer.clone()),
+                Some(epoch),
+                ready,
+            )
+            .await
+            .unwrap_err();
+            vendor.await.unwrap();
+            assert_eq!(error, format!("relay: meta:{code}"));
+            assert!(!error.contains("untrusted"));
+            assert!(buffer
+                .stream_evidence_snapshot()
+                .degradation_signals
+                .contains(&format!("meta:{code}")));
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn relay_new_vendor_revision_updates_exact_source_without_replaying_text() {
+        for vendor_name in ["assemblyai", "meta"] {
+            let app = tauri::test::mock_app();
+            let buffer = Arc::new(LiveTranscriptBuffer::new("synthetic-relay-revision".into()));
+            let epoch = buffer.begin_vendor_epoch(vendor_name);
+            let source = format!("{vendor_name}:0");
+            let script = vec![
+                json!({"t":"ready"}),
+                json!({"t":"final", "sourceTurnId":source, "text":"kept once", "startMs":0,"endMs":400,"speaker":"A","boundaryReason":"endpoint"}),
+                json!({"t":"speaker_revision", "sourceTurnId":source,"segments":[{"startMs":0,"endMs":400,"speaker":"B"}]}),
+                json!({"t":"complete"}),
+            ];
+            let (websocket, vendor) =
+                super::super::socket_test_support::scripted_provider_websocket(script).await;
+            let (_tx, rx) = websocket.split();
+            let (ready, _) = tokio::sync::watch::channel(false);
+            receive_loop(
+                rx,
+                app.handle().clone(),
+                buffer.meeting_id().into(),
+                Some(buffer.clone()),
+                Some(epoch.clone()),
+                ready,
+            )
+            .await
+            .unwrap();
+            vendor.await.unwrap();
+            let rows = buffer.snapshot_segments();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].text, "kept once");
+            let alias = LiveTranscriptBuffer::vendor_identity_label(Some(&epoch), Some("B"))
+                .expect("new provider's valid alphabetic label");
+            let target = buffer.speaker_id_by_label(&alias).expect("revision target");
+            assert_eq!(rows[0].speaker_id.as_deref(), Some(target.as_str()));
+            assert_eq!(
+                buffer.stream_evidence_snapshot().completion_state,
+                "complete"
+            );
+        }
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn stalled_real_socket_is_bounded_and_records_drained_audio_loss() {

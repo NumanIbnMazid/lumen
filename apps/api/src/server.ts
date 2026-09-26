@@ -89,6 +89,8 @@ async function main() {
   // desktop PCM, streams normalized transcript frames back (LUM-0062).
   attachLiveRelay(server, {
     sonioxApiKey: deps.env.sonioxApiKey,
+    assemblyAiApiKey: deps.env.assemblyAiApiKey,
+    metaApiKey: deps.env.metaApiKey ?? null,
     signingPublicKey: deps.signer.publicKey,
   });
   console.log(`[lumen-api] listening on :${deps.env.port} (store=${deps.backend})`);

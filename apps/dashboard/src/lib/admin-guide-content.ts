@@ -47,6 +47,15 @@ export const ADMIN_GUIDES: Record<AdminGuideId, AdminGuideContent> = {
         ],
       },
       {
+        title: 'Speaker diarization and saved identities',
+        body: [
+          'Speaker diarization chooses who separates voices: the local acoustic engine or the speech provider. Select the transcription service independently under Vendors. The provider must support live diarization to supply labels.',
+          'Both modes use the same saved voice profiles and confirmed names. A provider label is temporary evidence for one connection, never a permanent person identifier. Reconnecting or changing providers must not give a new voice an earlier speaker’s name.',
+          'Changes apply to new recordings. They do not rename old transcripts or replace stored voice profiles. Short, noisy or overlapping speech can remain unidentified when the evidence is insufficient.',
+          'AssemblyAI and Meta Muse use server-held credentials. AssemblyAI live Bengali is unsupported. Muse supplies approximate turn timing, so a turn with mixed or incomplete speaker evidence may remain unidentified.',
+        ],
+      },
+      {
         title: 'Max speakers (2–20)',
         body: [
           'This caps Speechmatics speaker diarization (`max_speakers`). The vendor floor is 2; 20 is the upper bound we enforce to keep diarization stable and avoid excessive cluster fan-out on large calls.',

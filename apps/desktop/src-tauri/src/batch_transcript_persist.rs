@@ -192,6 +192,7 @@ pub fn persist_batch_segments_replace_live(
         };
 
         out_segments.push(TranscriptSegmentJson {
+            presentation: None,
             id: seg_id,
             start_ms,
             end_ms,
@@ -259,6 +260,7 @@ mod tests {
 
     fn seg(speaker_id: Option<&str>, start_ms: i64, end_ms: i64) -> TranscriptSegmentRow {
         TranscriptSegmentRow {
+            presentation: None,
             id: format!("seg-{start_ms}"),
             meeting_id: "m1".into(),
             start_ms,

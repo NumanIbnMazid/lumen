@@ -25,6 +25,8 @@ The implemented live-vendor matrix is:
 1. Speechmatics
 2. Soniox
 3. ElevenLabs
+4. AssemblyAI (managed relay)
+5. Meta Muse (managed relay)
 
 Every release-relevant live-STT claim must identify the vendor, fixture,
 language, direct or managed route, completion semantics, and number of repeated
@@ -299,5 +301,142 @@ For each vendor/fixture/run, retain:
 - reconnect/Stop stability and any typed degradation code;
 - declared coverage gaps.
 
-No result may be labelled “all-vendor” unless all three implemented live
+No result may be labelled “all-vendor” unless all five implemented live
 vendors ran on the same fixture version and scoring boundary.
+
+## Synthetic held-out speaker recognition
+
+- **Registry ID:** `synthetic-held-out-v1` (LUM-0287).
+- **Source:** locally synthesized macOS system voices Samantha, Daniel, Karen,
+  Moira, and Tessa, speaking fully synthetic test prose. No human recording or
+  voice-library data is used.
+- **Use:** isolated library recognition, unknown-voice rejection, short turns,
+  late entry, and live/saved speaker attribution. Four voices are enrolled;
+  the fifth is deliberately absent from the library.
+- **Separation:** enrollment and evaluation are separate synthesis calls with
+  different prose. The manifest records source sample ranges and hashes; the
+  generator rejects reused PCM and overlapping source ranges. Existing replay
+  harnesses enroll the first half of each enrollment WAV. No part of those WAVs
+  is used in the meeting.
+- **Output:** `clean.wav`, `adverse.wav`, `finals.json`, `truth.json`,
+  `truth-adverse.json`, `ideal-boundary-finals.json`, `manifest.json`, and
+  `profiles.local.json`, under the
+  ignored local evaluation cache. The profile map contains execution-only local
+  paths and must not be published.
+- **Boundary controls:** `finals.json` has no speaker labels and tests acoustic
+  independence. `ideal-boundary-finals.json` carries synthetic truth labels for
+  an explicitly oracle-boundary diagnostic; it is never evidence of vendor
+  boundary quality. Real vendor captures supply their own boundaries.
+- **Timing:** 20 whole utterances with varied pauses. Short utterances are
+  synthesized naturally, not truncated mid-word. Final row bounds are rounded
+  outward to integer milliseconds; truth and provenance use exact samples.
+- **Adverse transform:** fixed-seed noise, narrowband filtering, reduced gain,
+  and an 80 ms echo, preserving the sample clock. Adverse truth includes each
+  echo tail and can overlap the next utterance.
+- **Boundary:** system synthesis can vary by OS/voice version; record the
+  generated manifest hashes per run. These are synthetic voices, not evidence
+  of natural conversational or demographic accuracy. Truth identifies the
+  placed utterance, including internal pauses; it is not frame-level speech
+  activity, and results must not be called speech-activity DER.
+
+Build and validate:
+
+```bash
+node --test scripts/transcription-qa/build-synthetic-speaker-fixture.test.mjs
+node scripts/transcription-qa/build-synthetic-speaker-fixture.mjs \
+  "${XDG_CACHE_HOME:-$HOME/.cache}/lumen/eval/synthetic-held-out-v1"
+```
+
+Use the clean and adverse truth files with their respective WAVs. Score library
+identity against the fixed A–D profile IDs; anonymous speaker clustering and
+unknown control E must be reported separately. A majority cluster mapping must
+not turn a wrong enrolled name into a correct result.
+
+## Synthetic held-out short turns: intermediate duration coverage
+
+- **Registry ID:** `synthetic-held-out-short-v1` (LUM-0287).
+- **Source, separation and transforms:** the same synthetic system voices,
+  independently synthesized enrollment prose, sample provenance checks, and
+  clean/adverse transform as `synthetic-held-out-v1` above. This is a separate
+  generation; never replace the original frozen fixture when comparing fixes.
+- **Timing:** 15 utterances, including early and returning short turns and
+  longer context. The generator requires at least one naturally spoken
+  1.2–3 second utterance from each of the five voices. It fails if the installed
+  voice assets do not produce that coverage; it never truncates or stretches
+  speech to meet the duration range.
+- **Use and limits:** held-out library and empty-library checks of short-turn
+  identification, late correction, and unseen voice E. All source-utterance
+  truth and synthetic-voice limitations above apply. Record the actual hashes
+  and durations; this is not natural conversation or speech-activity DER.
+- **Immutability:** both generator cases require a fresh output directory and
+  refuse an existing one before synthesis. Reruns need a new directory.
+
+```bash
+node scripts/transcription-qa/build-synthetic-speaker-fixture.mjs \
+  "${XDG_CACHE_HOME:-$HOME/.cache}/lumen/eval/synthetic-held-out-short-v1" short
+```
+
+Point `LUMEN_RELIABILITY_FIXTURE_DIR` at that generation for the same three
+paid capture legs. `LUMEN_RELIABILITY_LIBRARY=none` skips enrollment; the default
+`heldout` condition enrolls the separate A–D clips. Use matching manifest and
+truth files with `score-speaker-reliability.mjs`.
+
+### Saved decisions over frozen vendor rows
+
+The private `synthetic_saved_speaker_reliability` test reuses the verified
+fixture loader and runs the production saved-attribution algorithm over a
+healthy capture's final rows. Put the exact paid capture bytes in `capture.json`
+inside a fresh directory under the evaluation cache. Set:
+
+- `LUMEN_RELIABILITY_FIXTURE_DIR` to the matching frozen fixture generation;
+- `LUMEN_SAVED_RELIABILITY_DIR` to that fresh capture directory;
+- `LUMEN_SAVED_RELIABILITY_LIBRARY` explicitly to `heldout` or `none`.
+
+The replay library condition is independent of the source capture's condition,
+so the same caption timings can be compared with and without enrollment.
+`none` skips enrollment inference. Installed models must match their pinned
+checksums. The test refuses to overwrite `saved.json`.
+
+```bash
+cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --bin lumen \
+  transcription::live_vendor_session::live_vendor_reliability::saved::synthetic_saved_speaker_reliability \
+  -- --ignored --exact --nocapture
+```
+
+Score it with `score-speaker-reliability.mjs`, supplying `--capture` for the
+original capture, `--saved` for `saved.json`, `--manifest` for the frozen
+manifest, and `--truth` for the matching clean or adverse truth file. The scorer
+checks source bytes, capture health, enrollment, and unchanged ordered row
+identities and timing. It reports saved acoustic decisions only. It provides no
+live latency, dwell, persistence, or native UI evidence; live-only limits fail
+as unmeasured. A passing inference test is not an accuracy pass.
+
+### Retained word evidence for saved partition tests
+
+Set `LUMEN_RELIABILITY_EXPORT_LEXICAL=1` for a new synthetic paid capture to
+include `lexical_schema_version`, `lexical_rows`, and `lexical_score_kind` in
+the final snapshot. Prepare its fresh output directory inside the evaluation
+cache first; the opt-in refuses missing directories, paths outside that cache,
+and malformed flag values before vendor work. Existing capture files are never
+overwritten. Default and periodic scalar snapshots still omit transcript text.
+
+The final scalar rows and word evidence come from one atomic buffer snapshot.
+Each lexical row uses the corresponding scalar row ordinal and includes exact
+retained text, timing and optional score, including an empty unit list when
+evidence is absent. Scores retain their provider meaning: Speechmatics
+alternative confidence, Soniox token confidence, or ElevenLabs word log
+probability. They are not a common probability scale.
+
+This is retained production evidence: the buffer may already have filtered
+invalid units or reached its 512-unit cap. Capturing 512 units does not prove
+complete alignment. Consumers must verify lossless alignment before proposing
+any split; the exporter never invents or repairs word timings. New captures
+must be used for this verification, since prior scalar files contain no word
+evidence. Text is confined to local registered-fixture evaluation artifacts and
+must not be published.
+
+The export caps each source row at 64 KiB of text and 512 units, the combined
+row and unit text at 8 MiB, and the complete escaped JSON file at 64 MiB.
+Invalid scores or exceeded limits fail the capture without publishing a
+truncated success result. These artifacts establish neither saved persistence
+nor native desktop behavior.

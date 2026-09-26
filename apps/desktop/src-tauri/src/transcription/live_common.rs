@@ -457,6 +457,8 @@ pub struct SegmentEvent {
     pub language: String,
     pub speaker_id: Option<String>,
     pub turn_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub presentation: Option<crate::db::transcript_document::TranscriptPresentationJson>,
     pub owner_id: Option<String>,
     pub owner_provenance: Option<String>,
     pub assignment_reason: Option<String>,
@@ -1984,6 +1986,46 @@ pub fn is_auth_error(err: &str) -> bool {
 mod tests {
 
     use super::*;
+
+    #[test]
+    fn presentation_lineage_is_carried_by_the_final_event_wire() {
+        let presentation = crate::db::transcript_document::TranscriptPresentationJson::for_source(
+            "turn-0123456789abcdef0123456789abcdef",
+            "01234567-89ab-4cde-8f01-23456789abcd",
+            1,
+            "Héllo",
+        )
+        .unwrap();
+        let mut event = SegmentEvent {
+            id: presentation.source_id.clone(),
+            meeting_id: "synthetic-wire".into(),
+            start_ms: 0,
+            end_ms: 500,
+            text: "Héllo".into(),
+            language: "en".into(),
+            speaker_id: None,
+            turn_key: Some(presentation.turn_key.clone()),
+            presentation: Some(presentation.clone()),
+            owner_id: None,
+            owner_provenance: None,
+            assignment_reason: None,
+            provider_turn_token: None,
+            local_candidate_id: None,
+            local_candidate_result: None,
+            server_emitted_at_ms: 1,
+        };
+        let wire = serde_json::to_value(&event).unwrap();
+        assert_eq!(
+            wire["presentation"],
+            serde_json::to_value(presentation).unwrap()
+        );
+        assert_eq!(wire["text"], "Héllo");
+        event.presentation = None;
+        assert!(serde_json::to_value(event)
+            .unwrap()
+            .get("presentation")
+            .is_none());
+    }
 
     /// LUM-0253. The owner's report was a Bengali transcript row beginning
     /// `ানেন। তবে আপনি...` — U+09BE, a vowel sign whose consonant was stranded

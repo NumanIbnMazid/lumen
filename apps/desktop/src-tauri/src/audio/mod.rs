@@ -332,24 +332,15 @@ impl RecordingHandle {
     /// Seed the active session's speaker engine with the enrolled voice library
     /// (LUM-0072). The caller (IPC layer, which has DB access) loads the profile
     /// embeddings / names / negatives and injects them here, so this audio layer
-    /// stays DB-free. Without this seed the vendor-agnostic acoustic recognition
+    /// performs no DB reads. Without this seed the acoustic recognition
     /// (LUM-0064) has zero candidates and never fires — enrolled voices are only
     /// recognized on Speechmatics (via its wire-label enrollment echo), never on
     /// Soniox / ElevenLabs. No-op when there is no active recording.
-    pub fn seed_active_voice_library(
-        &self,
-        embeddings: Vec<(String, Vec<f32>)>,
-        names: Vec<(String, String)>,
-        negatives: Vec<(String, Vec<f32>)>,
-    ) {
+    pub fn seed_active_voice_library(&self, library: crate::db::VoiceLibrarySnapshot) -> bool {
         let guard = self.inner.lock().unwrap();
-        if let Some(active) = guard.as_ref() {
-            active.live_transcript.load_profile_embeddings(embeddings);
-            active.live_transcript.load_profile_names(names);
-            active
-                .live_transcript
-                .load_profile_negative_examples(negatives);
-        }
+        guard
+            .as_ref()
+            .is_some_and(|active| active.live_transcript.load_voice_library(library))
     }
 
     /// Acoustic-engine liveness for the active recording (LUM-0073c), or None

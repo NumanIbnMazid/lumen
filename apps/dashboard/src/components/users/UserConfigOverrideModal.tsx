@@ -13,6 +13,7 @@ import {
   fetchUserConfigOverride,
   setUserConfigOverride,
 } from '../../lib/admin-api.js';
+import { speakerIdentitySourcePatch } from '../../lib/speaker-identity-patch.js';
 import { ModelSelectField } from '../config/ModelSelectField.js';
 import { AdminGuideCallout } from '../ui/AdminGuide.js';
 import { Button } from '../ui/Button.js';
@@ -51,7 +52,10 @@ const emptyDraft = (): Draft => ({
   postMeetingBatchEnabled: false,
 });
 
-function draftToOverride(draft: Draft): UserConfigOverrideRequest {
+function draftToOverride(
+  draft: Draft,
+  previousSource?: 'local' | 'vendor' | null
+): UserConfigOverrideRequest {
   const out: UserConfigOverrideRequest = {};
   if (draft.liveAccuracy) out.liveAccuracy = draft.liveAccuracy as AccuracyMode;
   if (draft.batchAccuracy) out.batchAccuracy = draft.batchAccuracy as AccuracyMode;
@@ -64,8 +68,7 @@ function draftToOverride(draft: Draft): UserConfigOverrideRequest {
   if (draft.speakerThreshold.trim()) out.speakerThreshold = Number(draft.speakerThreshold);
   if (draft.acousticMatchThreshold.trim())
     out.acousticMatchThreshold = Number(draft.acousticMatchThreshold);
-  if (draft.speakerIdentitySource.trim())
-    out.speakerIdentitySource = draft.speakerIdentitySource as 'vendor' | 'local';
+  Object.assign(out, speakerIdentitySourcePatch(draft.speakerIdentitySource, previousSource));
   if (draft.postMeetingBatchEnabled) out.postMeetingBatchEnabled = true;
   return out;
 }
@@ -74,10 +77,12 @@ function ConfigFields({
   draft,
   onChange,
   rateCards,
+  bulk = false,
 }: {
   draft: Draft;
   onChange: (next: Draft) => void;
   rateCards: readonly ProviderRateCard[];
+  bulk?: boolean;
 }) {
   const set = (partial: Partial<Draft>) => onChange({ ...draft, ...partial });
   return (
@@ -178,15 +183,18 @@ function ConfigFields({
         />
       </FormField>
       <FormField
-        label="Speaker identity source"
-        hint="vendor = cloud ASR diarization labels; local = on-device acoustic pipeline (vendor-independent). Leave blank to inherit the plan default."
+        label="Speaker diarization"
+        hint={`Choose local or speech-provider speaker separation for new recordings. Both modes share saved voice profiles and confirmed names. ${bulk ? 'Leave blank to keep the existing mode when merging, or inherit when replacing overrides.' : 'Leave blank to inherit the effective default.'}`}
       >
         <Select
+          aria-label="Speaker diarization"
           value={draft.speakerIdentitySource}
           onChange={(e) => set({ speakerIdentitySource: e.target.value })}
         >
-          <option value="">— inherit plan —</option>
-          <option value="vendor">Vendor diarization labels</option>
+          <option value="">
+            {bulk ? '— unchanged / inherit when replacing —' : '— inherit default —'}
+          </option>
+          <option value="vendor">Speech provider</option>
           <option value="local">Local acoustic engine (vendor-independent)</option>
         </Select>
       </FormField>
@@ -217,16 +225,19 @@ export function UserConfigOverrideModal({
   onSaved: () => void;
 }) {
   const [draft, setDraft] = useState(emptyDraft());
+  const [previousSource, setPreviousSource] = useState<'local' | 'vendor' | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     if (!open || !userId) return;
     setDraft(emptyDraft());
+    setPreviousSource(null);
     setError(null);
     void fetchUserConfigOverride(userId)
       .then(({ override }) => {
         if (!override) return;
+        setPreviousSource(override.speakerIdentitySource ?? null);
         setDraft({
           liveAccuracy: override.liveAccuracy ?? '',
           batchAccuracy: override.batchAccuracy ?? '',
@@ -253,7 +264,7 @@ export function UserConfigOverrideModal({
     setBusy(true);
     setError(null);
     try {
-      const override = draftToOverride(draft);
+      const override = draftToOverride(draft, previousSource);
       if (Object.keys(override).length === 0) {
         setError('Set at least one field to override.');
         return;
@@ -469,7 +480,7 @@ export function BulkUserConfigModal({
       />
 
       <div className="mt-6 border-t border-slate-200 pt-4">
-        <ConfigFields draft={draft} onChange={setDraft} rateCards={rateCards} />
+        <ConfigFields draft={draft} onChange={setDraft} rateCards={rateCards} bulk />
       </div>
 
       {error ? <p className="mt-4 text-sm text-rose-600">{error}</p> : null}

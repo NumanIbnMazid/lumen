@@ -2,8 +2,10 @@ import {
   type ReactNode,
   type RefObject,
   type WheelEvent,
+  createContext,
   memo,
   useCallback,
+  useContext,
   useEffect,
   useLayoutEffect,
   useRef,
@@ -17,14 +19,17 @@ import {
   distanceFromBottom,
   scheduleInstantScrollToBottom,
 } from '../lib/liveTranscriptScroll.js';
+import {
+  type RecordingPhase,
+  recordingPhaseHint,
+  recordingPhaseLabel,
+} from '../lib/recordingPresentation.js';
+import { formatRecordingClock as formatTime } from '../lib/sessionFormat.js';
 
-function formatTime(ms: number): string {
-  const s = Math.floor(ms / 1000);
-  const m = Math.floor(s / 60);
-  return `${m.toString().padStart(2, '0')}:${(s % 60).toString().padStart(2, '0')}`;
-}
+const CaptionPhase = createContext<RecordingPhase>('recording');
 
 interface PulseTranscriptPanelProps {
+  recordingPhase?: RecordingPhase;
   meetingId: string;
   showRecordingChrome: boolean;
   expandedWindowHeight: number;
@@ -72,6 +77,7 @@ function PulseTranscriptHeader({
   blocked: boolean;
   onMinimize?: () => void;
 }) {
+  const phase = useContext(CaptionPhase);
   return (
     <div
       className="flex shrink-0 items-center gap-2 border-b px-4 py-2.5"
@@ -80,9 +86,10 @@ function PulseTranscriptHeader({
       <span
         className="h-2 w-2 shrink-0 rounded-full"
         style={{
-          backgroundColor: blocked
-            ? 'var(--lumen-status-warn-text)'
-            : 'var(--lumen-status-success-text)',
+          backgroundColor:
+            blocked || phase !== 'recording'
+              ? 'var(--lumen-status-warn-text)'
+              : 'var(--lumen-status-success-text)',
         }}
         aria-hidden
       />
@@ -92,7 +99,11 @@ function PulseTranscriptHeader({
       {blocked ? (
         <span className="lumen-pill lumen-pill-warn text-[9px]">Off</span>
       ) : (
-        <span className="lumen-pill lumen-pill-live text-[9px]">Live</span>
+        <span
+          className={`lumen-pill ${phase === 'recording' ? 'lumen-pill-live' : 'lumen-pill-warn'} text-[9px]`}
+        >
+          {recordingPhaseLabel[phase]}
+        </span>
       )}
       <span className="flex-1" />
       {!showRecordingChrome && onMinimize ? (
@@ -113,6 +124,7 @@ function PulseTranscriptHeader({
 }
 
 function PulseListeningPlaceholder() {
+  const phase = useContext(CaptionPhase);
   return (
     <div className="flex flex-col items-center justify-center gap-2 py-10 text-center">
       <div
@@ -131,10 +143,10 @@ function PulseListeningPlaceholder() {
         </svg>
       </div>
       <p className="text-xs font-medium" style={{ color: 'var(--lumen-text-secondary)' }}>
-        Listening…
+        {phase === 'recording' ? 'Listening…' : recordingPhaseLabel[phase]}
       </p>
       <p className="text-[11px]" style={{ color: 'var(--lumen-text-muted)' }}>
-        Captions appear after a few seconds of speech.
+        {recordingPhaseHint[phase]}
       </p>
     </div>
   );
@@ -276,6 +288,7 @@ const PulseCaptionsWithOptionalNotice = memo(function PulseCaptionsWithOptionalN
 });
 
 export const PulseTranscriptPanel = memo(function PulseTranscriptPanel({
+  recordingPhase = 'recording',
   meetingId,
   showRecordingChrome,
   expandedWindowHeight,
@@ -345,81 +358,83 @@ export const PulseTranscriptPanel = memo(function PulseTranscriptPanel({
   );
 
   return (
-    <div
-      className="flex min-h-0 flex-1 flex-col overflow-hidden border-t"
-      style={{
-        borderColor: 'var(--lumen-glass-border)',
-        background: 'var(--lumen-glass-fill)',
-      }}
-    >
-      <PulseTranscriptHeader
-        showRecordingChrome={showRecordingChrome}
-        blocked={Boolean(planNotice)}
-        {...(onMinimize ? { onMinimize } : {})}
-      />
-
-      <div ref={scrollChromeRef} className="relative flex-1 overflow-hidden">
-        <div
-          className="transcript-scroll-shadow-top pointer-events-none absolute inset-x-0 top-0 z-10 h-8"
-          aria-hidden="true"
+    <CaptionPhase.Provider value={recordingPhase}>
+      <div
+        className="flex min-h-0 flex-1 flex-col overflow-hidden border-t"
+        style={{
+          borderColor: 'var(--lumen-glass-border)',
+          background: 'var(--lumen-glass-fill)',
+        }}
+      >
+        <PulseTranscriptHeader
+          showRecordingChrome={showRecordingChrome}
+          blocked={Boolean(planNotice)}
+          {...(onMinimize ? { onMinimize } : {})}
         />
-        <div
-          ref={scrollRef}
-          onScroll={handleScroll}
-          onWheel={handleWheel}
-          className="pulse-live-captions lumen-live-transcript-scroll h-full space-y-0.5 overflow-y-auto px-3 py-2 pb-14"
-        >
-          {planNotice ? (
-            <PulseCaptionsWithOptionalNotice
-              meetingId={meetingId}
-              planNotice={planNotice}
-              planNoticeReason={planNoticeReason ?? null}
-              {...(onGoToCloudSync ? { onGoToCloudSync } : {})}
-              scrollRef={scrollRef}
-              atBottomRef={atBottomRef}
-              suppressScrollHandlerUntilRef={suppressScrollHandlerUntilRef}
-            />
-          ) : (
-            <PulseCaptionsGate meetingId={meetingId}>
-              <PulseCaptionsBody
+
+        <div ref={scrollChromeRef} className="relative flex-1 overflow-hidden">
+          <div
+            className="transcript-scroll-shadow-top pointer-events-none absolute inset-x-0 top-0 z-10 h-8"
+            aria-hidden="true"
+          />
+          <div
+            ref={scrollRef}
+            onScroll={handleScroll}
+            onWheel={handleWheel}
+            className="pulse-live-captions lumen-live-transcript-scroll h-full space-y-0.5 overflow-y-auto px-3 py-2 pb-14"
+          >
+            {planNotice ? (
+              <PulseCaptionsWithOptionalNotice
                 meetingId={meetingId}
+                planNotice={planNotice}
+                planNoticeReason={planNoticeReason ?? null}
+                {...(onGoToCloudSync ? { onGoToCloudSync } : {})}
                 scrollRef={scrollRef}
                 atBottomRef={atBottomRef}
                 suppressScrollHandlerUntilRef={suppressScrollHandlerUntilRef}
               />
-            </PulseCaptionsGate>
-          )}
-          <div ref={bottomRef} className="lumen-live-transcript-anchor" aria-hidden="true" />
-        </div>
+            ) : (
+              <PulseCaptionsGate meetingId={meetingId}>
+                <PulseCaptionsBody
+                  meetingId={meetingId}
+                  scrollRef={scrollRef}
+                  atBottomRef={atBottomRef}
+                  suppressScrollHandlerUntilRef={suppressScrollHandlerUntilRef}
+                />
+              </PulseCaptionsGate>
+            )}
+            <div ref={bottomRef} className="lumen-live-transcript-anchor" aria-hidden="true" />
+          </div>
 
-        <button
-          ref={jumpPillRef}
-          type="button"
-          onClick={scrollToBottom}
-          className="absolute bottom-3 left-1/2 hidden flex -translate-x-1/2 items-center justify-center gap-1.5 rounded-full px-3 py-1.5 text-[11px] font-medium shadow-lg transition-all hover:scale-105 active:scale-95"
-          style={{
-            background: 'var(--lumen-glass-fill-strong)',
-            border: '1px solid var(--lumen-glass-border-strong)',
-            color: 'var(--lumen-text-secondary)',
-            backdropFilter: 'blur(12px)',
-            WebkitBackdropFilter: 'blur(12px)',
-          }}
-        >
-          <svg
-            className="h-3 w-3 shrink-0"
-            viewBox="0 0 20 20"
-            fill="currentColor"
-            aria-hidden="true"
+          <button
+            ref={jumpPillRef}
+            type="button"
+            onClick={scrollToBottom}
+            className="absolute bottom-3 left-1/2 hidden flex -translate-x-1/2 items-center justify-center gap-1.5 rounded-full px-3 py-1.5 text-[11px] font-medium shadow-lg transition-all hover:scale-105 active:scale-95"
+            style={{
+              background: 'var(--lumen-glass-fill-strong)',
+              border: '1px solid var(--lumen-glass-border-strong)',
+              color: 'var(--lumen-text-secondary)',
+              backdropFilter: 'blur(12px)',
+              WebkitBackdropFilter: 'blur(12px)',
+            }}
           >
-            <path
-              fillRule="evenodd"
-              d="M10 3a.75.75 0 0 1 .75.75v10.638l3.96-4.158a.75.75 0 1 1 1.08 1.04l-5.25 5.5a.75.75 0 0 1-1.08 0l-5.25-5.5a.75.75 0 1 1 1.08-1.04l3.96 4.158V3.75A.75.75 0 0 1 10 3Z"
-              clipRule="evenodd"
-            />
-          </svg>
-          Jump to bottom
-        </button>
+            <svg
+              className="h-3 w-3 shrink-0"
+              viewBox="0 0 20 20"
+              fill="currentColor"
+              aria-hidden="true"
+            >
+              <path
+                fillRule="evenodd"
+                d="M10 3a.75.75 0 0 1 .75.75v10.638l3.96-4.158a.75.75 0 1 1 1.08 1.04l-5.25 5.5a.75.75 0 0 1-1.08 0l-5.25-5.5a.75.75 0 1 1 1.08-1.04l3.96 4.158V3.75A.75.75 0 0 1 10 3Z"
+                clipRule="evenodd"
+              />
+            </svg>
+            Jump to bottom
+          </button>
+        </div>
       </div>
-    </div>
+    </CaptionPhase.Provider>
   );
 });

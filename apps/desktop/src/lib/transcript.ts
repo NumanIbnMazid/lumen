@@ -1,5 +1,11 @@
 import type { CSSProperties } from 'react';
 import type { TranscriptSegment } from '../hooks/useTranscript.js';
+import {
+  sourceAttributionBoundary,
+  sourceAttributionKind,
+  sourceFragmentKey,
+} from './sourceAttribution.js';
+import { projectPresentationSentences } from './transcriptPresentation.js';
 import { resolveTailViewState, tailPrefixCount } from './transcriptTailView.js';
 import {
   SENTENCE_END,
@@ -8,9 +14,23 @@ import {
   resolveTurnIdentities,
 } from './transcriptTurns.js';
 
-export interface Sentence {
-  /** Backend turn key for current data, otherwise the first legacy segment id. */
+export interface SentenceOwnershipSpan {
   id: string;
+  segmentIds: string[];
+  turnKey: string | null;
+  speakerId: string | null;
+  startMs: number;
+  endMs: number;
+  text: string;
+}
+
+export interface Sentence {
+  /** Exact source slices inside a stable presentation container. */
+  ownershipSpans?: SentenceOwnershipSpan[];
+  /** Stable view identity: backend turn, source fragment, or legacy segment. */
+  id: string;
+  /** View identity when source evidence divides one backend membership. */
+  displayKey?: string;
   /** Immutable row membership. `null` only for legacy/keyless data. */
   turnKey?: string | null;
   speakerId: string | null;
@@ -45,6 +65,27 @@ function legacyTurnIdentities(
   segments: TranscriptSegment[],
   speakerBefore: string | null
 ): (string | null)[] {
+  if (segments.some((segment) => sourceAttributionKind(segment) !== null)) {
+    const identities: (string | null)[] = [];
+    let index = 0;
+    while (index < segments.length) {
+      const row = segments[index] as TranscriptSegment;
+      if (sourceAttributionKind(row) !== null) {
+        identities.push(rawSpeakerId(row));
+        index++;
+        continue;
+      }
+      let end = index + 1;
+      while (end < segments.length && sourceAttributionKind(segments[end]) === null) end++;
+      for (const owner of legacyTurnIdentities(
+        segments.slice(index, end),
+        index === 0 ? speakerBefore : null
+      ))
+        identities.push(owner);
+      index = end;
+    }
+    return identities;
+  }
   const result: (string | null)[] = new Array(segments.length).fill(null);
   const keys = segments.map(backendTurnKey);
   if (keys.every((key) => key === null)) {
@@ -85,9 +126,10 @@ function opensMembershipRow(
   current: Sentence | null,
   turnKey: string | null,
   speakerId: string | null,
-  startMs: number
+  startMs: number,
+  segment: TranscriptSegment
 ): boolean {
-  if (!current) return true;
+  if (!current || sourceAttributionBoundary(current, segment)) return true;
   const currentTurnKey = backendTurnKey(current);
   if (turnKey !== null || currentTurnKey !== null) {
     return turnKey === null || currentTurnKey === null || turnKey !== currentTurnKey;
@@ -241,6 +283,7 @@ export const AUTO_HEAL_REASONS: ReadonlySet<string> = new Set([
   // attribution as a correction or marking nothing; the buffer now separates
   // them (`LOCAL_FIRST_RELABEL` in live_transcript_buffer.rs).
   'local_first_relabel',
+  'acoustic_source_corrected',
 ]);
 
 /**
@@ -306,7 +349,9 @@ export function appendSegmentsToSentences(
   // must not become the live path without re-reading this.
   const seeded = legacyTurnIdentities(
     newSegments,
-    backendTurnKey(current) === null ? (current?.speakerId ?? null) : null
+    backendTurnKey(current) === null && sourceAttributionKind(current) === null
+      ? (current?.speakerId ?? null)
+      : null
   );
 
   for (const [batchIndex, seg] of newSegments.entries()) {
@@ -319,11 +364,16 @@ export function appendSegmentsToSentences(
     const startMsSafe = Number.isFinite(startMs) ? startMs : 0;
     const endMsSafe = Number.isFinite(endMs) ? endMs : startMsSafe;
 
-    const shouldStartNew = opensMembershipRow(current, turnKey, turnSpeakerId, startMsSafe);
+    const shouldStartNew = opensMembershipRow(current, turnKey, turnSpeakerId, startMsSafe, seg);
 
     if (shouldStartNew) {
+      const displayKey: string | undefined =
+        turnKey !== null && backendTurnKey(current) === turnKey
+          ? sourceFragmentKey(turnKey, seg.id)
+          : undefined;
       current = {
-        id: turnKey ?? seg.id,
+        id: displayKey ?? turnKey ?? seg.id,
+        ...(displayKey ? { displayKey } : {}),
         turnKey,
         // The resolved identity, matching `groupIntoSentencesWithSpans`. This read
         // the raw `speaker_id` field, which was invisible while a seam hole
@@ -339,8 +389,8 @@ export function appendSegmentsToSentences(
         startMs: startMsSafe,
         endMs: endMsSafe,
         text,
-        speakerUpdatedAt: seg.speaker_updated_at ?? null,
-        speakerUpdateReason: seg.speaker_update_reason ?? null,
+        speakerUpdatedAt: seg.speaker_updated_at ?? seg.speakerUpdatedAt ?? null,
+        speakerUpdateReason: seg.speaker_update_reason ?? seg.speakerUpdateReason ?? null,
         isComplete: SENTENCE_END.test(text),
       };
       if (turnKey !== null) tallyAttribution(current, turnSpeakerId);
@@ -501,6 +551,11 @@ export function groupIntoSentencesWithSpans(
   establishedMembership?: ReadonlyMap<number, string>,
   speakerBefore?: string | null
 ): GroupedSentences {
+  if (segments.some((segment) => segment.presentation != null)) {
+    return projectPresentationSentences(segments, (legacy) =>
+      groupIntoSentencesWithSpans(legacy, undefined, undefined, speakerBefore)
+    );
+  }
   const sentences: Sentence[] = [];
   const firstSegmentIndex: number[] = [];
   let current: Sentence | null = null;
@@ -545,6 +600,7 @@ export function groupIntoSentencesWithSpans(
     // Nothing could reach it while no caller passed the map; the map now has a
     // caller in sight, so it is closed before it acquires one.
     const heldByOpenRow =
+      !sourceAttributionBoundary(openRow, seg) &&
       turnKey === null &&
       backendTurnKey(openRow) === null &&
       openRow !== undefined &&
@@ -552,7 +608,7 @@ export function groupIntoSentencesWithSpans(
       (turnSpeakerId === null || openSpeakerId === turnSpeakerId);
     if (
       (turnKey === null && establishedBreaks?.has(index)) ||
-      (!heldByOpenRow && opensMembershipRow(current, turnKey, turnSpeakerId, startMsSafe))
+      (!heldByOpenRow && opensMembershipRow(current, turnKey, turnSpeakerId, startMsSafe, seg))
     ) {
       // A row asserts the identity of the speech in it, and nothing else.
       //
@@ -635,15 +691,20 @@ export function groupIntoSentencesWithSpans(
       // to `None` is exported under a name the screen never shows. Mirroring
       // needs the word count that this file now passes into
       // `resolveTurnIdentities`, which `export.rs` has and does not use.
+      const displayKey: string | undefined =
+        turnKey !== null && backendTurnKey(current) === turnKey
+          ? sourceFragmentKey(turnKey, seg.id)
+          : undefined;
       current = {
-        id: turnKey ?? seg.id,
+        id: displayKey ?? turnKey ?? seg.id,
+        ...(displayKey ? { displayKey } : {}),
         turnKey,
         speakerId: turnSpeakerId,
         startMs: startMsSafe,
         endMs: endMsSafe,
         text,
-        speakerUpdatedAt: seg.speaker_updated_at ?? null,
-        speakerUpdateReason: seg.speaker_update_reason ?? null,
+        speakerUpdatedAt: seg.speaker_updated_at ?? seg.speakerUpdatedAt ?? null,
+        speakerUpdateReason: seg.speaker_update_reason ?? seg.speakerUpdateReason ?? null,
         isComplete: SENTENCE_END.test(text),
       };
       if (turnKey !== null) tallyAttribution(current, turnSpeakerId);

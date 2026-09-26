@@ -11,7 +11,7 @@ const MAX_PROBLEMS = 12;
 const MAX_PROBLEM_LENGTH = 240;
 
 const OPERATIONAL_VENDORS: Partial<Record<string, ReadonlySet<string>>> = {
-  'stt.live': new Set(['speechmatics', 'soniox', 'elevenlabs']),
+  'stt.live': new Set(['speechmatics', 'soniox', 'elevenlabs', 'assemblyai', 'meta']),
   'stt.batch': new Set(['speechmatics']),
   'llm.recap': new Set(['assemblyai']),
   'llm.chat': new Set(['assemblyai']),

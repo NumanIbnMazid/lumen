@@ -4,6 +4,8 @@ import type { Duplex } from 'node:stream';
 import { DEFAULT_SONIOX_ENDPOINTING, type SonioxEndpointing } from '@lumen/shared-contracts';
 import { WebSocket, WebSocketServer } from 'ws';
 import { type RelayTicketClaims, verifyRelayTicket } from '../providers/live-provisioning.js';
+import { openAssemblyAiUpstream } from './assemblyai-upstream.js';
+import { openMetaUpstream } from './meta-upstream.js';
 
 /**
  * Lumen audio relay (LUM-0062) for `server-proxy` vendors (Soniox). The desktop
@@ -42,6 +44,7 @@ export type RelayDownFrame =
   | { t: 'ready' }
   | {
       t: 'partial';
+      sourceTurnId?: string;
       text: string;
       speaker?: string;
       language?: string;
@@ -50,6 +53,7 @@ export type RelayDownFrame =
     }
   | {
       t: 'final';
+      sourceTurnId?: string;
       text: string;
       speaker?: string;
       language?: string;
@@ -58,6 +62,8 @@ export type RelayDownFrame =
       boundaryReason: RelayFinalBoundaryReason;
       confidence?: number;
       lexicalEvidence?: RelayLexicalEvidence[];
+      /** Provider attribution spans; approximate clocks are never word timestamps. */
+      speakerSegments?: Array<{ startMs: number; endMs: number; speaker?: string }>;
       progress?: SonioxRelayProgress;
     }
   | {
@@ -67,7 +73,12 @@ export type RelayDownFrame =
       observationSequence: number;
       atMs: number;
     }
-  | { t: 'complete'; progress: SonioxRelayProgress }
+  | {
+      t: 'speaker_revision';
+      sourceTurnId: string;
+      segments: Array<{ startMs: number; endMs: number; speaker?: string }>;
+    }
+  | { t: 'complete'; progress?: SonioxRelayProgress }
   | { t: 'error'; message: string; code?: string };
 
 export function sonioxFinalBoundaryReason(
@@ -411,6 +422,8 @@ export function isRelayInboundPayloadAllowed(byteLength: number, limitBytes: num
 export interface RelayUpstream {
   pushPcm(frame: Buffer): void;
   close(): void;
+  /** Downstream disappeared; release resources without waiting for final results. */
+  abort?(): void;
 }
 
 export interface RelayUpstreamHooks {
@@ -502,6 +515,8 @@ export function sonioxLexicalEvidenceFromFinalToken(token: {
 
 export interface LiveRelayDeps {
   sonioxApiKey: string | null;
+  assemblyAiApiKey?: string | null;
+  metaApiKey?: string | null;
   signingPublicKey: KeyObject;
 }
 
@@ -558,11 +573,22 @@ function handleConnection(ws: WebSocket, claims: RelayTicketClaims, deps: LiveRe
     if (ws.readyState === WebSocket.OPEN) ws.send(serializeRelayDownFrame(f));
   };
 
-  const upstream = openUpstream(claims, deps, {
-    onReady: () => send({ t: 'ready' }),
-    onFrame: send,
-    onClose: () => ws.close(),
-  });
+  let upstream: RelayUpstream | null;
+  try {
+    upstream = openUpstream(claims, deps, {
+      onReady: () => send({ t: 'ready' }),
+      onFrame: send,
+      onClose: () => ws.close(),
+    });
+  } catch {
+    send({
+      t: 'error',
+      message: 'The speech provider could not start.',
+      code: 'relay:upstream_start_failed',
+    });
+    ws.close();
+    return;
+  }
   if (!upstream) {
     send({
       t: 'error',
@@ -576,15 +602,15 @@ function handleConnection(ws: WebSocket, claims: RelayTicketClaims, deps: LiveRe
   ws.on('message', (data: Buffer, isBinary: boolean) => {
     if (!isRelayInboundPayloadAllowed(data.length, MAX_DESKTOP_CLIENT_MESSAGE_BYTES)) {
       ws.close(1009, 'relay payload too large');
-      upstream.close();
+      (upstream.abort ?? upstream.close)();
       return;
     }
     // Desktop sends raw 16 kHz mono PCM as binary frames. Ignore any text.
     if (isBinary && data.length === 0) upstream.close();
     else if (isBinary) upstream.pushPcm(data);
   });
-  ws.on('close', () => upstream.close());
-  ws.on('error', () => upstream.close());
+  ws.on('close', () => (upstream.abort ?? upstream.close)());
+  ws.on('error', () => (upstream.abort ?? upstream.close)());
 }
 
 /** Registry seam: map a server-proxy vendor to its upstream adapter. */
@@ -593,6 +619,20 @@ function openUpstream(
   deps: LiveRelayDeps,
   hooks: RelayUpstreamHooks
 ): RelayUpstream | null {
+  if (claims.vendor === 'assemblyai') {
+    if (!deps.assemblyAiApiKey) return null;
+    return openAssemblyAiUpstream(deps.assemblyAiApiKey, hooks, {
+      diarizationEnabled: claims.speakerIdentitySource === 'vendor',
+      languageHints: claims.language ? [claims.language] : [],
+    });
+  }
+  if (claims.vendor === 'meta') {
+    if (!deps.metaApiKey) return null;
+    return openMetaUpstream(deps.metaApiKey, hooks, {
+      diarization: claims.speakerIdentitySource === 'vendor',
+      ...(claims.language ? { language: claims.language } : {}),
+    });
+  }
   if (claims.vendor === 'soniox') {
     if (!deps.sonioxApiKey) return null;
     return openSonioxUpstream(deps.sonioxApiKey, hooks, claims.sonioxEndpointing);

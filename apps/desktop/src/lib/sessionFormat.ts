@@ -48,3 +48,15 @@ export function formatSessionDate(ms: number, nowMs: number = Date.now()): strin
       : { month: 'short', day: 'numeric', year: 'numeric' }
   );
 }
+
+/** Exact recording/playback position; zero is real, unknown values are not. */
+export function formatRecordingClock(ms: number | null | undefined): string {
+  if (ms == null || !Number.isFinite(ms) || ms < 0) return '—';
+  const seconds = Math.floor(ms / 1000);
+  const hours = Math.floor(seconds / 3600);
+  const minutes = Math.floor((seconds % 3600) / 60)
+    .toString()
+    .padStart(2, '0');
+  const tail = (seconds % 60).toString().padStart(2, '0');
+  return hours > 0 ? `${hours}:${minutes}:${tail}` : `${minutes}:${tail}`;
+}

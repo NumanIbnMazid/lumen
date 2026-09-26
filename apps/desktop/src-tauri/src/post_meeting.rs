@@ -1197,6 +1197,7 @@ mod tests {
         text: &str,
     ) -> TranscriptSegmentRow {
         TranscriptSegmentRow {
+            presentation: None,
             id: id.into(),
             meeting_id: "m1".into(),
             start_ms,

@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { formatRecordingClock } from './sessionFormat.js';
 import { formatDuration, formatSessionDate } from './sessionFormat.js';
 
 // Local wall-clock timestamp (month is 0-indexed). Building both `session` and
@@ -63,5 +64,23 @@ describe('formatSessionDate (calendar-day relative labels)', () => {
     // Oct 9 2025 viewed on Jul 12 2026 must not render as a bare "Oct 9".
     const out = formatSessionDate(at(2025, 9, 9, 12, 0), at(2026, 6, 12, 12, 0));
     expect(out).toMatch(/2025/);
+  });
+});
+
+describe('exact recording clock', () => {
+  it.each([
+    [0, '00:00'],
+    [999, '00:00'],
+    [3599999, '59:59'],
+    [3600000, '1:00:00'],
+    [3661000, '1:01:01'],
+    [90061000, '25:01:01'],
+    [null, '—'],
+    [undefined, '—'],
+    [Number.NaN, '—'],
+    [Number.POSITIVE_INFINITY, '—'],
+    [-1, '—'],
+  ])('formats %s without losing seconds or inventing a duration', (ms, expected) => {
+    expect(formatRecordingClock(ms)).toBe(expected);
   });
 });

@@ -84,6 +84,7 @@ vi.mock('../lib/tauriRuntime.js', () => ({
   isTauriRuntime: () => true,
 }));
 
+import { groupIntoSentences } from '../lib/transcript.js';
 import { useTranscriptFinals } from './useTranscript.js';
 
 function Probe({ id }: { id: string }) {
@@ -102,6 +103,19 @@ function Probe({ id }: { id: string }) {
           <button type="button" data-correction-for={row.id}>
             Correct
           </button>
+        </article>
+      ))}
+    </div>
+  );
+}
+
+function GroupedProbe({ id }: { id: string }) {
+  const finals = useTranscriptFinals(id, { isActive: true });
+  return (
+    <div>
+      {groupIntoSentences(finals).map((row) => (
+        <article key={row.id} data-speaker-id={row.speakerId ?? 'unknown'}>
+          {row.text}
         </article>
       ))}
     </div>
@@ -204,6 +218,123 @@ describe('useTranscript speaker-heal live bypass', () => {
     }
     container.remove();
     await new Promise<void>((r) => setTimeout(r, 10));
+  });
+
+  it('renders source withdrawal from speaker-heal and rejects the older named snapshot', async () => {
+    const meetingId = 'source-withdrawal';
+    deferSnapshots = true;
+    await act(async () => root.render(<GroupedProbe id={meetingId} />));
+    await flush();
+    const before = [0, 1, 2].map((index) => ({
+      ...segment(meetingId, 'A', {
+        id: `source-${index}`,
+        text: `word${index}`,
+        speakerUpdatedAt: 10,
+      }),
+      start_ms: index * 1000,
+      end_ms: (index + 1) * 1000,
+    }));
+    await act(async () => snapshotRequests[0]?.resolve(before));
+    await flush();
+    act(() => {
+      fire('speaker-heal', meetingId);
+      fire('speaker-heal', meetingId);
+    });
+    await flush();
+    const withdrawn = before.map((row, index) =>
+      index === 1
+        ? {
+            ...row,
+            speaker_id: null,
+            speakerId: 'A',
+            speaker_updated_at: 20,
+            speaker_update_reason: 'acoustic_source_uncertain',
+          }
+        : row
+    );
+    await act(async () => snapshotRequests[2]?.resolve(withdrawn));
+    await flush();
+    const owners = () =>
+      Array.from(container.querySelectorAll('article'), (row) =>
+        row.getAttribute('data-speaker-id')
+      );
+    expect(owners()).toEqual(['A', 'unknown', 'A']);
+    await act(async () => snapshotRequests[1]?.resolve(before));
+    await flush();
+    expect(owners()).toEqual(['A', 'unknown', 'A']);
+    act(() => fire('speaker-heal', meetingId));
+    await flush();
+    const corrected = before.map((row, index) =>
+      index === 1
+        ? {
+            ...row,
+            speaker_id: 'B',
+            speaker_updated_at: 30,
+            speaker_update_reason: 'acoustic_source_corrected',
+          }
+        : row
+    );
+    await act(async () => snapshotRequests[3]?.resolve(corrected));
+    await flush();
+    expect(owners()).toEqual(['A', 'B', 'A']);
+    expect(Array.from(container.querySelectorAll('article'), (row) => row.textContent)).toEqual([
+      'word0',
+      'word1',
+      'word2',
+    ]);
+  });
+
+  it('keeps a repaired parent and child when stale snapshots and longer final events arrive', async () => {
+    const meetingId = 'late-boundary-order';
+    deferSnapshots = true;
+    await act(async () => root.render(<Probe id={meetingId} />));
+    await flush();
+    const parent = {
+      ...segment(meetingId, 'a', { id: 'parent', text: 'first second' }),
+      start_ms: 0,
+      end_ms: 2000,
+    };
+    const later = {
+      ...segment(meetingId, 'c', { id: 'later', text: 'later' }),
+      start_ms: 3000,
+      end_ms: 4000,
+    };
+    snapshotRequests[0]?.resolve([parent, later]);
+    await flush();
+    const retainedElement = container.querySelector('[data-row-id="parent"]');
+    const unchangedElement = container.querySelector('[data-row-id="later"]');
+
+    fire('speaker-heal', meetingId);
+    await flush();
+    fire('speaker-heal', meetingId);
+    await flush();
+    const left = { ...parent, text: 'first ', end_ms: 1000, speaker_updated_at: 30 };
+    const right = {
+      ...parent,
+      id: 'child',
+      text: 'second',
+      start_ms: 1000,
+      speaker_id: 'b',
+      speaker_updated_at: 30,
+      turn_key: 'turn-22222222222222222222222222222222',
+    };
+    snapshotRequests[2]?.resolve([left, right, later]);
+    await flush();
+    snapshotRequests[1]?.resolve([parent, later]);
+    await flush();
+    await act(async () => fire('transcript-segment', parent));
+    await flush();
+
+    const rows = Array.from(container.querySelectorAll('article'));
+    expect(rows.map((row) => row.getAttribute('data-row-id'))).toEqual([
+      'parent',
+      'child',
+      'later',
+    ]);
+    expect(rows.map((row) => row.firstChild?.textContent)).toEqual(['first ', 'second', 'later']);
+    expect(rows.map((row) => row.getAttribute('data-speaker-id'))).toEqual(['a', 'b', 'c']);
+    expect(rows[0]).toBe(retainedElement);
+    expect(rows[2]).toBe(unchangedElement);
   });
 
   it('does not poll on routine speaker-updated while live (activeRefcount > 0)', async () => {

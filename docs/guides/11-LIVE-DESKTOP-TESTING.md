@@ -576,9 +576,9 @@ the flag.
 
 ### 7. Change the managed vendor safely
 
-Implemented realtime vendors are **Speechmatics**, **Soniox**, and
-**ElevenLabs**. AssemblyAI is used for recap/chat and batch-related capability
-routing; it is not a fourth realtime caption adapter.
+Implemented realtime adapters are **Speechmatics**, **Soniox**, **ElevenLabs**,
+**AssemblyAI**, and **Meta Muse**. AssemblyAI and Muse use the managed relay.
+Their presence in the registry is not evidence that their quality matrix passed.
 
 1. Open dashboard **Vendor routing** (`/vendor-routing`).
 2. Record the visible policy version and the current Live transcription
@@ -605,6 +605,36 @@ If the stored policy is invalid, the page must say **Stored policy is invalid
 and inactive** and all runtime routing must fail closed until an administrator
 uses **Review safe repair**, previews, and explicitly saves a valid
 replacement. Never hide or hand-edit around this state.
+
+### 7b. Add a missing live speech rate
+
+Missing realtime pricing leaves usage pending with `usage_rate_card_missing`;
+no zero-cost substitute is applied. Use the administrator flow only with a
+verified provider price, or an explicitly synthetic rate in an isolated
+in-memory test store.
+
+1. Open **Rate cards** (`/rate-cards`), then **Add live speech rate**.
+2. Select **Speech provider** and **Live SKU** (Realtime standard or Realtime
+   enhanced). Verify which SKU the affected plan actually uses.
+3. Enter **USD per audio hour** and **Pricing source or invoice reference**.
+   Convert the unit deliberately against the source; leave private invoice
+   details, credentials and account identifiers out of the reference.
+4. Select **I verified this rate and its per-hour unit against the source.**
+   **Create rate card** stays disabled until the required fields are valid.
+5. Select **Create rate card** once. The form disables while saving. A duplicate
+   provider/SKU shows an error and preserves the existing rate. A storage or
+   audit failure must leave no newly active rate and allow a later retry.
+6. After success, inspect the new card's provider, SKU, hourly cost and source;
+   reload the page and verify the same values. Confirm `rate_card.create` in
+   **Audit log**. Creating a card must never overwrite another provider's rate.
+7. Allow the native usage queue to retry; verify the formerly pending batch is
+   accepted exactly once. A successful form submission alone does not prove
+   outbox recovery. Do not restart an API serving somebody's active recording
+   merely to accelerate this check.
+
+Check keyboard focus, invalid/blank input, saving, duplicate and failure states.
+Prices are operator-entered data; the provider's presence in the selector does
+not establish its price or successful live acceptance.
 
 ### 8. Dashboard areas used during a run
 
@@ -652,6 +682,31 @@ the shell from the approved local secret environment. Do not inline them in the
 command. Replay activation requires a debug build, `LUMEN_TEST_REPLAY=1`, the
 complete account tuple, a fresh data root, and a WAV path. It cannot compile
 into a release build.
+
+#### Checking independent transcription and speaker diarization (LUM-0288–0290)
+
+The admin control is **Speaker diarization** on Managed config, plan technical
+profiles and per-user overrides. **Local acoustic engine** and **Speech provider**
+share saved voice profiles and confirmed names. Select the live transcription
+service independently under Vendors. These settings apply to new recordings.
+Use a test-account override for comparisons; never change production routing
+for an evaluation.
+
+For each supported provider, run separate local and provider-mode recordings
+from the same registered fixture, with a fresh disposable data root for each
+scored run. Use the registered separate enrollment samples when checking profile
+continuity. Compare saved profile ids, confirmed names, unknown-speaker errors,
+text coverage, stop/drain behavior and speaker corrections after reconnects.
+Changing a connection’s temporary label must not rename a person.
+
+AssemblyAI and Meta Muse use the managed server relay; their permanent API keys
+stay on the server. Configure keys in the ignored local environment, never in
+desktop settings or ticket evidence. AssemblyAI does not support live Bengali.
+Muse supplies approximate turn clocks rather than word timestamps; mixed or
+partly labelled turns must retain uncertainty instead of inventing word timing
+or a person’s name. Record the provider, identity mode and verification lane in
+every result. Missing credentials or native permissions are explicit untested
+conditions, never a pass.
 
 #### Driving record → stop with no Accessibility grant (LUM-0286)
 
@@ -848,8 +903,14 @@ the same signal twice and contaminate both the mic and system paths.
    audio, first partial, first stable final, and first identified speaker.
 5. Verify Pulse opens with **Captions already expanded** and the window sized to
    the transcript — captions are the default disclosure (LUM-0196), so a session
-   must never open onto an empty shell. Then verify new rows append without old
-   words migrating between rows. Scroll up; verify a “return to live” affordance
+   must never open onto an empty shell. Then verify new rows append without
+   losing, duplicating, or reordering words. Late acoustic evidence can split a
+   mixed-speaker row at a word boundary: compare the complete text before and
+   after, check that each part has the correct owner, and confirm stale updates
+   do not restore the original mixed row. If the engine withdraws an unsupported
+   name, that source text must appear without a speaker name even when adjacent
+   text shares its backend turn. A later source-supported correction names only
+   the affected text; continuing partials must not rename or duplicate it. Scroll up; verify a “return to live” affordance
    appears if applicable, and live updates do not steal the reader's position.
    Collapse **Captions** and confirm the window shrinks to the compact HUD, then
    stop and start a new recording: the rebound shell must come back **expanded**,
@@ -864,26 +925,52 @@ the same signal twice and contaminate both the mic and system paths.
 7. Test **Mute microphone** / **Unmute microphone**. With a physical mic, the
    signal and new mic-derived text should respond; system audio must continue
    if enabled.
-8. Test **Pause recording** / **Resume recording**. The timer/status and data
-   flow must pause/resume without creating a second session.
+8. Test **Pause recording** / **Resume recording**. Capture pauses without
+   creating a second session. Pulse, main captions and session badges read
+   **Paused**; an empty caption panel must not say **Listening…**. The recording
+   timeline continues during pause (the audio contains silence), so the timer,
+   notes and playback positions stay aligned. Resume restores the live badge
+   without remounting captions or changing the disclosure choice.
 9. If system audio is in scope, toggle **Capture system audio** once mid-session
    and verify an explicit success or actionable failure. Do not change the
    microphone or spoken language mid-session; those controls intentionally
    apply to the next recording.
 10. Select **Stop recording** once. Confirm **Stopping…** appears, duplicate
     presses are disabled, tail audio is finalized or marked incomplete, and the
-    app reaches the saved meeting within the ticket's bound.
+    app reaches the saved meeting within the ticket's bound. While audio is
+    finalizing, session details and expanded main captions say **Saving recording…**.
+    The last known elapsed time remains visible; playback must not report a
+    missing file merely because saving is still running. After finalization,
+    the open session refreshes its Length and playback without navigation.
+    A save failure shows its error on that session, never on another session.
+    Navigate away and reopen it: the persisted recording failure must still show
+    **Recording could not be saved**, retain the measured Length, and stop
+    displaying Saving. Repeat with the finalization event deliberately missed
+    in the test harness. A recap error alone must not claim audio saving failed;
+    an interrupted audio recording is shown as unsuccessful. Saved is emitted
+    only after recording metadata and meeting duration commit together. If a
+    new recording starts while the previous one is saving, Home switches to the
+    new recording and the previous completion cannot hide it. Notes entered in
+    the finishing session have no live timestamp; active or paused notes anchor
+    only to their own recording's elapsed time. Check Paused/Saving in the
+    Audio Playback transcript too, not only the Transcript tab.
 11. If Stop exceeds the bound, preserve the UI state and logs. Do not force-quit
     until the failure evidence is captured and the run's privacy boundary is
     safe.
+
+Check a session longer than an hour: live, caption and playback clocks use
+**1:01:01** for 3,661 seconds, retain seconds at every tick, and show **00:00**
+for a known zero. Session-list summaries may remain compact (for example
+**1h 1m**). An unknown duration is a dash, not an invented zero.
 
 The main **Live** surface also shows the active recording and can reopen Pulse
 through the **Recording · time · Open live** control.
 
 While a meeting is capturing, the main window also carries a **Live captions**
-section above the cockpit grid. It is **collapsed by default** and absent
-entirely when nothing is recording; the disclosure remembers its state for the
-rest of the app session and opens collapsed again next launch. Expanding mounts
+section above the cockpit grid. It opens **expanded** when recording starts
+unless the user has already chosen otherwise during this app session. It stays
+visible while saving and disappears after completion; the disclosure remembers
+the user’s choice for the rest of the app session. Expanding mounts
 the transcript — collapsed, it is not rendered at all, so a collapsed pane is
 not evidence that captions are flowing.
 
@@ -897,6 +984,11 @@ Verify in both states:
 3. Against Pulse, with both open: row text, speaker labels, and terminal state
    must agree. They read the same transcript store, so a divergence is a real
    defect, not two views of different data.
+   Check a late speaker-boundary correction in both panes: the words remain
+   complete and ordered, corrected parts appear in time order, and manual
+   speaker edits remain protected. Compare the saved transcript again after
+   post-recording speaker processing finishes; a correct live result does not
+   establish that the saved result is correct.
 4. Not recording: the section is absent and the landing surface is unchanged.
 5. Backend refused the stream (no plan, no minutes, no vendor): the header reads
    **Captions off · Why**, and expanding shows the same reason Pulse shows —
@@ -948,6 +1040,26 @@ Open **Meetings**, select the saved meeting, then **Transcript**.
 8. Confirm correction success is announced once and focus returns to the
    trigger. Check that unchanged transcript rows retain visual identity rather
    than repainting the whole meeting.
+
+**Stable captions with revised speakers (LUM-0287).** New recordings preserve
+original caption text and position when later acoustic evidence splits ownership.
+The caption may show **Multiple speakers**, with a separate horizontal strip of
+speaker names and times. Each control is named **Correct <speaker> at <time>:
+<text>**. Unknown portions say **Unidentified speaker**; the mixed header does
+not assign the entire caption to one person.
+
+Check the main transcript, Home live captions, Pulse and caption overlay in both
+Daybreak and a dark theme. Capture a caption before and after late ownership
+arrives: text, punctuation, spacing and its document position must stay fixed.
+Check a narrow window, keyboard focus, disabled correction, and a caption with
+both identified and unidentified portions. Use a portion's correction control,
+then confirm overlapping speech by somebody else was not reassigned. After Stop,
+confirm neighbor-based processing has not filled explicitly unknown portions;
+fresh evidence from their own audio or a manual correction may resolve them. Reopen the
+saved meeting and confirm both text and corrected ownership persist. A manual
+text edit deliberately retires the original caption grouping; failed edits must
+leave both text and grouping unchanged. Existing recordings without presentation
+lineage keep their prior display behavior; they do not prove this new flow.
 
 **A saved transcript can be worked out again (LUM-0224).** Above the first line
 of any saved meeting that has rows, both the Transcript and Audio Playback panes
@@ -1394,6 +1506,18 @@ The simulator uses synthetic content and 12 synthetic speaker IDs. Use it for:
 - partial-to-final rendering, speaker heal, scroll-follow, and empty/error UI;
 - daybreak and dark-theme screenshots.
 
+#### Attributed speech reading and precise correction
+
+Check a known speaker whose sentence arrives in several final chunks. The
+shared paragraph renderer must show continuous sentence text under one speaker
+heading, without repeated name/time chips. **Correct a part** reveals the
+original source slices for precise speaker correction. Selecting a slice must
+target its own time interval and speaker, including after several sources have
+become one reading line. Different acoustic IDs, unknown words and mixed speech
+remain boundaries; a shared display name or profile does not prove one voice.
+Check both themes, keyboard focus, expansion and a late ownership change.
+These browser checks do not establish acoustic or native capture accuracy.
+
 #### Where the replay credentials actually live
 
 Same file the top of this runbook names: **`.env.replay.local`** at the repository root — mode 0600
@@ -1445,7 +1569,8 @@ result is design-QA evidence, not native timing.
 ### 6. Minimum all-vendor matrix
 
 Run the same fixture version, reference boundary, route type, and repetitions
-for Speechmatics, Soniox, and ElevenLabs:
+for Speechmatics, Soniox, ElevenLabs, AssemblyAI, and Meta Muse where the
+provider supports the requested language and capability:
 
 1. clean exact English;
 2. mild echo/noise;
@@ -1462,8 +1587,10 @@ for Speechmatics, Soniox, and ElevenLabs:
     required.
 
 Repeat managed direct, managed relay, and BYOK direct where implemented. A
-result may say “all realtime vendors” only after all three vendors ran the same
-fixture/scorer boundary. AssemblyAI belongs in the separate recap/chat matrix.
+result may say “all realtime vendors” only after all five vendors ran the same
+fixture/scorer boundary. Report unsupported languages and missing credentials
+explicitly. The legacy three-vendor probe and native harness below do not include
+AssemblyAI or Muse; their relay legs require separate evidence.
 
 ---
 
@@ -1602,6 +1729,8 @@ Use these paths to check the procedure when the app changes:
   `apps/dashboard/src/App.tsx`
 - Bonus usage UI: `apps/dashboard/src/pages/UsersPage.tsx`
 - Vendor routing UI: `apps/dashboard/src/pages/VendorRoutingPage.tsx`
+- Live rate creation: `apps/dashboard/src/pages/RateCardsPage.tsx`,
+  `apps/dashboard/src/components/config/CreateLiveRateCardModal.tsx`
 - Desktop routes/sidebar: `apps/desktop/src/App.tsx`,
   `apps/desktop/src/components/Sidebar.tsx`
 - Main-window live captions: `apps/desktop/src/components/HomeLiveCaptions.tsx`

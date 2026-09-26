@@ -19,6 +19,9 @@
 //! was requested explicitly and a green summary that measured nothing is worse
 //! than a red one.
 
+#[path = "live_vendor_reliability.rs"]
+mod live_vendor_reliability;
+
 use std::collections::HashMap;
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -2952,6 +2955,17 @@ pub(super) fn session_scaffold(
     Arc<LiveTranscriptBuffer>,
     Arc<DbHandle>,
 ) {
+    session_scaffold_with_mode(meeting, true)
+}
+
+fn session_scaffold_with_mode(
+    meeting: &str,
+    local_first: bool,
+) -> (
+    Arc<AudioRingBuffer>,
+    Arc<LiveTranscriptBuffer>,
+    Arc<DbHandle>,
+) {
     install_leg_logger();
     let ring = Arc::new(AudioRingBuffer::new());
     // `LUMEN_ACOUSTIC_MATCH_THRESHOLD` reaches a real recording through
@@ -2970,7 +2984,7 @@ pub(super) fn session_scaffold(
             .unwrap_or(crate::speaker_engine::gates::MIN_ACOUSTIC_COSINE_FOR_MATCH),
         crate::live_transcript_buffer::DEFAULT_LOCAL_CONTEXT_ADVANCE_MS,
     ));
-    live_buffer.set_local_first(true);
+    live_buffer.set_local_first(local_first);
     let tap = Arc::new(crate::speaker_engine::turn_audio::TurnAudioTap::new(
         RATE,
         (SESSION_SECONDS * 2) as u32,
@@ -3326,6 +3340,191 @@ fn the_missing_key_panic_names_the_opt_in_value_it_saw() {
     assert!(enabled.contains("LUMEN_TEST_KEY"));
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct LiveRelayTicket {
+    ticket: String,
+    wss_url: String,
+    vendor: String,
+    speaker_identity_source: String,
+}
+
+fn read_live_relay_ticket(path: &Path, mode: &str) -> Result<LiveRelayTicket, &'static str> {
+    let metadata = std::fs::symlink_metadata(path).map_err(|_| "relay ticket file unavailable")?;
+    if !metadata.file_type().is_file() || metadata.len() > 16_384 {
+        return Err("relay ticket must be a bounded regular file");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o777 != 0o600 {
+            return Err("relay ticket file requires mode 0600");
+        }
+    }
+    let bytes = std::fs::read(path).map_err(|_| "relay ticket file unreadable")?;
+    let ticket: LiveRelayTicket =
+        serde_json::from_slice(&bytes).map_err(|_| "relay ticket shape invalid")?;
+    let url = reqwest::Url::parse(&ticket.wss_url).map_err(|_| "relay URL invalid")?;
+    let loopback = url
+        .host_str()
+        .and_then(|host| {
+            host.trim_matches(['[', ']'])
+                .parse::<std::net::IpAddr>()
+                .ok()
+        })
+        .is_some_and(|ip| ip.is_loopback());
+    if !loopback
+        || !matches!(url.scheme(), "ws" | "wss")
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(
+            "headless relay ticket requires a local relay URL without embedded credentials",
+        );
+    }
+    if ticket.vendor != "assemblyai"
+        || ticket.speaker_identity_source != mode
+        || ticket.ticket.is_empty()
+        || ticket.ticket.len() > 8192
+    {
+        return Err("relay ticket provider, mode or token invalid");
+    }
+    Ok(ticket)
+}
+
+#[test]
+fn live_relay_ticket_validates_file_provider_mode_and_redacts_errors() {
+    let body = serde_json::json!({"ticket":"synthetic-only", "wssUrl":"ws://127.0.0.1:8790/live-relay",
+        "vendor":"assemblyai", "speakerIdentitySource":"local"});
+    let file = write_dotenv(&body.to_string());
+    assert!(read_live_relay_ticket(file.path(), "local").is_ok());
+    assert!(read_live_relay_ticket(file.path(), "vendor").is_err());
+    let remote = write_dotenv(&body.to_string().replace("127.0.0.1", "example.com"));
+    assert!(read_live_relay_ticket(remote.path(), "local").is_err());
+    let malformed = write_dotenv("synthetic-secret-invalid-json");
+    assert_eq!(
+        read_live_relay_ticket(malformed.path(), "local").err(),
+        Some("relay ticket shape invalid")
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(file.path(), std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(
+            read_live_relay_ticket(file.path(), "local").err(),
+            Some("relay ticket file requires mode 0600")
+        );
+    }
+}
+
+fn assemblyai_relay_session(local_first: bool) {
+    assert_eq!(
+        std::env::var(SPEND_OPT_IN).as_deref(),
+        Ok("1"),
+        "live relay requires explicit spend opt-in"
+    );
+    let mode = if local_first { "local" } else { "vendor" };
+    let name = format!("assemblyai-relay-{mode}");
+    let (pcm, truth_speakers) = fixture();
+    assert!(pcm.iter().any(|sample| *sample != 0), "fixture is silent");
+    let (ring, live_buffer, db) = session_scaffold_with_mode(&name, local_first);
+    let ticket_path =
+        std::env::var_os("LUMEN_LIVE_RELAY_TICKET_FILE").expect("set LUMEN_LIVE_RELAY_TICKET_FILE");
+    let ticket = read_live_relay_ticket(Path::new(&ticket_path), mode)
+        .unwrap_or_else(|reason| panic!("{reason}"));
+    let app = tauri::test::mock_app();
+    let handle = Arc::new(super::TranscriptionHandle::new());
+    handle
+        .start_relay(
+            app.handle().clone(),
+            name.clone(),
+            Arc::clone(&ring),
+            RATE,
+            ticket.wss_url,
+            ticket.ticket,
+            ticket.vendor,
+            uplink(),
+            db,
+            Some(Arc::clone(&live_buffer)),
+        )
+        .expect("relay streamer started");
+    let mut frames = Vec::new();
+    let mut speaker_frames = Vec::new();
+    let started = Instant::now();
+    feed_realtime_observed(&ring, &pcm, |_| {
+        frames.push(live_buffer.snapshot_segments());
+        speaker_frames.push(live_buffer.snapshot_speakers_for_ui());
+    });
+    let before_stop_diagnostic = live_buffer.late_boundary_diagnostic_for_test();
+    handle.stop_and_join();
+    let session_elapsed = started.elapsed();
+    let acoustic_settled = settle_acoustic(&live_buffer);
+    frames.push(live_buffer.snapshot_segments());
+    speaker_frames.push(live_buffer.snapshot_speakers_for_ui());
+    let outcome = observe(&live_buffer, session_elapsed, acoustic_settled);
+    let evidence = live_buffer.stream_evidence_snapshot();
+    let terminal_diagnostic = live_buffer.late_boundary_diagnostic_for_test();
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../.qa-fixtures/live-sequence");
+    let generation = uuid::Uuid::new_v4().simple().to_string();
+    let path = dir.join(format!("{name}-{generation}.json"));
+    let capture = serde_json::json!({"schemaVersion":2,"lane":"headless_native_core", "vendor":"assemblyai",
+        "speakerIdentitySource":mode, "fixture":"librispeech-baseline-32s", "sampleRate":RATE,
+        "samples":pcm.len(), "truthSpeakers":truth_speakers, "frames":frames, "speakerFrames":speaker_frames,
+        "completionState":evidence.completion_state,"sentAudioMs":outcome.sent_audio_ms,
+        "wireAudioMs":outcome.uplink_wire_audio_ms,"droppedAudioMs":outcome.dropped_audio_ms,
+        "embedderLoaded":outcome.embedder_loaded,"acousticSettled":outcome.acoustic_settled,
+        "beforeStopBoundaryDiagnostic":before_stop_diagnostic,"terminalBoundaryDiagnostic":terminal_diagnostic});
+    write_private_new(&path, &serde_json::to_vec(&capture).unwrap())
+        .expect("write synthetic relay capture");
+    println!(
+        "[live {name}] headless native core capture {}",
+        path.display()
+    );
+    report(&name, &outcome, truth_speakers);
+    assert_acoustic_engine_was_alive(&name, &outcome);
+    assert!(outcome.sent_audio_ms > 0 && outcome.uplink_wire_audio_ms.is_some_and(|ms| ms > 0));
+    assert!(
+        outcome.rows > 0 && outcome.characters > 0,
+        "relay produced no text"
+    );
+    assert_eq!(
+        evidence.completion_state, "complete",
+        "relay did not finish cleanly"
+    );
+    assert_eq!(outcome.dropped_audio_ms, 0, "relay shed fixture audio");
+    // A fresh socket must start without alias bindings from the measured one.
+    // This checks identity isolation only; it makes no claim about DER or WER.
+    let next_epoch = live_buffer.begin_vendor_epoch("assemblyai");
+    for first in b'A'..=b'Z' {
+        let labels = std::iter::once(char::from(first).to_string()).chain(
+            (b'A'..=b'Z').map(|second| format!("{}{}", char::from(first), char::from(second))),
+        );
+        for label in labels {
+            let alias =
+                LiveTranscriptBuffer::vendor_identity_label(Some(&next_epoch), Some(&label))
+                    .unwrap();
+            assert!(
+                live_buffer.speaker_id_by_label(&alias).is_none(),
+                "fresh epoch reused a provider identity"
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "real AssemblyAI relay local mode — requires spend opt-in and a fresh 0600 ticket file"]
+fn assemblyai_relay_live_session_local() {
+    assemblyai_relay_session(true);
+}
+
+#[test]
+#[ignore = "real AssemblyAI relay vendor mode — requires spend opt-in and a fresh 0600 ticket file"]
+fn assemblyai_relay_live_session_vendor() {
+    assemblyai_relay_session(false);
+}
+
 #[test]
 #[ignore = "real Soniox session — set LUMEN_SONIOX_API_KEY and run with --ignored"]
 fn soniox_live_session() {
@@ -3531,16 +3730,15 @@ fn run_row_sequence_leg(
     // red leg is exactly when someone needs to look at what the vendor actually
     // sent.
     write_sequence_capture(vendor, fixture_id, &frames);
-    assert_no_committed_row_was_rewritten(vendor, &frames);
+    assert_no_committed_row_was_rewritten(vendor, &frames, live_buffer);
     assert_capture_can_answer_the_question(vendor, &frames, resolutions);
 }
 
-/// A committed row's words are permanent. Its *speaker* may still resolve
-/// afterwards — that is the event the capture exists to contain — so only the
-/// text is compared here.
+/// Words remain permanent across ownership changes and proven lossless splits.
 fn assert_no_committed_row_was_rewritten(
     vendor: &str,
     frames: &[Vec<crate::db::TranscriptSegmentRow>],
+    buffer: &LiveTranscriptBuffer,
 ) {
     for pair in frames.windows(2) {
         for (index, before) in pair[0].iter().enumerate() {
@@ -3550,13 +3748,64 @@ fn assert_no_committed_row_was_rewritten(
                     before.id
                 );
             };
-            assert_eq!(
-                before.text, after.text,
+            assert!(
+                before.text == after.text
+                    || frame_preserves_split_words(
+                        before,
+                        &pair[0],
+                        &pair[1],
+                        buffer.has_lossless_boundary_receipt(before),
+                    ),
                 "{vendor}: row {index} ({}) had its words rewritten after commit",
                 before.id
             );
         }
     }
+}
+
+fn frame_preserves_split_words(
+    source: &crate::db::TranscriptSegmentRow,
+    previous: &[crate::db::TranscriptSegmentRow],
+    next: &[crate::db::TranscriptSegmentRow],
+    has_receipt: bool,
+) -> bool {
+    if !has_receipt {
+        return false;
+    }
+    let Some(first) = next.iter().position(|row| row.id == source.id) else {
+        return false;
+    };
+    let Some(last) = next[first..]
+        .iter()
+        .position(|row| row.end_ms == source.end_ms)
+    else {
+        return false;
+    };
+    let children = &next[first..=first + last];
+    if children.len() < 2
+        || children[0].id != source.id
+        || children[0].start_ms != source.start_ms
+        || children.last().unwrap().end_ms != source.end_ms
+    {
+        return false;
+    }
+    let mut ids = std::collections::HashSet::new();
+    for child in children {
+        if child.end_ms <= child.start_ms
+            || !ids.insert(child.id.as_str())
+            || (child.id != source.id && previous.iter().any(|row| row.id == child.id))
+        {
+            return false;
+        }
+    }
+    children
+        .windows(2)
+        .all(|pair| pair[0].end_ms == pair[1].start_ms)
+        && children
+            .iter()
+            .map(|row| row.text.as_str())
+            .collect::<String>()
+            == source.text
 }
 
 /// A clean sequence proves nothing unless the sequence contains the events that
@@ -3600,6 +3849,7 @@ fn assert_capture_can_answer_the_question(
 #[cfg(test)]
 fn sequence_row(id: &str, speaker: Option<&str>) -> crate::db::TranscriptSegmentRow {
     crate::db::TranscriptSegmentRow {
+        presentation: None,
         id: id.to_string(),
         meeting_id: "m".to_string(),
         start_ms: 0,
@@ -3613,6 +3863,129 @@ fn sequence_row(id: &str, speaker: Option<&str>) -> crate::db::TranscriptSegment
         speaker_update_reason: None,
         created_at: 0,
     }
+}
+
+#[test]
+fn sequence_frames_accept_only_receipted_lossless_partitions() {
+    let mut source = sequence_row("source", Some("a"));
+    source.text = "Alpha bêta.".into();
+    let previous = vec![source.clone()];
+    let mut first = source.clone();
+    first.end_ms = 400;
+    first.text = "Alpha ".into();
+    let mut second = sequence_row("child", Some("b"));
+    second.start_ms = 400;
+    second.text = "bêta.".into();
+    let next = vec![first, second];
+    assert!(frame_preserves_split_words(&source, &previous, &next, true));
+    assert!(!frame_preserves_split_words(
+        &source, &previous, &next, false
+    ));
+
+    let mut changed_words = next.clone();
+    changed_words[1].text = "beta.".into();
+    let mut gap = next.clone();
+    gap[1].start_ms += 1;
+    let mut wrong_bounds = next.clone();
+    wrong_bounds[1].end_ms += 1;
+    let mut wrong_parent = next.clone();
+    wrong_parent[0].id = "replacement".into();
+    let mut duplicate_ids = next.clone();
+    duplicate_ids[1].id = source.id.clone();
+    let mut reversed = next.clone();
+    reversed.reverse();
+    for invalid in [
+        changed_words,
+        gap,
+        wrong_bounds,
+        wrong_parent,
+        duplicate_ids,
+        reversed,
+    ] {
+        assert!(!frame_preserves_split_words(
+            &source, &previous, &invalid, true
+        ));
+    }
+    let mut borrowed_previous = previous.clone();
+    borrowed_previous.push(next[1].clone());
+    assert!(!frame_preserves_split_words(
+        &source,
+        &borrowed_previous,
+        &next,
+        true
+    ));
+}
+
+#[test]
+fn sequence_capture_checks_real_shared_splits_and_each_intermediate_frame() {
+    use crate::db::TranscriptLexicalEvidenceJson;
+    use crate::live_transcript_buffer::{LocalRangeEvidence, TurnEvidence};
+
+    let buffer = LiveTranscriptBuffer::new("sequence-lossless".into());
+    buffer.set_local_first(true);
+    let evidence = TurnEvidence {
+        epoch: buffer.begin_vendor_epoch("speechmatics"),
+        provider_token: Some("speaker_1".into()),
+        local_evidence: LocalRangeEvidence::None,
+        continues_previous_word: false,
+    };
+    for (start, words) in [(0, ["Alpha", "bêta."]), (2_000, ["Gamma", "delta."])] {
+        let lexical = words
+            .iter()
+            .enumerate()
+            .map(|(i, word)| TranscriptLexicalEvidenceJson {
+                text: (*word).into(),
+                start_ms: start + i as i64 * 1_000,
+                end_ms: start + (i as i64 + 1) * 1_000,
+                score: Some(0.9),
+            })
+            .collect();
+        buffer.push_final_segment_with_turn_evidence(
+            start,
+            start + 2_000,
+            words.join(" "),
+            None,
+            None,
+            Some("speaker_1"),
+            lexical,
+            Some(&evidence),
+        );
+    }
+    let before = buffer.snapshot_segments();
+    assert_eq!(before[0].turn_key, before[1].turn_key);
+    for (axis, start, end) in [(0, 0, 1_000), (1, 1_000, 3_000), (2, 3_000, 4_000)] {
+        let mut voice = vec![0.0; 256];
+        voice[axis] = 1.0;
+        let owner = if axis == 0 {
+            buffer.assign_turn_acoustically(&voice)
+        } else {
+            buffer.originate_pending_voice(&voice)
+        }
+        .unwrap();
+        buffer.record_local_speaker_segment(start, end, owner);
+    }
+    assert_eq!(buffer.repair_late_acoustic_boundaries().added_rows, 2);
+    let after = buffer.snapshot_segments();
+    assert_ne!(before[1].turn_key, after[2].turn_key);
+    assert_no_committed_row_was_rewritten("synthetic", &[before.clone(), after.clone()], &buffer);
+
+    let mut corrupted = after.clone();
+    corrupted[1].text = "changed".into();
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        assert_no_committed_row_was_rewritten(
+            "synthetic",
+            &[before.clone(), corrupted, after.clone()],
+            &buffer,
+        );
+    }))
+    .is_err());
+    let mut disappeared = after.clone();
+    disappeared.remove(0);
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        assert_no_committed_row_was_rewritten("synthetic", &[before, disappeared], &buffer);
+    }))
+    .is_err());
+    assert_no_committed_row_was_rewritten("synthetic", &[after.clone(), after], &buffer);
 }
 
 #[test]

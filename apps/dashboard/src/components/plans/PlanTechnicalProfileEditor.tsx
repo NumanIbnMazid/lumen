@@ -372,15 +372,16 @@ export function PlanTechnicalProfileEditor({
         </FormField>
 
         <FormField
-          label="Speaker identity source"
-          hint="Local is the DER-gated default and consolidates vendor label churn on device. Vendor remains available as an immediate rollback."
+          label="Speaker diarization"
+          hint="Local uses the on-device acoustic engine. Speech provider uses the selected transcription service’s speaker labels. Both modes share saved voice profiles and confirmed names; changes apply to new recordings."
         >
           <Select
+            aria-label="Speaker diarization"
             value={draft.speakerIdentitySource}
             onChange={(e) => set({ speakerIdentitySource: e.target.value })}
           >
-            <option value="local">Local acoustic engine (recommended)</option>
-            <option value="vendor">Vendor diarization labels (rollback)</option>
+            <option value="local">Local acoustic engine</option>
+            <option value="vendor">Speech provider</option>
           </Select>
         </FormField>
 

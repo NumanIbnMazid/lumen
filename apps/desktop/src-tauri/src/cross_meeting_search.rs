@@ -142,6 +142,7 @@ mod tests {
 
     fn seg(idx: usize, speaker: Option<&str>, text: &str) -> TranscriptSegmentRow {
         TranscriptSegmentRow {
+            presentation: None,
             id: format!("seg-{idx}"),
             meeting_id: "m".into(),
             start_ms: (idx as i64) * 1_000,

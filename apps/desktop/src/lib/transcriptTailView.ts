@@ -1,4 +1,5 @@
 import type { TranscriptSegment } from '../hooks/useTranscript.js';
+import { sourceAttributionBoundary, sourceFragmentKey } from './sourceAttribution.js';
 import type { Sentence } from './transcript.js';
 import {
   SENTENCE_END,
@@ -187,7 +188,11 @@ export function resolveTailViewState(
       return { kind: 'none' };
     }
     if (last && partialTurnKey !== null && partialTurnKey === lastTurnKey) {
-      const suffix = livePartialDisplayText(last.text, text);
+      if (sourceAttributionBoundary(last, partial)) {
+        if (endMs > 0 && endMs <= last.endMs) return { kind: 'none' };
+        return sourceBoundaryTail(finalSentences, partial, startMs, endMs);
+      }
+      const suffix = partialSuffix(finalSentences, partial);
       if (!suffix) return { kind: 'none' };
       return keyedActiveTurn(last, partial, endMs, suffix);
     }
@@ -196,6 +201,11 @@ export function resolveTailViewState(
     // is not evidence for it.
     const speakerId = partialTurnKey === null ? null : explicitSpeaker;
     return appendedTailRow(partial, speakerId, startMs, endMs, partialTurnKey);
+  }
+
+  if (last && sourceAttributionBoundary(last, partial)) {
+    if (endMs > 0 && endMs <= last.endMs) return { kind: 'none' };
+    return sourceBoundaryTail(finalSentences, partial, startMs, endMs);
   }
 
   if (last?.speakerId && explicitSpeaker && explicitSpeaker !== last.speakerId) {
@@ -271,6 +281,44 @@ function activeTurnOnly(last: Sentence): TailViewState {
   };
 }
 
+/** A vendor may repeat the whole backend turn after its view has split. */
+function partialSuffix(finals: Sentence[], partial: TranscriptSegment): string {
+  const last = finals.at(-1);
+  if (!last) return partial.text.trim();
+  const key = backendTurnKey(partial);
+  let prefix = last.text;
+  if (key !== null) {
+    let first = finals.length - 1;
+    while (first > 0 && backendTurnKey(finals[first - 1]) === key) first--;
+    prefix = finals
+      .slice(first)
+      .map((row) => row.text)
+      .join(' ');
+  }
+  const text = partial.text.trim();
+  const suffix = livePartialDisplayText(prefix, text);
+  return suffix !== text ? suffix : livePartialDisplayText(last.text, text);
+}
+
+function sourceBoundaryTail(
+  finals: Sentence[],
+  partial: TranscriptSegment,
+  startMs: number,
+  endMs: number
+): TailViewState {
+  const key = backendTurnKey(partial);
+  const suffix = partialSuffix(finals, partial);
+  if (!suffix) return { kind: 'none' };
+  return appendedTailRow(
+    { ...partial, text: suffix },
+    partialExplicitSpeaker(partial),
+    startMs,
+    endMs,
+    key,
+    key !== null ? sourceFragmentKey(key, partial.id) : undefined
+  );
+}
+
 /** Current-format partial extending the one immutable backend turn. */
 function keyedActiveTurn(
   last: Sentence,
@@ -280,13 +328,23 @@ function keyedActiveTurn(
 ): TailViewState {
   const explicitSpeaker = partialExplicitSpeaker(partial);
   const turnKey = backendTurnKey(last);
+  if (last.ownershipSpans) {
+    return appendedTailRow(
+      { ...partial, text: suffix },
+      explicitSpeaker,
+      Math.max(last.endMs, partial.start_ms),
+      endMs,
+      turnKey,
+      `${last.id}::partial`
+    );
+  }
   return {
     kind: 'append',
     hideTrailingFinal: true,
     committedPrefixText: last.text,
     sentence: {
       ...last,
-      id: turnKey ?? last.id,
+      id: last.id,
       turnKey,
       speakerId: explicitSpeaker ?? last.speakerId,
       endMs: Math.max(last.endMs, endMs),
@@ -347,7 +405,10 @@ export function resolveLiveTurnViewState(
       if (endMs > 0 && last.endMs > 0 && endMs <= last.endMs) {
         return activeTurnOnly(last);
       }
-      const suffix = livePartialDisplayText(last.text, partial.text);
+      if (sourceAttributionBoundary(last, partial)) {
+        return sourceBoundaryTail(finalSentences, partial, startMs, endMs);
+      }
+      const suffix = partialSuffix(finalSentences, partial);
       return suffix ? keyedActiveTurn(last, partial, endMs, suffix) : activeTurnOnly(last);
     }
     return appendedTailRow(
@@ -357,6 +418,12 @@ export function resolveLiveTurnViewState(
       endMs,
       partialTurnKey
     );
+  }
+
+  if (sourceAttributionBoundary(last, partial)) {
+    if (endMs > 0 && endMs <= last.endMs) return activeTurnOnly(last);
+    const tail = sourceBoundaryTail(finalSentences, partial, startMs, endMs);
+    return tail.kind === 'none' ? activeTurnOnly(last) : tail;
   }
 
   // A vendor that keeps re-emitting an old speaker's hypothesis with no timing,
@@ -427,14 +494,16 @@ function appendedTailRow(
   speakerId: string | null,
   startMs: number,
   endMs: number,
-  turnKey: string | null
+  turnKey: string | null,
+  displayKey?: string
 ): TailViewState {
   const text = partial.text.trim();
   if (!text) return { kind: 'none' };
   return {
     kind: 'append',
     sentence: {
-      id: turnKey ?? partial.id,
+      id: displayKey ?? turnKey ?? partial.id,
+      ...(displayKey ? { displayKey } : {}),
       turnKey,
       speakerId,
       startMs,

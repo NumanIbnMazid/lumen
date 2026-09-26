@@ -1,6 +1,6 @@
 import { createHmac } from 'node:crypto';
 import { canaryBucket, defaultRoutingPolicy } from '@lumen/ai-providers';
-import type { Subscription, UsageEvent } from '@lumen/shared-contracts';
+import type { LiveGrant, Subscription, UsageEvent } from '@lumen/shared-contracts';
 import { SignedConfig, SignedEntitlement } from '@lumen/shared-contracts';
 import { describe, expect, it, vi } from 'vitest';
 import { type AppDeps, createApp } from './app.js';
@@ -12,6 +12,7 @@ import type { ApiEnv } from './env.js';
 import type { EventLogEntry } from './observability/event-log.js';
 import { FakeBatchTranscriber } from './providers/batch.js';
 import { FakeLanguageDetector } from './providers/language.js';
+import { verifyRelayTicket } from './providers/live-provisioning.js';
 import { FakeLlmGateway, type LlmChatRequest } from './providers/llm.js';
 import { FakeSpeechmaticsMinter } from './providers/speechmatics.js';
 
@@ -570,6 +571,135 @@ describe('/me/config', () => {
 });
 
 describe('/session/token', () => {
+  it('explains an unsupported vendor diarization choice without reserving a session', async () => {
+    const policy = defaultRoutingPolicy(NOW);
+    const live = policy.routes.find((route) => route.capability === 'stt.live');
+    if (!live) throw new Error('missing live route');
+    live.primaryVendorId = 'elevenlabs';
+    live.selectors = [];
+    const deps: AppDeps = { ...makeDeps(), routingPolicy: policy };
+    await deps.store.setUserConfigOverride('pro_user', { speakerIdentitySource: 'vendor' });
+    const response = await createApp(deps).request(
+      '/session/token',
+      json({ sessionId: 'unsupported-diarization' }, 'tok-pro')
+    );
+    expect(response.status).toBe(422);
+    expect(await response.json()).toMatchObject({ error: 'unsupported_live_diarization' });
+    expect(await deps.store.getActiveSessionCount('pro_user')).toBe(0);
+  });
+
+  it.each(['assemblyai', 'meta'])(
+    'provisions and re-grants %s with the server-owned identity policy',
+    async (vendor) => {
+      const policy = defaultRoutingPolicy(NOW);
+      const live = policy.routes.find((route) => route.capability === 'stt.live');
+      if (!live) throw new Error('default policy must contain stt.live');
+      live.primaryVendorId = vendor;
+      live.selectors = [];
+      const deps: AppDeps = {
+        ...makeDeps(),
+        routingPolicy: policy,
+        env: {
+          ...env(),
+          assemblyAiApiKey: 'assembly-master-fixture',
+          metaApiKey: 'meta-master-fixture',
+        },
+      };
+      await deps.store.setUserConfigOverride('pro_user', { speakerIdentitySource: 'vendor' });
+      const app = createApp(deps);
+      const language = vendor === 'assemblyai' ? 'en' : 'bn';
+      const first = await app.request(
+        '/session/token',
+        json({ sessionId: 'managed-fixture', language }, 'tok-pro')
+      );
+      expect(first.status).toBe(200);
+      const initial = (await first.json()) as { grant: LiveGrant };
+      expect(initial.grant).toMatchObject({ mode: 'relay', vendor });
+      if (initial.grant.mode !== 'relay') throw new Error('expected relay grant');
+      const initialClaims = verifyRelayTicket(initial.grant.relayTicket, deps.signer.publicKey);
+      expect(initialClaims).toMatchObject({
+        sub: 'pro_user',
+        sessionId: 'managed-fixture',
+        vendor,
+        language,
+        speakerIdentitySource: 'vendor',
+      });
+      expect(JSON.stringify(initial)).not.toContain('master-fixture');
+
+      await deps.store.setUserConfigOverride('pro_user', { speakerIdentitySource: 'local' });
+      const renewed = await app.request(
+        '/session/token',
+        json(
+          {
+            sessionId: 'managed-fixture',
+            expectedVendor: vendor,
+            language,
+          },
+          'tok-pro'
+        )
+      );
+      expect(renewed.status).toBe(200);
+      const second = (await renewed.json()) as { grant: LiveGrant };
+      if (second.grant.mode !== 'relay') throw new Error('expected relay grant');
+      const nextClaims = verifyRelayTicket(second.grant.relayTicket, deps.signer.publicKey);
+      expect(nextClaims).toMatchObject({ vendor, language, speakerIdentitySource: 'local' });
+      expect(nextClaims?.jti).not.toBe(initialClaims?.jti);
+      expect(
+        verifyRelayTicket(initial.grant.relayTicket, deps.signer.publicKey)?.speakerIdentitySource
+      ).toBe('vendor');
+      expect(await deps.store.getActiveSessionCount('pro_user')).toBe(1);
+    }
+  );
+
+  it.each(['assemblyai', 'meta'])(
+    'does not reserve a session when %s is unconfigured',
+    async (vendor) => {
+      const policy = defaultRoutingPolicy(NOW);
+      const live = policy.routes.find((route) => route.capability === 'stt.live');
+      if (!live) throw new Error('default policy must contain stt.live');
+      live.primaryVendorId = vendor;
+      live.selectors = [];
+      const deps: AppDeps = { ...makeDeps(), routingPolicy: policy };
+      const res = await createApp(deps).request(
+        '/session/token',
+        json({ sessionId: 'missing-key' }, 'tok-pro')
+      );
+      expect(res.status).toBe(503);
+      expect(await deps.store.getActiveSessionCount('pro_user')).toBe(0);
+      expect(await res.json()).not.toHaveProperty('grant');
+    }
+  );
+
+  it.each([
+    ['assemblyai', 'bn'],
+    ['meta', 'zz'],
+  ])(
+    'rejects unsupported %s language %s before reserving audio access',
+    async (vendor, language) => {
+      const policy = defaultRoutingPolicy(NOW);
+      const live = policy.routes.find((route) => route.capability === 'stt.live');
+      if (!live) throw new Error('default policy must contain stt.live');
+      live.primaryVendorId = vendor;
+      live.selectors = [];
+      const deps: AppDeps = {
+        ...makeDeps(),
+        routingPolicy: policy,
+        env: {
+          ...env(),
+          assemblyAiApiKey: 'assembly-master-fixture',
+          metaApiKey: 'meta-master-fixture',
+        },
+      };
+      const res = await createApp(deps).request(
+        '/session/token',
+        json({ sessionId: 'unsupported-language', language }, 'tok-pro')
+      );
+      expect(res.status).toBe(422);
+      expect(await deps.store.getActiveSessionCount('pro_user')).toBe(0);
+      expect(await res.json()).toMatchObject({ error: 'unsupported_live_language' });
+    }
+  );
+
   it('mints a token for an entitled user', async () => {
     const res = await createApp(makeDeps()).request(
       '/session/token',
@@ -2412,6 +2542,18 @@ describe('PUT /admin/routing-policy', () => {
 });
 
 describe('POST /admin/routing-policy/preview', () => {
+  it.each(['assemblyai', 'meta'])('accepts %s as an implemented live canary', async (vendorId) => {
+    const candidate = defaultRoutingPolicy(NOW);
+    const live = candidate.routes.find((route) => route.capability === 'stt.live');
+    if (!live) throw new Error('default policy must contain stt.live');
+    live.canary = { vendorId, percent: 100 };
+    const res = await createApp(makeDeps()).request(
+      '/admin/routing-policy/preview',
+      json({ expectedVersion: 0, mode: 'update', policy: candidate }, 'tok-admin')
+    );
+    expect(res.status).toBe(200);
+  });
+
   it('rejects repeated fallbacks with descriptive problems', async () => {
     const invalid = defaultRoutingPolicy(NOW);
     const route = invalid.routes[0];
@@ -2429,9 +2571,9 @@ describe('POST /admin/routing-policy/preview', () => {
 
   it('rejects a canary that does not implement the routed capability', async () => {
     const invalid = defaultRoutingPolicy(NOW);
-    const live = invalid.routes.find((route) => route.capability === 'stt.live');
-    if (!live) throw new Error('default policy must contain stt.live');
-    live.canary = { vendorId: 'assemblyai', percent: 100 };
+    const batch = invalid.routes.find((route) => route.capability === 'stt.batch');
+    if (!batch) throw new Error('default policy must contain stt.batch');
+    batch.canary = { vendorId: 'meta', percent: 100 };
 
     const res = await createApp(makeDeps()).request(
       '/admin/routing-policy/preview',
@@ -2440,7 +2582,7 @@ describe('POST /admin/routing-policy/preview', () => {
 
     expect(res.status).toBe(422);
     expect(((await res.json()) as { problems: string[] }).problems).toContain(
-      "stt.live canary: vendor 'assemblyai' does not advertise 'stt.live'"
+      "stt.batch canary: vendor 'meta' does not advertise 'stt.batch'"
     );
   });
 
@@ -2834,6 +2976,58 @@ describe('/admin/retention-status (LUM-0041)', () => {
 });
 
 describe('/usage/ingest', () => {
+  it('defers unpriced Muse usage atomically and accepts one retry after rate configuration', async () => {
+    const deps = makeDeps();
+    const record = vi.spyOn(deps.store, 'recordUsageEvents');
+    const events: UsageEvent[] = ['meta', 'speechmatics'].map((vendorId, index) => ({
+      clientEventId: `22222222-2222-4222-8222-22222222222${index}`,
+      userId: 'pro_user',
+      kind: 'stt.stream.tick',
+      meetingId: 'synthetic',
+      billableSeconds: 120,
+      estCostUsd: 0,
+      createdAt: NOW,
+      metadata: { vendorId: vendorId as 'meta' | 'speechmatics' },
+    }));
+    const app = createApp(deps);
+    const deferred = await app.request('/usage/ingest', json({ events }, 'tok-pro'));
+    expect(deferred.status).toBe(503);
+    expect(deferred.headers.get('Retry-After')).toBe('60');
+    expect(await deferred.json()).toEqual({
+      error: 'usage_rate_card_missing',
+      vendorId: 'meta',
+      sku: 'rt_enhanced',
+      retryable: true,
+    });
+    expect(record).not.toHaveBeenCalled();
+    expect((await deps.store.getUsageRollup('pro_user')).minutesUsed).toBe(0);
+    const cards = await deps.store.listRateCards();
+    vi.spyOn(deps.store, 'listRateCards').mockResolvedValue([
+      ...cards,
+      {
+        id: 'synthetic-meta-live',
+        provider: 'meta',
+        sku: 'rt_enhanced',
+        unit: 'hour',
+        unitCostUsd: 0.72,
+        effectiveFrom: 0,
+        source: 'synthetic-test',
+        verifiedAt: NOW,
+      },
+    ]);
+    const accepted = await app.request('/usage/ingest', json({ events }, 'tok-pro'));
+    expect(accepted.status).toBe(200);
+    expect(await accepted.json()).toMatchObject({ accepted: 2, duplicates: 0 });
+    expect(record.mock.calls[0]?.[1][0]).toMatchObject({
+      billableSeconds: 120,
+      estCostUsd: 0.024,
+      metadata: { vendorId: 'meta', channel: 'rt_enhanced' },
+    });
+    const repeated = await app.request('/usage/ingest', json({ events }, 'tok-pro'));
+    expect(repeated.status).toBe(200);
+    expect(await repeated.json()).toMatchObject({ accepted: 0, duplicates: 2 });
+    expect((await deps.store.getUsageRollup('pro_user')).minutesUsed).toBe(4);
+  });
   it('is idempotent on clientEventId', async () => {
     const deps = makeDeps();
     const event: UsageEvent = {
@@ -2873,6 +3067,147 @@ describe('/usage/ingest', () => {
     expect(((await res.json()) as { accepted: number }).accepted).toBe(1);
     const rollup = await deps.store.getUsageRollup('pro_user');
     expect(rollup.minutesUsed).toBe(5);
+  });
+});
+
+describe('/admin/rate-cards creation', () => {
+  const request = {
+    provider: 'meta',
+    sku: 'rt_standard',
+    unit: 'hour',
+    unitCostUsd: 0.72,
+    source: 'synthetic-price-reference',
+    verified: true,
+  };
+
+  it.each(['meta', 'assemblyai'])(
+    'creates and reads back a verified %s live card without changing existing rates',
+    async (provider) => {
+      const deps = makeDeps();
+      const app = createApp(deps);
+      const before = await deps.store.listRateCards();
+      const result = await app.request(
+        '/admin/rate-cards',
+        json({ ...request, provider }, 'tok-admin')
+      );
+      expect(result.status).toBe(201);
+      const { card } = (await result.json()) as {
+        card: import('@lumen/shared-contracts').ProviderRateCard;
+      };
+      expect(card).toMatchObject({
+        provider,
+        sku: 'rt_standard',
+        unit: 'hour',
+        unitCostUsd: 0.72,
+        source: request.source,
+        effectiveFrom: NOW,
+        verifiedAt: NOW,
+      });
+      const readback = await app.request('/admin/rate-cards', auth('tok-admin'));
+      expect(await readback.json()).toEqual({ rateCards: [...before, card] });
+      expect(await deps.store.listAuditLog()).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            action: 'rate_card.create',
+            target: card.id,
+            detail: expect.objectContaining({ provider, sku: 'rt_standard', unitCostUsd: 0.72 }),
+          }),
+        ])
+      );
+      const duplicate = await app.request(
+        '/admin/rate-cards',
+        json({ ...request, provider, unitCostUsd: 5 }, 'tok-admin')
+      );
+      expect(duplicate.status).toBe(409);
+      expect(await deps.store.listRateCards()).toEqual([...before, card]);
+    }
+  );
+
+  it('allows retry after the atomic store operation fails without publishing a rate', async () => {
+    const deps = makeDeps();
+    const before = await deps.store.listRateCards();
+    const create = vi
+      .spyOn(deps.store, 'createLiveRateCard')
+      .mockRejectedValueOnce(new Error('synthetic transaction failure'));
+    const app = createApp(deps);
+    expect((await app.request('/admin/rate-cards', json(request, 'tok-admin'))).status).toBe(500);
+    expect(await deps.store.listRateCards()).toEqual(before);
+    expect(await deps.store.listAuditLog()).toEqual([]);
+    expect((await app.request('/admin/rate-cards', json(request, 'tok-admin'))).status).toBe(201);
+    expect(create).toHaveBeenLastCalledWith(
+      expect.objectContaining({ provider: 'meta' }),
+      expect.objectContaining({ action: 'rate_card.create', actorUserId: null })
+    );
+    expect(await deps.store.listAuditLog()).toHaveLength(1);
+  });
+
+  it.each(['tok-pro', 'not-a-token'])('does not provision prices for %s', async (token) => {
+    const deps = makeDeps();
+    const before = await deps.store.listRateCards();
+    const result = await createApp(deps).request('/admin/rate-cards', json(request, token));
+    expect([401, 403]).toContain(result.status);
+    expect(await deps.store.listRateCards()).toEqual(before);
+  });
+
+  it.each([
+    { verified: false },
+    { unitCostUsd: -1 },
+    { source: '  ' },
+    { sku: 'batch_standard' },
+    { unit: 'mtok_in' },
+    { effectiveFrom: 0 },
+    { verifiedAt: 0 },
+  ])('rejects invalid or unverified creation %j', async (override) => {
+    const deps = makeDeps();
+    const result = await createApp(deps).request(
+      '/admin/rate-cards',
+      json({ ...request, ...override }, 'tok-admin')
+    );
+    expect(result.status).toBe(400);
+    expect((await deps.store.listRateCards()).some((card) => card.provider === 'meta')).toBe(false);
+  });
+
+  it('rejects an unregistered provider through the capability guard', async () => {
+    const deps = makeDeps();
+    const result = await createApp(deps).request(
+      '/admin/rate-cards',
+      json({ ...request, provider: 'not-a-vendor' }, 'tok-admin')
+    );
+    expect(result.status).toBe(422);
+    expect(await result.json()).toEqual({ error: 'live_provider_unsupported' });
+    expect(
+      (await deps.store.listRateCards()).some((card) => card.provider === 'not-a-vendor')
+    ).toBe(false);
+  });
+
+  it('makes deferred Muse usage payable through an explicit administrator operation', async () => {
+    const deps = makeDeps();
+    const app = createApp(deps);
+    const events: UsageEvent[] = [
+      {
+        clientEventId: '22222222-2222-4222-8222-222222222229',
+        userId: 'pro_user',
+        kind: 'stt.stream.tick',
+        meetingId: 'synthetic',
+        billableSeconds: 120,
+        estCostUsd: 0,
+        createdAt: NOW,
+        metadata: { vendorId: 'meta' },
+      },
+    ];
+    expect((await app.request('/usage/ingest', json({ events }, 'tok-pro'))).status).toBe(503);
+    expect(
+      (
+        await app.request(
+          '/admin/rate-cards',
+          json({ ...request, sku: 'rt_enhanced' }, 'tok-admin')
+        )
+      ).status
+    ).toBe(201);
+    const retry = await app.request('/usage/ingest', json({ events }, 'tok-pro'));
+    expect(retry.status).toBe(200);
+    expect(await retry.json()).toMatchObject({ accepted: 1, duplicates: 0 });
+    expect((await deps.store.getUsageRollup('pro_user')).minutesUsed).toBe(2);
   });
 });
 
@@ -3148,6 +3483,67 @@ describe('/admin', () => {
     expect(res.status).toBe(200);
     const body = (await res.json()) as { defaults: unknown };
     expect(body.defaults).toBeDefined();
+  });
+
+  it('clears only the global speaker source and reads back plan inheritance', async () => {
+    const deps = makeDeps();
+    const otherDefaults = {
+      maxSpeakers: 7,
+      sonioxEndpointing: {
+        enabled: true,
+        latencyAdjustmentLevel: 2,
+        sensitivity: 0.3,
+        maxDelayMs: 1500,
+      },
+    };
+    await deps.store.setGlobalConfigDefaults({ speakerIdentitySource: 'vendor', ...otherDefaults });
+    const app = createApp(deps);
+    const initial = await app.request('/admin/users/pro_user/effective-config', auth('tok-admin'));
+    expect(await initial.json()).toMatchObject({
+      config: { speakerIdentitySource: 'vendor', maxSpeakers: 7 },
+    });
+    const clear = await app.request(
+      '/admin/config',
+      json({ speakerIdentitySource: null }, 'tok-admin', 'PUT')
+    );
+    expect(clear.status).toBe(200);
+    const persisted = await app.request('/admin/config', auth('tok-admin'));
+    expect(await persisted.json()).toEqual({ defaults: otherDefaults });
+    const effective = await app.request(
+      '/admin/users/pro_user/effective-config',
+      auth('tok-admin')
+    );
+    expect(await effective.json()).toMatchObject({
+      config: { speakerIdentitySource: 'local', maxSpeakers: 7 },
+    });
+  });
+
+  it('clears only the user speaker source and reads back the global default', async () => {
+    const deps = makeDeps();
+    await deps.store.setGlobalConfigDefaults({ speakerIdentitySource: 'local' });
+    await deps.store.setUserConfigOverride('pro_user', {
+      speakerIdentitySource: 'vendor',
+      maxSpeakers: 8,
+    });
+    const app = createApp(deps);
+    const initial = await app.request('/admin/users/pro_user/effective-config', auth('tok-admin'));
+    expect(await initial.json()).toMatchObject({
+      config: { speakerIdentitySource: 'vendor', maxSpeakers: 8 },
+    });
+    const clear = await app.request(
+      '/admin/users/pro_user/config-override',
+      json({ speakerIdentitySource: null }, 'tok-admin', 'PUT')
+    );
+    expect(clear.status).toBe(200);
+    const persisted = await app.request('/admin/users/pro_user/config-override', auth('tok-admin'));
+    expect(await persisted.json()).toEqual({ override: { maxSpeakers: 8 } });
+    const effective = await app.request(
+      '/admin/users/pro_user/effective-config',
+      auth('tok-admin')
+    );
+    expect(await effective.json()).toMatchObject({
+      config: { speakerIdentitySource: 'local', maxSpeakers: 8 },
+    });
   });
 
   it('updates global config', async () => {

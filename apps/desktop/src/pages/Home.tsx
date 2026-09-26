@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { HomeLiveCaptions } from '../components/HomeLiveCaptions.js';
 import { TodaysMeetings } from '../components/TodaysMeetings.js';
+import { formatRecordingClock } from '../lib/sessionFormat.js';
 
 import { GlassCard, Section, Stat } from '../components/ui/index.js';
 import { useRecording, useRecordingStable } from '../hooks/useRecording.js';
@@ -135,13 +136,6 @@ function HomeRecordCta() {
     await start();
   };
 
-  const mins = Math.floor(elapsedMs / 60000)
-    .toString()
-    .padStart(2, '0');
-  const secs = Math.floor((elapsedMs % 60000) / 1000)
-    .toString()
-    .padStart(2, '0');
-
   if (status === 'recording' || status === 'paused') {
     const live = status === 'recording';
     return (
@@ -172,9 +166,7 @@ function HomeRecordCta() {
           />
         </span>
         {live ? 'Recording' : 'Paused'} ·{' '}
-        <span className="lumen-tabular-nums">
-          {mins}:{secs}
-        </span>
+        <span className="lumen-tabular-nums">{formatRecordingClock(elapsedMs)}</span>
         <span style={{ color: 'var(--lumen-text-tertiary)' }}>· Open live</span>
       </button>
     );

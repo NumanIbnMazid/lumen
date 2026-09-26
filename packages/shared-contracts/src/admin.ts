@@ -9,8 +9,23 @@ import {
   TranscriptLatencyMode,
   UsdAmount,
 } from './primitives.js';
+import { ProviderRateCard } from './providers.js';
 import { UsageRollup } from './usage.js';
 import { VendorId } from './vendor-routing.js';
+
+/** Create a missing live price; existing cards are never overwritten by this request. */
+export const CreateLiveRateCardRequest = ProviderRateCard.pick({
+  provider: true,
+  unitCostUsd: true,
+})
+  .extend({
+    sku: z.enum(['rt_standard', 'rt_enhanced']),
+    unit: z.literal('hour'),
+    source: z.string().trim().min(1).max(2048),
+    verified: z.literal(true),
+  })
+  .strict();
+export type CreateLiveRateCardRequest = z.infer<typeof CreateLiveRateCardRequest>;
 
 /** Partial update for a managed field policy (value, lock, allowed set). */
 function managedFieldUpdate<T extends z.ZodTypeAny>(schema: T) {
@@ -101,7 +116,8 @@ export const UpdateGlobalConfigRequest = z.object({
   speakerThreshold: z.number().min(0.6).max(0.95).optional(),
   acousticMatchThreshold: z.number().min(0.35).max(0.9).optional(),
   localContextAdvanceMs: z.number().int().min(2_000).max(8_000).optional(),
-  speakerIdentitySource: z.enum(['vendor', 'local']).optional(),
+  /** Null clears this override; omission leaves it unchanged. */
+  speakerIdentitySource: z.enum(['vendor', 'local']).nullable().optional(),
   sonioxEndpointing: SonioxEndpointing.optional(),
   postMeetingBatchEnabled: z.boolean().optional(),
 });
@@ -165,7 +181,8 @@ export const UserConfigOverrideRequest = z.object({
   speakerThreshold: z.number().min(0.6).max(0.95).optional(),
   acousticMatchThreshold: z.number().min(0.35).max(0.9).optional(),
   localContextAdvanceMs: z.number().int().min(2_000).max(8_000).optional(),
-  speakerIdentitySource: z.enum(['vendor', 'local']).optional(),
+  /** Null clears this override; omission leaves it unchanged. */
+  speakerIdentitySource: z.enum(['vendor', 'local']).nullable().optional(),
   postMeetingBatchEnabled: z.boolean().optional(),
 });
 export type UserConfigOverrideRequest = z.infer<typeof UserConfigOverrideRequest>;

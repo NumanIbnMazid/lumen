@@ -982,11 +982,11 @@ textarea:focus-visible,
   flex-shrink: 0;
   min-width: 2.4rem;
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  font-size: 0.625rem;
+  font-size: 0.75rem;
   font-variant-numeric: tabular-nums;
   /* LUM-0164: was `--lumen-text-muted`, which fails 4.5:1 in ALL four themes on
      ALL surfaces. This is not decoration: it is the label of the control the
-     user clicks to seek, and at 10 px it is already the smallest text on the row.
+     user clicks to seek, so it needs readable type as well as sufficient contrast.
      W42 re-measured with the backdrop named (the old "3.27 / 3.51 / 3.00 / 2.90"
      was reproducible to ±0.03 but never said what it sat on — it was glass over
      canvas over all-three-auras at mult=1). Reachable worst per surface,
@@ -1011,6 +1011,12 @@ button.lumen-transcript-time--clickable {
 button.lumen-transcript-time--clickable:hover {
   color: var(--lumen-text-secondary);
   text-decoration-color: var(--lumen-text-tertiary);
+}
+
+button.lumen-transcript-time--clickable:focus-visible {
+  outline: 2px solid var(--lumen-accent-from);
+  outline-offset: 2px;
+  border-radius: 0.25rem;
 }
 
 /* Modal destructive confirm — `--lumen-error` is tuned per theme (not Tailwind rose pastels). */

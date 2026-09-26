@@ -31,8 +31,10 @@ export interface ApiEnv {
   sonioxApiKey: string | null;
   /** Public base WSS URL the desktop uses to reach Lumen's audio relay. */
   relayWssBaseUrl: string;
-  /** AssemblyAI key used to proxy recap + chat. */
+  /** AssemblyAI key used for managed live speech, recap and chat. */
   assemblyAiApiKey: string | null;
+  /** Meta Muse master key; used only by the server relay. */
+  metaApiKey?: string | null;
   /** Paddle webhook signing secret for signature verification. */
   paddleWebhookSecret: string | null;
   /** Paddle server API key for portal sessions and payment methods (secret). */
@@ -93,6 +95,7 @@ export function loadEnv(source: NodeJS.ProcessEnv = process.env): ApiEnv {
     sonioxApiKey: source.LUMEN_SONIOX_API_KEY ?? null,
     relayWssBaseUrl: source.LUMEN_RELAY_WSS_URL?.trim() || 'ws://127.0.0.1:8787/live-relay',
     assemblyAiApiKey: source.LUMEN_ASSEMBLYAI_API_KEY ?? null,
+    metaApiKey: source.LUMEN_META_API_KEY?.trim() || null,
     paddleWebhookSecret: source.LUMEN_PADDLE_WEBHOOK_SECRET ?? null,
     paddleApiKey: source.LUMEN_PADDLE_API_KEY?.trim() || null,
     paddleClientToken,

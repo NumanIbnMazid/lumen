@@ -2,6 +2,7 @@ import {
   type TranscriptParagraphLineViewModel,
   transcriptParagraphLineDomId,
 } from './transcriptParagraphs.js';
+import { hasUniformKnownSpeaker } from './transcriptReading.js';
 import { splitOverlongTurnText } from './transcriptTurns.js';
 
 /**
@@ -58,11 +59,13 @@ function reflowGroup(
 ): TranscriptParagraphDisplayLine[] {
   const first = group[0];
   if (!first) return [];
-  const text = joinGroupText(group);
+  const text = group.length === 1 ? first.sentence.text : joinGroupText(group);
   // Cuts only at terminal punctuation and returns the text whole when there is
   // nowhere honest to cut (`transcriptTurns.ts:502`) — the same rule already
   // used for the playback chapter strip, reused rather than reimplemented.
-  const chunks = splitOverlongTurnText(text);
+  const chunks = group.some((line) => line.sentence.ownershipSpans)
+    ? [text]
+    : splitOverlongTurnText(text);
   const usableChunks = chunks.length > 0 ? chunks : [text];
   const lastChunkIndex = usableChunks.length - 1;
   return usableChunks.map((chunk, index) => ({
@@ -100,7 +103,13 @@ export function reflowParagraphDisplayLines(
   for (const line of lines) {
     const openGroup = groups.at(-1);
     const openGroupTail = openGroup?.at(-1);
-    if (openGroup && openGroupTail && openGroupTail.sentence.isComplete === false) {
+    if (
+      openGroup &&
+      openGroupTail &&
+      (!line.sentence.ownershipSpans || hasUniformKnownSpeaker(line.sentence)) &&
+      (!openGroupTail.sentence.ownershipSpans || hasUniformKnownSpeaker(openGroupTail.sentence)) &&
+      openGroupTail.sentence.isComplete === false
+    ) {
       openGroup.push(line);
     } else {
       groups.push([line]);

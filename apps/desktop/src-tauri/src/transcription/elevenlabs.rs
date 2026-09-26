@@ -1460,6 +1460,16 @@ fn commit_segment<R: tauri::Runtime>(
         }
     }
     buf.record_provider_audio_progress(segment.end_ms, -1);
+    // The local timeline may have arrived since this exact final first
+    // committed. Deduplicate the original before newly available boundaries
+    // transform it into different (trimmed) pieces.
+    if vendor_epoch.is_some_and(|epoch| {
+        buf.replayed_final_partition(segment.start_ms, segment.end_ms, &segment.text, epoch, None)
+            .is_some()
+    }) {
+        return;
+    }
+
     let turns = split_committed_segment_by_speaker(segment, |start_ms, end_ms| {
         buf.local_speaker_at(start_ms, end_ms)
     });
@@ -1526,6 +1536,7 @@ fn commit_segment<R: tauri::Runtime>(
                 language: segment.language.unwrap_or_else(|| "en".to_string()),
                 speaker_id,
                 turn_key: row.turn_key,
+                presentation: row.presentation,
                 owner_id,
                 owner_provenance,
                 assignment_reason,
@@ -1913,6 +1924,104 @@ mod tests {
         let rows = buffer.snapshot_segments();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].turn_key.as_deref(), Some(partial_key.as_str()));
+        assert!(super::super::live_common::drain_ordered_events(
+            &buffer,
+            Duration::from_secs(2)
+        ));
+    }
+
+    #[test]
+    fn late_acoustic_boundary_repairs_finalize_before_timeline() {
+        let app = tauri::test::mock_app();
+        let buffer = Arc::new(LiveTranscriptBuffer::new("late-boundary-order".into()));
+        buffer.set_local_first(true);
+        let epoch = buffer.begin_vendor_epoch("elevenlabs");
+        let input = json!({
+            "message_type": "committed_transcript_with_timestamps",
+            "text": "first speaker second speaker",
+            "words": [
+                { "text": "first speaker ", "start": 0.0, "end": 2.0 },
+                { "text": "second speaker", "start": 2.0, "end": 4.0 }
+            ]
+        });
+        commit_segment(
+            app.handle(),
+            "late-boundary-order",
+            Some(&buffer),
+            Some(&epoch),
+            parse_committed_segment(&input).unwrap(),
+        );
+        let original = buffer.snapshot_segments();
+        assert_eq!(original.len(), 1);
+        let mut first_voice = vec![0.0; 256];
+        first_voice[0] = 1.0;
+        let mut second_voice = vec![0.0; 256];
+        second_voice[1] = 1.0;
+        let a = buffer.assign_turn_acoustically(&first_voice).unwrap();
+        let b = buffer.originate_pending_voice(&second_voice).unwrap();
+        buffer.record_local_speaker_segment(0, 2_000, a.clone());
+        buffer.record_local_speaker_segment(2_000, 4_000, b.clone());
+        crate::speaker_engine::embedding_worker::finish_local_acoustic_context(
+            &buffer,
+            0,
+            4_000,
+            [a.clone(), b.clone()],
+        );
+        let rows = buffer.snapshot_segments();
+        assert_eq!(
+            rows.len(),
+            2,
+            "a final already emitted before acoustic evidence must be partitioned"
+        );
+        assert_eq!(rows[0].id, original[0].id);
+        assert_eq!(
+            rows.iter().map(|row| row.text.as_str()).collect::<String>(),
+            original[0].text
+        );
+        assert_eq!(rows[0].speaker_id.as_deref(), Some(a.as_str()));
+        assert_eq!(rows[1].speaker_id.as_deref(), Some(b.as_str()));
+        assert_ne!(rows[0].turn_key, rows[1].turn_key);
+        assert!(buffer.has_lossless_boundary_receipt(&original[0]));
+        assert_eq!(
+            buffer
+                .repair_late_acoustic_boundaries()
+                .repaired_memberships,
+            0
+        );
+        commit_segment(
+            app.handle(),
+            "late-boundary-order",
+            Some(&buffer),
+            Some(&epoch),
+            parse_committed_segment(&input).unwrap(),
+        );
+        assert_eq!(
+            serde_json::to_value(buffer.snapshot_segments()).unwrap(),
+            serde_json::to_value(&rows).unwrap(),
+            "replayed original final must not append trimmed duplicate pieces"
+        );
+        let mut repeated_later = parse_committed_segment(&input).unwrap();
+        repeated_later.start_ms += 10_000;
+        repeated_later.end_ms += 10_000;
+        for word in &mut repeated_later.words {
+            word.start_ms += 10_000;
+            word.end_ms += 10_000;
+        }
+        commit_segment(
+            app.handle(),
+            "late-boundary-order",
+            Some(&buffer),
+            Some(&epoch),
+            repeated_later,
+        );
+        let later_rows = buffer.snapshot_segments();
+        assert_eq!(
+            later_rows.len(),
+            3,
+            "a distinct later repetition is real speech"
+        );
+        assert_eq!(later_rows[2].text, original[0].text);
+        assert_ne!(later_rows[2].id, original[0].id);
         assert!(super::super::live_common::drain_ordered_events(
             &buffer,
             Duration::from_secs(2)
