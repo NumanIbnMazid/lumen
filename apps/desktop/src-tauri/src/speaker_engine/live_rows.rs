@@ -312,6 +312,38 @@ impl LiveRowAttributor {
             self.id_voices.entry(to.to_owned()).or_insert(voice);
         }
         self.name_pending.remove(from);
+        self.minted_ids.remove(from);
+    }
+
+    /// Forget ids the engine no longer holds (merged away, or removed by a
+    /// reader), and let any row the attributor still thinks shows one be
+    /// decided again. Without this a dead id could be handed to a new voice
+    /// as a spare, the buffer would refuse it, and that person's rows would
+    /// stay unnamed for good.
+    pub(crate) fn forget_missing_ids(&mut self, exists: impl Fn(&str) -> bool) {
+        self.minted_ids.retain(|id| exists(id));
+        self.id_voices.retain(|id, _| exists(id));
+        self.id_profiles.retain(|id, _| exists(id));
+        self.name_pending.retain(|id, _| exists(id));
+        for row in &mut self.rows {
+            if row.locked.is_some() {
+                continue;
+            }
+            if row
+                .display
+                .displayed
+                .as_deref()
+                .is_some_and(|id| !exists(id))
+            {
+                row.display.displayed = None;
+                row.display.pending = None;
+            }
+            if let Some((Some(pending), _)) = &row.display.pending {
+                if !exists(pending) {
+                    row.display.pending = None;
+                }
+            }
+        }
     }
 
     /// The ids a reader has named, and the profile each was linked to. Their
@@ -547,6 +579,7 @@ impl LiveRowAttributor {
             .minted_ids
             .iter()
             .filter(|id| !shown_anywhere.contains(id.as_str()))
+            .filter(|id| !self.manual_ids.contains_key(id.as_str()))
             .cloned()
             .collect();
         let mut known_profiles = self.id_profiles.clone();
@@ -687,6 +720,7 @@ impl LiveRowAttributor {
             self.id_profiles.remove(from);
             self.name_pending.remove(from);
             self.id_voices.remove(from);
+            self.minted_ids.remove(from);
         }
         outcome
     }
@@ -1100,6 +1134,91 @@ mod tests {
             vec![Some(0), Some(1), Some(1), Some(2), Some(1)],
             "merged, and renumbered without a hole"
         );
+    }
+
+    #[test]
+    fn a_speaker_merged_away_is_never_handed_to_a_new_voice() {
+        // S1 and S2 are shown; the pass finds they were one person, so S2 is
+        // absorbed. A new voice then needs an id: it must get a fresh one,
+        // never the merged-away S2.
+        let mut a = attributor(&[(0, 3000), (3000, 6000)]);
+        let mut mint = minter();
+        a.settle(
+            12_000,
+            false,
+            0,
+            &[verdict(Some(0), None), verdict(Some(1), None)],
+            &mut mint,
+        );
+        let merged = a.settle(
+            12_000,
+            false,
+            0,
+            &[verdict(Some(0), None), verdict(Some(0), None)],
+            &mut mint,
+        );
+        assert_eq!(merged.absorbed, vec![("S2".to_string(), "S1".to_string())]);
+        let u = a.push_unit(6000, 9000);
+        a.commit_row("r2", 6000, 9000, vec![(u, 3000)], 9000, None);
+        let out = a.settle(
+            20_000,
+            false,
+            0,
+            &[
+                verdict(Some(0), None),
+                verdict(Some(0), None),
+                verdict(Some(1), None),
+            ],
+            &mut mint,
+        );
+        assert_eq!(out.minted, vec!["S3".to_string()]);
+        assert_eq!(
+            a.row("r2").unwrap().display.displayed.as_deref(),
+            Some("S3")
+        );
+    }
+
+    #[test]
+    fn an_id_the_engine_lost_is_forgotten_and_its_rows_decided_again() {
+        let mut a = attributor(&[(0, 3000), (3000, 6000)]);
+        let mut mint = minter();
+        a.settle(
+            12_000,
+            false,
+            0,
+            &[verdict(Some(0), None), verdict(Some(1), None)],
+            &mut mint,
+        );
+        // The engine no longer holds S2 (a reader deleted it, say), and the
+        // buffer refused the attributor's change: nothing shows it any more.
+        a.forget_missing_ids(|id| id != "S2");
+        assert_eq!(a.row("r1").unwrap().display.displayed, None);
+        assert!(!a.minted_ids.contains("S2"));
+        let out = a.settle(
+            12_000,
+            false,
+            0,
+            &[verdict(Some(0), None), verdict(Some(1), None)],
+            &mut mint,
+        );
+        assert_eq!(out.minted, vec!["S3".to_string()], "no dead id is reused");
+        assert_eq!(
+            out.changed_rows,
+            vec![("r1".to_string(), Some("S3".to_string()))]
+        );
+    }
+
+    #[test]
+    fn a_speaker_a_reader_named_is_never_reused_for_a_stranger() {
+        let mut a = LiveRowAttributor::new(Opts::default());
+        let u = a.push_unit(0, 500);
+        a.commit_row("r0", 0, 500, vec![(u, 500)], 500, None);
+        let mut mint = minter();
+        a.settle(600, false, 0, &[verdict(Some(0), None)], &mut mint);
+        // S1 was created for the young row; a reader then named S1.
+        a.set_manual_ids([("S1".to_string(), None)].into());
+        let out = a.settle(5_000, false, 0, &[verdict(Some(0), None)], &mut mint);
+        assert_eq!(out.minted, vec!["S2".to_string()]);
     }
 
     #[test]

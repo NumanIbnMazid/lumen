@@ -485,6 +485,9 @@ fn tick(
     session.sync_corrections(&owners, |id| buffer.speaker_exists(id));
     session
         .attributor
+        .forget_missing_ids(|id| buffer.speaker_exists(id));
+    session
+        .attributor
         .set_manual_ids(buffer.row_attribution_manual_ids());
     let library = buffer.row_attribution_library();
     let evidence = LibraryEvidence {
