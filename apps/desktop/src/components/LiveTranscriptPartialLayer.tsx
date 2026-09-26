@@ -16,6 +16,7 @@ import {
 } from '../lib/transcript.js';
 import type { Sentence } from '../lib/transcript.js';
 import {
+  type TranscriptParagraphProjectionOptions,
   type TranscriptParagraphViewModel,
   projectTranscriptParagraphs,
   transcriptParagraphLineKey,
@@ -39,6 +40,12 @@ import {
 import type { TranscriptSpeakerCorrectionUi } from './TranscriptSpeakerAssignMenu.js';
 
 const EMPTY_TAIL: TailViewState = { kind: 'none' };
+
+/**
+ * This layer is only ever the live lane, so lines still waiting for a speaker
+ * share one heading here — including the line still being spoken (LUM-0294).
+ */
+const LIVE_PROJECTION: TranscriptParagraphProjectionOptions = { groupAwaitingSpeaker: true };
 
 interface LiveTranscriptPartialLayerContextValue {
   partialSegment: TranscriptSegment | null;
@@ -97,7 +104,7 @@ function appendTailParagraph(
   sourceIndex: number,
   identities: ReadonlyMap<string, string>
 ): TranscriptParagraphViewModel[] {
-  const projected = projectTranscriptParagraphs([sentence], identities)[0];
+  const projected = projectTranscriptParagraphs([sentence], identities, LIVE_PROJECTION)[0];
   const line = projected?.lines[0];
   if (!projected || !line) return prefix.slice();
   const indexedLine = { ...line, sourceIndex };
@@ -140,7 +147,8 @@ export const LiveTranscriptPartialLayer = memo(function LiveTranscriptPartialLay
     return markSpeakerContinuations(finalSentences, speakerContinuationMap);
   }, [finalSentences, tailSpeakerRevision, speakerContinuationMap]);
   const finalParagraphs = useMemo(
-    () => projectTranscriptParagraphs(displayFinalSentences, speakerContinuationMap),
+    () =>
+      projectTranscriptParagraphs(displayFinalSentences, speakerContinuationMap, LIVE_PROJECTION),
     [displayFinalSentences, speakerContinuationMap]
   );
 

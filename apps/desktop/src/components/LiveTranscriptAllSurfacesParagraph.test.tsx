@@ -2438,3 +2438,85 @@ describe('the main window keeps following the newest line (LUM-0294)', () => {
     expect(scroller.scrollTop).toBe(400);
   });
 });
+
+describe('lines still waiting for a speaker (LUM-0294)', () => {
+  let container: HTMLDivElement;
+  let root: Root;
+
+  function waitingLine(index: number, text: string): Sentence {
+    const startMs = 5_000 + index * 700;
+    const id = turnKey(37, index);
+    return {
+      id,
+      turnKey: id,
+      speakerId: null,
+      startMs,
+      endMs: startMs + 600,
+      text,
+      speakerUpdatedAt: null,
+      speakerUpdateReason: null,
+      isComplete: /[.!?]$/.test(text),
+      ownershipSpans: [
+        {
+          id: `${id}-source`,
+          segmentIds: [`${id}-source`],
+          turnKey: id,
+          speakerId: null,
+          startMs,
+          endMs: startMs + 600,
+          text,
+        },
+      ],
+    };
+  }
+
+  const named: Sentence = {
+    id: turnKey(37, 90),
+    turnKey: turnKey(37, 90),
+    speakerId: 'cluster-a',
+    startMs: 1_000,
+    endMs: 4_000,
+    text: 'That works for the smaller order.',
+    speakerUpdatedAt: 100,
+    speakerUpdateReason: 'local_row_attribution',
+    isComplete: true,
+  };
+  const waiting = [
+    waitingLine(1, 'We need to arrange the'),
+    waitingLine(2, 'delivery before the end'),
+    waitingLine(3, 'of the week.'),
+  ];
+
+  beforeEach(() => {
+    state.sentences = [named, ...waiting];
+    state.partial = null;
+    state.partialSubscribers.length = 0;
+    state.speakerRevision = 0;
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+  });
+
+  afterEach(() => {
+    act(() => root.unmount());
+    container.remove();
+  });
+
+  for (const surface of ['home', 'overlay', 'pulse'] as const) {
+    it(`${surface} prints one heading and no chip row over consecutive waiting lines`, () => {
+      act(() => root.render(surfaceElement(surface)));
+      const articles = container.querySelectorAll('article');
+      expect(articles).toHaveLength(2);
+      const waitingArticle = articles[1];
+      expect(waitingArticle?.querySelector('header')?.textContent).toContain('Unknown speaker');
+      expect(waitingArticle?.querySelectorAll('header')).toHaveLength(1);
+      for (const line of waiting) expect(waitingArticle?.textContent).toContain(line.text);
+      expect(container.querySelector('[aria-label="Speakers in this caption"]')).toBeNull();
+    });
+  }
+
+  it('a saved transcript keeps one heading per waiting line, as before', () => {
+    act(() => root.render(surfaceElement('saved')));
+    expect(container.querySelectorAll('article')).toHaveLength(1 + waiting.length);
+  });
+});

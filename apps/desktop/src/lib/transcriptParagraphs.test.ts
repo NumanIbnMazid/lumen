@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { type Sentence, markSpeakerContinuations } from './transcript.js';
 import * as transcriptParagraphModule from './transcriptParagraphs.js';
 import {
+  AWAITING_SPEAKER_OWNER_KEY,
   projectTranscriptParagraphs,
   transcriptParagraphLineDomId,
   transcriptParagraphLineKey,
@@ -251,5 +252,95 @@ describe('paragraph continuation (LUM-0192 paragraph lane)', () => {
     const rows = [line('a', null, 1, { continuesSpeaker: true })];
 
     expect(projectTranscriptParagraphs(rows)[0]?.isContinuation).toBe(false);
+  });
+});
+
+describe('lines still waiting for a speaker in live captions (LUM-0294)', () => {
+  const LIVE = { groupAwaitingSpeaker: true } as const;
+  const waiting = (id: string, index: number) =>
+    line(id, null, index, { text: `waiting ${index}`, isComplete: false });
+
+  it('share one paragraph instead of one heading per fragment', () => {
+    const rows = [waiting('w1', 1), waiting('w2', 2), waiting('w3', 3)];
+    const paragraphs = projectTranscriptParagraphs(rows, undefined, LIVE);
+    expect(paragraphs).toHaveLength(1);
+    expect(paragraphs[0]?.canonicalOwnerKey).toBe(AWAITING_SPEAKER_OWNER_KEY);
+    expect(paragraphs[0]?.lines.map((entry) => entry.sentence.id)).toEqual(['w1', 'w2', 'w3']);
+    expect(paragraphs[0]?.isContinuation).toBe(false);
+  });
+
+  it('never join a named line, even one that continues the same speaker', () => {
+    const rows = [
+      line('named', 'cluster-a', 1),
+      waiting('w1', 2),
+      line('named-again', 'cluster-a', 3, { continuesSpeaker: true }),
+      waiting('w2', 4),
+    ];
+    const owners = projectTranscriptParagraphs(rows, undefined, LIVE).map(
+      (paragraph) => paragraph.canonicalOwnerKey
+    );
+    expect(owners).toEqual([
+      'speaker:cluster-a',
+      AWAITING_SPEAKER_OWNER_KEY,
+      'speaker:cluster-a',
+      AWAITING_SPEAKER_OWNER_KEY,
+    ]);
+  });
+
+  it('keep a line the engine withdrew or a reader marked as nobody apart', () => {
+    const withdrawn = line('withdrawn', null, 2, {
+      speakerUpdatedAt: 50,
+      speakerUpdateReason: 'local_row_relabel',
+    });
+    const markedNobody = line('nobody', null, 3, {
+      speakerUpdatedAt: 60,
+      speakerUpdateReason: 'manual',
+    });
+    const rows = [waiting('w1', 1), withdrawn, markedNobody, waiting('w2', 4)];
+    const paragraphs = projectTranscriptParagraphs(rows, undefined, LIVE);
+    expect(
+      paragraphs.map((paragraph) => paragraph.lines.map((entry) => entry.sentence.id))
+    ).toEqual([['w1'], ['withdrawn'], ['nobody'], ['w2']]);
+    expect(paragraphs[1]?.canonicalOwnerKey).toBeNull();
+    expect(paragraphs[2]?.canonicalOwnerKey).toBeNull();
+  });
+
+  it('keep a line with several owners apart', () => {
+    const mixed = line('mixed', null, 2, {
+      ownershipSpans: [
+        {
+          id: 'mixed-a',
+          segmentIds: ['mixed-a'],
+          turnKey: 'mixed',
+          speakerId: 'cluster-a',
+          startMs: 2_000,
+          endMs: 2_400,
+          text: 'Line ',
+        },
+        {
+          id: 'mixed-b',
+          segmentIds: ['mixed-b'],
+          turnKey: 'mixed',
+          speakerId: null,
+          startMs: 2_400,
+          endMs: 2_900,
+          text: '2.',
+        },
+      ],
+    });
+    const paragraphs = projectTranscriptParagraphs(
+      [waiting('w1', 1), mixed, waiting('w2', 3)],
+      undefined,
+      LIVE
+    );
+    expect(paragraphs).toHaveLength(3);
+    expect(paragraphs[1]?.canonicalOwnerKey).toBeNull();
+  });
+
+  it('stay one heading each outside live captions, exactly as before', () => {
+    const rows = [waiting('w1', 1), waiting('w2', 2)];
+    const paragraphs = projectTranscriptParagraphs(rows);
+    expect(paragraphs).toHaveLength(2);
+    expect(paragraphs.every((paragraph) => paragraph.canonicalOwnerKey === null)).toBe(true);
   });
 });

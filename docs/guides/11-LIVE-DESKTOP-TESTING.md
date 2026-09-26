@@ -726,8 +726,17 @@ heard so far is re-grouped about once a second. What an operator should see:
   that continue the turn on screen join that turn and show its speaker. A
   caption the turn tracker treats as a new turn has no name until its line is
   committed and the attributor has heard about 1.5 s of it (at most 4 s) — so a
-  new person's first line may read `Unknown speaker` briefly. Check that a
-  person who simply keeps talking never flashes `Unknown speaker`.
+  new person's first line may read `Unknown speaker` briefly.
+- Lines still waiting for a speaker sit together under **one** `Unknown
+  speaker` heading with one time range, in all three live panes (LUM-0294).
+  No chip row (`Unknown speaker · 00:04`) repeats a heading: chips appear only
+  on a line that holds more than one speaker. A line with a speaker, a line the
+  engine withdrew, and a line a reader marked as nobody each keep their own
+  heading. When the names arrive the waiting lines move under their speakers.
+  Saved transcripts are unchanged. Known limit: the turn tracker can start a
+  new turn inside one person's speech (LUM-0292), and with nobody enrolled the
+  first names of a meeting have been measured arriving up to 25 s late in a
+  debug build (LUM-0295) — record the time-to-first-name in the evidence.
 - A name, once shown, changes only when two passes in a row agree (four once
   the line is 15 s old), and is taken away only after five passes in a row find
   no speaker for it with its audio in hand. Names should not flip or blink. A
