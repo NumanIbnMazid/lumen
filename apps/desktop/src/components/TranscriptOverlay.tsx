@@ -1,7 +1,8 @@
 import { useCallback, useMemo, useRef } from 'react';
 import { useIncrementalGroupedSentences } from '../hooks/useIncrementalGroupedSentences.js';
 import { useTranscriptFinals, useTranscriptPartial } from '../hooks/useTranscript.js';
-import { distanceFromBottom } from '../lib/liveTranscriptScroll.js';
+import { judgeLiveTailScroll, useLiveTailScrollSignals } from '../lib/liveTailPin.js';
+import { distanceFromBottom, scheduleInstantScrollToBottom } from '../lib/liveTranscriptScroll.js';
 import { formatRecordingClock as formatTime } from '../lib/sessionFormat.js';
 import { sentencesWithPartial } from '../lib/transcriptTailView.js';
 import { LiveTranscriptCaptionCore } from './LiveTranscriptCaptionCore.js';
@@ -16,25 +17,27 @@ export function TranscriptOverlay({ meetingId }: Props) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const atBottomRef = useRef(true);
   const suppressScrollHandlerUntilRef = useRef(0);
-  const scrollFrameRef = useRef(false);
+  const takeScrollSignals = useLiveTailScrollSignals(scrollRef);
 
-  // Track whether the user is parked at the bottom so live-tail follow only
+  // Track whether the reader is parked at the bottom so live-tail follow only
   // auto-scrolls when they haven't scrolled up to re-read. Without this,
   // `atBottomRef` was permanently `true` and every caption yanked the view back
-  // to the bottom (LUM-0097). Same hysteresis as LiveTranscript's handleScroll.
+  // to the bottom (LUM-0097). The same decision as every live surface
+  // (`judgeLiveTailScroll`): a layout-caused scroll never counts as the reader
+  // leaving (LUM-0294). It only writes a ref, so it runs on the event itself —
+  // the caption core reads the ref on the next frame.
   const handleScroll = useCallback(() => {
-    if (scrollFrameRef.current) return;
-    scrollFrameRef.current = true;
-    requestAnimationFrame(() => {
-      scrollFrameRef.current = false;
-      const el = scrollRef.current;
-      if (!el) return;
-      if (Date.now() < suppressScrollHandlerUntilRef.current) return; // ignore programmatic scroll
-      const dist = distanceFromBottom(el);
-      if (dist <= 8) atBottomRef.current = true;
-      else if (dist >= 96) atBottomRef.current = false;
+    const el = scrollRef.current;
+    if (!el) return;
+    const signals = takeScrollSignals();
+    if (Date.now() < suppressScrollHandlerUntilRef.current) return; // ignore programmatic scroll
+    const verdict = judgeLiveTailScroll(atBottomRef.current, {
+      distancePx: distanceFromBottom(el),
+      ...signals,
     });
-  }, []);
+    atBottomRef.current = verdict.pinned;
+    if (verdict.repin) scheduleInstantScrollToBottom(el, suppressScrollHandlerUntilRef);
+  }, [takeScrollSignals]);
 
   // The same grouper as every other live caption surface. Grouping afresh here
   // recomputed row boundaries from whatever was known at that moment, so a

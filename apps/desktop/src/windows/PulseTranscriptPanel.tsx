@@ -14,6 +14,7 @@ import {
 import { LiveCaptionsQuotaBanner } from '../components/LiveCaptionsQuotaBanner.js';
 import { LiveTranscriptCaptionCore } from '../components/LiveTranscriptCaptionCore.js';
 import { useTranscriptFinals, useTranscriptPartial } from '../hooks/useTranscript.js';
+import { judgeLiveTailScroll, useLiveTailScrollSignals } from '../lib/liveTailPin.js';
 import {
   SMOOTH_JUMP_SUPPRESS_MS,
   distanceFromBottom,
@@ -221,7 +222,6 @@ const PulseCaptionsBody = memo(function PulseCaptionsBody({
       atBottomRef={atBottomRef}
       isLiveTailFollowMode
       stableSpeakerChrome
-      anchorOnlyScroll
       assumeHasContent
       suppressScrollHandlerUntilRef={suppressScrollHandlerUntilRef}
       formatTime={formatTime}
@@ -322,18 +322,25 @@ export const PulseTranscriptPanel = memo(function PulseTranscriptPanel({
     scheduleInstantScrollToBottom(scrollRef.current, suppressScrollHandlerUntilRef);
   }, [expandedWindowHeight]);
 
+  const takeScrollSignals = useLiveTailScrollSignals(scrollRef);
   const handleScroll = useCallback(() => {
     const el = scrollRef.current;
     if (!el) return;
+    // Read on every event, our own scrolls included, so a list change is
+    // charged to the scroll event that follows it and to no later one.
+    const signals = takeScrollSignals();
     if (Date.now() < suppressScrollHandlerUntilRef.current) return;
     syncScrollChrome(el.scrollTop);
-    const dist = distanceFromBottom(el);
-    const nextAtBottom = dist <= 8 ? true : dist >= 96 ? false : atBottomRef.current;
-    if (nextAtBottom !== atBottomRef.current) {
-      atBottomRef.current = nextAtBottom;
-      setJumpPillVisible(!nextAtBottom);
+    const verdict = judgeLiveTailScroll(atBottomRef.current, {
+      distancePx: distanceFromBottom(el),
+      ...signals,
+    });
+    if (verdict.pinned !== atBottomRef.current) {
+      atBottomRef.current = verdict.pinned;
+      setJumpPillVisible(!verdict.pinned);
     }
-  }, [syncScrollChrome, setJumpPillVisible]);
+    if (verdict.repin) scheduleInstantScrollToBottom(el, suppressScrollHandlerUntilRef);
+  }, [syncScrollChrome, setJumpPillVisible, takeScrollSignals]);
 
   const scrollToBottom = useCallback(() => {
     suppressScrollHandlerUntilRef.current = Date.now() + SMOOTH_JUMP_SUPPRESS_MS;

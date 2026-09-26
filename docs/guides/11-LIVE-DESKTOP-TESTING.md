@@ -958,8 +958,16 @@ the same signal twice and contaminate both the mic and system paths.
    do not restore the original mixed row. If the engine withdraws an unsupported
    name, that source text must appear without a speaker name even when adjacent
    text shares its backend turn. A later source-supported correction names only
-   the affected text; continuing partials must not rename or duplicate it. Scroll up; verify a “return to live” affordance
-   appears if applicable, and live updates do not steal the reader's position.
+   the affected text; continuing partials must not rename or duplicate it.
+   Leave the window alone for the whole recording: the captions must stay on
+   the newest line throughout, with no **Jump to bottom** pill, and a growing
+   line must stay in view as its words arrive. A pill that appears while nobody
+   touched the window is the LUM-0294 defect returning (the list shrinks and
+   regrows at every committed caption; that change of size was once read as the
+   reader scrolling up). Then scroll up with the trackpad, the keyboard or the
+   scrollbar: **Jump to bottom** appears, and new captions must not pull the
+   view back down. Scrolling back to the bottom, or pressing the pill, follows
+   the newest line again.
    Collapse **Captions** and confirm the window shrinks to the compact HUD, then
    stop and start a new recording: the rebound shell must come back **expanded**,
    because the Pulse webview is built once and only hidden, so a disclosure left
@@ -1027,8 +1035,11 @@ Verify in both states:
 1. Collapsed while recording: the header is present, reads **Live captions ·
    Show**, exposes `aria-expanded="false"`, and no caption row exists in the
    document.
-2. Expanded: rows appear for the active meeting, follow the live tail, and
-   scroll inside the pane rather than growing the page.
+2. Expanded: rows appear for the active meeting, follow the live tail for the
+   whole recording, and scroll inside the pane rather than growing the page.
+   Only scrolling up — trackpad or wheel, keys, dragging the scrollbar, touch —
+   stops the follow and shows **New captions below**; returning to the bottom
+   or pressing it follows again (LUM-0294).
 3. Against Pulse, with both open: row text, speaker labels, and terminal state
    must agree. They read the same transcript store, so a divergence is a real
    defect, not two views of different data.

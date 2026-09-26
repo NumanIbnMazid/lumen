@@ -15,6 +15,7 @@ import { useSpeakers } from '../hooks/useSpeakers.js';
 import { useStickySpeakerNumbering } from '../hooks/useStickySpeakerNumbering.js';
 import { useTranscriptFinals, useTranscriptPartial } from '../hooks/useTranscript.js';
 import { useVoiceTagResolver, voiceTagBudgetForSurface } from '../hooks/useVoiceTags.js';
+import { judgeLiveTailScroll, useLiveTailScrollSignals } from '../lib/liveTailPin.js';
 import { liveTranscriptStatusLabel } from '../lib/liveTranscriptAnnouncer.js';
 import {
   SMOOTH_JUMP_SUPPRESS_MS,
@@ -1026,6 +1027,7 @@ export function LiveTranscript({
    * glitchy" complaint on long sessions.
    */
   const scrollFrameScheduledRef = useRef(false);
+  const takeScrollSignals = useLiveTailScrollSignals(scrollRef);
   const handleScroll = useCallback(() => {
     if (scrollFrameScheduledRef.current) return;
     scrollFrameScheduledRef.current = true;
@@ -1033,16 +1035,26 @@ export function LiveTranscript({
       scrollFrameScheduledRef.current = false;
       const el = scrollRef.current;
       if (!el) return;
+      // Read on every handled frame, our own scrolls included, so a list
+      // change is charged to the scroll that follows it and to no later one.
+      const signals = takeScrollSignals();
       if (Date.now() < suppressScrollHandlerUntilRef.current) return;
       setScrollTopPx(el.scrollTop);
-      const dist = distanceFromBottom(el);
-      setAtBottom((prev) => {
-        if (dist <= 8) return true;
-        if (dist >= 96) return false;
-        return prev;
+      const following = isLiveTailFollowModeRef.current;
+      // A saved transcript does not move under the reader, so outside the
+      // live tail every scroll is the reader's own, as it always was.
+      const verdict = judgeLiveTailScroll(atBottomRef.current, {
+        distancePx: distanceFromBottom(el),
+        readerActive: following ? signals.readerActive : true,
+        contentChanged: signals.contentChanged,
       });
+      atBottomRef.current = verdict.pinned;
+      setAtBottom(verdict.pinned);
+      if (verdict.repin && following) {
+        followLiveTail(el, suppressScrollHandlerUntilRef, tailFollowScheduledRef);
+      }
     });
-  }, []);
+  }, [takeScrollSignals]);
 
   /**
    * Jump-to-bottom request flag. We can't `scrollIntoView` immediately on

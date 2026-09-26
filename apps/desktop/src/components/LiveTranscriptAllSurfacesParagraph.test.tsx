@@ -2339,3 +2339,102 @@ describe('all transcript surfaces use semantic canonical-owner paragraphs', () =
     expect(document.activeElement).toBe(correction);
   }, 15_000);
 });
+
+describe('the main window keeps following the newest line (LUM-0294)', () => {
+  const CLIENT_HEIGHT = 320;
+  let container: HTMLDivElement;
+  let root: Root;
+  let clockMs: number;
+  let scrollHeight: number;
+
+  function liveLines(count: number): Sentence[] {
+    return Array.from({ length: count }, (_, index) => {
+      const startMs = 1_000 + index * 1_000;
+      return {
+        id: turnKey(36, index),
+        turnKey: turnKey(36, index),
+        speakerId: index % 2 === 0 ? 'cluster-a' : 'cluster-c',
+        startMs,
+        endMs: startMs + 900,
+        text: `Following live line ${index}.`,
+        speakerUpdatedAt: 100 + index,
+        speakerUpdateReason: 'local_row_attribution',
+        isComplete: true,
+      };
+    });
+  }
+
+  function renderHome(lines: number): HTMLDivElement {
+    state.sentences = liveLines(lines);
+    act(() => root.render(surfaceElement('home')));
+    const scroller = container.querySelector<HTMLDivElement>('.lumen-live-transcript-scroll');
+    if (!scroller) throw new Error('home live scroller missing');
+    return scroller;
+  }
+
+  function scrollTo(scroller: HTMLDivElement, top: number): void {
+    clockMs += 1_000;
+    scroller.scrollTop = top;
+    act(() => {
+      scroller.dispatchEvent(new Event('scroll'));
+    });
+  }
+
+  beforeEach(() => {
+    state.sentences = [];
+    state.partial = null;
+    state.partialSubscribers.length = 0;
+    state.speakerRevision = 0;
+    clockMs = 1_000;
+    scrollHeight = 2_000;
+    vi.spyOn(Date, 'now').mockImplementation(() => clockMs);
+    vi.spyOn(globalThis, 'requestAnimationFrame').mockImplementation((callback) => {
+      callback(clockMs);
+      return 1;
+    });
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+  });
+
+  afterEach(() => {
+    act(() => root.unmount());
+    container.remove();
+    vi.restoreAllMocks();
+  });
+
+  it('keeps following when a committed caption shrinks and regrows the list', async () => {
+    const scroller = renderHome(30);
+    Object.defineProperties(scroller, {
+      clientHeight: { configurable: true, get: () => CLIENT_HEIGHT },
+      scrollHeight: { configurable: true, get: () => scrollHeight },
+    });
+    scrollTo(scroller, scrollHeight - CLIENT_HEIGHT);
+    expect(container.textContent).not.toContain('New captions below');
+
+    // A caption commits (the list changes), WebKit clamps the view 106 px up,
+    // and the scroll event arrives with nobody touching anything.
+    state.sentences = liveLines(31);
+    act(() => root.render(surfaceElement('home')));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    scrollHeight = 2_024;
+    scrollTo(scroller, scrollHeight - CLIENT_HEIGHT - 106);
+
+    expect(container.textContent).not.toContain('New captions below');
+    expect(scroller.scrollTop).toBe(scrollHeight - CLIENT_HEIGHT);
+  });
+
+  it('still offers "New captions below" when the reader scrolls up', () => {
+    const scroller = renderHome(30);
+    Object.defineProperties(scroller, {
+      clientHeight: { configurable: true, get: () => CLIENT_HEIGHT },
+      scrollHeight: { configurable: true, get: () => scrollHeight },
+    });
+    scrollTo(scroller, scrollHeight - CLIENT_HEIGHT);
+    scroller.dispatchEvent(new KeyboardEvent('keydown', { key: 'PageUp', bubbles: true }));
+    scrollTo(scroller, 400);
+
+    expect(container.textContent).toContain('New captions below');
+    expect(scroller.scrollTop).toBe(400);
+  });
+});

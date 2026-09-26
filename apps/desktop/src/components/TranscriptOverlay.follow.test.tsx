@@ -1,0 +1,78 @@
+// @vitest-environment happy-dom
+import { act } from 'react';
+import { type Root, createRoot } from 'react-dom/client';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { TranscriptOverlay } from './TranscriptOverlay.js';
+
+vi.mock('../hooks/useTranscript.js', () => ({
+  useTranscriptFinals: () => [],
+  useTranscriptPartial: () => null,
+}));
+
+(globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+const CLIENT_HEIGHT = 300;
+
+let container: HTMLDivElement;
+let root: Root;
+let clockMs: number;
+let scrollHeight: number;
+
+beforeEach(() => {
+  clockMs = 1_000;
+  scrollHeight = 1_000;
+  vi.spyOn(Date, 'now').mockImplementation(() => clockMs);
+  vi.spyOn(globalThis, 'requestAnimationFrame').mockImplementation((callback) => {
+    callback(clockMs);
+    return 1;
+  });
+  container = document.createElement('div');
+  document.body.appendChild(container);
+  root = createRoot(container);
+});
+
+afterEach(() => {
+  act(() => root.unmount());
+  container.remove();
+  vi.restoreAllMocks();
+});
+
+function renderOverlay(): HTMLDivElement {
+  act(() => root.render(<TranscriptOverlay meetingId="overlay-meeting" />));
+  const scroller = container.querySelector<HTMLDivElement>('.lumen-live-transcript-scroll');
+  if (!scroller) throw new Error('overlay scroller missing');
+  Object.defineProperties(scroller, {
+    clientHeight: { configurable: true, get: () => CLIENT_HEIGHT },
+    scrollHeight: { configurable: true, get: () => scrollHeight },
+  });
+  scroller.scrollTop = scrollHeight - CLIENT_HEIGHT;
+  return scroller;
+}
+
+function scrollTo(scroller: HTMLDivElement, top: number): void {
+  clockMs += 1_000;
+  scroller.scrollTop = top;
+  act(() => {
+    scroller.dispatchEvent(new Event('scroll'));
+  });
+}
+
+it('puts the view back on the newest line after a layout-caused scroll (LUM-0294)', async () => {
+  const scroller = renderOverlay();
+  scroller.appendChild(document.createElement('p'));
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  scrollHeight = 1_024;
+  scrollTo(scroller, 1_024 - CLIENT_HEIGHT - 106);
+
+  expect(scroller.scrollTop).toBe(scrollHeight - CLIENT_HEIGHT);
+});
+
+it('leaves a reader who scrolled up where they are', async () => {
+  const scroller = renderOverlay();
+  scroller.appendChild(document.createElement('p'));
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  scroller.dispatchEvent(new WheelEvent('wheel', { deltaY: -120, bubbles: true }));
+  scrollTo(scroller, 400);
+
+  expect(scroller.scrollTop).toBe(400);
+});

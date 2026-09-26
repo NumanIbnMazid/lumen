@@ -68,7 +68,6 @@ export interface LiveTranscriptPartialLayerProps {
   scrollRef: RefObject<HTMLDivElement | null>;
   atBottomRef: RefObject<boolean>;
   isLiveTailFollowMode: boolean;
-  anchorOnlyScroll?: boolean;
   tailSpeakerRevision?: string | undefined;
   suppressScrollHandlerUntilRef: RefObject<number>;
   speakerContinuationMap: ReadonlyMap<string, string>;
@@ -123,7 +122,6 @@ export const LiveTranscriptPartialLayer = memo(function LiveTranscriptPartialLay
   scrollRef,
   atBottomRef,
   isLiveTailFollowMode,
-  anchorOnlyScroll = false,
   tailSpeakerRevision,
   commitBoundarySentences,
   suppressScrollHandlerUntilRef,
@@ -204,7 +202,9 @@ export const LiveTranscriptPartialLayer = memo(function LiveTranscriptPartialLay
     scrollRef,
     atBottomRef,
     suppressScrollHandlerUntilRef,
-    pinPartialGrowth: anchorOnlyScroll,
+    // Every live surface keeps the growing line in view. There is no CSS
+    // scroll anchoring on macOS WebKit to do it instead (LUM-0294).
+    pinPartialGrowth: isLiveTailFollowMode,
   });
   const tailLineKey = tail.kind === 'append' ? transcriptParagraphLineKey(tail.sentence) : null;
   const scheduleStructuralTailFollow = useCommittedTailFollow({

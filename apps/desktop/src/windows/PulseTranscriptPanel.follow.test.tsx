@@ -1,0 +1,116 @@
+// @vitest-environment happy-dom
+import { act } from 'react';
+import { type Root, createRoot } from 'react-dom/client';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { PulseTranscriptPanel } from './PulseTranscriptPanel.js';
+
+vi.mock('../hooks/useTranscript.js', () => ({
+  useTranscriptFinals: () => [],
+  useTranscriptPartial: () => null,
+}));
+
+(globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+const CLIENT_HEIGHT = 300;
+
+let container: HTMLDivElement;
+let root: Root;
+let clockMs: number;
+let scrollHeight: number;
+
+beforeEach(() => {
+  clockMs = 1_000;
+  scrollHeight = 1_000;
+  vi.spyOn(Date, 'now').mockImplementation(() => clockMs);
+  vi.spyOn(globalThis, 'requestAnimationFrame').mockImplementation((callback) => {
+    callback(clockMs);
+    return 1;
+  });
+  container = document.createElement('div');
+  document.body.appendChild(container);
+  root = createRoot(container);
+});
+
+afterEach(() => {
+  act(() => root.unmount());
+  container.remove();
+  vi.restoreAllMocks();
+});
+
+async function renderPanel(): Promise<HTMLDivElement> {
+  await act(async () =>
+    root.render(
+      <PulseTranscriptPanel
+        meetingId="follow-meeting"
+        showRecordingChrome
+        expandedWindowHeight={480}
+      />
+    )
+  );
+  const scroller = container.querySelector<HTMLDivElement>('.pulse-live-captions');
+  if (!scroller) throw new Error('Pulse captions scroller missing');
+  Object.defineProperties(scroller, {
+    clientHeight: { configurable: true, get: () => CLIENT_HEIGHT },
+    scrollHeight: { configurable: true, get: () => scrollHeight },
+  });
+  scroller.scrollTop = scrollHeight - CLIENT_HEIGHT;
+  return scroller;
+}
+
+function jumpPillVisible(): boolean {
+  const pill = Array.from(container.querySelectorAll('button')).find((button) =>
+    button.textContent?.includes('Jump to bottom')
+  );
+  if (!pill) throw new Error('jump pill missing');
+  return !pill.classList.contains('hidden');
+}
+
+async function listChanges(scroller: HTMLDivElement): Promise<void> {
+  scroller.appendChild(document.createElement('p'));
+  await new Promise((resolve) => setTimeout(resolve, 0));
+}
+
+function scrollTo(scroller: HTMLDivElement, top: number): void {
+  clockMs += 1_000;
+  scroller.scrollTop = top;
+  act(() => {
+    scroller.dispatchEvent(new Event('scroll'));
+  });
+}
+
+it('keeps following when a committed caption shrinks and regrows the list (LUM-0294)', async () => {
+  const scroller = await renderPanel();
+  expect(jumpPillVisible()).toBe(false);
+
+  // The measured sequence: the list changed, WebKit clamped the view 106 px
+  // up, and the scroll event arrived with nobody touching anything.
+  await listChanges(scroller);
+  scrollHeight = 1_024;
+  scrollTo(scroller, 1_024 - CLIENT_HEIGHT - 106);
+
+  expect(jumpPillVisible()).toBe(false);
+  // …and the view is put back on the newest line instead of waiting.
+  expect(scroller.scrollTop).toBe(scrollHeight - CLIENT_HEIGHT);
+});
+
+it('still stops following when the reader scrolls up', async () => {
+  const scroller = await renderPanel();
+  await listChanges(scroller);
+  scroller.dispatchEvent(new KeyboardEvent('keydown', { key: 'PageUp', bubbles: true }));
+  scrollTo(scroller, 400);
+
+  expect(jumpPillVisible()).toBe(true);
+  expect(scroller.scrollTop).toBe(400);
+
+  // Returning to the bottom follows again.
+  scrollTo(scroller, scrollHeight - CLIENT_HEIGHT);
+  expect(jumpPillVisible()).toBe(false);
+});
+
+it('honours a scroll with no input while the list is quiet', async () => {
+  const scroller = await renderPanel();
+  scrollTo(scroller, 300);
+
+  expect(jumpPillVisible()).toBe(true);
+  expect(scroller.scrollTop).toBe(300);
+});
