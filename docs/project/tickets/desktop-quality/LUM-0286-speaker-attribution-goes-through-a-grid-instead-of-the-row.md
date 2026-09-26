@@ -1,6 +1,6 @@
 # LUM-0286 — Speaker attribution never listens to the row it is labelling
 
-**Status:** In Progress — the saved-transcript fix merged as commit 447b13c7 (PR #418, 2026-09-26); acceptance criterion 1 measures the live path, which still falls short
+**Status:** In Review
 **Track:** desktop-quality
 **Priority:** P0
 **Type:** bug
@@ -8,7 +8,7 @@
 **Created:** 2026-09-04
 **Updated:** 2026-09-26
 **Issue:** https://github.com/NumanIbnMazid/lumen/issues/417
-**Landed:** commit 447b13c72bdbad6a9ecaabdd777fc990733acade (2026-09-26: PR #418, the saved-transcript path only; the live path that acceptance criterion 1 measures has not landed)
+**Landed:** commit 447b13c72bdbad6a9ecaabdd777fc990733acade (2026-09-26: PR #418, the saved-transcript path only; the live path that acceptance criterion 1 measures has not landed); commit 13dee29a79cc271460695cb0e40c3cd2bf8cda77
 **Related:** LUM-0285 (the fixture and every eliminated lever), LUM-0284,
 LUM-0279, LUM-0276, LUM-0277, LUM-0267
 
@@ -530,3 +530,6 @@ With the live row attributor (LUM-0287, branch `feat/lum-0287-live-row-attributi
 
 This ticket moves to In Review once that branch lands on `main`; native acceptance in the real app is still open.
 
+## Board sync — 2026-09-26
+
+In Review: Fix (embed each row's own audio, not a 4s grid window) merged to main today; the "enrol from audio the meeting never used" criterion is still an admitted open follow-up

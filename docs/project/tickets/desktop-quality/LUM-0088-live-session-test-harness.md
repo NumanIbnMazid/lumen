@@ -1,11 +1,11 @@
 # LUM-0088 — Live-session + vendor-switching test harness
 
-**Status:** In Progress
+**Status:** Ready
 **Track:** desktop-quality
 **Priority:** P1
 **Owner:** Unassigned
 **Created:** 2026-07-12
-**Updated:** 2026-07-31
+**Updated:** 2026-09-26
 **Issue:** #127
 **Related:** LUM-0089, LUM-0090, LUM-0091;
 `docs/project/design/live-session-test-harness-2026-07-12.md`;
@@ -417,3 +417,7 @@ relay reconnect / uplink stall. Split the harness accordingly:
   running PID has the intended fresh temporary `lumen.db` open before onboarding
   or Start. Startup logs must explicitly confirm debug replay isolation and
   cloud-library sync disabled.
+
+## Board sync — 2026-09-26
+
+Ready: Nobody is working on this now, so it moves out of In Progress. Real, mostly-finished test infrastructure; two well-specified items remain, untouched for 8 weeks

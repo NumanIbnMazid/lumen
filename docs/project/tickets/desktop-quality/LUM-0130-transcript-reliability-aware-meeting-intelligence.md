@@ -1,11 +1,11 @@
 # LUM-0130 — Make recaps and Assistant aware of transcript reliability
 
-**Status:** In Progress
+**Status:** Ready
 **Track:** desktop-quality
 **Priority:** P1
 **Owner:** Unassigned
 **Created:** 2026-07-26
-**Updated:** 2026-07-26
+**Updated:** 2026-09-26
 **Issue:** #171
 **Related:** LUM-0018, LUM-0056, LUM-0088, LUM-0115, LUM-0129,
 `docs/project/audits/core-feature-all-vendor-hardening-run-2026-07-26.md`
@@ -364,3 +364,7 @@ can align fragile claim spans to these units per vendor/model/language lane.
   cheap first policy before the full versioned calibrator, though it costs a
   second transcription pass and so is likely a batch/post-meeting affordance
   rather than a live one.
+
+## Board sync — 2026-09-26
+
+Ready: Nobody is working on this now, so it moves out of In Progress. Evidence-retention groundwork landed, but the user-facing feature (confidence bands, cautious wording, abstention, UI warning) is explicitly unbuilt; no notes since 2026-07-26

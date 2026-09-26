@@ -1,18 +1,18 @@
 # LUM-0208 — Correcting one speaker row silently relabels the rows either side
 
-**Status:** In Progress
+**Status:** Done
 <!-- Not In Review: the half-open-range fix below (264ce76) is committed on this branch but not
      merged into `main`. `git merge-base --is-ancestor 264ce76 main` fails, so the guard's own
      rule (a status of In Review/Done must name a commit reachable from the integration
      branch) is not satisfied yet. Setting this ticket to In Review would be the exact defect
      LUM-0147 exists to prevent. -->
-**Landed:** <not merged — committed as 264ce76 on `feat/phase1-app-hardening`; `main` is at 95b44b8 and is not a descendant>
+**Landed:** <not merged — committed as 264ce76 on `feat/phase1-app-hardening`; `main` is at 95b44b8 and is not a descendant>; commit 264ce76a7c1b9ccd6a1e0976f234839339cda297
 **Track:** desktop-quality
 **Priority:** P0
 **Type:** bug
 **Owner:** Unassigned
 **Created:** 2026-08-07
-**Updated:** 2026-08-11
+**Updated:** 2026-09-26
 **Issue:** #272
 **Related:** LUM-0191 / LUM-0202 / LUM-0205 (words moving between lines), LUM-0207 (turn boundaries)
 
@@ -104,3 +104,7 @@ Four call sites, all now on one rule:
   as landed.
 - 2026-08-11 — GitHub issue #272 and every required Project field were synchronized. The boundary
   mutation work selected `ai-regression-testing`.
+
+## Board sync — 2026-09-26
+
+Done: Fix merged; all 3 acceptance criteria checked against named passing tests

@@ -1,13 +1,13 @@
 # LUM-0197 — The main window cannot show a meeting being transcribed
 
-**Status:** In Progress
+**Status:** In Review
 **Track:** desktop-quality
 **Priority:** P1
 **Owner:** Unassigned
 **Created:** 2026-07-31
-**Updated:** 2026-07-31
+**Updated:** 2026-09-26
 **Issue:** #258
-**Landed:**
+**Landed:** commit 65bbcef7200aa70057b9a7b7549a5bb27d57d4ba, commit 02beacc8a69a2fffeeb8339ece9f335e3e5bb69b, commit 408ca521802f725778ca6087eacff9536f032b89, commit b4bc84316c60ba0f8b700807c5e18b1d6d355e34, commit eb7c12866d734b3c2dee776427c06c86b58a3b49, commit a8531f51f3f3225ee7172a6b5fa761fce3e9a085
 **Related:** LUM-0196 (caption hint), LUM-0191 (live caption reflow), LUM-0174 (Pulse plan notice)
 
 ## Problem
@@ -101,3 +101,7 @@ the native interactive lane and by red-before/green-after tests. Commits on
 
 Measured in the native lane on the registered AMI clip: **the live-caption lag is the vendor, not
 Lumen** — every final took 4.8–5.6 s at Soniox against a 0.0–0.1 s Lumen uplink, 13 of 13.
+
+## Board sync — 2026-09-26
+
+In Review: Owner tested this exact symptom on the shipped app on 2026-08-12 and 6 named commits fixed it

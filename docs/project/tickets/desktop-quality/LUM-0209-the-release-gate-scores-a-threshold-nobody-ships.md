@@ -1,6 +1,6 @@
 # LUM-0209 — The speaker release gate scored a threshold nobody ships
 
-**Status:** In Progress
+**Status:** Blocked
 <!-- Not In Review: the gate fix below (268876d) is committed on this branch but not merged
      into `main`. `git merge-base --is-ancestor 268876d main` fails, so the guard's own rule
      (a status of In Review/Done must name a commit reachable from the integration branch) is
@@ -12,7 +12,7 @@
 **Type:** test
 **Owner:** Unassigned
 **Created:** 2026-08-07
-**Updated:** 2026-08-11
+**Updated:** 2026-09-26
 **Issue:** #273
 **Related:** LUM-0119 (the gate), LUM-0206 (phantom clusters), LUM-0200 (the probe that scored unplayed audio)
 
@@ -117,3 +117,7 @@ Soniox 15-reader replay must be re-run before it is believed.
   is also still open.
 - 2026-08-11 — GitHub issue #273 and every required Project field were synchronized. The scorer
   work selected `ai-regression-testing` for shipped-threshold and false-green sweep mutations.
+
+## Board sync — 2026-09-26
+
+Blocked: Needs an owner decision: The gate-honesty fix is merged, but the ticket's own acceptance criterion 4 says the shipped threshold still fails an accuracy floor — decide which threshold ships: 0.40 (clears both floors, risks merging readers on clean multi-speaker audio) vs the current 0.55 (fails both floors), or fund the evidence-quality fix first

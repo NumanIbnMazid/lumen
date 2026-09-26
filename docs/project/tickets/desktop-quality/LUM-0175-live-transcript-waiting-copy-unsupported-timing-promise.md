@@ -1,11 +1,11 @@
 # LUM-0175 — Live transcript waiting copy makes an unsupported timing promise
 
-**Status:** In Progress
+**Status:** Ready
 **Track:** desktop-quality
 **Priority:** P2
 **Owner:** Unassigned
 **Created:** 2026-07-29
-**Updated:** 2026-07-30
+**Updated:** 2026-09-26
 **Issue:** #231
 **Landed:**
 **Related:** LUM-0134, LUM-0164, LUM-0174
@@ -41,3 +41,7 @@ Use isolated Speechmatics, Soniox, and ElevenLabs QA sessions with registered
 clean, delayed-final, silence, reconnect, and slow-socket fixtures. Record
 first-line and state-transition latency without publishing account data,
 session identifiers, or transcript text.
+
+## Board sync — 2026-09-26
+
+Ready: Nobody is working on this now, so it moves out of In Progress. Real, well-specified copy/state fix; 8 weeks stale; not touched by the redesign (this is the before-any-line state, not name timing)

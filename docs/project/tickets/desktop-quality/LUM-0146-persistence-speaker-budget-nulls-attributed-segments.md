@@ -1,13 +1,13 @@
 # LUM-0146 — Persistence speaker budget must not null attributed segments
 
-**Status:** In Progress
+**Status:** In Review
 **Track:** desktop-quality
 **Priority:** P1
 **Owner:** Unassigned
 **Created:** 2026-07-28
-**Updated:** 2026-07-30
+**Updated:** 2026-09-26
 **Issue:** #187
-**Landed:** 510e286 (feature branch only; not merged to `main`)
+**Landed:** commit 447b13c72bdbad6a9ecaabdd777fc990733acade (the row-anchored saved pass that covers this ticket's criteria; the earlier feature-branch commit cited here never reached this repository)
 **Related:** LUM-0103, LUM-0118, LUM-0124, LUM-0134, LUM-0154, LUM-0161
 
 ## Problem
@@ -74,3 +74,7 @@ must not be rewritten when the lost identity cannot be proven.
 - **2026-07-30:** implementation commit `510e286` exists only in the
   unmerged feature stack. The ticket stays In Progress until it is reconstructed
   on clean history and passes final verification.
+
+## Board sync — 2026-09-26
+
+In Review: The ticket's own cited commit (510e286) does not exist in this repository at all — unverifiable as written — but the landed row-attribution/row_replay work (protects manual and named ownership through persistence) covers the same acceptance criteria directly

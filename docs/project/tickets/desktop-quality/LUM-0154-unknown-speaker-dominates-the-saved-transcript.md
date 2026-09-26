@@ -1,11 +1,12 @@
 # LUM-0154 — Excessive unknown-speaker lines in saved transcripts
 
-**Status:** In Progress
+**Status:** In Review
+**Landed:** commit 447b13c72bdbad6a9ecaabdd777fc990733acade
 **Track:** desktop-quality
 **Priority:** P0
 **Owner:** Unassigned
 **Created:** 2026-07-29
-**Updated:** 2026-07-30
+**Updated:** 2026-09-26
 **Issue:** #195
 **Related:** LUM-0103, LUM-0128, LUM-0129, LUM-0134, LUM-0146, LUM-0161
 
@@ -82,3 +83,7 @@ or splitting one person into multiple labels.
 
 - **2026-07-30:** the private-derived fixture and its exact measurements were
   removed. The remaining ticket requires reproducible public-corpus evidence.
+
+## Board sync — 2026-09-26
+
+In Review: Saved-view fix landed (0% unnamed on all six synthetic shapes); real-vendor unnamed share is reduced but not zero, which the redesign treats as a deliberate unknown-over-wrong-name trade, not a bug

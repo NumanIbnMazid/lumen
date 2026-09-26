@@ -1,11 +1,11 @@
 # LUM-0171 — Recap action items can target diarization tokens
 
-**Status:** In Progress
+**Status:** Ready
 **Track:** desktop-quality
 **Priority:** P1
 **Owner:** Unassigned
 **Created:** 2026-07-29
-**Updated:** 2026-07-30
+**Updated:** 2026-09-26
 **Issue:** #228
 **Landed:**
 **Related:** LUM-0161, LUM-0172, LUM-0173
@@ -74,3 +74,7 @@ degrade only the assignee rather than deleting content.
 
 - **2026-07-30:** private-corpus counts and examples were removed. Status remains
   In Progress pending public-corpus and all-model verification.
+
+## Board sync — 2026-09-26
+
+Ready: Nobody is working on this now, so it moves out of In Progress. Real, well-specified, 8 weeks stale. Related to but distinct from LUM-0129 (already Done) — worth a quick check whether that fix also incidentally covers vendor tokens like S1/A2

@@ -1,11 +1,11 @@
 # LUM-0103 — Sparse-observation speaker over-detection
 
-**Status:** In Progress
+**Status:** Todo
 **Track:** desktop-quality
 **Priority:** P0
 **Owner:** Unassigned
 **Created:** 2026-07-14
-**Updated:** 2026-07-30
+**Updated:** 2026-09-26
 **Issue:** #138
 **Related:** LUM-0089, LUM-0090, LUM-0091, LUM-0118, LUM-0154, LUM-0161
 
@@ -84,3 +84,7 @@ documented.
 
 - **2026-07-30:** this ticket was rewritten to remove non-reproducible
   private-runtime evidence. It remains In Progress.
+
+## Board sync — 2026-09-26
+
+Todo: Nobody is working on this now, so it moves out of In Progress. No resolution notes since its initial write-up 2 months ago; plausibly helped by the redesign's corroboration rule but not proven

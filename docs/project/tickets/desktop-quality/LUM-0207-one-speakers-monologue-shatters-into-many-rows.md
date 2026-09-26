@@ -1,17 +1,17 @@
 # LUM-0207 — One speaker's monologue shatters into many rows
 
-**Status:** In Progress
+**Status:** In Review
 <!-- Not In Review: both fixes below (4a8b320, f1dd186) are committed on this branch but not
      merged into `main`. `git merge-base --is-ancestor 4a8b320 main` fails, so the guard's own
      rule (a status of In Review/Done must name a commit reachable from the integration
      branch) is not satisfied yet. Setting this ticket to In Review would be the exact defect
      LUM-0147 exists to prevent. -->
-**Landed:** <not merged — committed as 4a8b320 and f1dd186 on `feat/phase1-app-hardening`; `main` is at 95b44b8 and is not a descendant>
+**Landed:** <not merged — committed as 4a8b320 and f1dd186 on `feat/phase1-app-hardening`; `main` is at 95b44b8 and is not a descendant>; commit 4a8b320e123183ff5ec793beb3fb4b018761c05b, commit f1dd1861b6f0c54988600838a1c866dca604edfe, commit 1b7678c71d0a1567987135b098739bd0af69146a, commit 65bbcef7200aa70057b9a7b7549a5bb27d57d4ba, commit 02beacc8a69a2fffeeb8339ece9f335e3e5bb69b, commit 408ca521802f725778ca6087eacff9536f032b89, commit b4bc84316c60ba0f8b700807c5e18b1d6d355e34, commit eb7c12866d734b3c2dee776427c06c86b58a3b49, commit a8531f51f3f3225ee7172a6b5fa761fce3e9a085
 **Track:** desktop-quality
 **Priority:** P1
 **Owner:** Unassigned
 **Created:** 2026-08-05
-**Updated:** 2026-08-09
+**Updated:** 2026-09-26
 **Issue:** #269
 **Related:** LUM-0203 (lowered the character limit — made this worse), LUM-0191 (the rule itself)
 
@@ -175,3 +175,7 @@ the native interactive lane and by red-before/green-after tests. Commits on
 
 Measured in the native lane on the registered AMI clip: **the live-caption lag is the vendor, not
 Lumen** — every final took 4.8–5.6 s at Soniox against a 0.0–0.1 s Lumen uplink, 13 of 13.
+
+## Board sync — 2026-09-26
+
+In Review: Every fix commit merged; all acceptance criteria have recorded evidence

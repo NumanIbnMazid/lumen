@@ -1,6 +1,6 @@
 # LUM-0101 — Transcription flow: deep reverification (epic)
 
-**Status:** In Progress — offline multilingual DER reverified; live-vendor + concurrency BLOCKERS escalated
+**Status:** Blocked
 **Track:** desktop-quality
 **Priority:** P1
 **Owner:** Unassigned
@@ -255,3 +255,7 @@ Local-first scored **1.000** B-cubed F1/purity against both comparisons; Soniox 
 and Speechmatics **1.000/1.000**. Both assertions passed. LUM-0075 therefore promotes local-first to
 the compiled/managed default with an explicit vendor rollback. This is a speaker-authority decision,
 not a live-STT routing decision; streaming latency still requires the instrumented native A/B.
+
+## Board sync — 2026-09-26
+
+Blocked: Needs an owner decision: The ticket's own header says "BLOCKERS escalated" with a "BLOCKED — needs the owner" section, but the board still shows plain In Progress. One named blocker ("owner live-vendor pass once credentials provided") may already be moot — the test credentials already exist in the repo's env files

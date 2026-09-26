@@ -1,6 +1,6 @@
 # LUM-0078 — Track B/3: voiceprint sync push/pull + count-weighted merge
 
-**Status:** In Progress (demoted from In Review by the 2026-08-19 tracker audit: no commit implementing it is reachable from the integration branch, which this repository's status guard requires before In Review)
+**Status:** Blocked
 **Track:** cloud-platform
 **Priority:** P1
 **Owner:** Unassigned
@@ -114,3 +114,7 @@ in-session, and pull-time merge should reuse that math.
   since 2026-07-25; no commit implementing this ticket is reachable from it, so there is nothing
   for a reviewer to review and `scripts/check-ticket-status.mjs` would refuse the claim. The work
   itself was not re-scoped — only the status was made checkable.
+
+## Board sync — 2026-09-26
+
+Blocked: Needs an owner decision: Build is reportedly complete (7 tests, Rust 730/730) but cannot ship independently — the whole feature needs the same GDPR sign-off as its siblings, and this ticket isn't yet marked as waiting on it

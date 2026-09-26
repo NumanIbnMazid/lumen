@@ -1,11 +1,11 @@
 # LUM-0145 — Shipped privacy claims are false, and voice-derived identifiers leave the device ungated
 
-**Status:** In Progress
+**Status:** Blocked
 **Track:** desktop-quality
 **Priority:** P0
 **Owner:** Unassigned
 **Created:** 2026-07-28
-**Updated:** 2026-07-30
+**Updated:** 2026-09-26
 **Issue:** #186
 **Related:** LUM-0057, LUM-0073, LUM-0076, LUM-0079, LUM-0089, LUM-0148, LUM-0149, LUM-0150, decision 0002
 
@@ -277,3 +277,7 @@ that this may cost recognition quality, and that cost must not be assumed small.
   a GA blocker under LUM-0079 C4, and now live because of the plaintext identifier
   sync.
 - **DPIA** for the biometric processing (LUM-0079 C5).
+
+## Board sync — 2026-09-26
+
+Blocked: Needs an owner decision: **High priority.** Real, active, P0. Only 2 of 6 boxes checked. One fix needs NO decision: `build_speechmatics_enrollments` still sends up to 50 speaker identifiers — including third parties who never consented — and the ticket names the exact patch. Separately, four vendor-agreement/DPA items are genuinely owner-gated (ElevenLabs logging/EU terms, AssemblyAI BAA, Speechmatics enterprise terms, Turso DPA + DPIA)

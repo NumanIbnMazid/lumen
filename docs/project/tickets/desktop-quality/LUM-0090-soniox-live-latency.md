@@ -1,11 +1,11 @@
 # LUM-0090 — Soniox live transcription latency must remain realtime
 
-**Status:** In Progress
+**Status:** Todo
 **Track:** desktop-quality
 **Priority:** P0
 **Owner:** Unassigned
 **Created:** 2026-07-12
-**Updated:** 2026-07-30
+**Updated:** 2026-09-26
 **Issue:** #129
 **Related:** LUM-0062, LUM-0063, LUM-0088, LUM-0103
 
@@ -87,3 +87,7 @@ CER, DER, latency, and stability comparisons.
 - **2026-07-30:** private-runtime evidence was removed. Status remains In
   Progress until a final immutable candidate passes the public-fixture
   all-vendor gate and native UI verification.
+
+## Board sync — 2026-09-26
+
+Todo: Nobody is working on this now, so it moves out of In Progress. All acceptance boxes unchecked; 8 weeks stale; the redesign explicitly leaves vendor finalization speed unchanged

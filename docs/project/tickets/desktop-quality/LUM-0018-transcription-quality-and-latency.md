@@ -1,11 +1,11 @@
 # LUM — Transcription quality and latency
 
-**Status:** In Progress (demoted from In Review by the 2026-08-19 tracker audit: no commit implementing it is reachable from the integration branch, which this repository's status guard requires before In Review)
+**Status:** Ready
 **Track:** desktop-quality  
 **Priority:** P0  
 **Owner:** Unassigned  
 **Created:** 2026-06-27  
-**Updated:** 2026-08-19
+**Updated:** 2026-09-26
 **Issue:** #58
 **Related:** briefs/0016-live-transcription-latency.md; docs/audits/cloud-monetization-platform-branch-audit-2026-06-27.md
 
@@ -114,3 +114,7 @@ No schema changes.
   since 2026-07-25; no commit implementing this ticket is reachable from it, so there is nothing
   for a reviewer to review and `scripts/check-ticket-status.mjs` would refuse the claim. The work
   itself was not re-scoped — only the status was made checkable.
+
+## Board sync — 2026-09-26
+
+Ready: Nobody is working on this now, so it moves out of In Progress. About word accuracy/latency generally, not who's speaking; the local QA harness is complete with only "live vendor captures" data collection left

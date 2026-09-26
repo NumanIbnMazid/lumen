@@ -38,13 +38,13 @@ Tracked in #420 and #421. Landed with PR #423 as commit 03c5e26e. Remaining befo
 
 Tracked in #422. Landed with PR #423 as commit 03c5e26e; a direct probe against the real Muse service passed on 2026-09-09. Remaining before Done: a managed native run with provider switching and preserved speaker profiles, blocked on this machine (see LUM-0287).
 
-## Live speaker reliability across vendors — 2026-09-05
+## In Review — Live speaker reliability across vendors — 2026-09-26
 
 | Ticket | Status | Priority | Outcome |
 | --- | --- | --- | --- |
-| LUM-0287 | In Progress | P0 | Redesign speaker identity and live/saved reading flow; repair repeated attribution chips and fragment breaks. Distinct-voice collapse and native acceptance remain open. |
+| LUM-0287 | In Review | P0 | Live speakers are decided from each turn's own audio and re-grouped about once a second; Stop uses the same method, so saved matches live. Merged as PR #427 (commit 13dee29a). Native desktop acceptance remains open. |
 
-Tracked in #419. Baseline and held-out evaluation are being audited before implementation. Owner authorized real API testing and merge with recorded local parity while hosted CI is billing-blocked.
+Tracked in #419. Real vendor sessions (headless, held-out voices): correctly named speech rose from 83.4% to 86.0% (Soniox), 79.4% to 89.3% (Speechmatics) and 83.1% to 91.7% (ElevenLabs). Five rounds of independent review; the last accepted it with no blocking item. Remaining limits: LUM-0292 (#425) and LUM-0293 (#426). Before Done: native desktop acceptance, blocked on this machine (Accessibility grant or a restored test database).
 
 ## Transcript recovery review repair — 2026-09-09
 
@@ -247,15 +247,12 @@ this queue true at once.
 
 | Ticket | Title | Track | Priority | Issue |
 | --- | --- | --- | --- | --- |
-| [LUM-0286](./tickets/desktop-quality/LUM-0286-speaker-attribution-goes-through-a-grid-instead-of-the-row.md) | Saved row attribution: PR #418 merged as commit 447b13c7 on 2026-09-26; stays In Progress because acceptance criterion 1 (`dominant-live`) measures the live path, which is not fixed yet, and native acceptance is still open | desktop-quality | P0 | #417 |
 | [LUM-0285](./tickets/desktop-quality/LUM-0285-a-host-led-call-absorbs-a-participant.md) | Two brief speakers merge on a degraded host-led call (located: the dominant speaker is not the attractor — two low-observation clusters collapse into each other) | desktop-quality | P1 | #403 |
 | [LUM-0264](./tickets/cloud/LUM-0264-folders-and-tags-never-leave-this-device.md) | Folders and tags never leave this device (2026-09-14: PR #347 convergence repairs independently accepted; integrating onto current main; exact parity and real two-device QA pending) | cloud-platform | P1 | #334 |
 | [LUM-0269](./tickets/cloud-platform/LUM-0269-a-reinstall-loses-every-transcript.md) | A reinstall loses every transcript, and the voice library forgets everyone (root cause measured: transcript bodies have never synced since the LUM-0160 containment) | cloud-platform | P0 | #344 |
 | [LUM-0224](./tickets/desktop-quality/LUM-0224-a-saved-meeting-never-benefits-from-a-later-speaker-fix.md) | A saved meeting never benefits from a later speaker fix (option B landed in branch: the saved transcript now says so; option A still the owner's call) | desktop-quality | P1 | #286 |
 | [LUM-0227](./tickets/desktop-quality/LUM-0227-copied-transcript-text-is-corrupted-by-the-display-layer.md) | Copied transcript text is corrupted by the display layer (clipboard half landed in branch; the ingest half is blocked on capturing a raw token stream per vendor) | desktop-quality | P1 | #289 |
-| [LUM-0228](./tickets/desktop-quality/LUM-0228-a-block-of-one-speakers-lines-can-only-be-corrected-one-row-at-a-time.md) | A block of one speaker's lines can only be corrected one row at a time (landed in branch: the block header now changes the whole block's speaker) | desktop-quality | P1 | #290 |
 | [LUM-0229](./tickets/desktop-quality/LUM-0229-a-short-word-is-printed-twice-when-the-vendor-sends-it-twice.md) | A short word is printed twice when the vendor sends it twice (fix WITHDRAWN and reverted — it dropped genuinely distinct speech; see the ticket) | desktop-quality | P1 | #291 |
-| [LUM-0230](./tickets/desktop-quality/LUM-0230-live-meeting-findings-2026-08-19.md) | The eight live-meeting findings, and where each one lives (index only — no scope of its own) | desktop-quality | P1 | #292 |
 | [LUM-0231](./tickets/desktop-quality/LUM-0231-a-library-name-needs-less-evidence-than-a-placeholder.md) | A library name needs less evidence than a placeholder (gate + enrolled-library proof landed in branch at commit `544fed6b` / ef9df060) | desktop-quality | P1 | #297 |
 | [LUM-0232](./tickets/desktop-quality/LUM-0232-vendor-diarization-is-evidence-the-speaker-engine-never-sees.md) | Vendor diarization is evidence the speaker engine never sees (95.2%-precision epoch bridge landed in branch at commit commit `2bcd02a4`; ambiguous-span extension measured at zero gain) | desktop-quality | P0 | #298 |
 | [LUM-0236](./tickets/desktop-quality/LUM-0236-record-fails-with-an-unactionable-unexpected.md) | Record fails with an unactionable UNEXPECTED (silent log fixed in branch at commit commit `d17759f6`; typed UI message + Cloud & sync route remain) | desktop-quality | P2 | #293 |
@@ -272,51 +269,32 @@ this queue true at once.
 | [LUM-0038](./tickets/dashboard-landing/LUM-0038-landing-seo-growth-and-checkout-redesign.md) | Landing, SEO, growth, and checkout redesign | dashboard-landing | P0 | #78 |
 | [LUM-0042](./tickets/desktop-quality/LUM-0042-quality-regression-fixtures-and-design-qa-harness.md) | Quality regression fixtures and design QA harness | desktop-quality | P1 | #82 |
 | [LUM-0051](./tickets/desktop-quality/LUM-0051-language-auto-detect-and-manual-selection.md) | Language auto-detect + manual selection across live and batch | desktop-quality | P0 | #91 |
-| [LUM-0055](./tickets/desktop-quality/LUM-0055-speaker-embedding-space-unification.md) | Speaker embedding-space unification + match-confidence gate (fix merge + wrong-label defects) | desktop-quality | P0 | #95 |
-| [LUM-0056](./tickets/desktop-quality/LUM-0056-transcription-quality-scorer-and-bakeoff.md) | Multilingual transcription and diarization bakeoff | desktop-quality | P0 | #96 |
 | [LUM-0061](./tickets/cloud-platform/LUM-0061-vendor-routing-strategy-and-mid-subscription-economics.md) | Vendor routing strategy (per-language + mid-session) + mid-subscription cost economics | cloud-platform | P0 | #101 |
 | [LUM-0062](./tickets/cloud-platform/LUM-0062-managed-vendor-selection-and-byok-permission-server.md) | Managed-mode vendor selection (dashboard-driven) + BYO-key permission (server side) | cloud-platform | P0 | #102 |
-| [LUM-0066](./tickets/desktop-quality/LUM-0066-acoustic-first-speaker-clustering.md) | Acoustic-first speaker clustering (originate identity, not just refine vendor labels) | desktop-quality | P0 | #106 |
 | [LUM-0074](./tickets/desktop-quality/LUM-0074-der-gate-local-first-attribution.md) | DER regression gate for local-first attribution (Track A4) | desktop-quality | P0 | #113 |
 | [LUM-0075](./tickets/desktop-quality/LUM-0075-identity-source-server-plumbing.md) | Server plumbing + default flip for `speaker_identity_source` | desktop-quality | P0 | #114 |
 | [LUM-0083](./tickets/cloud-platform/LUM-0083-sync-occ-guard-generalize.md) | Cloud sync: generalize `transcript_document`'s OCC-guarded push to the other 10 tables (fixes F1) | cloud-platform | P0 | #122 |
 | [LUM-0084](./tickets/cloud-platform/LUM-0084-sync-conflict-ledger-generalize.md) | Cloud sync: generalize `sync_conflict` ledger beyond `transcript_document` (fixes F50 for remaining tables) | cloud-platform | P1 | #123 |
-| [LUM-0088](./tickets/desktop-quality/LUM-0088-live-session-test-harness.md) | Live-session + vendor-switching test harness | desktop-quality | P1 | #127 |
-| [LUM-0090](./tickets/desktop-quality/LUM-0090-soniox-live-latency.md) | Soniox live transcription latency must remain realtime | desktop-quality | P0 | #129 |
-| [LUM-0091](./tickets/desktop-quality/LUM-0091-turn-boundary-speaker-mislabel.md) | New speaker's first seconds get attributed to the previous speaker | desktop-quality | P1 | #130 |
-| [LUM-0094](./tickets/desktop-quality/LUM-0094-headless-session-harness.md) | Headless live-session harness (drive a session without the native Record button) | desktop-quality | P0 | #133 |
 | [LUM-0096](./tickets/desktop-quality/LUM-0096-session-detail-residual-bughunt.md) | Session Detail: residual bug-hunt findings (state race + playback seek + minor) | desktop-quality | P2 | #213 |
 | [LUM-0097](./tickets/desktop-quality/LUM-0097-live-recording-residual-bughunt.md) | Live-recording flow: residual bug-hunt findings | desktop-quality | P2 | #214 |
-| [LUM-0098](./tickets/desktop-quality/LUM-0098-live-session-inbrowser-sim-uiux.md) | In-browser live-session simulator + live UI/UX flaw pass | desktop-quality | P2 | #215 |
-| [LUM-0101](./tickets/desktop-quality/LUM-0101-transcription-flow-deep-reverification.md) | Transcription flow: deep reverification (epic) | desktop-quality | P1 | #218 |
-| [LUM-0103](./tickets/desktop-quality/LUM-0103-sparse-observation-speaker-overdetection.md) | Sparse-observation speaker over-detection | desktop-quality | P0 | #138 |
-| [LUM-0107](./tickets/desktop-quality/LUM-0107-live-audio-echo-elimination.md) | Eliminate duplicated / echoing live-capture audio | desktop-quality | P0 | #140 |
 | [LUM-0108](./tickets/desktop-quality/LUM-0108-meeting-app-mute-privacy-sync.md) | Meeting-app mute privacy synchronization | desktop-quality | P1 | #141 |
 | [LUM-0110](./tickets/cloud-platform/LUM-0110-live-transcription-tuning-control-plane.md) | Dashboard-managed live transcription tuning | cloud-platform | P0 | #222 |
 | [LUM-0115](./tickets/desktop-quality/LUM-0115-meeting-intelligence-production-quality-program.md) | Meeting-intelligence production quality program | desktop-quality | P1 | #162 |
-| [LUM-0119](./tickets/desktop-quality/LUM-0119-real-audio-speaker-harness-runnability.md) | Make the real-audio speaker harness runnable from a clean clone | desktop-quality | P1 | #151 |
-| [LUM-0130](./tickets/desktop-quality/LUM-0130-transcript-reliability-aware-meeting-intelligence.md) | Make recaps and Assistant aware of transcript reliability | desktop-quality | P1 | #171 |
 | [LUM-0134](./tickets/desktop-quality/LUM-0134-live-capture-progress-and-speaker-accessibility.md) | Live capture gives no visible progress, and live speakers are distinguished only by colour | desktop-quality | P2 | #175 |
 | [LUM-0137](./tickets/desktop-quality/LUM-0137-natural-meeting-accuracy-gap.md) | Accuracy on natural meetings is an order of magnitude worse than the clean-fixture evidence implies | desktop-quality | P0 | #178 |
 | [LUM-0140](./tickets/desktop-quality/LUM-0140-natural-meeting-recap-decision-action-recall.md) | Natural-meeting recap misses explicit decisions and owned actions | desktop-quality | P0 | #181 |
 | [LUM-0141](./tickets/desktop-quality/LUM-0141-assistant-false-decision-from-alternatives.md) | Assistant turns unresolved alternatives into a false final decision | desktop-quality | P0 | #182 |
 | [LUM-0143](./tickets/desktop-quality/LUM-0143-assistant-false-abstention-and-verifier-effectiveness.md) | Assistant false abstention and verifier effectiveness | desktop-quality | P1 | #184 |
-| [LUM-0145](./tickets/desktop-quality/LUM-0145-shipped-privacy-claims-false-and-biometric-identifier-egress.md) | Shipped privacy claims are false, and voice-derived identifiers leave the device ungated | desktop-quality | P0 | #186 |
-| [LUM-0146](./tickets/desktop-quality/LUM-0146-persistence-speaker-budget-nulls-attributed-segments.md) | Persistence speaker budget must not null attributed segments | desktop-quality | P1 | #187 |
 | [LUM-0147](./tickets/operations/LUM-0147-ticket-status-not-backed-by-merged-code.md) | A ticket can reach "In Review" with every criterion checked and zero commits | operations | P1 | #188 |
 | [LUM-0148](./tickets/desktop-quality/LUM-0148-crash-before-finalize-leaves-meeting-audio-in-plaintext.md) | Crash before finalize can leave plaintext meeting audio | desktop-quality | P0 | #189 |
-| [LUM-0149](./tickets/desktop-quality/LUM-0149-consent-gated-cross-device-voice-matching.md) | Consent-gated cross-device voice matching | desktop-quality | P0 | #190 |
 | [LUM-0151](./tickets/desktop-quality/LUM-0151-recovery-affordance-missing-from-the-product.md) | Transcript recovery is implemented in Rust and unreachable from the product | desktop-quality | P0 | #192 |
 | [LUM-0152](./tickets/desktop-quality/LUM-0152-session-view-discards-the-known-failure-reason.md) | The session view discards a diagnosed failure reason and calls it "unexpected" | desktop-quality | P1 | #193 |
 | [LUM-0153](./tickets/cloud-platform/LUM-0153-batch-config-sent-as-file-part-rejected-422.md) | Managed batch transcription is rejected by Speechmatics: `config` is sent as a file part | cloud-platform | P0 | #194 |
-| [LUM-0154](./tickets/desktop-quality/LUM-0154-unknown-speaker-dominates-the-saved-transcript.md) | Excessive unknown-speaker lines in saved transcripts | desktop-quality | P0 | #195 |
-| [LUM-0155](./tickets/desktop-quality/LUM-0155-voiceprint-consent-copy-erasure-and-name-scoping.md) | Voiceprint consent, erasure, and name scoping | desktop-quality | P0 | #196 |
 | [LUM-0156](./tickets/desktop-quality/LUM-0156-assistant-refuses-its-own-mandated-redirect.md) | Assistant verifier rejects the mandated off-topic redirect | desktop-quality | P1 | #197 |
 | [LUM-0157](./tickets/desktop-quality/LUM-0157-a-wedged-uplink-socket-leaks-the-streamer-slot-forever.md) | A vendor socket that wedges before Stop leaks the streamer slot for the life of the process | desktop-quality | P0 | #198 |
 | [LUM-0158](./tickets/cloud-platform/LUM-0158-managed-batch-transcribes-in-the-recap-language.md) | Managed batch must not transcribe in the recap language | cloud-platform | P0 | #199 |
 | [LUM-0159](./tickets/desktop-quality/LUM-0159-transcript-document-carries-biometric-templates-to-the-cloud.md) | Transcript documents must not carry biometric templates | desktop-quality | P0 | #200 |
 | [LUM-0160](./tickets/desktop-quality/LUM-0160-third-party-transcripts-and-names-sync-unencrypted.md) | Third parties' names and verbatim transcripts sync unencrypted, with no lawful basis | desktop-quality | P0 | #201 |
-| [LUM-0161](./tickets/desktop-quality/LUM-0161-short-rows-are-attributed-by-a-rule-measured-at-0-20-percent-correct.md) | Short rows can inherit the wrong acoustic speaker | desktop-quality | P1 | #202 |
 | [LUM-0162](./tickets/desktop-quality/LUM-0162-cargo-test-runs-against-the-owners-real-lumen-data-root.md) | Rust tests must fail closed without an isolated data root | desktop-quality | P1 | #203 |
 | [LUM-0163](./tickets/desktop-quality/LUM-0163-off-grid-context-duplication-contradicts-its-own-comments.md) | Local acoustic contexts can duplicate and overlap | desktop-quality | P2 | #204 |
 | [LUM-0164](./tickets/desktop-quality/LUM-0164-live-transcript-a11y-contrast-and-missing-aria-live.md) | The live transcript's most-read text fails contrast, and nothing is announced | desktop-quality | P2 | #205 |
@@ -326,11 +304,8 @@ this queue true at once.
 | [LUM-0168](./tickets/desktop-quality/LUM-0168-recap-injects-the-products-own-name-into-user-meeting-content.md) | Recap can inject the product name into meeting content | desktop-quality | P1 | #209 |
 | [LUM-0169](./tickets/desktop-quality/LUM-0169-custom-template-section-headings-include-the-internal-hint.md) | Custom-template section headings render with the internal hint appended | desktop-quality | P2 | #210 |
 | [LUM-0170](./tickets/desktop-quality/LUM-0170-recap-cost-is-invisible-and-entity-spellings-are-invented.md) | Recap cost is hidden and entity spellings can be invented | desktop-quality | P2 | #211 |
-| [LUM-0171](./tickets/desktop-quality/LUM-0171-recap-action-items-are-addressed-to-diarization-tokens.md) | Recap action items can target diarization tokens | desktop-quality | P1 | #228 |
 | [LUM-0172](./tickets/desktop-quality/LUM-0172-recap-content-gate-has-no-evidence-predicate.md) | The recap content gate has no evidence predicate, so an unanchored recap can persist silently | desktop-quality | P2 | #229 |
 | [LUM-0173](./tickets/desktop-quality/LUM-0173-recap-evidence-promises-verbatim-and-nothing-checks-it.md) | Recap evidence contract overstates verbatim guarantees | desktop-quality | P2 | #230 |
-| [LUM-0174](./tickets/desktop-quality/LUM-0174-pulse-asserts-live-captions-are-coming-after-the-backend-refused-them.md) | Pulse shows a green dot, a `Live` badge and "Captions appear after a few seconds" after the backend refused to caption at all | desktop-quality | P0 | #235 |
-| [LUM-0175](./tickets/desktop-quality/LUM-0175-live-transcript-waiting-copy-unsupported-timing-promise.md) | Live transcript waiting copy makes an unsupported timing promise | desktop-quality | P2 | #231 |
 | [LUM-0176](./tickets/desktop-quality/LUM-0176-menu-bar-is-the-stock-tauri-default-with-no-app-commands.md) | The menu bar is Tauri's stock default, so no command has a discoverable keyboard route | desktop-quality | P2 | #232 |
 | [LUM-0177](./tickets/operations/LUM-0177-ticket-status-guard-silently-skips-24-tickets.md) | The ticket-status guard silently skips 24 tickets, so its 24 oldest subjects can claim Done unchallenged | operations | P1 | #233 |
 | [LUM-0178](./tickets/desktop-quality/LUM-0178-decrypt-recording-leaves-an-unbounded-plaintext-copy-in-the-recordings-root.md) | `decrypt-recording.mjs` leaves a permanent, unbounded plaintext copy of a meeting inside the recordings root | desktop-quality | P2 | #234 |
@@ -341,39 +316,25 @@ this queue true at once.
 | [LUM-0186](./tickets/operations/LUM-0186-scrub-private-meeting-derived-repository-artifacts.md) | Scrub private meeting-derived repository artifacts before merge | operations | P0 | #246 |
 | [LUM-0188](./tickets/dashboard-landing/LUM-0188-dashboard-storage-truth-and-vendor-control-accessibility.md) | Dashboard storage truth and vendor-control accessibility | dashboard-landing | P1 | #249 |
 | [LUM-0189](./tickets/cloud-platform/LUM-0189-vendor-routing-must-be-distinct-operational-and-fail-closed.md) | Vendor routing must be distinct, operational, and fail closed | cloud-platform | P0 | #250 |
-| [LUM-0191](./tickets/desktop-quality/LUM-0191-live-captions-must-not-reflow-between-lines.md) | Live captions must not reflow between lines | desktop-quality | P0 | #252 |
 | [LUM-0192](./tickets/desktop-quality/LUM-0192-short-turns-never-get-a-speaker.md) | Short turns never get a speaker | desktop-quality | P0 | #253 |
-| [LUM-0193](./tickets/desktop-quality/LUM-0193-a-brief-participant-is-merged-into-another-speaker.md) | A brief participant is merged into another speaker | desktop-quality | P0 | #254 |
 | [LUM-0194](./tickets/desktop-quality/LUM-0194-screen-readers-hear-transcript-rows-as-one-run-on-word.md) | Screen readers hear transcript and session rows as one run-on word | desktop-quality | P2 | #255 |
 | [LUM-0195](./tickets/desktop-quality/LUM-0195-a-narrow-window-clips-the-home-surface.md) | A narrow window clips the home surface instead of reflowing it | desktop-quality | P2 | #256 |
 | [LUM-0196](./tickets/desktop-quality/LUM-0196-the-caption-hint-tells-you-to-open-what-you-are-reading.md) | The caption hint tells you to open what you are already reading | desktop-quality | P2 | #257 |
-| [LUM-0197](./tickets/desktop-quality/LUM-0197-the-main-window-cannot-show-a-meeting-being-transcribed.md) | The main window cannot show a meeting being transcribed | desktop-quality | P1 | #258 |
-| [LUM-0198](./tickets/desktop-quality/LUM-0198-the-live-transcript-trusts-whatever-the-vendor-sends.md) | The live transcript trusts whatever the vendor sends | desktop-quality | P1 | #259 |
-| [LUM-0199](./tickets/desktop-quality/LUM-0199-one-unusable-voice-vector-fills-a-meeting-with-strangers.md) | One unusable voice vector fills a meeting with strangers | desktop-quality | P0 | #260 |
 | [LUM-0200](./tickets/operations/LUM-0200-the-vendor-probe-scores-words-that-were-never-played.md) | The vendor probe scores words that were never played | operations | P1 | #261 |
-| [LUM-0201](./tickets/operations/LUM-0201-the-vendor-probe-truncates-a-slow-settling-vendors-transcript.md) | The vendor probe truncates a slow-settling vendor's transcript | operations | P2 | #262 |
 | [LUM-0202](./tickets/desktop-quality/LUM-0202-attribution-arriving-late-moves-words-to-another-line.md) | Attribution arriving late moves words to another line | desktop-quality | P0 | #263 |
 | [LUM-0204](./tickets/desktop-quality/LUM-0204-room-tone-becomes-a-participant.md) | Room tone becomes a participant | desktop-quality | P1 | #265 |
-| [LUM-0205](./tickets/desktop-quality/LUM-0205-live-words-appear-under-unknown-speaker-then-move.md) | Live words appear under Unknown speaker, then move to the line above | desktop-quality | P0 | #270 |
 | [LUM-0206](./tickets/desktop-quality/LUM-0206-a-new-speakers-opening-words-stay-unknown-forever.md) | A new speaker's opening words stay Unknown speaker forever | desktop-quality | P0 | #271 |
-| [LUM-0207](./tickets/desktop-quality/LUM-0207-one-speakers-monologue-shatters-into-many-rows.md) | One speaker's monologue shatters into many rows | desktop-quality | P1 | #269 |
-| [LUM-0208](./tickets/desktop-quality/LUM-0208-correcting-one-speaker-row-relabels-its-neighbours.md) | Correcting one speaker row silently relabels the rows either side | desktop-quality | P0 | #272 |
-| [LUM-0209](./tickets/desktop-quality/LUM-0209-the-release-gate-scores-a-threshold-nobody-ships.md) | The speaker release gate scored a threshold nobody ships | desktop-quality | P1 | #273 |
 | [LUM-0211](./tickets/desktop-quality/LUM-0211-large-meeting-histories-stay-fast.md) | Large meeting histories stay fast and lightweight | desktop-quality | P0 | #268 |
 | [LUM-0010](./tickets/desktop-quality/LUM-0010-first-run-cloud-onboarding.md) | First-run cloud onboarding | desktop-quality | P0 | #50 |
-| [LUM-0017](./tickets/desktop-quality/LUM-0017-speaker-identification-quality.md) | Speaker identification quality | desktop-quality | P0 | #57 |
-| [LUM-0018](./tickets/desktop-quality/LUM-0018-transcription-quality-and-latency.md) | Transcription quality and latency | desktop-quality | P0 | #58 |
 | [LUM-0021](./tickets/operations/LUM-0021-launch-qa-and-release-readiness.md) | Launch QA and release readiness | operations | P0 | #61 |
 | [LUM-0030](./tickets/operations/LUM-0030-lumen-2-redesign-program-command-center.md) | Lumen 2.0 redesign program command center | operations | P0 | #70 |
 | [LUM-0058](./tickets/cloud-platform/LUM-0058-cloud-sync-redesign-from-scratch.md) | Cloud sync + data platform: redesign from scratch | cloud-platform | P0 | #98 |
 | [LUM-0065](./tickets/cloud-platform/LUM-0065-live-session-slot-self-heal.md) | Live-session concurrency slot self-heal (fix permanent `concurrency_limit` lockout) | cloud-platform | P0 | #105 |
-| [LUM-0078](./tickets/cloud-platform/LUM-0078-voiceprint-sync-merge.md) | Track B/3: voiceprint sync push/pull + count-weighted merge | cloud-platform | P1 | #117 |
 | [LUM-0079](./tickets/desktop-quality/LUM-0079-voiceprint-optin-recovery-onboarding.md) | Track B/4: opt-in + recovery-passphrase UI + new-device onboarding | desktop-quality | P1 | #118 |
 | [LUM-0104](./tickets/cloud-platform/LUM-0104-backfill-provider-rate-cards-on-startup.md) | Backfill provider rate cards on existing databases | cloud-platform | P0 | #220 |
 | [LUM-0105](./tickets/dashboard-landing/LUM-0105-localhost-dashboard-cors.md) | Support dashboard access through localhost in local development | dashboard-landing | P1 | #221 |
 | [LUM-0109](./tickets/cloud-platform/LUM-0109-local-cloud-live-vendor-environment-parity.md) | Local cloud stack must pass configured live-vendor credentials | Unspecified | P0 | #142 |
 | [LUM-0112](./tickets/dashboard-landing/LUM-0112-local-dashboard-auth-parity.md) | Local dashboard admin-auth parity | dashboard-landing | P0 | #224 |
-| [LUM-0118](./tickets/desktop-quality/LUM-0118-speaker-attribution-terminal-convergence.md) | Speaker attribution terminal convergence | desktop-quality | P0 | #163 |
 | [LUM-0121](./tickets/desktop-quality/LUM-0121-live-grant-reconnect-remint.md) | Re-mint the live grant on mid-session vendor reconnect | desktop-quality | P2 | #159 |
 | [LUM-0122](./tickets/cloud-platform/LUM-0122-voiceprint-withdrawal-remote-wipe.md) | Voiceprint consent withdrawal: remote wipe of ciphertext + escrow | cloud-platform | P1 | #160 |
 | [LUM-0123](./tickets/desktop-quality/LUM-0123-elevenlabs-partial-transcript-stability.md) | ElevenLabs partial-transcript stability | desktop-quality | P1 | #164 |
@@ -383,7 +344,6 @@ this queue true at once.
 | [LUM-0127](./tickets/cloud-platform/LUM-0127-unpriced-managed-llm-model-fail-closed.md) | Fail closed for unpriced managed LLM models | cloud-platform | P0 | #168 |
 | [LUM-0128](./tickets/desktop-quality/LUM-0128-assistant-provisional-speaker-identity-leak.md) | Prevent provisional speaker labels from masquerading as identity in Assistant | desktop-quality | P1 | #169 |
 | [LUM-0129](./tickets/desktop-quality/LUM-0129-recap-speaker-certainty-boundary.md) | Keep internal speaker clusters out of recaps and session titles | desktop-quality | P0 | #170 |
-| [LUM-0131](./tickets/desktop-quality/LUM-0131-live-provider-special-token-leak.md) | Live provider model-control tokens reach the saved transcript | desktop-quality | P1 | #172 |
 | [LUM-0132](./tickets/desktop-quality/LUM-0132-empty-recap-accepted-as-normal-result.md) | A recap with no supported content is shown as a normal result | desktop-quality | P1 | #173 |
 | [LUM-0135](./tickets/desktop-quality/LUM-0135-assistant-exposes-internal-cluster-ids.md) | Assistant shows users internal speaker cluster ids | desktop-quality | P2 | #176 |
 | [LUM-0138](./tickets/cloud-platform/LUM-0138-reconnect-blocked-by-own-concurrency-slot.md) | A mid-meeting reconnect is blocked by the concurrency slot it already holds | cloud-platform | P0 | #179 |
@@ -394,6 +354,19 @@ this queue true at once.
 
 | Ticket | Title | Track | Priority | Issue |
 | --- | --- | --- | --- | --- |
+| [LUM-0221](./tickets/desktop-quality/LUM-0221-elevenlabs-rows-with-no-speaker-render-as-somebody.md) | ElevenLabs rows with no speaker are rendered as somebody | desktop-quality | P1 | #283 |
+| [LUM-0265](./tickets/desktop-quality/LUM-0265-absence-of-evidence-is-spent-as-evidence.md) | Absence of acoustic evidence is spent as evidence | desktop-quality | P0 | #336 |
+| [LUM-0197](./tickets/desktop-quality/LUM-0197-the-main-window-cannot-show-a-meeting-being-transcribed.md) | The main window cannot show a meeting being transcribed | desktop-quality | P1 | #258 |
+| [LUM-0191](./tickets/desktop-quality/LUM-0191-live-captions-must-not-reflow-between-lines.md) | Live captions must not reflow between lines | desktop-quality | P0 | #252 |
+| [LUM-0228](./tickets/desktop-quality/LUM-0228-a-block-of-one-speakers-lines-can-only-be-corrected-one-row-at-a-time.md) | A block of one speaker's lines can only be corrected one row at a time (landed in branch: the block header now changes the whole block's speaker) | desktop-quality | P1 | #290 |
+| [LUM-0205](./tickets/desktop-quality/LUM-0205-live-words-appear-under-unknown-speaker-then-move.md) | Live words appear under Unknown speaker, then move to the line above | desktop-quality | P0 | #270 |
+| [LUM-0161](./tickets/desktop-quality/LUM-0161-short-rows-are-attributed-by-a-rule-measured-at-0-20-percent-correct.md) | Short rows can inherit the wrong acoustic speaker | desktop-quality | P1 | #202 |
+| [LUM-0154](./tickets/desktop-quality/LUM-0154-unknown-speaker-dominates-the-saved-transcript.md) | Excessive unknown-speaker lines in saved transcripts | desktop-quality | P0 | #195 |
+| [LUM-0146](./tickets/desktop-quality/LUM-0146-persistence-speaker-budget-nulls-attributed-segments.md) | Persistence speaker budget must not null attributed segments | desktop-quality | P1 | #187 |
+| [LUM-0091](./tickets/desktop-quality/LUM-0091-turn-boundary-speaker-mislabel.md) | New speaker's first seconds get attributed to the previous speaker | desktop-quality | P1 | #130 |
+| [LUM-0118](./tickets/desktop-quality/LUM-0118-speaker-attribution-terminal-convergence.md) | Speaker attribution terminal convergence | desktop-quality | P0 | #163 |
+| [LUM-0286](./tickets/desktop-quality/LUM-0286-speaker-attribution-goes-through-a-grid-instead-of-the-row.md) | Saved row attribution: PR #418 merged as commit 447b13c7 on 2026-09-26; stays In Progress because acceptance criterion 1 (`dominant-live`) measures the live path, which is not fixed yet, and native acceptance is still open | desktop-quality | P0 | #417 |
+| [LUM-0207](./tickets/desktop-quality/LUM-0207-one-speakers-monologue-shatters-into-many-rows.md) | One speaker's monologue shatters into many rows | desktop-quality | P1 | #269 |
 | [LUM-0270](./tickets/desktop-quality/LUM-0270-a-meeting-records-with-the-microphone-only-and-lumen-never-says-so.md) | A meeting records with the microphone only, and Lumen never says so (landed in commit `de5c4763`; the native click-through on a machine actually missing the permission is still outstanding) | desktop-quality | P0 | #351 |
 | [LUM-0267](./tickets/desktop-quality/LUM-0267-a-known-voice-is-named-as-the-wrong-person-or-not-named-at-all.md) | A known voice is named as the wrong person, or not named at all (fix written and measured; whole speaker harness re-run clean 2026-09-01 — wrong rows 23.3% → 3.3% unpaced, 26.7% → 10.0% paced. landed in commit `9cb3b2cf`; the superseded acceptance criteria need the owner's confirmation) | desktop-quality | P0 | #340 |
 | [LUM-0022](./tickets/operations/LUM-0022-observability-and-diagnostics.md) | Observability and diagnostics | operations | P1 | #62 |
@@ -418,6 +391,9 @@ this queue true at once.
 
 | Ticket | Title | Track | Priority | Issue |
 | --- | --- | --- | --- | --- |
+| [LUM-0230](./tickets/desktop-quality/LUM-0230-live-meeting-findings-2026-08-19.md) | The eight live-meeting findings, and where each one lives (index only — no scope of its own) | desktop-quality | P1 | #292 |
+| [LUM-0103](./tickets/desktop-quality/LUM-0103-sparse-observation-speaker-overdetection.md) | Sparse-observation speaker over-detection | desktop-quality | P0 | #138 |
+| [LUM-0090](./tickets/desktop-quality/LUM-0090-soniox-live-latency.md) | Soniox live transcription latency must remain realtime | desktop-quality | P0 | #129 |
 | [LUM-0292](./tickets/desktop-quality/LUM-0292-live-speaker-units-hold-one-person.md) | Live speaker units that hold one person each (live turns follow the grid's timing: the same Speechmatics lines scored 85–91% across runs) | desktop-quality | P1 | #425 |
 | [LUM-0293](./tickets/desktop-quality/LUM-0293-stop-discarded-grid-work.md) | Stop the grid's discarded work while the live attributor owns rows (source crops and Soniox boundary planning; CPU only) | desktop-quality | P2 | #426 |
 | [LUM-0284](./tickets/desktop-quality/LUM-0284-simultaneous-speech-is-forced-into-a-single-speaker.md) | Simultaneous speech is forced into a single speaker (13.7-16.4% of speech filed under a non-dominant speaker on AMI; every multi-speaker row is simultaneous, so no split can fix it) | desktop-quality | P1 | #401 |
@@ -435,19 +411,32 @@ this queue true at once.
 | [LUM-0087](./tickets/cloud-platform/LUM-0087-sync-contract-cleanup.md) | Cloud sync: contract phase — remove dormant pre-redesign cursor/upsert code | cloud-platform | P2 | #126 |
 | [LUM-0092](./tickets/desktop-quality/LUM-0092-session-detail-layout-redesign.md) | Session detail redesign: transcript readability, recap width, AI assistant UX | desktop-quality | P1 | #131 |
 | [LUM-0095](./tickets/desktop-quality/LUM-0095-consolidation-over-merges-distinct-speakers.md) | Residual speaker over-split on one meeting (English-6) under shipping pyannote segmentation | desktop-quality | P3 | #134 |
-| [LUM-0133](./tickets/desktop-quality/LUM-0133-turn-boundary-word-leakage.md) | Words leak across speaker turn boundaries in the saved transcript | desktop-quality | P2 | #174 |
 | [LUM-0136](./tickets/desktop-quality/LUM-0136-recap-generation-variance.md) | Regenerating a recap silently changes which sections exist | desktop-quality | P2 | #177 |
 | [LUM-0144](./tickets/cloud-platform/LUM-0144-unclean-shutdown-never-releases-live-session-slot.md) | Unclean shutdown can retain a live-session slot | cloud-platform | P0 | #185 |
 | [LUM-0150](./tickets/desktop-quality/LUM-0150-evaluate-sqlcipher-for-the-transcript-database.md) | Evaluate SQLCipher for transcript data at rest | desktop-quality | P1 | #191 |
 | [LUM-0180](./tickets/desktop-quality/LUM-0180-daybreak-speaker-palette-was-derived-against-a-background-the-app-never-paints.md) | The daybreak speaker palette was derived against a background the app never paints | desktop-quality | P2 | #238 |
 | [LUM-0219](./tickets/desktop-quality/LUM-0219-a-voice-tag-test-still-pattern-matches-source-text.md) | A voice-tag test still asserts by pattern-matching source text | desktop-quality | P2 | #281 |
 | [LUM-0220](./tickets/desktop-quality/LUM-0220-the-live-caption-voice-tag-has-no-test-coverage.md) | The live-caption voice tag has no test coverage | desktop-quality | P2 | #282 |
-| [LUM-0221](./tickets/desktop-quality/LUM-0221-elevenlabs-rows-with-no-speaker-render-as-somebody.md) | ElevenLabs rows with no speaker are rendered as somebody | desktop-quality | P1 | #283 |
 
 ## Ready
 
 | Ticket | Title | Track | Priority | Issue |
 | --- | --- | --- | --- | --- |
+| [LUM-0174](./tickets/desktop-quality/LUM-0174-pulse-asserts-live-captions-are-coming-after-the-backend-refused-them.md) | Pulse shows a green dot, a `Live` badge and "Captions appear after a few seconds" after the backend refused to caption at all | desktop-quality | P0 | #235 |
+| [LUM-0175](./tickets/desktop-quality/LUM-0175-live-transcript-waiting-copy-unsupported-timing-promise.md) | Live transcript waiting copy makes an unsupported timing promise | desktop-quality | P2 | #231 |
+| [LUM-0098](./tickets/desktop-quality/LUM-0098-live-session-inbrowser-sim-uiux.md) | In-browser live-session simulator + live UI/UX flaw pass | desktop-quality | P2 | #215 |
+| [LUM-0056](./tickets/desktop-quality/LUM-0056-transcription-quality-scorer-and-bakeoff.md) | Multilingual transcription and diarization bakeoff | desktop-quality | P0 | #96 |
+| [LUM-0133](./tickets/desktop-quality/LUM-0133-turn-boundary-word-leakage.md) | Words leak across speaker turn boundaries in the saved transcript | desktop-quality | P2 | #174 |
+| [LUM-0171](./tickets/desktop-quality/LUM-0171-recap-action-items-are-addressed-to-diarization-tokens.md) | Recap action items can target diarization tokens | desktop-quality | P1 | #228 |
+| [LUM-0199](./tickets/desktop-quality/LUM-0199-one-unusable-voice-vector-fills-a-meeting-with-strangers.md) | One unusable voice vector fills a meeting with strangers | desktop-quality | P0 | #260 |
+| [LUM-0198](./tickets/desktop-quality/LUM-0198-the-live-transcript-trusts-whatever-the-vendor-sends.md) | The live transcript trusts whatever the vendor sends | desktop-quality | P1 | #259 |
+| [LUM-0201](./tickets/operations/LUM-0201-the-vendor-probe-truncates-a-slow-settling-vendors-transcript.md) | The vendor probe truncates a slow-settling vendor's transcript | operations | P2 | #262 |
+| [LUM-0119](./tickets/desktop-quality/LUM-0119-real-audio-speaker-harness-runnability.md) | Make the real-audio speaker harness runnable from a clean clone | desktop-quality | P1 | #151 |
+| [LUM-0107](./tickets/desktop-quality/LUM-0107-live-audio-echo-elimination.md) | Eliminate duplicated / echoing live-capture audio | desktop-quality | P0 | #140 |
+| [LUM-0094](./tickets/desktop-quality/LUM-0094-headless-session-harness.md) | Headless live-session harness (drive a session without the native Record button) | desktop-quality | P0 | #133 |
+| [LUM-0088](./tickets/desktop-quality/LUM-0088-live-session-test-harness.md) | Live-session + vendor-switching test harness | desktop-quality | P1 | #127 |
+| [LUM-0018](./tickets/desktop-quality/LUM-0018-transcription-quality-and-latency.md) | Transcription quality and latency | desktop-quality | P0 | #58 |
+| [LUM-0130](./tickets/desktop-quality/LUM-0130-transcript-reliability-aware-meeting-intelligence.md) | Make recaps and Assistant aware of transcript reliability | desktop-quality | P1 | #171 |
 | [LUM-0210](./tickets/desktop-quality/LUM-0210-lumen-transcribes-with-no-vendor-and-no-network.md) | Lumen transcribes with no vendor and no network (on-device STT engine) | desktop-quality | P1 (Phase 0 spike starts after LUM-0204–0209 merge) | #266 |
 | [LUM-0212](./tickets/desktop-quality/LUM-0212-long-audio-seek-highlight-and-tab-responsiveness.md) | Keep long-audio seeking and transcript highlighting responsive | desktop-quality | P0 | #274 |
 | [LUM-0213](./tickets/desktop-quality/LUM-0213-inline-live-and-saved-transcript-editing.md) | Edit saved and live transcripts inline | desktop-quality | P1 | #275 |
@@ -461,6 +450,13 @@ this queue true at once.
 
 | Ticket | Title | Track | Priority | Issue |
 | --- | --- | --- | --- | --- |
+| [LUM-0209](./tickets/desktop-quality/LUM-0209-the-release-gate-scores-a-threshold-nobody-ships.md) | The speaker release gate scored a threshold nobody ships | desktop-quality | P1 | #273 |
+| [LUM-0073](./tickets/desktop-quality/LUM-0073-speaker-identity-v2-local-first-cross-device.md) | Speaker identity v2: local-first diarization + cross-device recognition | desktop-quality | P0 | #212 |
+| [LUM-0101](./tickets/desktop-quality/LUM-0101-transcription-flow-deep-reverification.md) | Transcription flow: deep reverification (epic) | desktop-quality | P1 | #218 |
+| [LUM-0078](./tickets/cloud-platform/LUM-0078-voiceprint-sync-merge.md) | Track B/3: voiceprint sync push/pull + count-weighted merge | cloud-platform | P1 | #117 |
+| [LUM-0155](./tickets/desktop-quality/LUM-0155-voiceprint-consent-copy-erasure-and-name-scoping.md) | Voiceprint consent, erasure, and name scoping | desktop-quality | P0 | #196 |
+| [LUM-0149](./tickets/desktop-quality/LUM-0149-consent-gated-cross-device-voice-matching.md) | Consent-gated cross-device voice matching | desktop-quality | P0 | #190 |
+| [LUM-0145](./tickets/desktop-quality/LUM-0145-shipped-privacy-claims-false-and-biometric-identifier-egress.md) | Shipped privacy claims are false, and voice-derived identifiers leave the device ungated | desktop-quality | P0 | #186 |
 | [LUM-0067](./tickets/desktop-quality/LUM-0067-embedder-swap-wespeaker-resnet34.md) | Swap speaker embedder CAM++ zh-en → WeSpeaker ResNet34-LM (DER-validated) | desktop-quality | P0 | #107 |
 | [LUM-0068](./tickets/desktop-quality/LUM-0068-speaker-aware-segmentation-live-pipeline.md) | Speaker-aware segmentation front-end + vendor-independent live diarization | desktop-quality | P0 | #108 |
 | [LUM-0069](./tickets/desktop-quality/LUM-0069-acoustic-fork-over-splitting-live.md) | Acoustic fork over-splitting: one voice became Speaker 3 + Speaker 4 live | desktop-quality | P0 | #109 |
@@ -477,6 +473,8 @@ this queue true at once.
 
 | Ticket | Title | Track | Priority | Issue |
 | --- | --- | --- | --- | --- |
+| [LUM-0131](./tickets/desktop-quality/LUM-0131-live-provider-special-token-leak.md) | Live provider model-control tokens reach the saved transcript | desktop-quality | P1 | #172 |
+| [LUM-0208](./tickets/desktop-quality/LUM-0208-correcting-one-speaker-row-relabels-its-neighbours.md) | Correcting one speaker row silently relabels the rows either side | desktop-quality | P0 | #272 |
 | [LUM-0283](./tickets/desktop-quality/LUM-0283-the-recap-turn-splitter-cannot-see-a-non-latin-sentence-end.md) | The recap's turn splitter cannot see a non-Latin sentence end (an ASCII-only predicate gated the only split condition; a Bengali turn reached 629 chars where Latin split at 399) | desktop-quality | P1 | #393 |
 | [LUM-0278](./tickets/desktop-quality/LUM-0278-the-exported-transcript-still-breaks-sentences.md) | The exported transcript still breaks sentences in half (the display rule never reached the Rust exporters; 38% of adjacent exported lines split a sentence, now 2%) | desktop-quality | P1 | #381 |
 | [LUM-0281](./tickets/operations/LUM-0281-the-head-of-line-test-needs-a-quiet-machine.md) | The head-of-line test fails deterministically on Linux (the harness gives every arm a 4 KiB receive window, including the ones whose premise is that the socket is not the bottleneck) | operations | P1 | #387 |
@@ -529,6 +527,10 @@ this queue true at once.
 
 | Ticket | Title | Track | Priority | Issue |
 | --- | --- | --- | --- | --- |
+| [LUM-0017](./tickets/desktop-quality/LUM-0017-speaker-identification-quality.md) | Speaker identification quality | desktop-quality | P0 | #57 |
+| [LUM-0055](./tickets/desktop-quality/LUM-0055-speaker-embedding-space-unification.md) | Speaker embedding-space unification + match-confidence gate (fix merge + wrong-label defects) | desktop-quality | P0 | #95 |
+| [LUM-0066](./tickets/desktop-quality/LUM-0066-acoustic-first-speaker-clustering.md) | Acoustic-first speaker clustering (originate identity, not just refine vendor labels) | desktop-quality | P0 | #106 |
+| [LUM-0193](./tickets/desktop-quality/LUM-0193-a-brief-participant-is-merged-into-another-speaker.md) | A brief participant is merged into another speaker | desktop-quality | P0 | #254 |
 | [LUM-0031](./tickets/dashboard-landing/LUM-0031-competitive-product-research-and-feature-synthesis.md) | Competitive product research and feature synthesis | dashboard-landing | P0 | #71 |
 | [LUM-0032](./tickets/desktop-quality/LUM-0032-speech-vendor-benchmark-and-routing-decision.md) | Speech vendor benchmark and routing decision | desktop-quality | P0 | #72 |
 | [LUM-0033](./tickets/cloud-platform/LUM-0033-cloud-sync-data-platform-reset.md) | Cloud sync and data platform reset | cloud-platform | P0 | #73 |
@@ -544,7 +546,6 @@ this queue true at once.
 
 | Ticket | Title | Track | Priority | Issue |
 | --- | --- | --- | --- | --- |
-| [LUM-0073](./tickets/desktop-quality/LUM-0073-speaker-identity-v2-local-first-cross-device.md) | Speaker identity v2: local-first diarization + cross-device recognition | desktop-quality | P0 | #212 |
 
 ## Fixed
 

@@ -1,11 +1,11 @@
 # LUM-0149 — Consent-gated cross-device voice matching
 
-**Status:** In Progress
+**Status:** Blocked
 **Track:** desktop-quality
 **Priority:** P0
 **Owner:** Unassigned
 **Created:** 2026-07-28
-**Updated:** 2026-07-30
+**Updated:** 2026-09-26
 **Issue:** #190
 **Related:** LUM-0078, LUM-0079, LUM-0122, LUM-0145, LUM-0155, decision 0002
 
@@ -79,3 +79,7 @@ data for validation; use isolated test tenants and synthetic voice templates.
 
 - **2026-07-30:** private database measurements were removed. Related security
   fixes remain in the unmerged feature stack and require clean-history review.
+
+## Board sync — 2026-09-26
+
+Blocked: Needs an owner decision: Same GDPR/legal sign-off as LUM-0076/77, plus: significant scope overlap with LUM-0155 — decide whether to merge the two tickets
