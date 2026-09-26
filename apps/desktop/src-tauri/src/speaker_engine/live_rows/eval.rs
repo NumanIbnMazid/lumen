@@ -20,7 +20,7 @@
 //! LUMEN_LRA_POLICY=…      rows | grouped | turnkey (default rows)
 //! LUMEN_LRA_CADENCE_MS=…  pass cadence in simulated time (default 1000)
 //! LUMEN_LRA_LABEL=…       free-text label printed with the result
-//! LUMEN_LRA_TURN_CAP_MS=… longest turn-key unit (default the runtime's cap)
+//! LUMEN_LRA_TURN_CAP_MS=… longest turn-key unit (default: the runtime's cap)
 //! LUMEN_LRA_SEPARATIONS=1 feed local boundary evidence (the runtime does not)
 //! LUMEN_LRA_LIBRARY_SEPARATES=0|1  override Opts::library_separates
 //! LUMEN_LRA_DUMP=…        write the final rows, speakers and per-row history
@@ -77,11 +77,12 @@ const OWN_UNIT_MS: i64 = 1_500;
 const JOIN_GAP_MS: i64 = 200;
 const MAX_UNIT_MS: i64 = 4_000;
 /// A turn longer than this is split into consecutive units, so a hand-off
-/// inside one vendor turn cannot repaint the whole turn.
-const MAX_TURN_UNIT_MS: i64 = 3_000;
-
+/// inside one vendor turn cannot repaint the whole turn. Defaults to the
+/// runtime's own cap so a replay measures what ships.
 fn max_turn_unit_ms() -> i64 {
-    env("LUMEN_LRA_TURN_CAP_MS").map_or(MAX_TURN_UNIT_MS, |v| v.parse().expect("turn cap"))
+    env("LUMEN_LRA_TURN_CAP_MS").map_or(super::runtime::TURN_UNIT_CAP_MS, |v| {
+        v.parse().expect("turn cap")
+    })
 }
 
 /// Builds units from rows as they arrive.
