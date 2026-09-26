@@ -42,10 +42,15 @@ use stable_ids::{map_clusters, settle_row, PassRow, RowDisplay, Settle, MATURE_U
 
 /// Most units one pass re-clusters. Older rows keep what they show; newer
 /// speech is still recognised against the window's speakers and the library.
-/// Bounded by the pass's own admission and linkage limits, which refuse a
-/// pass outright above roughly 255 founding units — a refused pass would
-/// freeze every name on screen.
-pub(crate) const MAX_WINDOW_UNITS: usize = 240;
+///
+/// Set by [`row_attribution::admit_attribution`], which caps row-pair and
+/// library scoring: at the model's 256 dimensions it admits 724 units with no
+/// library and 700 with up to 24 library vectors (enrolled voices plus
+/// rejected examples). A larger library shrinks the window through
+/// [`LiveRowAttributor::window_start`] rather than refusing the pass — a
+/// refused pass would freeze every name on screen. Linkage no longer binds
+/// first: it used to refuse a pass above roughly 255 founding units.
+pub(crate) const MAX_WINDOW_UNITS: usize = 700;
 
 /// One audio span the pass listens to.
 #[derive(Debug, Clone, PartialEq)]
@@ -1358,6 +1363,74 @@ mod tests {
         assert_eq!(*count, 2);
         let norm = centroid.iter().map(|x| x * x).sum::<f32>().sqrt();
         assert!((norm - 1.0).abs() < 1e-5);
+    }
+
+    /// A unit vector at the model's width, so cohort scoring sees realistic
+    /// input: a fresh direction, or `voice` plus a little noise.
+    fn embedding(state: &mut u64, voice: Option<&[f32]>) -> Vec<f32> {
+        let mut v: Vec<f32> = (0..256)
+            .map(|d| {
+                *state ^= *state << 13;
+                *state ^= *state >> 7;
+                *state ^= *state << 17;
+                let noise = (*state >> 40) as f32 / 16_777_216.0 * 2.0 - 1.0;
+                voice.map_or(noise, |voice| voice[d] + 0.02 * noise)
+            })
+            .collect();
+        let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+        v.iter_mut().for_each(|x| *x /= norm);
+        v
+    }
+
+    #[test]
+    fn a_full_window_of_one_voice_is_admitted_and_attributed() {
+        let mut state = 0x0287_u64;
+        let voice = embedding(&mut state, None);
+        let profiles: Vec<row_attribution::LibraryProfile> = (0..5)
+            .map(|p| {
+                let v = if p == 0 {
+                    voice.clone()
+                } else {
+                    embedding(&mut state, None)
+                };
+                (format!("p{p}"), v)
+            })
+            .collect();
+        let negatives: Vec<row_attribution::LibraryProfile> = (0..20)
+            .map(|k| (format!("p{}", 1 + k % 4), embedding(&mut state, None)))
+            .collect();
+        let typical = LibraryEvidence {
+            profiles: &profiles,
+            negatives: &negatives[..19],
+        };
+        let spans: Vec<(i64, i64)> = (0..MAX_WINDOW_UNITS as i64)
+            .map(|i| (i * 4_000, i * 4_000 + 3_000))
+            .collect();
+        let mut a = attributor(&spans);
+        for u in 0..MAX_WINDOW_UNITS {
+            a.observe_unit(
+                u,
+                Some(RowObservation {
+                    embedding: embedding(&mut state, Some(&voice)),
+                    voiced: 48_000,
+                }),
+            );
+            a.close_unit(u);
+        }
+        assert_eq!(a.window_start(typical), 0);
+        let larger = LibraryEvidence {
+            profiles: &profiles,
+            negatives: &negatives,
+        };
+        assert!(a.window_start(larger) > 0);
+
+        // Every step merges, which is the linkage's heaviest shape.
+        let outcome = a
+            .pass(i64::MAX / 4, typical, &[], &|| false, minter())
+            .expect("a full window fits the pass's work budget");
+        assert_eq!(outcome.minted, ["S1"]);
+        assert_eq!(outcome.names, [("S1".to_owned(), Some("p0".to_owned()))]);
+        assert!(shown(&a).iter().all(|s| s.as_deref() == Some("S1")));
     }
 
     #[test]
