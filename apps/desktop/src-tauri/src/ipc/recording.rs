@@ -615,11 +615,14 @@ pub fn stop_recording(
             // saved, encrypted and complete; a re-derivation that cannot run
             // leaves the live engine's answer in place, which is exactly what
             // shipped before this existed.
-            // When the live row attributor ran its final pass, the saved rows
-            // already carry the same per-row decision this pass would make, and
-            // re-deriving with different units would silently change what the
-            // reader just watched. A failed or timed-out final pass leaves this
-            // pass as the safety net it has always been.
+            // Skipped only when the live row attributor's final pass landed
+            // while Stop waited, re-clustered every row of the meeting, and no
+            // row arrived after it. The saved rows are then what the reader
+            // watched at Stop, decided by the same decision function over the
+            // whole meeting (with turn-sized units rather than one per row);
+            // re-deriving here would silently change them after the fact. A
+            // failed, late or windowed final pass, or a row committed after
+            // it, leaves this pass as the safety net it has always been.
             let saved_by_live_rows = live_transcript.row_attribution_finished();
             if saved_by_live_rows {
                 log::info!(

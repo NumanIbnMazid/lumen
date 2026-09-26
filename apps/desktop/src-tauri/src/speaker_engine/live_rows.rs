@@ -33,7 +33,7 @@ pub(crate) mod stable_ids;
 #[cfg(test)]
 mod eval;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use super::row_attribution::{
     self, AttributionRow, LibraryEvidence, Opts, Reason, RowObservation, RowVerdict,
@@ -113,6 +113,17 @@ pub(crate) struct LiveRowAttributor {
     /// A name change each id is waiting to confirm: the proposed profile
     /// (`None` withdraws) and how many consecutive passes proposed it.
     name_pending: HashMap<String, (Option<String>, u8)>,
+    /// The voice each id's rows were last judged by, kept after the id leaves
+    /// the pass's window so a returning speaker can be recognised.
+    id_voices: HashMap<String, Vec<f32>>,
+    /// Ids a reader named, with the library profile they linked if any. Their
+    /// names are the reader's; a linked profile still lets the pass bring the
+    /// person back to the id.
+    manual_ids: HashMap<String, Option<String>>,
+    /// First unit the last pass re-clustered; 0 when it covered the meeting.
+    last_window_first: usize,
+    /// The library could not be admitted at all, so passes ran without it.
+    library_refused: bool,
     opts: Opts,
 }
 
@@ -162,14 +173,12 @@ impl LiveRowAttributor {
         self.units.len() - 1
     }
 
-    /// Grow a unit's span. Its observation is dropped, because it no longer
-    /// describes the whole span; the caller re-observes it.
+    /// Grow a unit's span. The caller re-observes it; until then the
+    /// observation of its earlier span stands in, so a growing turn never
+    /// loses its voice between passes.
     pub(crate) fn extend_unit(&mut self, unit: usize, end_ms: i64) {
         if let Some(u) = self.units.get_mut(unit) {
-            if end_ms > u.end_ms {
-                u.end_ms = end_ms;
-                u.observation = None;
-            }
+            u.end_ms = u.end_ms.max(end_ms);
         }
     }
 
@@ -180,14 +189,21 @@ impl LiveRowAttributor {
         }
     }
 
+    /// Record what a unit sounds like. A failed observation never replaces
+    /// a good one: the audio of a span that grew is still that span's audio.
     pub(crate) fn observe_unit(&mut self, unit: usize, observation: Option<RowObservation>) {
         if let Some(u) = self.units.get_mut(unit) {
-            u.observation = observation;
+            if observation.is_some() {
+                u.observation = observation;
+            }
         }
     }
 
-    /// Record a committed row and the units under it. Re-committing an id
-    /// updates its bounds and coverage but keeps what it shows.
+    /// Record a committed row and the units under it. `shown` is the speaker
+    /// the row already shows (a row continuing a named turn shows that turn's
+    /// speaker from its first moment), so later passes change it under the
+    /// same rules as any shown speaker. Re-committing an id updates its bounds
+    /// and coverage but keeps what it shows.
     pub(crate) fn commit_row(
         &mut self,
         id: &str,
@@ -195,6 +211,7 @@ impl LiveRowAttributor {
         end_ms: i64,
         units: Vec<(usize, i64)>,
         committed_ms: i64,
+        shown: Option<String>,
     ) {
         let units = units
             .into_iter()
@@ -214,7 +231,10 @@ impl LiveRowAttributor {
                     start_ms,
                     end_ms: end_ms.max(start_ms),
                     units,
-                    display: RowDisplay::default(),
+                    display: RowDisplay {
+                        displayed: shown,
+                        ..RowDisplay::default()
+                    },
                     committed_ms,
                     locked: None,
                 });
@@ -232,6 +252,19 @@ impl LiveRowAttributor {
         row.display.displayed = speaker.clone();
         row.display.pending = None;
         row.locked = Some(speaker);
+        true
+    }
+
+    /// A row is no longer a reader's correction: it shows `speaker` and is
+    /// the pass's to decide again.
+    pub(crate) fn unlock_row(&mut self, id: &str, speaker: Option<String>) -> bool {
+        let Some(&i) = self.row_index.get(id) else {
+            return false;
+        };
+        let row = &mut self.rows[i];
+        row.locked = None;
+        row.display.displayed = speaker;
+        row.display.pending = None;
         true
     }
 
@@ -255,6 +288,20 @@ impl LiveRowAttributor {
         if let Some(profile) = self.id_profiles.remove(from) {
             self.id_profiles.entry(to.to_owned()).or_insert(profile);
         }
+        if let Some(voice) = self.id_voices.remove(from) {
+            self.id_voices.entry(to.to_owned()).or_insert(voice);
+        }
+        self.name_pending.remove(from);
+    }
+
+    /// The ids a reader has named, and the profile each was linked to. Their
+    /// names are never changed by a pass.
+    pub(crate) fn set_manual_ids(&mut self, ids: HashMap<String, Option<String>>) {
+        for id in ids.keys() {
+            self.id_profiles.remove(id);
+            self.name_pending.remove(id);
+        }
+        self.manual_ids = ids;
     }
 
     /// Re-cluster everything heard so far and settle what every row shows.
@@ -288,6 +335,13 @@ impl LiveRowAttributor {
         self.run(i64::MAX / 4, true, library, separations, cancelled, mint)
     }
 
+    /// Whether the last pass re-clustered every unit of the meeting. When it
+    /// did not, rows before its window kept what they showed, and the whole-
+    /// meeting pass after Stop still has something to add.
+    pub(crate) fn last_pass_covered_all(&self) -> bool {
+        self.last_window_first == 0
+    }
+
     fn run(
         &mut self,
         now_ms: i64,
@@ -297,8 +351,29 @@ impl LiveRowAttributor {
         cancelled: &dyn Fn() -> bool,
         mint: impl FnMut() -> String,
     ) -> Result<PassOutcome, PassRefused> {
+        // A library the pass cannot take at any window size (too many vectors,
+        // or vectors from another model) would otherwise shrink the window to
+        // nothing and silence every pass. Attribute without it instead.
+        let library = if row_attribution::admit_attribution(1, library).is_ok() {
+            library
+        } else {
+            if !self.library_refused {
+                log::warn!("[live-rows] voice library refused; attributing without names");
+                self.library_refused = true;
+            }
+            LibraryEvidence {
+                profiles: &[],
+                negatives: &[],
+            }
+        };
         let first = self.window_start(library);
-        let unit_speakers = self.unit_speakers();
+        self.last_window_first = first;
+        // A corrected row's audio still says whose voice it is, so it takes
+        // part like any other; only the display of a corrected row is fixed.
+        // Handing the pass the correction as a lock instead would keep the
+        // reader's own speaker from ever founding a cluster, and that
+        // speaker's next lines would come back as a stranger.
+        let nobody = self.units_marked_nobody();
         let attribution_rows: Vec<AttributionRow> = self.units[first..]
             .iter()
             .enumerate()
@@ -306,19 +381,26 @@ impl LiveRowAttributor {
                 id: (first + i).to_string(),
                 start_ms: u.start_ms,
                 end_ms: u.end_ms,
-                locked_speaker: unit_speakers[first + i].clone(),
+                locked_speaker: None,
             })
             .collect();
         let observations: Vec<Option<RowObservation>> = self.units[first..]
             .iter()
-            .map(|u| u.observation.clone())
+            .enumerate()
+            .map(|(i, u)| {
+                if nobody[first + i] {
+                    None
+                } else {
+                    u.observation.clone()
+                }
+            })
             .collect();
         let local_separations: Vec<(usize, usize)> = separations
             .iter()
             .filter(|(a, b)| *a >= first && *b >= first)
             .map(|(a, b)| (a - first, b - first))
             .collect();
-        let windowed = row_attribution::attribute_observations(
+        let mut windowed = row_attribution::attribute_observations(
             &attribution_rows,
             &observations,
             library,
@@ -327,6 +409,7 @@ impl LiveRowAttributor {
             cancelled,
         )
         .map_err(PassRefused)?;
+        unify_clusters_named_alike(&mut windowed);
         // Units before the window keep no verdict; rows entirely before it are
         // left exactly as they are shown.
         let mut verdicts: Vec<RowVerdict> = (0..first)
@@ -355,25 +438,21 @@ impl LiveRowAttributor {
         total - size
     }
 
-    /// A unit whose every covering row was corrected to the same speaker
-    /// carries that correction into the pass as evidence.
-    fn unit_speakers(&self) -> Vec<Option<String>> {
-        let mut votes: Vec<Option<Option<String>>> = vec![None; self.units.len()];
-        let mut mixed = vec![false; self.units.len()];
+    /// Units a reader said belong to nobody (every row over them corrected
+    /// to "unknown"): not a voice the pass should learn from.
+    fn units_marked_nobody(&self) -> Vec<bool> {
+        let mut nobody = vec![false; self.units.len()];
+        let mut other = vec![false; self.units.len()];
         for row in &self.rows {
             for &(u, _) in &row.units {
-                match (&row.locked, &votes[u]) {
-                    (Some(Some(speaker)), None) => votes[u] = Some(Some(speaker.clone())),
-                    (Some(Some(speaker)), Some(Some(existing))) if speaker == existing => {}
-                    _ => mixed[u] = true,
+                if row.locked == Some(None) {
+                    nobody[u] = true;
+                } else {
+                    other[u] = true;
                 }
             }
         }
-        votes
-            .into_iter()
-            .zip(mixed)
-            .map(|(vote, mixed)| if mixed { None } else { vote.flatten() })
-            .collect()
+        nobody.iter().zip(other).map(|(n, o)| *n && !o).collect()
     }
 
     fn settle(
@@ -406,7 +485,8 @@ impl LiveRowAttributor {
         let row_cluster: Vec<Option<usize>> = self
             .rows
             .iter()
-            .map(|row| dominant_cluster(row, verdicts))
+            .zip(&in_window)
+            .map(|(row, inside)| inside.then(|| dominant_cluster(row, verdicts)).flatten())
             .collect();
         let pass_rows: Vec<PassRow> = self
             .rows
@@ -416,11 +496,26 @@ impl LiveRowAttributor {
             .filter(|(_, inside)| **inside)
             .map(|((row, cluster), _)| PassRow {
                 weight: (row.end_ms - row.start_ms).max(1) as f64,
-                cluster: if row.locked.is_some() { None } else { *cluster },
+                cluster: *cluster,
                 displayed: row.display.displayed.clone(),
+                locked: row.locked.is_some(),
             })
             .collect();
-        let mapping = map_clusters(&pass_rows, &cluster_profiles, &self.id_profiles, mint);
+        let centroids = self.cluster_centroids(clusters, verdicts);
+        let recall = self.recall(&centroids, &cluster_profiles, &pass_rows);
+        let mut known_profiles = self.id_profiles.clone();
+        for (id, profile) in &self.manual_ids {
+            if let Some(profile) = profile {
+                known_profiles.insert(id.clone(), profile.clone());
+            }
+        }
+        let mapping = map_clusters(
+            &pass_rows,
+            &cluster_profiles,
+            &known_profiles,
+            &recall,
+            mint,
+        );
         let absorbed_into: HashMap<&str, &str> = mapping
             .absorbed
             .iter()
@@ -437,13 +532,21 @@ impl LiveRowAttributor {
             if !inside {
                 continue;
             }
-            let candidate = cluster.map(|c| mapping.ids[c].as_str());
+            // An empty id is the speaker cap refusing a new person: the row
+            // stays unattributed rather than showing a speaker nobody has.
+            let candidate = cluster
+                .map(|c| mapping.ids[c].as_str())
+                .filter(|id| !id.is_empty());
             let absorbed = row
                 .display
                 .displayed
                 .as_deref()
                 .and_then(|shown| absorbed_into.get(shown).copied());
             let mature = row.units.iter().all(|&(u, _)| units[u].mature());
+            let heard = row
+                .units
+                .iter()
+                .all(|&(u, _)| units[u].observation.is_some());
             let settle = Settle {
                 candidate,
                 absorbed_into: absorbed,
@@ -451,6 +554,7 @@ impl LiveRowAttributor {
                 mature,
                 age_ms: now_ms.saturating_sub(row.committed_ms),
                 final_pass,
+                heard,
             };
             if settle_row(&mut row.display, settle) {
                 outcome
@@ -459,6 +563,93 @@ impl LiveRowAttributor {
             }
         }
 
+        for (c, centroid) in centroids.into_iter().enumerate() {
+            let (Some((centroid, count)), id) = (centroid, &mapping.ids[c]) else {
+                continue;
+            };
+            if id.is_empty() {
+                continue;
+            }
+            self.id_voices.insert(id.clone(), centroid.clone());
+            outcome.evidence.push((id.clone(), centroid, count));
+        }
+
+        // Names. Only a speaker somebody can see is named: a cluster whose
+        // rows are still waiting to show must not put a name in the roster.
+        let shown: std::collections::HashSet<&str> = self
+            .rows
+            .iter()
+            .filter_map(|row| row.display.displayed.as_deref())
+            .collect();
+        let mut proposals: BTreeMap<String, Option<String>> = BTreeMap::new();
+        for (c, id) in mapping.ids.iter().enumerate() {
+            if !id.is_empty() {
+                proposals.insert(id.clone(), cluster_profiles[c].clone());
+            }
+        }
+        // A named id no row shows any more (its rows moved on) gives its name
+        // up at once, so the roster never keeps a name nobody carries.
+        for id in self.id_profiles.keys() {
+            if !shown.contains(id.as_str()) {
+                proposals.insert(id.clone(), None);
+            }
+        }
+        for (id, proposal) in proposals {
+            if self.manual_ids.contains_key(&id) {
+                continue;
+            }
+            let visible = shown.contains(id.as_str());
+            let proposal = proposal.filter(|_| visible);
+            let current = self.id_profiles.get(&id).cloned();
+            if proposal == current {
+                self.name_pending.remove(&id);
+                continue;
+            }
+            // A first name shows at once; changing or withdrawing a shown one
+            // waits for agreement. At Stop a decisive different name applies
+            // at once, but a withdrawal still needs its passes — unless no row
+            // shows the id at all.
+            let needed = match (&current, &proposal) {
+                (None, _) => 1,
+                (Some(_), _) if !visible => 1,
+                (Some(_), Some(_)) if final_pass => 1,
+                (Some(_), Some(_)) => NAME_PASSES_TO_CHANGE,
+                (Some(_), None) => NAME_PASSES_TO_WITHDRAW,
+            };
+            let count = match self.name_pending.get(&id) {
+                Some((pending, count)) if *pending == proposal => count.saturating_add(1),
+                _ => 1,
+            };
+            if count < needed {
+                self.name_pending.insert(id.clone(), (proposal, count));
+                continue;
+            }
+            self.name_pending.remove(&id);
+            match &proposal {
+                Some(p) => {
+                    self.id_profiles.insert(id.clone(), p.clone());
+                }
+                None => {
+                    self.id_profiles.remove(&id);
+                }
+            }
+            outcome.names.push((id, proposal));
+        }
+        for (from, _) in &mapping.absorbed {
+            self.id_profiles.remove(from);
+            self.name_pending.remove(from);
+            self.id_voices.remove(from);
+        }
+        outcome
+    }
+
+    /// Each cluster's voice this pass: the voiced-weighted mean of its units'
+    /// embeddings, normalised, with how many units it came from.
+    fn cluster_centroids(
+        &self,
+        clusters: usize,
+        verdicts: &[RowVerdict],
+    ) -> Vec<Option<(Vec<f32>, u32)>> {
         let mut sums: Vec<(Vec<f32>, f32, u32)> = vec![(Vec::new(), 0.0, 0); clusters];
         for (unit, verdict) in self.units.iter().zip(verdicts) {
             let (Some(c), Some(obs)) = (verdict.cluster, unit.observation.as_ref()) else {
@@ -477,61 +668,139 @@ impl LiveRowAttributor {
                 *count += 1;
             }
         }
-        for (c, (mut centroid, weight, count)) in sums.into_iter().enumerate() {
-            if count == 0 || weight <= 0.0 {
-                continue;
-            }
-            let norm = centroid.iter().map(|x| x * x).sum::<f32>().sqrt();
-            if norm > 0.0 {
+        sums.into_iter()
+            .map(|(mut centroid, weight, count)| {
+                if count == 0 || weight <= 0.0 {
+                    return None;
+                }
+                let norm = centroid.iter().map(|x| x * x).sum::<f32>().sqrt();
+                if norm <= 0.0 {
+                    return None;
+                }
                 for x in &mut centroid {
                     *x /= norm;
                 }
-                outcome
-                    .evidence
-                    .push((mapping.ids[c].clone(), centroid, count));
-            }
-        }
+                Some((centroid, count))
+            })
+            .collect()
+    }
 
-        for (c, id) in mapping.ids.iter().enumerate() {
-            let proposal = cluster_profiles[c].clone();
-            let current = self.id_profiles.get(id).cloned();
-            if proposal == current {
-                self.name_pending.remove(id);
-                continue;
-            }
-            // A first name shows at once; changing or withdrawing a shown one
-            // waits for agreement. At Stop a decisive different name applies
-            // at once, but a withdrawal still needs its passes.
-            let needed = match (&current, &proposal) {
-                (None, _) => 1,
-                (Some(_), Some(_)) if final_pass => 1,
-                (Some(_), Some(_)) => NAME_PASSES_TO_CHANGE,
-                (Some(_), None) => NAME_PASSES_TO_WITHDRAW,
-            };
-            let count = match self.name_pending.get(id) {
-                Some((pending, count)) if *pending == proposal => count.saturating_add(1),
-                _ => 1,
-            };
-            if count < needed {
-                self.name_pending.insert(id.clone(), (proposal, count));
-                continue;
-            }
-            self.name_pending.remove(id);
-            match &proposal {
-                Some(p) => {
-                    self.id_profiles.insert(id.clone(), p.clone());
-                }
-                None => {
-                    self.id_profiles.remove(id);
-                }
-            }
-            outcome.names.push((id.clone(), proposal));
+    /// For each cluster, the ids heard earlier (none of whose rows are in this
+    /// pass) whose remembered voice is clearly this cluster's, best first. The
+    /// bar is the pass's own founding bar — the same evidence it needs to say
+    /// two long rows are one person — plus a clear margin over the next voice.
+    /// A cluster the library names somebody cannot recall an id named after
+    /// somebody else.
+    fn recall(
+        &self,
+        centroids: &[Option<(Vec<f32>, u32)>],
+        cluster_profiles: &[Option<String>],
+        pass_rows: &[PassRow],
+    ) -> Vec<Vec<(String, f32)>> {
+        let in_window: std::collections::HashSet<&str> = pass_rows
+            .iter()
+            .filter_map(|r| r.displayed.as_deref())
+            .collect();
+        let dormant: Vec<(&String, &Vec<f32>)> = self
+            .id_voices
+            .iter()
+            .filter(|(id, _)| !in_window.contains(id.as_str()))
+            .collect();
+        if dormant.is_empty() {
+            return vec![Vec::new(); centroids.len()];
         }
-        for (from, _) in &mapping.absorbed {
-            self.id_profiles.remove(from);
-            self.name_pending.remove(from);
+        let cohort =
+            super::reference_cohort::reference_cohort_for(super::embedder::EMBEDDING_MODEL_TAG);
+        let stats =
+            |v: &[f32]| row_attribution::cohort_stats(v, cohort, row_attribution::COHORT_TOP_N);
+        let dormant_stats: Vec<(f32, f32)> = dormant.iter().map(|(_, v)| stats(v)).collect();
+        centroids
+            .iter()
+            .enumerate()
+            .map(|(c, centroid)| {
+                let Some((centroid, _)) = centroid else {
+                    return Vec::new();
+                };
+                let own = stats(centroid);
+                let mut scored: Vec<(String, f32, f32)> = dormant
+                    .iter()
+                    .zip(&dormant_stats)
+                    .filter(|((id, voice), _)| voice.len() == centroid.len() && !id.is_empty())
+                    .map(|((id, voice), their)| {
+                        let cos = super::gates::cosine_similarity(centroid, voice);
+                        (
+                            (*id).clone(),
+                            row_attribution::asnorm(cos, own, *their),
+                            cos,
+                        )
+                    })
+                    .collect();
+                scored.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+                let runner_up = scored.get(1).map_or(f32::NEG_INFINITY, |r| r.1);
+                let profile = cluster_profiles[c].as_deref();
+                scored
+                    .into_iter()
+                    .take(1)
+                    .filter(|(id, z, cos)| {
+                        *z >= self.opts.found_z
+                            && *cos >= self.opts.found_raw_floor
+                            && *z - runner_up >= self.opts.assign_z_margin
+                            && match (profile, self.id_profiles.get(id)) {
+                                (Some(p), Some(q)) => p == q,
+                                _ => true,
+                            }
+                    })
+                    .map(|(id, z, _)| (id, z))
+                    .collect()
+            })
+            .collect()
+    }
+}
+
+/// Clusters the library named after one enrolled person are that person.
+///
+/// The pass lets one profile name several clusters, because splitting one
+/// voice across two acoustic groups is a recoverable mistake and merging two
+/// people is not (see the naming step in [`row_attribution`]). The saved view
+/// recovers it by keying named clusters by profile; live ids are per cluster,
+/// so without this the roster would list the same person twice, in two
+/// colours. Measured on the harness's 8 kbit/s conference leg: one reader
+/// split into two groups the library named alike.
+fn unify_clusters_named_alike(verdicts: &mut [RowVerdict]) {
+    let mut canonical: HashMap<&str, usize> = HashMap::new();
+    let mut remap: HashMap<usize, usize> = HashMap::new();
+    for v in verdicts.iter() {
+        let (Some(c), Some(profile)) = (v.cluster, v.speaker.as_deref()) else {
+            continue;
+        };
+        if v.reason == Reason::Locked {
+            continue;
         }
-        outcome
+        let first = *canonical.entry(profile).or_insert(c);
+        let target = first.min(c);
+        if target != c {
+            remap.insert(c, target);
+        }
+        if target != first {
+            remap.insert(first, target);
+            canonical.insert(profile, target);
+        }
+    }
+    if remap.is_empty() {
+        return;
+    }
+    let resolve = |mut c: usize| {
+        while let Some(&next) = remap.get(&c) {
+            if next == c {
+                break;
+            }
+            c = next;
+        }
+        c
+    };
+    let owned: Vec<Option<usize>> = verdicts.iter().map(|v| v.cluster.map(resolve)).collect();
+    for (v, cluster) in verdicts.iter_mut().zip(owned) {
+        v.cluster = cluster;
     }
 }
 
@@ -587,7 +856,7 @@ mod tests {
         let mut a = LiveRowAttributor::new(Opts::default());
         for (i, &(s, e)) in rows.iter().enumerate() {
             let u = a.push_unit(s, e);
-            a.commit_row(&format!("r{i}"), s, e, vec![(u, e - s)], e);
+            a.commit_row(&format!("r{i}"), s, e, vec![(u, e - s)], e, None);
         }
         a
     }
@@ -665,8 +934,8 @@ mod tests {
     }
 
     #[test]
-    fn a_locked_row_keeps_the_readers_choice_and_lends_it_to_the_pass() {
-        let mut a = attributor(&[(0, 3000), (3000, 6000)]);
+    fn a_locked_row_keeps_the_readers_choice_and_its_audio_still_counts() {
+        let mut a = attributor(&[(0, 3000), (3000, 6000), (6000, 9000)]);
         let mut mint = minter();
         a.settle(
             12_000,
@@ -676,7 +945,10 @@ mod tests {
             &mut mint,
         );
         assert!(a.lock_row("r1", Some("M1".into())));
-        assert_eq!(a.unit_speakers(), vec![None, Some("M1".to_string())]);
+        assert!(a.lock_row("r2", None));
+        // A correction to a speaker still lends its audio to the pass; only
+        // "nobody" takes a unit out of it.
+        assert_eq!(a.units_marked_nobody(), vec![false, false, true]);
         let out = a.settle(
             12_000,
             false,
@@ -688,6 +960,157 @@ mod tests {
         assert_eq!(
             a.row("r1").unwrap().display.displayed.as_deref(),
             Some("M1")
+        );
+    }
+
+    #[test]
+    fn a_renamed_speakers_next_lines_keep_the_readers_speaker() {
+        // S1's rows were all locked by a rename. Its voice is heard again in a
+        // new row: that row shows S1, not a newly minted stranger.
+        let mut a = attributor(&[(0, 3000), (3000, 6000)]);
+        let mut mint = minter();
+        a.settle(
+            12_000,
+            false,
+            0,
+            &[verdict(Some(0), None), verdict(Some(0), None)],
+            &mut mint,
+        );
+        assert!(a.lock_row("r0", Some("S1".into())));
+        assert!(a.lock_row("r1", Some("S1".into())));
+        let u = a.push_unit(6000, 9000);
+        a.commit_row("r2", 6000, 9000, vec![(u, 3000)], 9000, None);
+        let out = a.settle(
+            20_000,
+            false,
+            0,
+            &[
+                verdict(Some(0), None),
+                verdict(Some(0), None),
+                verdict(Some(0), None),
+            ],
+            &mut mint,
+        );
+        assert!(out.minted.is_empty());
+        assert_eq!(
+            out.changed_rows,
+            vec![("r2".to_string(), Some("S1".to_string()))]
+        );
+    }
+
+    #[test]
+    fn clusters_the_library_names_alike_become_one_speaker() {
+        let mut v = vec![
+            verdict(Some(0), Some("prof-a")),
+            verdict(Some(1), Some("prof-c")),
+            verdict(Some(2), Some("prof-c")),
+            verdict(Some(3), None),
+            verdict(Some(4), Some("prof-c")),
+        ];
+        unify_clusters_named_alike(&mut v);
+        let clusters: Vec<_> = v.iter().map(|v| v.cluster).collect();
+        assert_eq!(clusters, vec![Some(0), Some(1), Some(1), Some(3), Some(1)]);
+    }
+
+    fn observed(a: &mut LiveRowAttributor, voice: &[f32]) {
+        for u in 0..a.units().len() {
+            a.observe_unit(
+                u,
+                Some(RowObservation {
+                    embedding: voice.to_vec(),
+                    voiced: 48_000,
+                }),
+            );
+        }
+    }
+
+    fn voice(axis: usize) -> Vec<f32> {
+        let mut v = vec![0.0; 256];
+        v[axis] = 1.0;
+        v
+    }
+
+    #[test]
+    fn a_voice_that_left_the_window_is_recognised_when_it_returns() {
+        let mut a = attributor(&[(0, 3000)]);
+        observed(&mut a, &voice(7));
+        a.id_voices.insert("S9".into(), voice(7));
+        let out = a.settle(12_000, false, 0, &[verdict(Some(0), None)], minter());
+        assert!(out.minted.is_empty(), "no stranger is minted");
+        assert_eq!(
+            a.row("r0").unwrap().display.displayed.as_deref(),
+            Some("S9")
+        );
+        // A different voice is not recalled as S9.
+        let mut b = attributor(&[(0, 3000)]);
+        observed(&mut b, &voice(8));
+        b.id_voices.insert("S9".into(), voice(7));
+        let out = b.settle(12_000, false, 0, &[verdict(Some(0), None)], minter());
+        assert_eq!(out.minted, vec!["S1".to_string()]);
+    }
+
+    #[test]
+    fn only_a_speaker_somebody_can_see_is_named() {
+        // The row's unit is too young to show, so its speaker is not named yet.
+        let mut a = LiveRowAttributor::new(Opts::default());
+        let u = a.push_unit(0, 500);
+        a.commit_row("r0", 0, 500, vec![(u, 500)], 500, None);
+        let hidden = a.settle(600, false, 0, &[verdict(Some(0), Some("prof-a"))], minter());
+        assert!(hidden.changed_rows.is_empty());
+        assert!(hidden.names.is_empty());
+        let shown = a.settle(
+            5_000,
+            false,
+            0,
+            &[verdict(Some(0), Some("prof-a"))],
+            minter(),
+        );
+        assert_eq!(shown.changed_rows.len(), 1);
+        assert_eq!(shown.names.len(), 1);
+    }
+
+    #[test]
+    fn a_speaker_cap_refusal_leaves_the_row_unattributed() {
+        let mut a = attributor(&[(0, 3000)]);
+        let out = a.settle(12_000, false, 0, &[verdict(Some(0), None)], String::new);
+        assert!(out.changed_rows.is_empty());
+        assert_eq!(a.row("r0").unwrap().display.displayed, None);
+    }
+
+    #[test]
+    fn a_readers_named_speaker_keeps_its_name_and_is_found_by_its_profile() {
+        let mut a = attributor(&[(0, 3000)]);
+        a.set_manual_ids([("M1".to_string(), Some("prof-b".to_string()))].into());
+        let out = a.settle(
+            12_000,
+            false,
+            0,
+            &[verdict(Some(0), Some("prof-b"))],
+            minter(),
+        );
+        assert!(
+            out.minted.is_empty(),
+            "the library brings the person back to M1"
+        );
+        assert!(out.names.is_empty(), "a reader's name is theirs");
+        assert_eq!(
+            a.row("r0").unwrap().display.displayed.as_deref(),
+            Some("M1")
+        );
+    }
+
+    #[test]
+    fn a_library_the_pass_cannot_take_does_not_silence_it() {
+        let mut a = attributor(&[(0, 3000), (3000, 6000)]);
+        let oversized = vec![("prof-x".to_string(), vec![0.1; 300])];
+        let evidence = LibraryEvidence {
+            profiles: &oversized,
+            negatives: &[],
+        };
+        assert!(a.pass(12_000, evidence, &[], &|| false, minter()).is_ok());
+        assert!(
+            a.last_pass_covered_all(),
+            "the window still covers the meeting"
         );
     }
 
@@ -784,7 +1207,7 @@ mod tests {
         let mut a = LiveRowAttributor::new(Opts::default());
         let u0 = a.push_unit(0, 1000);
         let u1 = a.push_unit(1000, 4000);
-        a.commit_row("r0", 0, 4000, vec![(u0, 1000), (u1, 3000)], 4000);
+        a.commit_row("r0", 0, 4000, vec![(u0, 1000), (u1, 3000)], 4000, None);
         let v = [verdict(Some(0), None), verdict(None, None)];
         assert_eq!(dominant_cluster(&a.rows()[0], &v), None);
         let v = [verdict(None, None), verdict(Some(0), None)];
@@ -796,7 +1219,7 @@ mod tests {
         let mut a = LiveRowAttributor::new(Opts::default());
         let u0 = a.push_unit(0, 2000);
         let u1 = a.push_unit(2000, 4000);
-        a.commit_row("r0", 0, 4000, vec![(u0, 2000), (u1, 2000)], 4000);
+        a.commit_row("r0", 0, 4000, vec![(u0, 2000), (u1, 2000)], 4000, None);
         let v = [verdict(Some(0), None), verdict(Some(1), None)];
         assert_eq!(dominant_cluster(&a.rows()[0], &v), None);
     }
@@ -864,20 +1287,29 @@ mod tests {
     }
 
     #[test]
-    fn extending_a_unit_invalidates_its_observation() {
+    fn a_growing_unit_keeps_its_voice_until_the_new_span_is_heard() {
         let mut a = LiveRowAttributor::new(Opts::default());
         let u = a.push_unit(0, 1000);
-        a.observe_unit(
-            u,
-            Some(RowObservation {
-                embedding: vec![1.0],
-                voiced: 16_000,
-            }),
-        );
+        let first = RowObservation {
+            embedding: vec![1.0],
+            voiced: 16_000,
+        };
+        a.observe_unit(u, Some(first.clone()));
         a.extend_unit(u, 900);
-        assert!(a.units()[u].observation.is_some());
+        assert_eq!(a.units()[u].end_ms, 1000, "a unit never shrinks");
         a.extend_unit(u, 2000);
-        assert!(a.units()[u].observation.is_none());
         assert_eq!(a.units()[u].end_ms, 2000);
+        assert_eq!(a.units()[u].observation.as_ref(), Some(&first));
+        // Re-observing the grown span with no usable audio keeps the old voice
+        // rather than leaving the unit with none (at Stop that emptied names
+        // the reader could already see).
+        a.observe_unit(u, None);
+        assert_eq!(a.units()[u].observation.as_ref(), Some(&first));
+        let grown = RowObservation {
+            embedding: vec![0.5],
+            voiced: 32_000,
+        };
+        a.observe_unit(u, Some(grown.clone()));
+        assert_eq!(a.units()[u].observation.as_ref(), Some(&grown));
     }
 }

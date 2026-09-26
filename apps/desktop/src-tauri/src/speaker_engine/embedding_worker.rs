@@ -404,6 +404,12 @@ fn recognize_acoustic_clusters(
     buffer: &LiveTranscriptBuffer,
     clusters: impl IntoIterator<Item = String>,
 ) -> AcousticSpeakerUpdates {
+    // While the live row attributor owns rows, grid clusters own none and are
+    // never named; "recognising" them would only re-publish an unchanged
+    // roster to the UI after every context.
+    if buffer.grid_row_writers_retired() {
+        return AcousticSpeakerUpdates::default();
+    }
     // Save labels before recognition can merge any of the clusters. Looking up
     // those aliases immediately before each attempt follows the surviving
     // cluster without creating a replacement for an orphaned id.

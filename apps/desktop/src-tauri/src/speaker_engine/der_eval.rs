@@ -3710,10 +3710,13 @@ fn captured_live_local_first_replay() {
     if std::env::var("LUMEN_LIVE_REPLAY_ROW_ATTRIBUTION").as_deref() == Ok("1") {
         let model = embedder::embedding_model_path().expect("embedding model path");
         let rows_embedder = embedder::SpeakerEmbedder::load(&model).expect("load embedder");
-        crate::speaker_engine::live_rows::runtime::spawn_with_embedder(
-            &buffer,
-            Arc::clone(&tap),
-            rows_embedder,
+        assert!(
+            crate::speaker_engine::live_rows::runtime::spawn_with_embedder(
+                &buffer,
+                Arc::clone(&tap),
+                rows_embedder,
+            ),
+            "live row attributor did not start"
         );
         println!("live row attribution: on");
     }

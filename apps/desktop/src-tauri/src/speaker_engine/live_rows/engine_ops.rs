@@ -127,7 +127,26 @@ impl SpeakerEngine {
         if from == into || manual(&st, from) || manual(&st, into) {
             return None;
         }
-        Self::merge_inner(&mut st, from, into, "live_row_attribution_merge", false)
+        Self::merge_inner(
+            &mut st,
+            from,
+            into,
+            crate::live_transcript_buffer::LOCAL_ROW_MERGE,
+            false,
+        )
+    }
+
+    /// Speakers a reader named (renamed, merged, assigned a voice or a line
+    /// to), with the library profile each was linked to, if any.
+    pub(crate) fn live_row_manual_ids(&self) -> std::collections::HashMap<String, Option<String>> {
+        self.read()
+            .clusters
+            .iter()
+            .filter_map(|(id, c)| match &c.identity {
+                Identity::Manual { profile_id, .. } => Some((id.clone(), profile_id.clone())),
+                _ => None,
+            })
+            .collect()
     }
 }
 
@@ -182,6 +201,18 @@ mod tests {
         );
         assert!(e.absorb_live_row_cluster(&a, &b).is_none());
         assert!(e.absorb_live_row_cluster(&b, &a).is_none());
+    }
+
+    #[test]
+    fn a_readers_named_speakers_are_listed_with_their_linked_profile() {
+        let e = engine_with_profile();
+        let a = e.create_live_row_cluster().unwrap();
+        let b = e.create_live_row_cluster().unwrap();
+        assert!(e.set_live_row_name(&b, Some("p1")));
+        assert!(e.rename(&a, "Grace"));
+        let manual = e.live_row_manual_ids();
+        assert_eq!(manual.len(), 1, "an automatic name is not a reader's");
+        assert!(manual.contains_key(&a));
     }
 
     #[test]

@@ -318,6 +318,7 @@ pub(super) fn replay(
                 row.end_ms,
                 vec![(u, row.end_ms - row.start_ms)],
                 row.arrival_ms,
+                None,
             );
             committed += 1;
         }

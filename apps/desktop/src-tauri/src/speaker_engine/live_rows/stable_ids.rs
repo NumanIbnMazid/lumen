@@ -21,7 +21,9 @@
 //!
 //! Merges are the one change applied at once: when every row of an id moves
 //! into another id's cluster, the two were one person all along, and showing
-//! the old id any longer only keeps an error on screen.
+//! the old id any longer only keeps an error on screen. An id a reader's
+//! correction points at is never merged away, because moving that row would
+//! overrule the reader.
 
 use std::collections::HashMap;
 
@@ -132,6 +134,10 @@ pub(crate) struct PassRow {
     pub cluster: Option<usize>,
     /// The session id the row currently shows, if any.
     pub displayed: Option<String>,
+    /// A reader's correction. It still votes — the reader said whose voice
+    /// this is, which is the best evidence of which id the cluster holding it
+    /// should carry — but it never moves, so its id is never merged away.
+    pub locked: bool,
 }
 
 /// How this pass's clusters map onto session ids.
@@ -151,10 +157,14 @@ pub(crate) struct ClusterMapping {
 /// `cluster_profiles[c]` is the library profile the pass named cluster `c`
 /// after, and `id_profiles` the profile each existing session id carries; they
 /// only break ties for clusters that share no displayed rows with any id.
+/// `recall[c]` lists ids heard earlier whose remembered voice is clearly
+/// cluster `c`'s, best first — the way a speaker silent for longer than the
+/// pass's window comes back as themselves instead of as somebody new.
 pub(crate) fn map_clusters(
     rows: &[PassRow],
     cluster_profiles: &[Option<String>],
     id_profiles: &HashMap<String, String>,
+    recall: &[Vec<(String, f32)>],
     mut mint: impl FnMut() -> String,
 ) -> ClusterMapping {
     let clusters = cluster_profiles.len();
@@ -171,17 +181,22 @@ pub(crate) fn map_clusters(
     let mut weights = vec![vec![0.0_f64; known.len()]; clusters];
     // Where each displayed id's decided rows went this pass.
     let mut outflow = vec![vec![0.0_f64; clusters]; known.len()];
+    // Ids a reader's correction points at: never merged away.
+    let mut pinned = vec![false; known.len()];
     for row in rows {
-        let (Some(c), Some(id)) = (row.cluster, row.displayed.as_ref()) else {
+        let Some(id) = row.displayed.as_ref() else {
             continue;
         };
-        if c >= clusters {
-            continue;
-        }
         let k = known_index[id];
+        pinned[k] |= row.locked;
+        let Some(c) = row.cluster.filter(|&c| c < clusters) else {
+            continue;
+        };
         let w = row.weight.max(0.0);
         weights[c][k] += w;
-        outflow[k][c] += w;
+        if !row.locked {
+            outflow[k][c] += w;
+        }
     }
     let assignment = max_weight_assignment(&weights);
     let mut ids: Vec<Option<String>> = assignment
@@ -221,6 +236,28 @@ pub(crate) fn map_clusters(
             }
         }
     }
+    // Still unmatched: a voice heard before the window, recognised by its
+    // remembered voice. Strongest recollection first, so two clusters never
+    // contend for one id in visiting order.
+    let best = |c: usize| {
+        recall
+            .get(c)
+            .and_then(|r| r.first())
+            .map_or(f32::NEG_INFINITY, |r| r.1)
+    };
+    let mut unmatched: Vec<usize> = (0..clusters).filter(|&c| ids[c].is_none()).collect();
+    unmatched.sort_by(|&a, &b| best(b).total_cmp(&best(a)).then(a.cmp(&b)));
+    for c in unmatched {
+        let Some(candidates) = recall.get(c) else {
+            continue;
+        };
+        let pick = candidates.iter().find(|(id, _)| {
+            !known_index.contains_key(id.as_str()) && !ids.iter().flatten().any(|used| used == id)
+        });
+        if let Some((id, _)) = pick {
+            ids[c] = Some(id.clone());
+        }
+    }
     let mut minted = Vec::new();
     let ids: Vec<String> = ids
         .into_iter()
@@ -234,7 +271,7 @@ pub(crate) fn map_clusters(
         .collect();
     let mut absorbed = Vec::new();
     for (k, id) in known.iter().enumerate() {
-        if taken[k] {
+        if taken[k] || pinned[k] {
             continue;
         }
         let total: f64 = outflow[k].iter().sum();
@@ -285,6 +322,13 @@ pub(crate) const MAX_PENDING_MS: i64 = 4_000;
 pub(crate) const SETTLED_AFTER_MS: i64 = 15_000;
 pub(crate) const PASSES_TO_CHANGE_SETTLED: u8 = 4;
 
+/// Passes in a row that must find no speaker for a row, with its audio in
+/// hand, before a speaker it shows is taken away. A pass that cannot place a
+/// row is weaker evidence than one that places it with somebody else: on real
+/// vendor sessions most withdrawals were rows whose speaker came back a few
+/// passes later.
+pub(crate) const PASSES_TO_WITHDRAW: u8 = 5;
+
 /// What a pass knows about one row when it decides what the row shows.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct Settle<'a> {
@@ -301,6 +345,9 @@ pub(crate) struct Settle<'a> {
     /// The recording has stopped: nobody is watching the line change, so the
     /// best final answer applies at once (still never over a correction).
     pub final_pass: bool,
+    /// Every unit under the row was heard this pass. Without its audio a pass
+    /// that finds no speaker has learned nothing, so what the row shows stays.
+    pub heard: bool,
 }
 
 /// Decide what a row shows after this pass. Returns true when the displayed
@@ -329,7 +376,17 @@ pub(crate) fn settle_row(row: &mut RowDisplay, s: Settle<'_>) -> bool {
         row.changes = row.changes.saturating_add(1);
         return true;
     }
-    let needed = if s.final_pass {
+    if s.candidate.is_none() && !s.heard {
+        row.pending = None;
+        return false;
+    }
+    let needed = if s.candidate.is_none() {
+        if s.final_pass {
+            1
+        } else {
+            PASSES_TO_WITHDRAW
+        }
+    } else if s.final_pass {
         1
     } else if s.age_ms >= SETTLED_AFTER_MS {
         PASSES_TO_CHANGE_SETTLED
@@ -369,6 +426,14 @@ mod tests {
             weight,
             cluster,
             displayed: displayed.map(str::to_owned),
+            locked: false,
+        }
+    }
+
+    fn locked(weight: f64, cluster: Option<usize>, displayed: &str) -> PassRow {
+        PassRow {
+            locked: true,
+            ..row(weight, cluster, Some(displayed))
         }
     }
 
@@ -412,7 +477,7 @@ mod tests {
             row(2500.0, Some(0), Some("B")),
             row(900.0, Some(0), Some("B")),
         ];
-        let map = map_clusters(&rows, &[None, None], &HashMap::new(), minter());
+        let map = map_clusters(&rows, &[None, None], &HashMap::new(), &[], minter());
         assert_eq!(map.ids, vec!["B".to_string(), "A".to_string()]);
         assert!(map.minted.is_empty());
         assert!(map.absorbed.is_empty());
@@ -421,7 +486,7 @@ mod tests {
     #[test]
     fn a_new_voice_gets_a_new_id_and_old_ids_survive() {
         let rows = vec![row(2000.0, Some(0), Some("A")), row(3000.0, Some(1), None)];
-        let map = map_clusters(&rows, &[None, None], &HashMap::new(), minter());
+        let map = map_clusters(&rows, &[None, None], &HashMap::new(), &[], minter());
         assert_eq!(map.ids, vec!["A".to_string(), "new1".to_string()]);
         assert_eq!(map.minted, vec!["new1".to_string()]);
     }
@@ -434,7 +499,7 @@ mod tests {
             row(1000.0, Some(0), Some("B")),
             row(800.0, Some(0), Some("B")),
         ];
-        let map = map_clusters(&rows, &[None], &HashMap::new(), minter());
+        let map = map_clusters(&rows, &[None], &HashMap::new(), &[], minter());
         assert_eq!(map.ids, vec!["A".to_string()]);
         assert_eq!(map.absorbed, vec![("B".to_string(), "A".to_string())]);
     }
@@ -447,7 +512,7 @@ mod tests {
             row(3000.0, Some(0), Some("A")),
             row(2500.0, Some(1), Some("A")),
         ];
-        let map = map_clusters(&rows, &[None, None], &HashMap::new(), minter());
+        let map = map_clusters(&rows, &[None, None], &HashMap::new(), &[], minter());
         assert_eq!(map.ids, vec!["A".to_string(), "new1".to_string()]);
         assert!(map.absorbed.is_empty());
     }
@@ -469,6 +534,7 @@ mod tests {
             &rows_with_b,
             &[None, Some("prof-b".to_string())],
             &profiles,
+            &[],
             minter(),
         );
         assert_eq!(map.ids, vec!["A".to_string(), "B".to_string()]);
@@ -481,8 +547,75 @@ mod tests {
         let profiles: HashMap<String, String> = [("B".to_string(), "prof-b".to_string())]
             .into_iter()
             .collect();
-        let map = map_clusters(&rows, &[Some("prof-b".to_string())], &profiles, minter());
+        let map = map_clusters(
+            &rows,
+            &[Some("prof-b".to_string())],
+            &profiles,
+            &[],
+            minter(),
+        );
         assert_eq!(map.ids, vec!["B".to_string()]);
+    }
+
+    #[test]
+    fn a_readers_corrections_carry_their_speaker_to_the_voice_they_name() {
+        // A reader renamed B, which locked all of B's rows. The pass found B's
+        // voice again (cluster 1) with one new, unlocked row: it keeps B.
+        let rows = vec![
+            row(3000.0, Some(0), Some("A")),
+            locked(2500.0, Some(1), "B"),
+            locked(2000.0, Some(1), "B"),
+            row(1500.0, Some(1), None),
+        ];
+        let map = map_clusters(&rows, &[None, None], &HashMap::new(), &[], minter());
+        assert_eq!(map.ids, vec!["A".to_string(), "B".to_string()]);
+        assert!(map.minted.is_empty());
+    }
+
+    #[test]
+    fn an_id_a_reader_pointed_a_row_at_is_never_merged_away() {
+        // Every automatic row of B joined A's cluster, but the reader moved one
+        // row to B: absorbing B would move that row.
+        let rows = vec![
+            row(4000.0, Some(0), Some("A")),
+            row(1000.0, Some(0), Some("B")),
+            locked(800.0, None, "B"),
+        ];
+        let map = map_clusters(&rows, &[None], &HashMap::new(), &[], minter());
+        assert_eq!(map.ids, vec!["A".to_string()]);
+        assert!(map.absorbed.is_empty());
+        // Control: without the correction B is absorbed.
+        let map = map_clusters(&rows[..2], &[None], &HashMap::new(), &[], minter());
+        assert_eq!(map.absorbed, vec![("B".to_string(), "A".to_string())]);
+    }
+
+    #[test]
+    fn a_voice_heard_before_the_window_comes_back_as_itself() {
+        // Only A is on screen in the window; cluster 1 is new here, but its
+        // voice is clearly B's, heard long ago. C is a weaker recollection.
+        let rows = vec![row(3000.0, Some(0), Some("A")), row(2000.0, Some(1), None)];
+        let recall = vec![
+            Vec::new(),
+            vec![("B".to_string(), 3.1_f32), ("C".to_string(), 2.0)],
+        ];
+        let map = map_clusters(&rows, &[None, None], &HashMap::new(), &recall, minter());
+        assert_eq!(map.ids, vec!["A".to_string(), "B".to_string()]);
+        assert!(map.minted.is_empty());
+        // An id already on screen in the window is not recalled.
+        let recall = vec![Vec::new(), vec![("A".to_string(), 3.1_f32)]];
+        let map = map_clusters(&rows, &[None, None], &HashMap::new(), &recall, minter());
+        assert_eq!(map.ids, vec!["A".to_string(), "new1".to_string()]);
+    }
+
+    #[test]
+    fn two_clusters_recalling_one_voice_give_it_to_the_closer_one() {
+        let rows = vec![row(2000.0, Some(0), None), row(2000.0, Some(1), None)];
+        let recall = vec![
+            vec![("B".to_string(), 2.2_f32)],
+            vec![("B".to_string(), 3.0_f32)],
+        ];
+        let map = map_clusters(&rows, &[None, None], &HashMap::new(), &recall, minter());
+        assert_eq!(map.ids, vec!["new1".to_string(), "B".to_string()]);
     }
 
     fn settle(
@@ -500,6 +633,7 @@ mod tests {
                 mature: true,
                 age_ms: 0,
                 final_pass: false,
+                heard: true,
             },
         )
     }
@@ -539,13 +673,50 @@ mod tests {
     }
 
     #[test]
-    fn withdrawing_a_name_also_needs_two_passes() {
+    fn withdrawing_a_speaker_needs_several_passes_that_heard_the_row() {
         let mut r = RowDisplay {
             displayed: Some("A".into()),
             ..Default::default()
         };
-        assert!(!settle(&mut r, None, None, false));
+        for _ in 1..PASSES_TO_WITHDRAW {
+            assert!(!settle(&mut r, None, None, false));
+        }
         assert!(settle(&mut r, None, None, false));
+        assert_eq!(r.displayed, None);
+    }
+
+    #[test]
+    fn a_pass_without_the_rows_audio_never_takes_its_speaker_away() {
+        let mut r = RowDisplay {
+            displayed: Some("A".into()),
+            ..Default::default()
+        };
+        let unheard = Settle {
+            mature: true,
+            heard: false,
+            ..Settle::default()
+        };
+        for _ in 0..PASSES_TO_WITHDRAW * 2 {
+            assert!(!settle_row(&mut r, unheard));
+        }
+        // Not even at Stop: the last turn's audio can end past the tap.
+        assert!(!settle_row(
+            &mut r,
+            Settle {
+                final_pass: true,
+                ..unheard
+            }
+        ));
+        assert_eq!(r.displayed.as_deref(), Some("A"));
+        // With its audio heard, the final pass does withdraw.
+        assert!(settle_row(
+            &mut r,
+            Settle {
+                final_pass: true,
+                heard: true,
+                ..unheard
+            }
+        ));
         assert_eq!(r.displayed, None);
     }
 

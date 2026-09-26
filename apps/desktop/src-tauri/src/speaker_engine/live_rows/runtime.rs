@@ -8,15 +8,16 @@
 //! reader last saw.
 //!
 //! It has its own embedder so the grid worker, which still builds the turn
-//! timeline, is never blocked behind a pass.
+//! timeline, is never blocked behind a pass. The model is loaded on this
+//! thread, never on the recording-start path.
 
 use std::collections::HashMap;
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::{Arc, Weak};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, Weak};
+use std::time::{Duration, Instant};
 
-use super::LiveRowAttributor;
-use crate::live_transcript_buffer::{LiveTranscriptBuffer, RowCommit};
+use super::{LiveRowAttributor, PassOutcome};
+use crate::live_transcript_buffer::{LiveTranscriptBuffer, RowCommit, RowOwner};
 use crate::speaker_engine::embedder::{self, SpeakerEmbedder};
 use crate::speaker_engine::row_attribution::{self, LibraryEvidence, Opts};
 use crate::speaker_engine::turn_audio::TurnAudioTap;
@@ -25,12 +26,28 @@ use crate::speaker_engine::turn_audio::TurnAudioTap;
 const TICK: Duration = Duration::from_millis(200);
 /// Least audio-clock time between passes.
 pub(crate) const PASS_INTERVAL_MS: i64 = 1_000;
-/// A unit's audio must be in the tap before it is observed; a unit whose
-/// start has already left the tap is observed from what remains.
+/// A live pass observes a unit only once its audio is in the tap. The final
+/// pass observes whatever of it the tap still holds.
 const TAP_GRACE_MS: i64 = 50;
+/// A thread waiting for the speaker model to be fetched looks this often, and
+/// gives up (leaving the grid in charge) after the download's own timeout.
+const MODEL_POLL: Duration = Duration::from_millis(500);
+const MODEL_WAIT: Duration = Duration::from_secs(600);
 
 enum Message {
-    Finish(mpsc::Sender<bool>),
+    Finish(FinalRequest),
+}
+
+/// Stop's request for the final pass.
+struct FinalRequest {
+    /// Told whether the final pass was put on the rows while Stop still waited
+    /// and decided every row of the meeting.
+    done: mpsc::Sender<bool>,
+    /// True while Stop waits. The final pass is published only while holding
+    /// this lock with the flag still set, and Stop clears it under the lock
+    /// when it gives up — so an answer that arrives late is dropped instead of
+    /// landing on a transcript that is already being saved.
+    waiting: Arc<Mutex<bool>>,
 }
 
 /// Turn-key grouping and observation bookkeeping around the attributor.
@@ -41,6 +58,9 @@ pub(crate) struct Session {
     /// The unit end each observation was computed for.
     observed_end: HashMap<usize, i64>,
     last_pass_ms: Option<i64>,
+    /// Newest row speaker change already brought in from the buffer.
+    synced_until: Option<i64>,
+    turn_cap_ms: i64,
 }
 
 impl Default for Session {
@@ -51,6 +71,8 @@ impl Default for Session {
             last_unit: None,
             observed_end: HashMap::new(),
             last_pass_ms: None,
+            synced_until: None,
+            turn_cap_ms: turn_unit_cap_ms(),
         }
     }
 }
@@ -58,9 +80,10 @@ impl Default for Session {
 impl Session {
     /// Put a committed final into its unit: rows sharing a turn key share a
     /// unit, which is the turn the reader sees. A new unit closes the one
-    /// before it, so its rows may show their verdict.
+    /// before it, so its rows may show their verdict. A final that grew an
+    /// existing row (a word continued across two finals) re-commits that row.
     pub(crate) fn commit(&mut self, commit: &RowCommit, committed_ms: i64) {
-        let cap = turn_unit_cap_ms();
+        let cap = self.turn_cap_ms;
         let a = &mut self.attributor;
         let open = commit
             .turn_key
@@ -91,11 +114,15 @@ impl Session {
             commit.end_ms,
             vec![(unit, (commit.end_ms - commit.start_ms).max(1))],
             committed_ms,
+            commit.speaker_id.clone(),
         );
     }
 
     /// Observe every unit whose span changed since it was last observed and
-    /// whose audio has arrived. `final_pass` observes whatever audio exists.
+    /// whose audio has arrived. `audio` returns whatever part of a span the
+    /// tap still holds; the final pass takes that even for a span that ends a
+    /// little past the last sample streamed, because the last final at Stop
+    /// routinely does.
     pub(crate) fn observe(
         &mut self,
         audio: impl Fn(i64, i64) -> Option<Vec<f32>>,
@@ -116,7 +143,7 @@ impl Session {
                 continue;
             }
             let Some(samples) = audio(start, end) else {
-                // Never retried once evicted: the tap keeps only recent audio.
+                // Nothing of it is left in the tap, and nothing will return.
                 self.observed_end.insert(unit, end);
                 continue;
             };
@@ -130,13 +157,10 @@ impl Session {
     }
 
     /// Bring reader decisions made elsewhere into the attributor: a corrected
-    /// row is locked to its new owner, and an id a reader merged away follows
-    /// its rows to the survivor.
-    pub(crate) fn sync_corrections(
-        &mut self,
-        owners: &[crate::live_transcript_buffer::RowOwner],
-        exists: impl Fn(&str) -> bool,
-    ) {
+    /// row is locked to its new owner, a row that is no longer a correction is
+    /// released, and an id a reader merged away follows its rows to the
+    /// survivor.
+    pub(crate) fn sync_corrections(&mut self, owners: &[RowOwner], exists: impl Fn(&str) -> bool) {
         let mut renames: Vec<(String, String)> = Vec::new();
         for owner in owners {
             let Some(row) = self.attributor.row(&owner.id) else {
@@ -147,6 +171,11 @@ impl Session {
                     self.attributor
                         .lock_row(&owner.id, owner.speaker_id.clone());
                 }
+                continue;
+            }
+            if row.locked.is_some() {
+                self.attributor
+                    .unlock_row(&owner.id, owner.speaker_id.clone());
                 continue;
             }
             if let (Some(shown), Some(now)) = (row.display.displayed.as_ref(), &owner.speaker_id) {
@@ -184,7 +213,8 @@ pub(crate) fn enabled() -> bool {
 
 /// Longest span one unit may grow to. A turn longer than this is judged in
 /// consecutive pieces, so a hand-off the turn ledger did not split cannot put
-/// one name on both people's words.
+/// one name on both people's words. `LUMEN_LIVE_ROWS_TURN_CAP_MS` overrides it
+/// for measurement; it is read once per session.
 pub(crate) const TURN_UNIT_CAP_MS: i64 = 8_000;
 
 fn turn_unit_cap_ms() -> i64 {
@@ -202,109 +232,221 @@ struct FinishHandle {
 
 impl FinishHandle {
     fn finish(&self, timeout: Duration) -> bool {
-        let (done_tx, done_rx) = mpsc::channel();
-        if self.tx.send(Message::Finish(done_tx)).is_err() {
+        let (done, done_rx) = mpsc::channel();
+        let waiting = Arc::new(Mutex::new(true));
+        let request = FinalRequest {
+            done,
+            waiting: Arc::clone(&waiting),
+        };
+        if self.tx.send(Message::Finish(request)).is_err() {
             return false;
         }
-        done_rx.recv_timeout(timeout).unwrap_or(false)
+        if let Ok(completed) = done_rx.recv_timeout(timeout) {
+            return completed;
+        }
+        // Give up. If the attributor is publishing right now this waits for
+        // those few in-memory writes and reports them; otherwise its answer,
+        // whenever it comes, is dropped.
+        *waiting.lock().unwrap_or_else(|e| e.into_inner()) = false;
+        done_rx.try_recv().unwrap_or(false)
     }
 }
 
-/// Start the attributor for a recording and make it the owner of row
-/// speakers. Returns false (leaving the grid writers in charge) when the
-/// embedding model is unavailable.
+/// Start the attributor for a recording. It loads the speaker model on its
+/// own thread and takes over row speakers only once it has it; until then,
+/// and for good if it cannot, the grid writers stay in charge. Returns whether
+/// the thread started.
 pub(crate) fn spawn(buffer: &Arc<LiveTranscriptBuffer>, tap: Arc<TurnAudioTap>) -> bool {
-    let embedder = match embedder::ensure_embedding_model_available()
-        .and_then(|path| SpeakerEmbedder::load(&path))
-    {
-        Ok(embedder) => embedder,
-        Err(error) => {
-            log::warn!("[live-rows] attributor unavailable, grid attribution continues: {error}");
-            return false;
-        }
-    };
-    spawn_with_embedder(buffer, tap, embedder);
-    true
+    let (tx, rx) = mpsc::channel::<Message>();
+    let weak = Arc::downgrade(buffer);
+    let handle = FinishHandle { tx };
+    start_thread(move || run(weak, tap, None, rx, Some(handle)))
 }
 
+/// Start the attributor with a model already loaded (the headless harnesses).
+/// Row speakers are handed over before this returns, so no final committed
+/// after it reaches the grid writers.
+#[cfg(test)]
 pub(crate) fn spawn_with_embedder(
     buffer: &Arc<LiveTranscriptBuffer>,
     tap: Arc<TurnAudioTap>,
     embedder: SpeakerEmbedder,
-) {
+) -> bool {
     let (tx, rx) = mpsc::channel::<Message>();
-    buffer.enable_row_attribution();
-    let handle = FinishHandle { tx };
-    buffer.set_row_attribution_stop(Box::new(move |timeout| handle.finish(timeout)));
     let weak = Arc::downgrade(buffer);
-    let spawned = std::thread::Builder::new()
+    if !start_thread(move || run(weak, tap, Some(embedder), rx, None)) {
+        return false;
+    }
+    let handle = FinishHandle { tx };
+    buffer.install_row_attribution(Box::new(move |timeout| handle.finish(timeout)))
+}
+
+fn start_thread(body: impl FnOnce() + Send + 'static) -> bool {
+    match std::thread::Builder::new()
         .name("lumen-live-rows".into())
-        .spawn(move || run(weak, tap, embedder, rx));
-    if let Err(error) = spawned {
-        log::warn!("[live-rows] could not start the attributor thread: {error}");
+        .spawn(body)
+    {
+        Ok(_) => true,
+        Err(error) => {
+            log::warn!("[live-rows] could not start the attributor thread: {error}");
+            false
+        }
+    }
+}
+
+/// Gives row speakers back to the grid writers if the thread dies: a meeting
+/// with no automatic writer at all would leave every later row unnamed. The
+/// Stop callback then finds the thread gone and reports the final pass as not
+/// run, so the post-stop pass still decides the saved copy.
+struct HandBackOnPanic(Weak<LiveTranscriptBuffer>);
+
+impl Drop for HandBackOnPanic {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            if let Some(buffer) = self.0.upgrade() {
+                buffer.disable_row_attribution();
+            }
+            log::error!("[live-rows] attributor stopped unexpectedly; the grid names rows again");
+        }
+    }
+}
+
+/// The speaker model, once the grid worker has it on disk. Waiting for that
+/// file rather than fetching it here keeps a first run to one download.
+fn load_model(buffer: &Weak<LiveTranscriptBuffer>) -> Option<SpeakerEmbedder> {
+    let deadline = Instant::now() + MODEL_WAIT;
+    loop {
+        {
+            let buf = buffer.upgrade()?;
+            if buf.row_attribution_stopping() {
+                return None;
+            }
+        }
+        if embedder::embedding_model_path().is_some_and(|path| path.is_file()) {
+            return match embedder::ensure_embedding_model_available()
+                .and_then(|path| SpeakerEmbedder::load(&path))
+            {
+                Ok(embedder) => Some(embedder),
+                Err(error) => {
+                    log::warn!(
+                        "[live-rows] attributor unavailable, grid attribution continues: {error}"
+                    );
+                    None
+                }
+            };
+        }
+        if Instant::now() >= deadline {
+            log::warn!("[live-rows] speaker model never arrived; grid attribution continues");
+            return None;
+        }
+        std::thread::sleep(MODEL_POLL);
     }
 }
 
 fn run(
     buffer: Weak<LiveTranscriptBuffer>,
     tap: Arc<TurnAudioTap>,
-    embedder: SpeakerEmbedder,
+    embedder: Option<SpeakerEmbedder>,
     rx: mpsc::Receiver<Message>,
+    install: Option<FinishHandle>,
 ) {
+    let _hand_back = HandBackOnPanic(buffer.clone());
+    let Some(embedder) = embedder.or_else(|| load_model(&buffer)) else {
+        return;
+    };
+    if let Some(handle) = install {
+        let Some(buf) = buffer.upgrade() else {
+            return;
+        };
+        if !buf.install_row_attribution(Box::new(move |timeout| handle.finish(timeout))) {
+            return;
+        }
+        log::info!("[live-rows] live row attribution active");
+    }
     let mut session = Session::default();
     loop {
-        let finish = match rx.recv_timeout(TICK) {
-            Ok(Message::Finish(done)) => Some(done),
+        let request = match rx.recv_timeout(TICK) {
+            Ok(Message::Finish(request)) => Some(request),
             Err(RecvTimeoutError::Timeout) => None,
             Err(RecvTimeoutError::Disconnected) => return,
         };
         let Some(buf) = buffer.upgrade() else {
-            if let Some(done) = finish {
-                let _ = done.send(false);
+            if let Some(request) = request {
+                let _ = request.done.send(false);
             }
             return;
         };
-        let final_pass = finish.is_some();
-        let completed = tick(&mut session, &buf, &tap, &embedder, final_pass);
-        if let Some(done) = finish {
-            if completed {
-                buf.mark_row_attribution_finished();
+        let Some(request) = request else {
+            if let Tick::Pass(outcome) = tick(&mut session, &buf, &tap, &embedder, false) {
+                publish(&buf, &outcome);
             }
-            let _ = done.send(completed);
-            return;
-        }
+            continue;
+        };
+        let completed = match tick(&mut session, &buf, &tap, &embedder, true) {
+            Tick::Idle => true,
+            Tick::Refused => false,
+            Tick::Pass(outcome) => {
+                let waiting = request.waiting.lock().unwrap_or_else(|e| e.into_inner());
+                if !*waiting {
+                    return;
+                }
+                publish(&buf, &outcome);
+                // Rows before a bounded window kept what they showed; the
+                // whole-meeting pass after Stop still has something to add.
+                let _ = request
+                    .done
+                    .send(session.attributor.last_pass_covered_all());
+                return;
+            }
+        };
+        let _ = request.done.send(completed);
+        return;
     }
 }
 
-/// One tick. Returns whether a pass ran and was applied.
+/// What one tick produced.
+enum Tick {
+    /// No pass was due, or there is nothing to decide.
+    Idle,
+    /// The pass could not run; nothing changed.
+    Refused,
+    /// A pass ran; its outcome is not on the rows yet.
+    Pass(PassOutcome),
+}
+
 fn tick(
     session: &mut Session,
     buffer: &LiveTranscriptBuffer,
     tap: &TurnAudioTap,
     embedder: &SpeakerEmbedder,
     final_pass: bool,
-) -> bool {
+) -> Tick {
     let now_ms = tap.stream_end_ms();
     for commit in buffer.take_row_attribution_commits() {
         session.commit(&commit, now_ms);
     }
     if session.attributor.rows().is_empty() {
-        return final_pass;
+        return Tick::Idle;
     }
     if !final_pass && !session.due(now_ms) {
-        return false;
+        return Tick::Idle;
     }
     let rate = tap.sample_rate();
     session.observe(
         |start, end| {
-            tap.extract_range_ms(start, end)
+            tap.extract_available_ms(start, end)
                 .map(|pcm| crate::audio::resample_to_16k(&pcm, rate))
         },
         now_ms,
         embedder,
         final_pass,
     );
-    session.sync_corrections(&buffer.row_owners(), |id| buffer.speaker_exists(id));
+    let (owners, newest) = buffer.row_owners_since(session.synced_until);
+    session.synced_until = newest;
+    session.sync_corrections(&owners, |id| buffer.speaker_exists(id));
+    session
+        .attributor
+        .set_manual_ids(buffer.row_attribution_manual_ids());
     let library = buffer.row_attribution_library();
     let evidence = LibraryEvidence {
         profiles: &library.profiles,
@@ -324,19 +466,17 @@ fn tick(
             .pass(now_ms, evidence, &[], &|| false, mint)
     };
     session.mark_pass(now_ms);
-    let outcome = match outcome {
-        Ok(outcome) => outcome,
+    match outcome {
+        Ok(outcome) => Tick::Pass(outcome),
         Err(refused) => {
             log::warn!("[live-rows] pass refused: {}", refused.0);
-            return false;
+            Tick::Refused
         }
-    };
-    publish(buffer, &outcome);
-    true
+    }
 }
 
 /// Put one pass's outcome into the engine and on the rows, then tell the UI.
-fn publish(buffer: &LiveTranscriptBuffer, outcome: &super::PassOutcome) {
+fn publish(buffer: &LiveTranscriptBuffer, outcome: &PassOutcome) {
     let mut merged = false;
     for (from, into) in &outcome.absorbed {
         merged |= buffer.absorb_row_attribution_speaker(from, into);
@@ -377,6 +517,7 @@ mod tests {
             start_ms: start,
             end_ms: end,
             turn_key: Some(turn.into()),
+            speaker_id: None,
         }
     }
 
@@ -440,6 +581,77 @@ mod tests {
             s.attributor.row("b").unwrap().display.displayed.as_deref(),
             Some("Z")
         );
+    }
+
+    #[test]
+    fn a_row_continuing_a_named_turn_starts_out_showing_that_speaker() {
+        let mut s = Session::default();
+        let mut c = commit("a", 0, 900, "t1");
+        c.speaker_id = Some("S1".into());
+        s.commit(&c, 900);
+        assert_eq!(
+            s.attributor.row("a").unwrap().display.displayed.as_deref(),
+            Some("S1")
+        );
+    }
+
+    /// A stand-in attributor thread: answers one final-pass request after
+    /// `delay`, publishing only if Stop is still waiting, as `run` does.
+    fn fake_attributor(delay: Duration) -> (FinishHandle, std::thread::JoinHandle<bool>) {
+        let (tx, rx) = mpsc::channel::<Message>();
+        let thread = std::thread::spawn(move || {
+            let Ok(Message::Finish(request)) = rx.recv() else {
+                return false;
+            };
+            std::thread::sleep(delay);
+            let waiting = request.waiting.lock().unwrap();
+            if !*waiting {
+                return false;
+            }
+            let _ = request.done.send(true);
+            true
+        });
+        (FinishHandle { tx }, thread)
+    }
+
+    #[test]
+    fn a_final_pass_in_time_counts() {
+        let (handle, thread) = fake_attributor(Duration::from_millis(1));
+        assert!(handle.finish(Duration::from_secs(5)));
+        assert!(thread.join().unwrap(), "it published");
+    }
+
+    #[test]
+    fn a_final_pass_after_stop_gave_up_is_dropped_not_published() {
+        let (handle, thread) = fake_attributor(Duration::from_millis(300));
+        assert!(!handle.finish(Duration::from_millis(20)));
+        assert!(
+            !thread.join().unwrap(),
+            "a late answer must not reach the rows"
+        );
+    }
+
+    #[test]
+    fn a_dead_attributor_reports_no_final_pass() {
+        let (tx, rx) = mpsc::channel::<Message>();
+        drop(rx);
+        assert!(!FinishHandle { tx }.finish(Duration::from_millis(10)));
+    }
+
+    #[test]
+    fn a_crashed_attributor_hands_rows_back_to_the_grid() {
+        let buffer = Arc::new(LiveTranscriptBuffer::new("m".into()));
+        buffer.set_local_first(true);
+        assert!(buffer.install_row_attribution(Box::new(|_| true)));
+        assert!(buffer.grid_row_writers_retired());
+        let weak = Arc::downgrade(&buffer);
+        let crashed = std::thread::spawn(move || {
+            let _hand_back = HandBackOnPanic(weak);
+            panic!("simulated attributor crash");
+        })
+        .join();
+        assert!(crashed.is_err());
+        assert!(!buffer.grid_row_writers_retired());
     }
 
     #[test]
