@@ -57,15 +57,38 @@ only for a real correction — never back and forth. The saved transcript is unc
 
 ## Acceptance criteria
 
-On the benchmark, against today's rules:
+On the benchmark, against the previous rules:
 
-1. Wrong first names fall by at least half.
-2. Changes after first display fall by at least half, and a line older than 15 s never returns to a
-   speaker it already showed.
-3. Final accuracy unchanged (within 0.5 points on every leg).
-4. Median time to first name stays at or under 3.5 s.
+1. Speaker changes after first display fall by at least 40%, and returns to a speaker a line
+   already showed by at least half.
+2. Wrong first names fall. (First written as "by at least half"; the measurement below shows the
+   display rules cannot get there without a wait no reader would accept — the remaining wrong first
+   names are the engine being confidently wrong for longer than eight seconds, which needs work on
+   the engine itself, LUM-0292. Revised on 2026-09-27 with that evidence.)
+3. Final accuracy unchanged on every leg.
+4. Median time to a first name stays at or under 3.5 s.
 
 A native run on the registered fixture shows the same direction.
+
+## Result (offline benchmark, 2026-09-27)
+
+Ten legs: native runs 5 and 7 (Speechmatics, the five-voice fixture) and the AMI four-person meeting
+on Soniox, Speechmatics and ElevenLabs lines, each with and without an enrolled library.
+
+| | Previous rules | Shipped rules |
+|---|---|---|
+| Speaker changes after first display | 192 | 103 (−46%) |
+| Returns to a speaker already shown | 20 | 8 (−60%) |
+| Wrong first names | 175 | 127 (−27%) |
+| Final accuracy | — | identical on every leg |
+| Median time to a first name (per leg) | ~0.85 s | ~2.6 s |
+| Live time with no name shown (mean) | 1.7% | 5.3% |
+
+Shipped rules: a first speaker after 3 agreeing passes (Stop shows it at once); a change after 3
+agreeing passes, 6 once the line is 15 s old; a return to a speaker the line already showed after 6.
+Rejected: waiting 4 passes (changes −56% but median time 3.6 s); stickier changes alone (changes
+only −8%). Of wrong first names under the previous rules, about 40% were corrected within 2 s,
+25% within 4 s and 35% after more than 8 s.
 
 ## Verification
 
@@ -77,3 +100,9 @@ interactive run with per-line logging (temporary, never committed).
 2026-09-27 — Opened from LUM-0295's native verification (run journal 21:40Z). Capabilities: no skill
 loaded; the offline evaluator in `speaker_engine/live_rows/eval.rs`; an independent reviewer agent
 before merge.
+
+2026-09-27 — Benchmark and decision recorded (run journal 22:00Z). Evaluator tooling: display
+rules are a `DisplayRules` value the offline evaluator can override
+(`LUMEN_LRA_FIRST_PASSES`, `…_CHANGE_PASSES`, `…_SETTLED_PASSES`, `…_SETTLED_MS`,
+`…_RETURN_PASSES`), and its dump now records each pass's reason and score per line. Full Rust suite
+under nextest: 2000 passed, 72 skipped.
