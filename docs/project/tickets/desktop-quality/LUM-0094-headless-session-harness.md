@@ -1,6 +1,6 @@
 # LUM-0094 — Headless live-session harness (drive a session without the native Record button)
 
-**Status:** In Progress
+**Status:** Ready
 **Track:** desktop-quality
 **Priority:** P0
 **Owner:** Unassigned
@@ -39,3 +39,7 @@ it wires the *real* pipeline (`LiveTranscriptBuffer` + `TurnAudioTap` + the embe
 - [ ] `cargo test … headless_session_speaker_correctness -- --ignored` runs the full acoustic pipeline
       headlessly and asserts speaker correctness on labelled audio.
 - [ ] Reusable for LUM-0089/0091 scenario tests.
+
+## Board sync — 2026-09-26
+
+Ready: Nobody is working on this now, so it moves out of In Progress. Slice 1 landed; two well-specified extensions untouched for 2.5 months; useful for verifying the pending redesign

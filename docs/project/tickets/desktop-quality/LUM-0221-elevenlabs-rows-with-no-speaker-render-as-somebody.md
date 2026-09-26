@@ -1,13 +1,14 @@
 # LUM-0221 — ElevenLabs rows with no speaker are rendered as somebody
 
-**Status:** Todo
+**Status:** In Review
+**Landed:** commit 13dee29a79cc271460695cb0e40c3cd2bf8cda77
 **Issue:** #283
 **Track:** desktop-quality
 **Priority:** P1
 **Type:** bug
 **Owner:** Unassigned
 **Created:** 2026-08-12
-**Updated:** 2026-08-12
+**Updated:** 2026-09-26
 **Related:** LUM-0206 (a new speaker's opening words stay unknown — same short-evidence-window
 family), LUM-0161 (short rows can inherit the wrong acoustic speaker), LUM-0103 (sparse-observation
 speaker over-detection — reading (b) below sits under this), LUM-0154 (unknown-speaker dominates the
@@ -184,3 +185,7 @@ LUMEN_MEETING_CAPTURE_OUT_DIR=/tmp/out \
 cargo nextest run --manifest-path apps/desktop/src-tauri/Cargo.toml \
   --run-ignored all -E 'test(meeting_evidence_capture_replay)' --no-capture
 ```
+
+## Board sync — 2026-09-26
+
+In Review: the live redesign (LUM-0287, PR #427, commit 13dee29a) replaces the mechanism this ticket describes. Needs one re-measurement on the new path (and, for LUM-0265, the owner's confirmation that the accepted regression is resolved) before Done. The ticket's own diagnosis already found the cause is under-clustering (ElevenLabs collapsing 4 real speakers into 3); the row-anchored pass (landed for saved, extended to live by the pending redesign) fixes exactly that by embedding each row's own audio instead of trusting the vendor's collapsed clusters

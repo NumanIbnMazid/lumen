@@ -1,13 +1,13 @@
 # LUM-0230 — The eight live-meeting findings, and where each one lives
 
-**Status:** In Progress
+**Status:** Todo
 **Issue:** #292
 **Track:** desktop-quality
 **Priority:** P1
 **Type:** bug
 **Owner:** Unassigned
 **Created:** 2026-08-19
-**Updated:** 2026-08-19
+**Updated:** 2026-09-26
 **Related:** LUM-0192, LUM-0214, LUM-0215, LUM-0223, LUM-0225, LUM-0227, LUM-0228, LUM-0229
 
 ## Why this exists
@@ -268,3 +268,7 @@ the three earlier crediting attempts (46% / 58% / 55% attribution precision) lac
 narrow credit re-own a whole wide final. A precision gate governs the naming half: if newly named
 finals are not right at least 18 times in 20 against AMI truth, the naming stays off while the
 engine-side credit still ships.
+
+## Board sync — 2026-09-26
+
+Todo: Nobody is working on this now, so it moves out of In Progress. An index plus one settled decision, not an independently fixable bug; its role is now served by LUM-0287 and LUM-0291; 5+ weeks stale

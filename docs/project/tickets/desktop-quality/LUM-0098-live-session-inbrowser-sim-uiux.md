@@ -1,6 +1,6 @@
 # LUM-0098 — In-browser live-session simulator + live UI/UX flaw pass
 
-**Status:** In Progress — simulator landed; live-vendor visual stability pass underway
+**Status:** Ready
 **Track:** desktop-quality
 **Priority:** P2
 **Owner:** Unassigned
@@ -153,3 +153,7 @@ copy is absent, eliminating the speaker-rail mount/unmount layout shift.
 - Synthetic only — never a substitute for the owner-gated live-vendor DER verification (LUM-0088/0090).
 - Reproducible native runbook and A/B evidence: `docs/project/testing/live-vendor-verification-2026-07-14.md`.
 - The offline 12-speaker DER correctness verification is LUM-0091 / `docs/audits/speaker-diarization-12speaker-verification-2026-07-12.md`.
+
+## Board sync — 2026-09-26
+
+Ready: Nobody is working on this now, so it moves out of In Progress. Simulator built and several real live-UI flaws already fixed; only an open-ended "as time allows" polish item remains

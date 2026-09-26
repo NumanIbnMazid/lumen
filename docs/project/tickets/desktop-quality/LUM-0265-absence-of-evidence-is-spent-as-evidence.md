@@ -1,13 +1,13 @@
 # LUM-0265 — Absence of acoustic evidence is spent as evidence
 
-**Status:** Merged by owner decision, with the regression below accepted and open
+**Status:** In Review
 **Track:** desktop-quality
 **Priority:** P0
 **Owner:** Unassigned
 **Created:** 2026-08-29
-**Updated:** 2026-08-29
+**Updated:** 2026-09-26
 **Issue:** #336
-**Landed:**
+**Landed:** commit 13dee29a79cc271460695cb0e40c3cd2bf8cda77
 **Related:** LUM-0202 (attribution arriving late moves words), LUM-0192
 (short-turn attribution latency), LUM-0193 (a brief participant is merged into
 another speaker), LUM-0206, LUM-0207
@@ -210,3 +210,7 @@ does not, this change should be reverted rather than built on.
   audio runs out; and the pyannote powerset output carries up to three
   concurrent speakers while the pipeline emits one, which makes missed speech
   mathematically equal to overlap duration.
+
+## Board sync — 2026-09-26
+
+In Review: the live redesign (LUM-0287, PR #427, commit 13dee29a) replaces the mechanism this ticket describes. Needs one re-measurement on the new path (and, for LUM-0265, the owner's confirmation that the accepted regression is resolved) before Done. The owner explicitly accepted a measured regression (wrong-name rate roughly doubled, Unknown rate worsened) on the promise of "the second half" — a revision/late-attribution window. The pending redesign's per-turn re-clustering with display hysteresis is exactly that second half

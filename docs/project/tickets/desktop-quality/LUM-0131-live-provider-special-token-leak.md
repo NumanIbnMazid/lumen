@@ -1,11 +1,12 @@
 # LUM-0131 — Live provider model-control tokens reach the saved transcript
 
-**Status:** In Progress (demoted from In Review by the 2026-08-19 tracker audit: no commit implementing it is reachable from the integration branch, which this repository's status guard requires before In Review)
+**Status:** Done
+**Landed:** commit fc2022bfd679492b6e2cf96fb4d48bb698f9a549
 **Track:** desktop-quality
 **Priority:** P1
 **Owner:** Unassigned
 **Created:** 2026-07-26
-**Updated:** 2026-08-19
+**Updated:** 2026-09-26
 **Issue:** #172
 **Related:** LUM-0088, LUM-0115, LUM-0118, LUM-0123, LUM-0130,
 `docs/project/audits/core-feature-all-vendor-hardening-run-2026-07-26.md`
@@ -159,3 +160,7 @@ None.
   since 2026-07-25; no commit implementing this ticket is reachable from it, so there is nothing
   for a reviewer to review and `scripts/check-ticket-status.mjs` would refuse the claim. The work
   itself was not re-scoped — only the status was made checkable.
+
+## Board sync — 2026-09-26
+
+Done: Sanitizer on every live-vendor path, all 6 criteria checked, native-verified, confirmed on main

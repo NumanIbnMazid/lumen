@@ -1,11 +1,11 @@
 # LUM-0201 — The vendor probe truncates a slow-settling vendor's transcript
 
-**Status:** In Progress
+**Status:** Ready
 **Track:** operations
 **Priority:** P2
 **Owner:** Unassigned
 **Created:** 2026-07-31
-**Updated:** 2026-07-31
+**Updated:** 2026-09-26
 **Issue:** #262
 **Landed:**
 **Related:** LUM-0200 (probe scored unplayed words), LUM-0090 (desktop stop barrier ordering)
@@ -94,3 +94,7 @@ a real cost and no measured benefit is not worth having.
 - 2026-07-31 — Opened as P0 against the product on a plausible mechanism that measurement did not
   support. The harness now reports transcript characters alongside row count, because row count
   alone cannot show whether the tail of a session survived — that is what made the disproof possible.
+
+## Board sync — 2026-09-26
+
+Ready: Nobody is working on this now, so it moves out of In Progress. Retitled/downgraded by its own author: the live product does NOT have this bug (measured); a proposed fix was built, tested, and explicitly reverted as not worth its cost. Remaining scope is a narrow test-probe-script fix, unrelated to the redesign

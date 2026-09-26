@@ -1,11 +1,11 @@
 # LUM-0174 — Pulse shows a green dot, a `Live` badge and "Captions appear after a few seconds" after the backend refused to caption at all
 
-**Status:** In Progress
+**Status:** Ready
 **Track:** desktop-quality
 **Priority:** P0
 **Owner:** Unassigned
 **Created:** 2026-07-29
-**Updated:** 2026-07-29
+**Updated:** 2026-09-26
 **Issue:** #235
 **Landed:**
 **Related:** LUM-0175 (same honesty class on the live-transcript empty state), LUM-0164,
@@ -190,3 +190,7 @@ None. The durable `plan_blocked` record already exists.
   (evidence, screenshots, owner-data isolation) were unfilled. Check that file before treating the
   fix as verified. **Nothing committed; status stays In Progress** — `main` is `95b44b8` and
   nothing in this arc has merged.
+
+## Board sync — 2026-09-26
+
+Ready: Nobody is working on this now, so it moves out of In Progress. The ticket's own note says the fix was audited as "7 of 7 covered in the working tree" but explicitly never committed — this needs someone to commit/merge already-done work, not redo the investigation

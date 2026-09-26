@@ -1,13 +1,13 @@
 # LUM-0191 — Live captions must not reflow between lines
 
-**Status:** In Progress
+**Status:** In Review
 **Track:** desktop-quality
 **Priority:** P0
 **Owner:** Unassigned
 **Created:** 2026-07-31
-**Updated:** 2026-08-09
+**Updated:** 2026-09-26
 **Issue:** #252
-**Landed:**
+**Landed:** commit 1b7678c71d0a1567987135b098739bd0af69146a, commit 73d453e625a9b8e1cd523eac8322994857fae8be, commit b04f21eedc1b907f6b0aaa8c117abf9a46ba24f1
 **Related:** LUM-0134 (voice tags on unnamed live speakers), LUM-0164 (live-transcript
 accessibility), LUM-0175 (live-transcript waiting copy), LUM-0192 (speaker identification
 for short turns)
@@ -549,3 +549,7 @@ focused/adjacent verification passes 122/122 and 247/247 with typecheck, Biome, 
 privacy checks. This ticket remains In Progress: native/browser acceptance has not run and the
 configured repository gate still fails on eight separate all-vendor row-truth assertions outside
 this diff.
+
+## Board sync — 2026-09-26
+
+In Review: Shared turn-boundary rule and vendor latency measurements are merged; only native/browser acceptance remains per the ticket

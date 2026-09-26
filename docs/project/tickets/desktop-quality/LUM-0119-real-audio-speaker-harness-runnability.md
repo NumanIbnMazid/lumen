@@ -1,11 +1,11 @@
 # LUM-0119 — Make the real-audio speaker harness runnable from a clean clone
 
-**Status:** In Progress
+**Status:** Ready
 **Track:** desktop-quality
 **Priority:** P1
 **Owner:** Unassigned
 **Created:** 2026-07-21
-**Updated:** 2026-07-30
+**Updated:** 2026-09-26
 **Issue:** #151
 **Related:** LUM-0023 (fixture audit that surfaced this), LUM-0056 (DER scorer), LUM-0088/0103
 (live harness work), `docs/project/testing/labelled-audio-fixture-registry.md`
@@ -114,3 +114,7 @@ hand.
   overlap-aware DER ≤ 38% and pipeline B3-F1 ≥ 0.90. The clean run passed at
   32.78% DER and 0.934 B3-F1. The ticket cannot remain In Review while its
   40 s+ relay-lag acceptance criterion is still open.
+
+## Board sync — 2026-09-26
+
+Ready: Nobody is working on this now, so it moves out of In Progress. 4 of 5 boxes done; one evidence-gated criterion remains, untouched for 8 weeks; valuable regression net for verifying the pending redesign

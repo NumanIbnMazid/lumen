@@ -1,11 +1,11 @@
 # LUM-0056 — Multilingual transcription and diarization bakeoff
 
-**Status:** In Progress
+**Status:** Ready
 **Track:** desktop-quality
 **Priority:** P0
 **Owner:** Unassigned
 **Created:** 2026-07-08
-**Updated:** 2026-08-09
+**Updated:** 2026-09-26
 **Issue:** #96
 **Related:** LUM-0032, LUM-0055, LUM-0067, LUM-0068, LUM-0088
 
@@ -94,3 +94,7 @@ cost; use a frozen manifest and record the pricing version.
   reduce diarization accuracy, so the bakeoff must measure the shipped endpoint/flush policy rather
   than assume more vendor labels are always better. `agentic-engineering` owns the cross-layer
   discipline and `ai-regression-testing` owns labelled, held-out, and native replay evidence.
+
+## Board sync — 2026-09-26
+
+Ready: Nobody is working on this now, so it moves out of In Progress. Real, valuable, unfinished measurement infrastructure the redesign's own verification plan will need
