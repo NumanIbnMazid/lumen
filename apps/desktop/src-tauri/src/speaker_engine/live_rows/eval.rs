@@ -20,6 +20,10 @@
 //! LUMEN_LRA_POLICY=…      rows | grouped | turnkey (default rows)
 //! LUMEN_LRA_CADENCE_MS=…  pass cadence in simulated time (default 1000)
 //! LUMEN_LRA_LABEL=…       free-text label printed with the result
+//! LUMEN_LRA_TURN_CAP_MS=… longest turn-key unit (default the runtime's cap)
+//! LUMEN_LRA_SEPARATIONS=1 feed local boundary evidence (the runtime does not)
+//! LUMEN_LRA_LIBRARY_SEPARATES=0|1  override Opts::library_separates
+//! LUMEN_LRA_DUMP=…        write the final rows, speakers and per-row history
 //! ```
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -605,6 +609,11 @@ fn live_row_attribution_replay() {
             .expect("segmentation model");
         crate::speaker_engine::segmentation::PyannoteSegmenter::load(&path).expect("load segmenter")
     });
+    let opts = Opts {
+        library_separates: env("LUMEN_LRA_LIBRARY_SEPARATES")
+            .map_or(Opts::default().library_separates, |v| v == "1"),
+        ..Opts::default()
+    };
     let started = std::time::Instant::now();
     let result = replay(
         &pcm,
@@ -614,7 +623,7 @@ fn live_row_attribution_replay() {
         segmenter.as_ref(),
         policy,
         cadence,
-        Opts::default(),
+        opts,
     );
     let elapsed = started.elapsed();
     let s = score(&rows, &truth, &result, !library.is_empty());

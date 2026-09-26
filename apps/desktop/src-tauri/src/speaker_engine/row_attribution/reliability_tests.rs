@@ -779,3 +779,100 @@ fn neighbor_fill_checks_nonadjacent_members_of_the_agreed_clusters() {
         }
     }
 }
+
+#[test]
+fn two_enrolled_people_who_sound_alike_are_not_founded_as_one() {
+    // Rows 0-1 are one enrolled person and rows 2-3 another. The two voices
+    // are close enough to merge at the founding bar, but each row matches
+    // its own library profile decisively, so the library keeps them apart
+    // without any boundary evidence.
+    let rows: Vec<_> = (0..4)
+        .map(|i| AttributionRow {
+            id: format!("row-{i}"),
+            start_ms: i * 4000,
+            end_ms: i * 4000 + 3000,
+            locked_speaker: None,
+        })
+        .collect();
+    let observed: Vec<_> = (0..4)
+        .map(|index| Observed {
+            index,
+            embedding: voice(if index < 2 { 1.0 } else { 0.55 }),
+            voiced: 48_000,
+        })
+        .collect();
+    let library = vec![("A".into(), voice(1.0)), ("C".into(), voice(0.55))];
+
+    let merged = attribute_observed_rows(
+        &rows,
+        &library,
+        Opts {
+            library_separates: false,
+            ..Opts::default()
+        },
+        &observed,
+    );
+    assert_eq!(
+        merged[0].cluster, merged[2].cluster,
+        "control: without the library the two voices found one speaker"
+    );
+
+    let verdicts = attribute_observed_rows(&rows, &library, Opts::default(), &observed);
+    assert_ne!(verdicts[0].cluster, verdicts[2].cluster);
+    assert_eq!(verdicts[0].cluster, verdicts[1].cluster);
+    assert_eq!(verdicts[2].cluster, verdicts[3].cluster);
+    for (index, verdict) in verdicts.iter().enumerate() {
+        assert_eq!(
+            verdict.speaker.as_deref(),
+            Some(if index < 2 { "A" } else { "C" })
+        );
+    }
+}
+
+#[test]
+fn a_short_row_that_is_decisively_someone_else_is_not_recognised_into_a_founder() {
+    let rows = vec![
+        AttributionRow {
+            id: "founder".into(),
+            start_ms: 0,
+            end_ms: 3000,
+            locked_speaker: None,
+        },
+        AttributionRow {
+            id: "short".into(),
+            start_ms: 4000,
+            end_ms: 5000,
+            locked_speaker: None,
+        },
+    ];
+    let observed = vec![
+        Observed {
+            index: 0,
+            embedding: voice(1.0),
+            voiced: 48_000,
+        },
+        Observed {
+            index: 1,
+            embedding: voice(0.55),
+            voiced: 16_000,
+        },
+    ];
+    let library = vec![("A".into(), voice(1.0)), ("C".into(), voice(0.55))];
+    let control = attribute_observed_rows(
+        &rows,
+        &library,
+        Opts {
+            library_separates: false,
+            ..Opts::default()
+        },
+        &observed,
+    );
+    assert_eq!(
+        control[1].cluster, control[0].cluster,
+        "control: the short row is recognised into the founder on its voice alone"
+    );
+    let verdicts = attribute_observed_rows(&rows, &library, Opts::default(), &observed);
+    assert_eq!(verdicts[0].speaker.as_deref(), Some("A"));
+    assert_ne!(verdicts[1].cluster, verdicts[0].cluster);
+    assert_ne!(verdicts[1].speaker.as_deref(), Some("A"));
+}

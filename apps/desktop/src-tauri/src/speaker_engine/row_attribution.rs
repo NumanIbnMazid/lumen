@@ -321,6 +321,9 @@ pub struct Opts {
     pub library_margin: f32,
     pub library_similarity: f32,
     pub neighbour_fill_gap_ms: i64,
+    /// Let a decisive library match keep two voices apart. See
+    /// [`decisive_profile`].
+    pub library_separates: bool,
 }
 
 impl Default for Opts {
@@ -337,6 +340,7 @@ impl Default for Opts {
             library_margin: MIN_LIBRARY_MARGIN,
             library_similarity: MIN_LIBRARY_SIMILARITY,
             neighbour_fill_gap_ms: NEIGHBOUR_FILL_GAP_MS,
+            library_separates: true,
         }
     }
 }
@@ -996,6 +1000,19 @@ fn attribute_observed_rows_cancellable(
         let (a, b) = (observed[a].index, observed[b].index);
         rows_overlap(&rows[a], &rows[b]) || corroborated.conflicts(a, b)
     };
+    // Which enrolled person each observation decisively is, when the library
+    // says so and no correction rejects that person for it.
+    let observed_voice: Vec<Option<usize>> = observed
+        .iter()
+        .map(|o| {
+            if !opts.library_separates || library.is_empty() {
+                return None;
+            }
+            decisive_profile(&o.embedding, library, opts)
+                .filter(|&p| !row_rejected[o.index][positive_rejection_indices[p]])
+        })
+        .collect();
+    let voices_differ = |a: usize, b: usize| matches!((observed_voice[a], observed_voice[b]), (Some(x), Some(y)) if x != y);
 
     // ---- 3. stage 1: found the speaker set from rows long enough to trust ---
     //
@@ -1057,7 +1074,10 @@ fn attribute_observed_rows_cancellable(
     let founder_labels = average_linkage_matrix_cancellable(
         &founder_sim,
         opts.found_z,
-        |i, j| cannot_link(founder_set[i], founder_set[j]),
+        |i, j| {
+            cannot_link(founder_set[i], founder_set[j])
+                || voices_differ(founder_set[i], founder_set[j])
+        },
         &mut work,
     )?;
     let mut cluster_count = founder_labels.iter().copied().max().map_or(0, |m| m + 1);
@@ -1124,6 +1144,16 @@ fn attribute_observed_rows_cancellable(
     let mut refused_profiles: Vec<std::collections::BTreeSet<String>> =
         vec![Default::default(); rows.len()];
     let mut residual: Vec<usize> = Vec::new();
+    // The enrolled person each founded cluster decisively is, if any. A short
+    // row that is decisively somebody else is not recognised into it.
+    let cluster_voice: Vec<Option<usize>> = centroids
+        .iter()
+        .map(|centroid| {
+            (opts.library_separates && !library.is_empty() && !centroid.is_empty())
+                .then(|| decisive_profile(centroid, library, opts))
+                .flatten()
+        })
+        .collect();
     for (k, o) in observed.iter().enumerate() {
         work.spend(0)?;
         if verdicts[o.index].reason == Reason::Locked || founder_set.contains(&k) {
@@ -1136,8 +1166,11 @@ fn attribute_observed_rows_cancellable(
         };
         let margin = score - runner.map_or(f32::NEG_INFINITY, |(_, s)| s);
         work.spend(rows.len())?;
+        let another_person =
+            matches!((observed_voice[k], cluster_voice[c]), (Some(x), Some(y)) if x != y);
         if score >= opts.assign_z
             && margin >= opts.assign_z_margin
+            && !another_person
             && row_can_join_cluster(rows, o.index, c, &verdicts, &corroborated)
         {
             verdicts[o.index].cluster = Some(c);
@@ -1631,6 +1664,35 @@ fn row_can_join_cluster(
     row_can_join_members(rows, index, verdicts, separations, |v| {
         v.cluster == Some(cluster)
     })
+}
+
+/// The enrolled profile an embedding decisively matches, by the same test the
+/// naming step applies to a cluster: similar enough on its own, and clear of
+/// the runner-up by the library margin (a runner-up that is the winner's own
+/// voice is not a rival).
+///
+/// Two observations that decisively match DIFFERENT enrolled people are two
+/// people, however alike they sound to each other. Two synthetic voices on the
+/// held-out fixture score as one speaker at the founding bar when cut into
+/// ~1.4 s vendor rows, and the library, which names both correctly on their
+/// own, was only consulted after they had been merged.
+fn decisive_profile(embedding: &[f32], library: &[LibraryProfile], opts: Opts) -> Option<usize> {
+    let mut scored: Vec<(f32, usize)> = library
+        .iter()
+        .enumerate()
+        .map(|(p, (_, profile))| (cosine(embedding, profile), p))
+        .collect();
+    scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let &(score, winner) = scored.first()?;
+    if score < opts.library_similarity {
+        return None;
+    }
+    let rival = scored
+        .iter()
+        .skip(1)
+        .find(|&&(_, p)| cosine(&library[winner].1, &library[p].1) < DUPLICATE_PROFILE_COSINE)
+        .map_or(-1.0, |&(s, _)| s);
+    (score - rival >= opts.library_margin).then_some(winner)
 }
 
 /// A cluster and how well it fits, when one fits at all.
