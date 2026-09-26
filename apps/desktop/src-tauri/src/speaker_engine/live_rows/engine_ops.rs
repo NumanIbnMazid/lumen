@@ -23,10 +23,14 @@ impl SpeakerEngine {
     /// with a display name can name anybody, so only those are offered.
     pub(crate) fn live_row_library(&self) -> LiveRowLibrary {
         let st = self.read();
+        // A stored vector that is not a voice (LUM-0199) names nobody and
+        // rejects nobody.
         let mut profiles: Vec<LibraryProfile> = st
             .profile_embeddings
             .iter()
-            .filter(|(id, _)| st.profile_names.contains_key(id.as_str()))
+            .filter(|(id, v)| {
+                st.profile_names.contains_key(id.as_str()) && super::super::is_usable_embedding(v)
+            })
             .map(|(id, v)| (id.clone(), v.clone()))
             .collect();
         profiles.sort_by(|a, b| a.0.cmp(&b.0));
@@ -35,6 +39,7 @@ impl SpeakerEngine {
             .iter()
             .chain(st.session_profile_negatives.iter())
             .flat_map(|(id, vs)| vs.iter().map(move |v| (id.clone(), v.clone())))
+            .filter(|(_, v)| super::super::is_usable_embedding(v))
             .collect();
         negatives.sort_by(|a, b| a.0.cmp(&b.0));
         LiveRowLibrary {
@@ -65,7 +70,7 @@ impl SpeakerEngine {
         centroid: &[f32],
         observations: u32,
     ) {
-        if centroid.is_empty() || observations == 0 {
+        if observations == 0 || !super::super::is_usable_embedding(centroid) {
             return;
         }
         let Some(mut st) = self.write_metadata() else {
@@ -233,6 +238,37 @@ mod tests {
         assert_eq!(e.embedding_count_for_cluster(&a), 3);
         let (centroid, _) = e.embedding_for_cluster(&a).unwrap();
         assert!(crate::speaker_engine::gates::cosine_similarity(&centroid, &[0.6, 0.8]) > 0.99);
+    }
+
+    #[test]
+    fn a_vector_that_is_not_a_voice_never_reaches_the_pass_or_the_engine() {
+        let e = engine_with_profile();
+        e.load_profile_embeddings(vec![
+            ("p1".into(), vec![1.0, 0.0]),
+            ("p2".into(), vec![f32::NAN, 1.0]),
+        ]);
+        e.load_profile_names(vec![
+            ("p1".into(), "Ada".into()),
+            ("p2".into(), "Bo".into()),
+        ]);
+        e.load_profile_negatives(vec![("p1".into(), vec![f32::INFINITY, 0.0])]);
+        let lib = e.live_row_library();
+        assert_eq!(
+            lib.profiles
+                .iter()
+                .map(|p| p.0.as_str())
+                .collect::<Vec<_>>(),
+            ["p1"]
+        );
+        assert!(lib.negatives.is_empty());
+        let a = e.create_live_row_cluster().unwrap();
+        e.set_live_row_evidence(&a, &[0.6, 0.8], 3);
+        e.set_live_row_evidence(&a, &[f32::NAN, 0.8], 9);
+        assert_eq!(
+            e.embedding_count_for_cluster(&a),
+            3,
+            "the bad centroid is ignored"
+        );
     }
 
     #[test]

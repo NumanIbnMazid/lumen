@@ -697,7 +697,9 @@ pub fn observe_row_samples(
         return None;
     }
     match embedder.embed_samples_16k(samples, opts.min_voiced_samples) {
-        Ok(Some(embedding)) => Some(RowObservation {
+        // A vector with a non-finite component or no length is not a voice:
+        // admitted, it would spoil every comparison that touches it (LUM-0199).
+        Ok(Some(embedding)) if super::is_usable_embedding(&embedding) => Some(RowObservation {
             embedding,
             voiced: samples.len(),
         }),

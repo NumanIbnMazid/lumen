@@ -206,9 +206,12 @@ impl LiveRowAttributor {
         }
     }
 
-    /// Record what a unit sounds like. A failed observation never replaces
-    /// a good one: the audio of a span that grew is still that span's audio.
+    /// Record what a unit sounds like. A failed or unusable observation never
+    /// replaces a good one: the audio of a span that grew is still that
+    /// span's audio, and a vector that is not a voice (LUM-0199) must not
+    /// spoil the speaker it would join.
     pub(crate) fn observe_unit(&mut self, unit: usize, observation: Option<RowObservation>) {
+        let observation = observation.filter(|o| super::is_usable_embedding(&o.embedding));
         if let Some(u) = self.units.get_mut(unit) {
             if observation.is_some() {
                 u.observation = observation;
@@ -1134,6 +1137,32 @@ mod tests {
             vec![Some(0), Some(1), Some(1), Some(2), Some(1)],
             "merged, and renumbered without a hole"
         );
+    }
+
+    #[test]
+    fn a_vector_that_is_not_a_voice_is_never_observed() {
+        let mut a = LiveRowAttributor::new(Opts::default());
+        let u = a.push_unit(0, 3000);
+        let good = RowObservation {
+            embedding: vec![0.6, 0.8],
+            voiced: 48_000,
+        };
+        a.observe_unit(u, Some(good.clone()));
+        for bad in [
+            vec![f32::NAN, 1.0],
+            vec![f32::INFINITY, 0.0],
+            vec![0.0, 0.0],
+            vec![],
+        ] {
+            a.observe_unit(
+                u,
+                Some(RowObservation {
+                    embedding: bad,
+                    voiced: 48_000,
+                }),
+            );
+            assert_eq!(a.units()[u].observation.as_ref(), Some(&good));
+        }
     }
 
     #[test]
