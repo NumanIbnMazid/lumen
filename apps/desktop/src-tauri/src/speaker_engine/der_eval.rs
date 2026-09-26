@@ -3705,6 +3705,21 @@ fn captured_live_local_first_replay() {
     buffer.attach_turn_tap(Arc::clone(&tap));
     let sender = spawn_embedding_worker(Arc::downgrade(&buffer), Arc::clone(&tap));
     buffer.attach_embedding_pipeline(sender.clone());
+    // The live row attributor (`live_rows`), exactly as a recording starts it.
+    // Its final pass runs inside `drain_embedding_pipeline` below, as at Stop.
+    if std::env::var("LUMEN_LIVE_REPLAY_ROW_ATTRIBUTION").as_deref() == Ok("1") {
+        let model = embedder::embedding_model_path().expect("embedding model path");
+        let rows_embedder = embedder::SpeakerEmbedder::load(&model).expect("load embedder");
+        assert!(
+            crate::speaker_engine::live_rows::runtime::spawn_with_embedder(
+                &buffer,
+                Arc::clone(&tap),
+                rows_embedder,
+            ),
+            "live row attributor did not start"
+        );
+        println!("live row attribution: on");
+    }
 
     // ---- vendor-socket lane (opt-in) -------------------------------------
     //
@@ -3929,6 +3944,30 @@ fn captured_live_local_first_replay() {
         .filter_map(|segment| segment.speaker_id.as_deref())
         .collect();
     let ui_speakers = buffer.snapshot_speakers_for_ui();
+    // Terminal rows and roster, for scoring this arm with the same scorer as
+    // the live-row-attribution replay (`live_rows::eval`).
+    if let Ok(dump) = std::env::var("LUMEN_LIVE_REPLAY_DUMP") {
+        let rows: Vec<_> = segments
+            .iter()
+            .map(|s| {
+                serde_json::json!({"start_ms": s.start_ms, "end_ms": s.end_ms,
+                "speaker_id": s.speaker_id, "turn_key": s.turn_key})
+            })
+            .collect();
+        let speakers: Vec<_> = ui_speakers
+            .iter()
+            .map(|s| {
+                serde_json::json!({"id": s.id, "profile": s.voice_profile_id,
+                "match_source": s.match_source})
+            })
+            .collect();
+        std::fs::write(
+            &dump,
+            serde_json::to_vec(&serde_json::json!({"rows": rows, "speakers": speakers}))
+                .expect("dump json"),
+        )
+        .expect("write replay dump");
+    }
     let durable_speakers: Vec<_> = ui_speakers
         .iter()
         .filter(|speaker| speaker.match_source != "provisional")
@@ -4093,19 +4132,41 @@ fn captured_live_local_first_replay() {
              LUMEN_LIVE_REPLAY_VENDOR_BOUNDARIES=1"
         );
         let pipeline = buffer.soniox_boundary_pipeline_snapshot();
-        assert!(
-            pipeline.commits_succeeded > 0,
-            "the bounded boundary planner never committed a plan, so this replay did not \
-             reach the second relabel writer (offered={} admitted={} jobs={} plans={} \
-             attempts={} stale_retries={} rejected={})",
-            vendor_lane.offered,
-            vendor_lane.admitted,
-            pipeline.queue_accepted,
-            pipeline.plans_completed,
-            pipeline.commits_attempted,
-            pipeline.commit_stale_retries,
-            pipeline.commits_rejected,
-        );
+        if buffer.grid_row_writers_retired() {
+            // The live row attributor owns row speakers, so this writer is
+            // retired: the lane must still reach it, and every plan it tries
+            // to commit must be refused rather than applied.
+            assert!(
+                pipeline.commits_attempted > 0,
+                "the lane never reached the retired boundary planner (offered={} admitted={})",
+                vendor_lane.offered,
+                vendor_lane.admitted,
+            );
+            assert_eq!(
+                (pipeline.commits_succeeded, boundary_writer_relabels),
+                (0, 0),
+                "a retired boundary planner changed a row the live row attributor owns"
+            );
+            println!(
+                "second relabel writer: retired while the live row attributor owns rows \
+                 ({} commit(s) refused)",
+                pipeline.commits_rejected
+            );
+        } else {
+            assert!(
+                pipeline.commits_succeeded > 0,
+                "the bounded boundary planner never committed a plan, so this replay did not \
+                 reach the second relabel writer (offered={} admitted={} jobs={} plans={} \
+                 attempts={} stale_retries={} rejected={})",
+                vendor_lane.offered,
+                vendor_lane.admitted,
+                pipeline.queue_accepted,
+                pipeline.plans_completed,
+                pipeline.commits_attempted,
+                pipeline.commit_stale_retries,
+                pipeline.commits_rejected,
+            );
+        }
     }
     // LUM-0193: the number the whole argument turns on — how close each turn was
     // to the centroid that claimed it. A live path that finds fewer speakers than

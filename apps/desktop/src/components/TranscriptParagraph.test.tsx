@@ -65,7 +65,8 @@ function renderParagraphs(
   rows: Sentence[],
   identities: ReadonlyMap<string, string> | undefined,
   correction: TranscriptSpeakerCorrectionUi,
-  onGetLineProps?: () => void
+  onGetLineProps?: () => void,
+  isLiveTail = false
 ) {
   const order = Array.from(
     new Set(
@@ -90,6 +91,7 @@ function renderParagraphs(
               formatTime: (ms) => `00:${String(ms / 1_000).padStart(2, '0')}`,
               isLatest: false,
               isSpeakingNow: false,
+              isLiveTail,
               speakerCorrection: correction,
             };
           }}
@@ -292,18 +294,36 @@ describe('TranscriptParagraph', () => {
   it('updates an in-flight fragment to final text without replacing its stable line element', () => {
     const partial = sentence('turn-live', 'cluster-live', 'Words are arriving', 12_000, false);
     const correction = { openSentenceId: null, onOpen: vi.fn() };
-    renderParagraphs([partial], undefined, correction);
+    renderParagraphs([partial], undefined, correction, undefined, true);
     const before = container.querySelector<HTMLElement>('[data-transcript-line-key="turn-live"]');
     expect(before?.querySelector('.transcript-cursor')).not.toBeNull();
 
     const final = sentence('turn-live', 'cluster-live', 'Words are arriving.', 12_000, true);
-    renderParagraphs([final], undefined, correction);
+    renderParagraphs([final], undefined, correction, undefined, true);
     const after = container.querySelector<HTMLElement>('[data-transcript-line-key="turn-live"]');
 
     expect(after).toBe(before);
     expect(after?.textContent).toContain('Words are arriving.');
     expect(after?.querySelector('.transcript-cursor')).toBeNull();
     expect(after?.id).toBe('transcript-line-turn-live');
+  });
+
+  it('shows no typing cursor or Live badge on a finished line that lacks final punctuation', () => {
+    // A saved transcript, or a committed live line above the tail: the vendor
+    // simply did not end the sentence with a full stop. Nothing is arriving.
+    const unpunctuated = sentence(
+      'turn-done',
+      'cluster-live',
+      'and then we stopped',
+      12_000,
+      false
+    );
+    const correction = { openSentenceId: null, onOpen: vi.fn() };
+    renderParagraphs([unpunctuated], undefined, correction);
+    const line = container.querySelector<HTMLElement>('[data-transcript-line-key="turn-done"]');
+    expect(line?.textContent).toContain('and then we stopped');
+    expect(line?.querySelector('.transcript-cursor')).toBeNull();
+    expect(container.querySelector('.lumen-pill-live')).toBeNull();
   });
 
   it('never steals focus from a different connected control after render-time capture', () => {

@@ -31,6 +31,7 @@ pub mod fbank;
 pub mod gates;
 mod library_match;
 mod library_seed;
+pub mod live_rows;
 pub mod offline_enroll;
 pub mod reference_cohort;
 pub mod row_attribution;

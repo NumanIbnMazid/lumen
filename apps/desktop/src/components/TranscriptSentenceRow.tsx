@@ -35,7 +35,15 @@ export interface TranscriptSentenceRowProps {
   isEstimatedTime?: boolean;
   formatTime: (ms: number) => string;
   isLatest: boolean;
+  /** The active line: the live tail, or the line under the playback head. */
   isSpeakingNow: boolean;
+  /**
+   * Words are still arriving on this line. Only this draws the `Live` badge
+   * and the typing cursor: a saved line under the playback head, or a finished
+   * line that happens to lack final punctuation, is not live. The streaming
+   * tail (rendered with `liveTextRef`) always is.
+   */
+  isLiveTail?: boolean;
   isPlaybackHighlight?: boolean;
   showJumpFlash?: boolean;
   speakerMetaTitle?: string;
@@ -66,6 +74,7 @@ function TranscriptSentenceRowInner({
   formatTime,
   isLatest,
   isSpeakingNow,
+  isLiveTail = false,
   isPlaybackHighlight = false,
   showJumpFlash = false,
   speakerMetaTitle,
@@ -79,6 +88,7 @@ function TranscriptSentenceRowInner({
   speakerLabelRevision: _speakerLabelRevision,
   onExportClip,
 }: TranscriptSentenceRowProps) {
+  const live = isLiveTail || liveTextRef != null;
   const textClass = transcriptSentenceTextClass({
     isComplete: sentence.isComplete,
     isSpeakingNow,
@@ -135,7 +145,7 @@ function TranscriptSentenceRowInner({
     <>
       {ownershipControls}
       <TranscriptOwnedText sentence={sentence} speakerName={speakerNameForId} />
-      {!sentence.isComplete && (
+      {live && !sentence.isComplete && (
         <span className="transcript-cursor ml-0.5 inline-block align-middle" aria-hidden="true" />
       )}
     </>
@@ -271,7 +281,7 @@ function TranscriptSentenceRowInner({
             {clipControl}
             {continuationCorrection}
             {correctedStatus}
-            {isSpeakingNow ? (
+            {live ? (
               <span className="lumen-pill lumen-pill-live ml-auto text-[9px]">Live</span>
             ) : null}
           </>
@@ -310,7 +320,7 @@ function TranscriptSentenceRowInner({
             <span className="lumen-transcript-turn-colon" style={{ color: accentColor }}>
               :
             </span>
-            {isSpeakingNow ? (
+            {live ? (
               <span className="lumen-pill lumen-pill-live ml-auto text-[9px]">Live</span>
             ) : null}
           </>
@@ -444,6 +454,7 @@ export function TranscriptParagraphLineFragment({
   isEstimatedTime = false,
   formatTime,
   isSpeakingNow,
+  isLiveTail = false,
   isPlaybackHighlight = false,
   showJumpFlash = false,
   size = 'md',
@@ -507,8 +518,10 @@ export function TranscriptParagraphLineFragment({
   // on its first printed row — a merge or a split must not grow duplicate
   // controls that all act on the same turns.
   const showMeta = displayLine.isFirstChunkOfGroup;
-  // Only the group's last row can still be waiting on more words.
-  const showCursor = displayLine.isFinalChunkOfGroup && !lastSentence.isComplete;
+  // Only the live tail is still waiting on more words, and only on its group's
+  // last row.
+  const live = isLiveTail || liveTextRef != null;
+  const showCursor = live && displayLine.isFinalChunkOfGroup && !lastSentence.isComplete;
   const editable =
     Boolean(onEditText) &&
     (!sentence.ownershipSpans ||
@@ -723,7 +736,7 @@ export function TranscriptParagraphLineFragment({
           </svg>
         </span>
       </span>
-      {isSpeakingNow ? <span className="lumen-pill lumen-pill-live text-[9px]">Live</span> : null}
+      {live ? <span className="lumen-pill lumen-pill-live text-[9px]">Live</span> : null}
     </span>
   ) : (
     // Keeps the two-column grid: a continuation row's text still belongs in
@@ -848,6 +861,7 @@ export const TranscriptSentenceRow = memo(TranscriptSentenceRowInner, (prev, nex
     prev.voiceTag === next.voiceTag &&
     prev.isLatest === next.isLatest &&
     prev.isSpeakingNow === next.isSpeakingNow &&
+    prev.isLiveTail === next.isLiveTail &&
     prev.isPlaybackHighlight === next.isPlaybackHighlight &&
     prev.showJumpFlash === next.showJumpFlash &&
     prev.displayMs === next.displayMs &&

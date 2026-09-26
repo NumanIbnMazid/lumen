@@ -3,7 +3,7 @@
 **Status:** In Progress
 **Issue:** #419
 **Created:** 2026-09-05
-**Updated:** 2026-09-14
+**Updated:** 2026-09-26
 **Landed:**
 **Owner:** Numan Ibn Mazid
 **Track:** desktop-quality
@@ -138,3 +138,30 @@ Capabilities: root implements one bounded presentation unit, with independent re
 2026-09-15 first presentation unit: three modern attributed chunks reproduced as three blocks before repair (three regression failures). The repaired shared read model joins uniform known speech into readable sentences and reveals precise fragment corrections only when requested. Different raw acoustic IDs remain separate even with a shared profile alias; mixed and unknown speech remain boundaries. Independent review accepted six files with44 tests passing; the broader shared-surface selection passed88. Final desktop suite:1,931 passed,11 unchanged frozen quality failures,37 skipped. Typecheck and ticket/rules/privacy checks pass. Browser component QA in daybreak/midnight verified joined text, keyboard focus/expansion and second-source correction. This is a browser component lane, not native capture or acoustic acceptance. The complete redesign and voice separation remain unfinished. Account usage reached96percent; checkpoint before another unit.
 
 The prior isolated native process and old local test service listeners are absent on fresh read-only inspection. No process was stopped or reconfigured this session. This clears the old control-collision condition, but does not prove how the interrupted recording ended or make it a scored replay.
+
+## Live redesign decided by measurement — 2026-09-26
+The owner again reported unstable speaker diarization and live transcription, and asked for a redesign if needed, live desktop testing and a final merge of everything to main. The plan is `docs/project/plans/live-row-attribution-20260926.md`.
+
+What we measured, on the free offline harness with one shared scorer (headless lane, not native UI acceptance):
+- On six synthetic meeting shapes, the current live method got 64–94% of speech right with enrolled voices. Judging each transcript turn from its own audio, and re-grouping everyone about once a second, got 100% on all six. Without enrolled voices the figures were 60–89% against 99–100%.
+- On a natural four-person meeting, vendor lines already contain a second speaker about 16% of the time, so any one-name-per-line method tops out near 84%. With enrolled voices the new method improves on the current one for all three vendors: Soniox 80.4 → 82.8%, Speechmatics 75.1 → 77.6%, ElevenLabs 72.0 → 81.5%. Without a library the two are within about three points, except ElevenLabs, where the new method wins (69.1 → 78.5%).
+- Speechmatics sends word-sized lines, with a median of 0.4 s. Judging those one at a time failed badly: 6% correct and 119 speakers shown. Grouping lines by transcript turn fixes this.
+
+The design, in short: each turn is judged from its own audio, and identities carry over between passes. A new turn waits for enough audio before it shows a name. Older lines need more agreeing passes before they change. Manual corrections are never overridden. Stop runs the same method, so the saved transcript matches the live view. The measured cost is a first name after 0.6–0.9 s, and 0–3 later name changes per two-minute meeting (28 on Speechmatics word lines, down from 47).
+
+Also landed today: PR #418 merged to main as commit `447b13c7` after a clean-commit local parity pass. PR #423 is being rebased onto it, with the reviewed safety rules as the baseline in every conflict.
+
+Capabilities used: three read-only investigators (live write seam, the incremental row-attribution interface, and PR integration state) plus an isolated integration worker. Root owns the design, implementation and publication. Independent review happens at each unit gate, and the repository runbook governs native testing. No new dependency.
+
+## Real vendor sessions, independent review and fixes — 2026-09-26 (later)
+
+**Where it stands.** The live redesign is implemented, independently reviewed twice, and measured on real vendor sessions. It is on branch `feat/lum-0287-live-row-attribution`, not yet merged. This ticket stays In Progress until it lands; native desktop acceptance is still blocked on this machine (see the run's attention file).
+
+**What the real vendor sessions showed.** The held-out, five-voice fixture streamed to each vendor's real API through the full live pipeline (headless lane; `score-speaker-reliability.mjs`). The first version lost on Soniox (66% correct, 23% wrong) because two enrolled people with similar voices were grouped as one before the voice library was consulted, and a correctly named person lost and regained their name on screen twice. Both are fixed: a decisive library match now keeps two enrolled people apart (with two enrolments of one voice treated as one person), and names follow the same stability rules as speakers. See the design record for the final per-vendor figures and the per-line flicker counts.
+
+**What the independent review found and what was done.** First review: changes required, with five blocking defects (a rename lost the speaker's later lines; an automatic merge could move a corrected line; a timed-out Stop pass still counted; Stop could clear the last turn's names; ElevenLabs captions still showed the grid's guess) and five should-fix items (one person listed twice, identity lost beyond the pass window, the model loaded on the Start path, no writer if the thread failed, inherited speakers invisible). All fixed with regression tests. The re-review confirmed them and found new defects in the fixes: phantom speakers from a numbering gap (hundreds on short-line meetings), lines from before the attributor took over never adopted, a person enrolled twice split in two, a split correction dragging the original speaker's lines along, and long meetings reporting a failed Stop. All fixed with tests. The clustering was also made to scale (identical results, no longer cubic), so the live window grows from 240 to 700 turns, shrinking automatically when passes run slow.
+
+**Known limits, now tracked.** Live turns still follow the older grid's turn keys, whose timing varies: the same Speechmatics lines scored 85–91% across runs of the same code, and a line holding two people gets one name. Tracked in LUM-0292 (with LUM-0133 for the two-person lines). Grid work that is now discarded costs CPU: LUM-0293.
+
+**Capabilities used in this round.** An independent reviewer agent (read-only, separate context, two rounds), a linkage implementer in its own worktree (its three commits cherry-picked), a read-only frontend explorer, and a read-only board-triage worker. No skill applied (the listed skills cover browser and desktop control, which this host cannot grant, and web research, which was not needed). No new dependency.
+

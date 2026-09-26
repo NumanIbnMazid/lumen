@@ -8,8 +8,10 @@
 
 mod late_boundary;
 mod provider_revision;
+mod row_attribution;
 mod source_identity;
 pub(crate) use provider_revision::ProviderSpeakerSpan;
+pub(crate) use row_attribution::{FinalPass, RowCommit, RowOwner, LOCAL_ROW_MERGE};
 pub(crate) use source_identity::{AcousticSourceReceipt, SourceCorrectionLane};
 
 use std::{
@@ -2720,6 +2722,9 @@ pub struct LiveTranscriptBuffer {
     /// only ever grows through session-capped cluster creation, never
     /// independently, and is dropped with the buffer at meeting end.
     promoted_clusters: RwLock<HashSet<String>>,
+    /// Live row attribution (`speaker_engine::live_rows`): when active, the
+    /// only automatic writer of row speakers in local-first mode.
+    row_attribution: row_attribution::RowAttributionHook,
 }
 
 impl LiveTranscriptBuffer {
@@ -2793,6 +2798,7 @@ impl LiveTranscriptBuffer {
             latency_samples: RwLock::new(VecDeque::new()),
             cannot_link_corroborated: RwLock::new(HashSet::new()),
             promoted_clusters: RwLock::new(HashSet::new()),
+            row_attribution: row_attribution::RowAttributionHook::default(),
         }
     }
 
@@ -4386,6 +4392,10 @@ impl LiveTranscriptBuffer {
         &self,
         mut plan: SonioxBoundaryApplyPlan,
     ) -> Result<SonioxBoundaryCommitReceipt, SonioxBoundaryCommitError> {
+        // The live row attributor owns row speakers; the grid only builds its timeline.
+        if self.grid_row_writers_retired() {
+            return Err(SonioxBoundaryCommitError::Stopped);
+        }
         #[cfg(test)]
         let mut allocation_marks = [0usize; 6];
         #[cfg(test)]
@@ -6192,8 +6202,9 @@ impl LiveTranscriptBuffer {
             if self.local_first() {
                 self.retire_soniox_boundaries_for_stop();
             }
+            let rows_complete = self.finish_row_attribution(timeout);
             self.acoustic_finalized.store(true, Ordering::Relaxed);
-            return true;
+            return rows_complete;
         };
 
         let deadline = std::time::Instant::now() + timeout;
@@ -6243,7 +6254,12 @@ impl LiveTranscriptBuffer {
 
         let fifo_complete =
             sender.drain(deadline.saturating_duration_since(std::time::Instant::now()));
-        let complete = finalize_enqueued && tail_complete && fifo_complete;
+        // Last: the attributor's final pass over every unit, after the grid has
+        // finished the turn timeline and before anything is saved, so the saved
+        // speakers are the ones the reader last saw.
+        let rows_complete = self
+            .finish_row_attribution(deadline.saturating_duration_since(std::time::Instant::now()));
+        let complete = finalize_enqueued && tail_complete && fifo_complete && rows_complete;
         if complete {
             self.acoustic_finalized.store(true, Ordering::Relaxed);
         }
@@ -6563,6 +6579,20 @@ impl LiveTranscriptBuffer {
                 row.speaker_updated_at = Some(now);
                 row.speaker_update_reason = Some("speechmatics_live".to_string());
             }
+        } else if self.grid_row_writers_retired() {
+            // The live row attributor names this row from its own audio on its
+            // next pass; the grid's window claim would put a second, competing
+            // answer on it first. A row that continues a turn already showing a
+            // speaker shows that speaker now: the attributor judges the turn as
+            // one unit, so this is the answer it would give, without the row
+            // flashing unnamed first.
+            if let Some(speaker) = self.row_attribution_turn_speaker(&row) {
+                row.speaker_id = Some(speaker);
+                row.speaker_updated_at = Some(now);
+                row.speaker_update_reason =
+                    Some(row_attribution::LOCAL_ROW_ATTRIBUTION.to_string());
+            }
+            self.queue_row_attribution_commit(&row);
         } else if let Some(cluster_id) = self.local_first_window_candidate(start_ms, end_ms) {
             // Preserve the existing live-owner policy (including its newest
             // equal-overlap tie-break). Membership remains stricter: an
@@ -7223,6 +7253,10 @@ impl LiveTranscriptBuffer {
         context_start_ms: i64,
         context_end_ms: i64,
     ) -> (Vec<String>, usize) {
+        // The live row attributor owns row speakers; the grid only builds its timeline.
+        if self.grid_row_writers_retired() {
+            return (Vec::new(), 0);
+        }
         if !self.local_first() || context_end_ms <= context_start_ms {
             return (Vec::new(), 0);
         }
@@ -7416,6 +7450,10 @@ impl LiveTranscriptBuffer {
     }
 
     fn reconcile_provider_correlated_fragments(&self, scope: Option<(i64, i64)>) -> usize {
+        // The live row attributor owns row speakers; the grid only builds its timeline.
+        if self.grid_row_writers_retired() {
+            return 0;
+        }
         if !self.local_first() {
             return 0;
         }
@@ -7580,6 +7618,10 @@ impl LiveTranscriptBuffer {
     }
 
     pub fn finalize_adjacent_unattributed_fragments(&self) -> usize {
+        // The live row attributor owns row speakers; the grid only builds its timeline.
+        if self.grid_row_writers_retired() {
+            return 0;
+        }
         // A local cluster backed only by a tiny boundary fragment is rendered
         // as provisional/Unknown. Treat that row like a null attribution for
         // the conservative two-sided adjacency repair below. This does not
@@ -8142,6 +8184,10 @@ impl LiveTranscriptBuffer {
     /// longer has any acoustic evidence under it, among rows overlapping
     /// `demoted`. Returns how many were cleared.
     fn clear_window_claims_without_evidence(&self, demoted: &[(i64, i64)]) -> usize {
+        // The live row attributor owns row speakers; the grid only builds its timeline.
+        if self.grid_row_writers_retired() {
+            return 0;
+        }
         if demoted.is_empty() {
             return 0;
         }
@@ -8995,6 +9041,10 @@ impl LiveTranscriptBuffer {
         &self,
         cluster_id: &str,
     ) -> Option<crate::speaker_engine::AcousticRecognition> {
+        // The attributor names its own speakers from the same library.
+        if self.grid_row_writers_retired() {
+            return None;
+        }
         let _transition = self.begin_speaker_state_transition()?;
         let rec = self.engine.apply_acoustic_recognition(cluster_id)?;
         if let Some(effect) = &rec.merged {
@@ -9034,6 +9084,10 @@ impl LiveTranscriptBuffer {
     /// thin coverage is what the commit-time bar already weighs and re-judging
     /// it here would duplicate that decision with less context.
     pub fn withdraw_unsupported_names(&self) -> usize {
+        // The attributor's rows own no grid span, so every one would look unsupported.
+        if self.grid_row_writers_retired() {
+            return 0;
+        }
         let timeline: Vec<LocalSpeakerSegment> = self
             .local_timeline
             .read()
@@ -9070,6 +9124,10 @@ impl LiveTranscriptBuffer {
     }
 
     pub fn recognise_unnamed_row_owners(&self) -> usize {
+        // The attributor names its own speakers from the same library.
+        if self.grid_row_writers_retired() {
+            return 0;
+        }
         let owners: std::collections::BTreeSet<String> = self
             .segments
             .read()
@@ -9152,6 +9210,10 @@ impl LiveTranscriptBuffer {
     /// identified new speaker with more finalized rows from one that merely
     /// existed first.
     pub fn consolidate_speaker_clusters(&self) -> bool {
+        // Merging clusters behind the attributor's back would move rows it placed.
+        if self.grid_row_writers_retired() {
+            return false;
+        }
         let Some(_transition) = self.begin_speaker_state_transition() else {
             return false;
         };
@@ -9185,6 +9247,10 @@ impl LiveTranscriptBuffer {
     /// until each has repeated acoustic evidence; this avoids a boundary
     /// window permanently merging a real new speaker into the previous one.
     pub fn consolidate_local_first_speaker_clusters(&self) -> bool {
+        // Merging clusters behind the attributor's back would move rows it placed.
+        if self.grid_row_writers_retired() {
+            return false;
+        }
         let Some(_transition) = self.begin_speaker_state_transition() else {
             return false;
         };

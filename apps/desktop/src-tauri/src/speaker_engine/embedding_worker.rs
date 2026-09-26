@@ -352,7 +352,7 @@ pub(crate) fn emit_boundary_advisory_now(
         .is_some_and(|app| app.emit(event, meeting_id.to_string()).is_ok())
 }
 
-fn emit_speaker_updated(buffer: &LiveTranscriptBuffer) {
+pub(crate) fn emit_speaker_updated(buffer: &LiveTranscriptBuffer) {
     if let Some(app) = SPEAKER_EVENT_APP.get() {
         let _ = crate::transcription::live_common::emit_ordered_lossless(
             app,
@@ -368,7 +368,7 @@ fn emit_speaker_updated(buffer: &LiveTranscriptBuffer) {
 /// speaker: either two clusters merged or rolling local-first evidence replaced
 /// provisional vendor attribution. The frontend always polls on this event so
 /// already-rendered rows heal in place instead of staying wrong until stop.
-fn emit_speaker_heal(buffer: &LiveTranscriptBuffer) {
+pub(crate) fn emit_speaker_heal(buffer: &LiveTranscriptBuffer) {
     if let Some(app) = SPEAKER_EVENT_APP.get() {
         let _ = crate::transcription::live_common::emit_ordered_lossless(
             app,
@@ -404,6 +404,12 @@ fn recognize_acoustic_clusters(
     buffer: &LiveTranscriptBuffer,
     clusters: impl IntoIterator<Item = String>,
 ) -> AcousticSpeakerUpdates {
+    // While the live row attributor owns rows, grid clusters own none and are
+    // never named; "recognising" them would only re-publish an unchanged
+    // roster to the UI after every context.
+    if buffer.grid_row_writers_retired() {
+        return AcousticSpeakerUpdates::default();
+    }
     // Save labels before recognition can merge any of the clusters. Looking up
     // those aliases immediately before each attempt follows the surviving
     // cluster without creating a replacement for an orphaned id.

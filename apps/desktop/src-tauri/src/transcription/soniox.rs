@@ -2696,7 +2696,7 @@ fn resolve_partial_speaker(
 ) -> Option<String> {
     let buf = live_buffer?;
     if buf.local_first() {
-        return buf.local_speaker_at(start_ms, end_ms);
+        return buf.partial_speaker_at(start_ms, end_ms);
     }
     LiveTranscriptBuffer::vendor_identity_label(vendor_epoch, label)
         .and_then(|label| buf.observe_partial_label(&label).map(|r| r.cluster_id))

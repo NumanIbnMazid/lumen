@@ -940,7 +940,7 @@ fn emit_partial<R: tauri::Runtime>(
     );
     let speaker_id = live_buffer.and_then(|buf| {
         if buf.local_first() {
-            buf.local_speaker_at(start_ms, end_ms)
+            buf.partial_speaker_at(start_ms, end_ms)
         } else {
             LiveTranscriptBuffer::vendor_identity_label(vendor_epoch, vendor_speaker)
                 .and_then(|label| buf.observe_partial_label(&label).map(|r| r.cluster_id))

@@ -658,6 +658,27 @@ describe('all transcript surfaces use semantic canonical-owner paragraphs', () =
     expect(container.textContent).not.toContain(second.text);
   });
 
+  it('highlights the saved line under the playback head without calling it live', () => {
+    const finals = scheduleSentences(requiredSchedule(0), 0);
+    const second = requiredSentence(finals, 1);
+    state.sentences = finals;
+    act(() =>
+      root.render(
+        <LiveTranscript
+          meetingId="surface-meeting"
+          activeMs={second.startMs}
+          onSeek={vi.fn()}
+          layout="column-fill"
+          compactChrome
+        />
+      )
+    );
+    const lines = Array.from(container.querySelectorAll<HTMLElement>('[data-transcript-line-key]'));
+    expect(lines[1]?.querySelector('.font-semibold')).not.toBeNull();
+    expect(container.querySelector('.lumen-pill-live')).toBeNull();
+    expect(container.querySelector('.transcript-cursor')).toBeNull();
+  });
+
   it('keeps saved-line correction focus and seek navigation inside the paragraph', () => {
     const finals = scheduleSentences(requiredSchedule(0), 0);
     const second = requiredSentence(finals, 1);

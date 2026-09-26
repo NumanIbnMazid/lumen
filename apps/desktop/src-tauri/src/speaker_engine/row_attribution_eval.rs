@@ -400,6 +400,8 @@ fn row_anchored_attribution_replay() {
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(d.neighbour_fill_gap_ms),
+        library_separates: std::env::var("LUMEN_ROW_LIBRARY_SEPARATES")
+            .map_or(d.library_separates, |v| v == "1"),
     };
     let verdicts = attribute_rows(&pcm, &rows, &library, &emb, opts);
     assert_eq!(verdicts.len(), rows.len());

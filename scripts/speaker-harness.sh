@@ -829,6 +829,9 @@ PYEOF
  "E":"$ROOT/fixtures/audio/librispeech/1284.wav"}
 PROFILES
     printf '  %-22s ' "$label"
+    # `--exact`: the module's other ignored tests are a diagnostic and an AMI
+    # comparison that needs a cached natural-meeting fixture this leg does not
+    # build.
     if ( cd "$TAURI" && env \
         LUMEN_LIVE_REPLAY_WAV="$ROWS_DIR/meeting.wav" \
         LUMEN_LIVE_REPLAY_FINALS="$ROWS_DIR/row-finals.json" \
@@ -838,8 +841,9 @@ PROFILES
         LUMEN_ROW_MAX_UNNAMED_PCT="${ROW_MAX_UNNAMED_PCT:-0}" \
         LUMEN_ROW_MIN_COVERED="$want" \
         LUMEN_ROW_MAX_CLUSTERS="${ROW_MAX_CLUSTERS:-$max_clusters}" \
-        cargo test --bin lumen speaker_engine::row_attribution_eval \
-        -- --ignored --nocapture ) >> "$LOG" 2>&1; then
+        cargo test --bin lumen \
+        speaker_engine::row_attribution_eval::row_anchored_attribution_replay \
+        -- --exact --ignored --nocapture ) >> "$LOG" 2>&1; then
       grep -E "^row-anchored" "$LOG" | tail -1 | sed 's/^row-anchored: //'
     else
       echo "FAILED"

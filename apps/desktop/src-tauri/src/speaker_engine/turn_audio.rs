@@ -81,6 +81,32 @@ impl TurnAudioTap {
         Some(st.buf.range(a..b).copied().collect())
     }
 
+    /// Whatever part of `start_ms..end_ms` the tap still holds: a start that
+    /// has already left the window moves up to the oldest retained sample, and
+    /// an end past the newest sample is cut there. `None` only when nothing of
+    /// the range remains.
+    ///
+    /// For callers that would rather judge a span from most of its audio than
+    /// from none of it — a vendor's last final at Stop routinely ends a few ms
+    /// past the audio actually streamed.
+    pub fn extract_available_ms(&self, start_ms: i64, end_ms: i64) -> Option<Vec<i16>> {
+        if end_ms <= start_ms || end_ms <= 0 {
+            return None;
+        }
+        let rate = self.sample_rate as u64;
+        let start = (start_ms.max(0) as u64).checked_mul(rate)? / 1000;
+        let end = (end_ms as u64).checked_mul(rate)? / 1000;
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let start = start.max(st.start_sample);
+        let end = end.min(st.total);
+        if end <= start {
+            return None;
+        }
+        let a = (start - st.start_sample) as usize;
+        let b = (end - st.start_sample) as usize;
+        Some(st.buf.range(a..b).copied().collect())
+    }
+
     pub fn sample_rate(&self) -> u32 {
         self.sample_rate
     }
@@ -129,6 +155,23 @@ mod tests {
         let tap = TurnAudioTap::new(1000, 2); // 2000-sample window
         tap.push(&(0..5000).map(|i| i as i16).collect::<Vec<_>>());
         assert_eq!(tap.stream_end_ms(), 5000);
+    }
+
+    #[test]
+    fn available_extraction_keeps_what_the_tap_still_holds() {
+        let tap = TurnAudioTap::new(1000, 2); // keeps 2000 samples
+        tap.push(&(0..5000).map(|i| i as i16).collect::<Vec<_>>());
+        // End past the newest sample: cut at the stream end.
+        let tail = tap.extract_available_ms(4900, 5003).expect("tail");
+        assert_eq!(tail, (4900..5000).map(|i| i as i16).collect::<Vec<_>>());
+        // Start already evicted: begins at the oldest retained sample.
+        let head = tap.extract_available_ms(2500, 3010).expect("head");
+        assert_eq!(head.first(), Some(&3000i16));
+        assert_eq!(head.len(), 10);
+        // Nothing of the range remains, or nothing was asked for.
+        assert!(tap.extract_available_ms(1000, 2000).is_none());
+        assert!(tap.extract_available_ms(6000, 7000).is_none());
+        assert!(tap.extract_available_ms(4000, 4000).is_none());
     }
 
     #[test]

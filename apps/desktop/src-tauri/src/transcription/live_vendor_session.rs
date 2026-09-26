@@ -2991,7 +2991,7 @@ fn session_scaffold_with_mode(
     ));
     ring.set_turn_tap(Arc::clone(&tap));
     live_buffer.attach_turn_tap(Arc::clone(&tap));
-    // The same two steps `audio::mod` performs when a real recording starts.
+    // The same steps `audio::mod` performs when a real recording starts.
     // Without them the acoustic engine never runs and every row comes back
     // unattributed — which looks exactly like a catastrophic product defect and
     // is really a harness that forgot to start the worker.
@@ -3002,8 +3002,27 @@ fn session_scaffold_with_mode(
     live_buffer.attach_embedding_pipeline(embedding_sender);
     crate::speaker_engine::embedding_worker::spawn_local_context_scheduler(
         Arc::downgrade(&live_buffer),
-        tap,
+        Arc::clone(&tap),
     );
+    // And the third, since live row attribution: in local-first mode these
+    // legs run the live row attributor, which owns row speakers as in a real
+    // recording (`LUMEN_LIVE_ROW_ATTRIBUTION=0` measures the grid writers
+    // instead). The model is loaded here, before any audio, so the first
+    // final is already the attributor's; a recording loads it on the
+    // attributor's own thread instead.
+    if local_first && crate::speaker_engine::live_rows::runtime::enabled() {
+        let embedder = crate::speaker_engine::embedder::ensure_embedding_model_available()
+            .and_then(|path| crate::speaker_engine::embedder::SpeakerEmbedder::load(&path))
+            .expect("live row attributor needs the embedding model");
+        assert!(
+            crate::speaker_engine::live_rows::runtime::spawn_with_embedder(
+                &live_buffer,
+                tap,
+                embedder
+            ),
+            "live row attributor did not start"
+        );
+    }
     let db = Arc::new(DbHandle::open_in_memory().expect("in-memory db"));
     (ring, live_buffer, db)
 }

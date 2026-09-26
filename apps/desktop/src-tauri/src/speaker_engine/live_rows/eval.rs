@@ -1,0 +1,700 @@
+//! Offline replay of live row attribution, scored against reference speakers.
+//!
+//! Replays transcript rows in the order they ARRIVED, runs a pass every
+//! `cadence` of simulated time and records what a reader would have seen on
+//! every row after every pass. That is the question the product is asked live —
+//! not only "is the final answer right" but "was what I read right while I was
+//! reading it, how long did it take to get a name, and did names jump around".
+//!
+//! Free and offline: local ONNX models plus a registered fixture. Real vendor
+//! row cuts come from frozen captures (`*-meeting-evidence.json`), which carry
+//! each final's bounds and arrival time; synthetic shapes come from the
+//! harness's generator.
+//!
+//! ```text
+//! LUMEN_LRA_WAV=…         16 kHz mono meeting audio
+//! LUMEN_LRA_CAPTURE=…     frozen capture evidence JSON (finals with arrival), or
+//! LUMEN_LRA_ROWS=…        [{start_ms,end_ms}] rows; arrival = end + LUMEN_LRA_LAG_MS
+//! LUMEN_LRA_TRUTH=…       [{start,end,speaker}] reference segments (seconds)
+//! LUMEN_LRA_PROFILES=…    optional {"speaker": "enrolment.wav"}; first half enrolled
+//! LUMEN_LRA_POLICY=…      rows | grouped | turnkey (default rows)
+//! LUMEN_LRA_CADENCE_MS=…  pass cadence in simulated time (default 1000)
+//! LUMEN_LRA_LABEL=…       free-text label printed with the result
+//! LUMEN_LRA_TURN_CAP_MS=… longest turn-key unit (default: the runtime's cap)
+//! LUMEN_LRA_SEPARATIONS=1 feed local boundary evidence (the runtime does not)
+//! LUMEN_LRA_LIBRARY_SEPARATES=0|1  override Opts::library_separates
+//! LUMEN_LRA_DUMP=…        write the final rows, speakers and per-row history
+//! ```
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::Path;
+
+use super::stable_ids::max_weight_assignment;
+use super::LiveRowAttributor;
+use crate::speaker_engine::embedder::{self, SpeakerEmbedder};
+use crate::speaker_engine::row_attribution::{
+    self, LibraryEvidence, LibraryProfile, Opts, SAMPLE_RATE,
+};
+
+#[derive(Debug, Clone, serde::Deserialize)]
+pub(super) struct TruthSegment {
+    start: f64,
+    end: f64,
+    speaker: String,
+}
+
+/// One final as the replay commits it.
+#[derive(Debug, Clone)]
+pub(super) struct ReplayRow {
+    pub start_ms: i64,
+    pub end_ms: i64,
+    pub arrival_ms: i64,
+    pub turn: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Policy {
+    /// One unit per row — the saved pass's shape.
+    Rows,
+    /// Contiguous short rows share a unit, bounded in length.
+    Grouped,
+    /// Rows sharing the buffer's turn key share a unit.
+    TurnKey,
+}
+
+impl Policy {
+    fn parse(s: &str) -> Self {
+        match s {
+            "grouped" => Policy::Grouped,
+            "turnkey" => Policy::TurnKey,
+            _ => Policy::Rows,
+        }
+    }
+}
+
+/// Short-row grouping bounds for [`Policy::Grouped`].
+const OWN_UNIT_MS: i64 = 1_500;
+const JOIN_GAP_MS: i64 = 200;
+const MAX_UNIT_MS: i64 = 4_000;
+/// A turn longer than this is split into consecutive units, so a hand-off
+/// inside one vendor turn cannot repaint the whole turn. Defaults to the
+/// runtime's own cap so a replay measures what ships.
+fn max_turn_unit_ms() -> i64 {
+    env("LUMEN_LRA_TURN_CAP_MS").map_or(super::runtime::TURN_UNIT_CAP_MS, |v| {
+        v.parse().expect("turn cap")
+    })
+}
+
+/// Builds units from rows as they arrive.
+struct UnitBuilder {
+    policy: Policy,
+    /// Index of the open (still growable) unit and whether it holds only short rows.
+    open: Option<(usize, bool)>,
+    by_turn: HashMap<String, usize>,
+    /// The most recently created unit; closed when the next one starts.
+    last: Option<usize>,
+}
+
+impl UnitBuilder {
+    fn new(policy: Policy) -> Self {
+        Self {
+            policy,
+            open: None,
+            by_turn: HashMap::new(),
+            last: None,
+        }
+    }
+
+    fn start(&mut self, a: &mut LiveRowAttributor, row: &ReplayRow) -> usize {
+        if let Some(previous) = self.last {
+            a.close_unit(previous);
+        }
+        let u = a.push_unit(row.start_ms, row.end_ms);
+        self.last = Some(u);
+        u
+    }
+
+    /// Returns the unit this row belongs to; extends or creates as needed.
+    fn place(&mut self, a: &mut LiveRowAttributor, row: &ReplayRow) -> usize {
+        match self.policy {
+            Policy::Rows => self.start(a, row),
+            Policy::TurnKey => match row.turn.as_ref() {
+                Some(turn) => {
+                    if let Some(&u) = self.by_turn.get(turn) {
+                        if row.end_ms - a.units()[u].start_ms <= max_turn_unit_ms() {
+                            a.extend_unit(u, row.end_ms);
+                            return u;
+                        }
+                    }
+                    let u = self.start(a, row);
+                    self.by_turn.insert(turn.clone(), u);
+                    u
+                }
+                None => self.start(a, row),
+            },
+            Policy::Grouped => {
+                let short = row.end_ms - row.start_ms < OWN_UNIT_MS;
+                if let Some((u, open_short)) = self.open {
+                    let unit = &a.units()[u];
+                    let gap = row.start_ms - unit.end_ms;
+                    if short
+                        && open_short
+                        && (-50..=JOIN_GAP_MS).contains(&gap)
+                        && row.end_ms - unit.start_ms <= MAX_UNIT_MS
+                    {
+                        a.extend_unit(u, row.end_ms);
+                        return u;
+                    }
+                }
+                let u = self.start(a, row);
+                self.open = Some((u, short));
+                u
+            }
+        }
+    }
+}
+
+fn env(key: &str) -> Option<String> {
+    std::env::var(key).ok().filter(|v| !v.trim().is_empty())
+}
+
+pub(super) fn load_capture_rows(path: &Path) -> Vec<ReplayRow> {
+    let bytes = std::fs::read(path).expect("capture evidence");
+    let value: serde_json::Value = serde_json::from_slice(&bytes).expect("capture json");
+    let events = value["events"].as_array().expect("capture events");
+    let mut rows: Vec<ReplayRow> = events
+        .iter()
+        .filter(|e| e["kind"] == "final")
+        .map(|e| ReplayRow {
+            start_ms: e["start_ms"].as_i64().expect("final start"),
+            end_ms: e["end_ms"].as_i64().expect("final end"),
+            arrival_ms: e["elapsed_ms"].as_i64().expect("final arrival"),
+            turn: e["turn_key"].as_str().map(str::to_owned),
+        })
+        .filter(|r| r.end_ms > r.start_ms)
+        .collect();
+    rows.sort_by_key(|r| (r.arrival_ms, r.start_ms));
+    rows
+}
+
+fn load_plain_rows(path: &Path, lag_ms: i64) -> Vec<ReplayRow> {
+    #[derive(serde::Deserialize)]
+    struct Plain {
+        start_ms: i64,
+        end_ms: i64,
+    }
+    let plain: Vec<Plain> =
+        serde_json::from_slice(&std::fs::read(path).expect("rows json")).expect("rows");
+    let mut rows: Vec<ReplayRow> = plain
+        .into_iter()
+        .filter(|r| r.end_ms > r.start_ms)
+        .map(|r| ReplayRow {
+            start_ms: r.start_ms,
+            end_ms: r.end_ms,
+            arrival_ms: r.end_ms + lag_ms,
+            turn: None,
+        })
+        .collect();
+    rows.sort_by_key(|r| (r.arrival_ms, r.start_ms));
+    rows
+}
+
+/// Enrol each profile from the first half of its wav, chunked, running-mean
+/// centroid — the same recipe `row_attribution_eval` uses, so both arms are
+/// handed identical libraries.
+fn enrol(map: &BTreeMap<String, String>, embedder: &SpeakerEmbedder) -> Vec<LibraryProfile> {
+    let mut library = Vec::new();
+    for (profile_id, wav_path) in map {
+        let pcm = crate::speaker_engine::der_eval::load_16k(Path::new(wav_path))
+            .unwrap_or_else(|e| panic!("read enrolment wav {wav_path}: {e}"));
+        let half = &pcm[..pcm.len() / 2];
+        let mut centroid: Vec<f32> = Vec::new();
+        let mut folded = 0f32;
+        for chunk in half.chunks(embedder::MAX_EMBED_SAMPLES) {
+            if chunk.len() < embedder::MIN_EMBED_SAMPLES {
+                continue;
+            }
+            let Ok(Some(mut e)) = embedder.embed_turn_16k(chunk) else {
+                continue;
+            };
+            crate::speaker_engine::l2_normalize(&mut e);
+            if centroid.is_empty() {
+                centroid = e;
+            } else {
+                for (acc, x) in centroid.iter_mut().zip(e.iter()) {
+                    *acc = (*acc * folded + *x) / (folded + 1.0);
+                }
+            }
+            folded += 1.0;
+        }
+        assert!(
+            !centroid.is_empty(),
+            "profile {profile_id} produced no enrolment"
+        );
+        crate::speaker_engine::l2_normalize(&mut centroid);
+        library.push((profile_id.clone(), centroid));
+    }
+    library
+}
+
+fn samples(pcm: &[f32], start_ms: i64, end_ms: i64) -> &[f32] {
+    row_attribution::row_samples(pcm, start_ms, end_ms)
+}
+
+/// Truth ms per speaker under a span.
+fn truth_under(truth: &[TruthSegment], start_ms: i64, end_ms: i64) -> BTreeMap<String, f64> {
+    let mut out = BTreeMap::new();
+    for seg in truth {
+        let a = (seg.start * 1000.0).max(start_ms as f64);
+        let b = (seg.end * 1000.0).min(end_ms as f64);
+        if b > a {
+            *out.entry(seg.speaker.clone()).or_insert(0.0) += b - a;
+        }
+    }
+    out
+}
+
+/// Everything a reader saw, per pass.
+pub(super) struct Replay {
+    /// `(time, per-row displayed id)` after each pass; rows not yet committed
+    /// are absent from the map.
+    pub snapshots: Vec<(i64, HashMap<usize, Option<String>>)>,
+    /// Automatic library name per id, after each pass.
+    pub names: Vec<HashMap<String, String>>,
+    pub arrival: Vec<i64>,
+    pub final_display: Vec<Option<String>>,
+    pub final_names: HashMap<String, String>,
+    pub flips: u32,
+    pub passes: usize,
+    pub refused: usize,
+    pub absorbed: Vec<(String, String)>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn replay(
+    pcm: &[f32],
+    rows: &[ReplayRow],
+    library: &[LibraryProfile],
+    embedder: &SpeakerEmbedder,
+    segmenter: Option<&crate::speaker_engine::segmentation::PyannoteSegmenter>,
+    policy: Policy,
+    cadence_ms: i64,
+    opts: Opts,
+) -> Replay {
+    let mut segment_cache: HashMap<
+        (usize, usize),
+        Vec<crate::speaker_engine::segmentation::SegmentedTurn>,
+    > = HashMap::new();
+    let mut a = LiveRowAttributor::new(opts);
+    let mut builder = UnitBuilder::new(policy);
+    let mut next_id = 0u32;
+    let mut mint = || {
+        next_id += 1;
+        format!("id{next_id}")
+    };
+    let mut names: HashMap<String, String> = HashMap::new();
+    let mut observed_ends: HashMap<usize, i64> = HashMap::new();
+    let mut committed = 0usize;
+    let mut snapshots = Vec::new();
+    let mut name_log = Vec::new();
+    let mut refused = 0usize;
+    let mut absorbed = Vec::new();
+    let first = rows.first().map_or(0, |r| r.arrival_ms);
+    let last = rows.last().map_or(0, |r| r.arrival_ms);
+    let evidence = LibraryEvidence {
+        profiles: library,
+        negatives: &[],
+    };
+    let mut t = first;
+    loop {
+        let stop = t > last;
+        let now = if stop { i64::MAX } else { t };
+        while committed < rows.len() && rows[committed].arrival_ms <= now {
+            let row = &rows[committed];
+            let u = builder.place(&mut a, row);
+            a.commit_row(
+                &committed.to_string(),
+                row.start_ms,
+                row.end_ms,
+                vec![(u, row.end_ms - row.start_ms)],
+                row.arrival_ms,
+                None,
+            );
+            committed += 1;
+        }
+        // Observe any unit whose span changed since it was last observed.
+        for u in 0..a.units().len() {
+            let unit = &a.units()[u];
+            if unit.observation.is_some() && observed_ends.get(&u) == Some(&unit.end_ms) {
+                continue;
+            }
+            let (s, e) = (unit.start_ms, unit.end_ms);
+            let obs = row_attribution::observe_row_samples(samples(pcm, s, e), embedder, opts);
+            a.observe_unit(u, obs);
+            observed_ends.insert(u, e);
+        }
+        let separations = match segmenter {
+            Some(seg) => {
+                let available = if stop {
+                    pcm.len()
+                } else {
+                    ((t.max(0) as usize).saturating_mul(SAMPLE_RATE) / 1000).min(pcm.len())
+                };
+                let unit_rows: Vec<row_attribution::AttributionRow> = a
+                    .units()
+                    .iter()
+                    .enumerate()
+                    .map(|(i, u)| row_attribution::AttributionRow {
+                        id: i.to_string(),
+                        start_ms: u.start_ms,
+                        end_ms: u.end_ms,
+                        locked_speaker: None,
+                    })
+                    .collect();
+                row_attribution::local_separations(
+                    &unit_rows,
+                    available,
+                    |start, end| {
+                        if let Some(hit) = segment_cache.get(&(start, end)) {
+                            return Ok(hit.clone());
+                        }
+                        let turns = seg.speaker_turn_spans_with_origin(&pcm[start..end])?;
+                        segment_cache.insert((start, end), turns.clone());
+                        Ok(turns)
+                    },
+                    &|| false,
+                )
+                .unwrap_or_default()
+            }
+            None => Vec::new(),
+        };
+        let outcome = if stop {
+            a.finish(evidence, &separations, &|| false, &mut mint)
+        } else {
+            a.pass(t, evidence, &separations, &|| false, &mut mint)
+        };
+        match outcome {
+            Ok(outcome) => {
+                absorbed.extend(outcome.absorbed.iter().cloned());
+                for (id, profile) in outcome.names {
+                    match profile {
+                        Some(p) => {
+                            names.insert(id, p);
+                        }
+                        None => {
+                            names.remove(&id);
+                        }
+                    }
+                }
+            }
+            Err(_) => refused += 1,
+        }
+        let snapshot: HashMap<usize, Option<String>> = (0..committed)
+            .map(|i| {
+                let row = a.row(&i.to_string()).expect("committed row");
+                (i, row.display.displayed.clone())
+            })
+            .collect();
+        snapshots.push((if stop { last } else { t }, snapshot));
+        name_log.push(names.clone());
+        if stop {
+            break;
+        }
+        t += cadence_ms;
+    }
+    let final_display = (0..rows.len())
+        .map(|i| {
+            a.row(&i.to_string())
+                .and_then(|r| r.display.displayed.clone())
+        })
+        .collect();
+    let flips = a.rows().iter().map(|r| r.display.changes).sum();
+    Replay {
+        passes: snapshots.len(),
+        snapshots,
+        names: name_log,
+        arrival: rows.iter().map(|r| r.arrival_ms).collect(),
+        final_display,
+        final_names: names,
+        flips,
+        refused,
+        absorbed,
+    }
+}
+
+/// Scores for one replay.
+#[derive(Debug, Clone, serde::Serialize)]
+pub(super) struct Score {
+    pub rows: usize,
+    pub truth_speakers: usize,
+    pub final_clusters: usize,
+    /// Share of reference speaker time under rows whose final speaker is right.
+    pub final_correct_pct: f64,
+    pub final_wrong_pct: f64,
+    pub final_unnamed_pct: f64,
+    /// Same, averaged over every pass snapshot while rows were on screen.
+    pub live_correct_pct: f64,
+    pub live_wrong_pct: f64,
+    pub live_unnamed_pct: f64,
+    /// Of rows ever shown with a speaker, share (by reference time) whose FIRST
+    /// shown speaker was right.
+    pub first_shown_correct_pct: f64,
+    pub flips: u32,
+    pub median_name_latency_ms: Option<i64>,
+    pub p90_name_latency_ms: Option<i64>,
+    pub never_named_rows: usize,
+    pub passes: usize,
+    pub refused_passes: usize,
+}
+
+pub(super) fn score(
+    rows: &[ReplayRow],
+    truth: &[TruthSegment],
+    replay: &Replay,
+    library_mode: bool,
+) -> Score {
+    let under: Vec<BTreeMap<String, f64>> = rows
+        .iter()
+        .map(|r| truth_under(truth, r.start_ms, r.end_ms))
+        .collect();
+    let truth_speakers: Vec<String> = truth
+        .iter()
+        .map(|s| s.speaker.clone())
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>();
+    let mut truth_speakers = truth_speakers;
+    truth_speakers.sort();
+    let total: f64 = under.iter().flat_map(|m| m.values()).sum();
+
+    // Which reference speaker an id stands for.
+    let mapping: HashMap<String, String> = if library_mode {
+        HashMap::new()
+    } else {
+        // One-to-one, over the final display: an over-split second id for the
+        // same person earns nothing.
+        let ids: Vec<String> = replay
+            .final_display
+            .iter()
+            .flatten()
+            .cloned()
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        let mut weights = vec![vec![0.0; truth_speakers.len()]; ids.len()];
+        for (row, shown) in replay.final_display.iter().enumerate() {
+            let Some(id) = shown else { continue };
+            let i = ids.iter().position(|x| x == id).expect("id");
+            for (j, s) in truth_speakers.iter().enumerate() {
+                weights[i][j] += under[row].get(s).copied().unwrap_or(0.0);
+            }
+        }
+        let assignment = max_weight_assignment(&weights);
+        let mut m: HashMap<String, String> = ids
+            .iter()
+            .zip(assignment)
+            .filter_map(|(id, j)| j.map(|j| (id.clone(), truth_speakers[j].clone())))
+            .collect();
+        // Ids absorbed along the way stand for whoever absorbed them.
+        for (from, into) in &replay.absorbed {
+            if let Some(s) = m.get(into).cloned() {
+                m.entry(from.clone()).or_insert(s);
+            }
+        }
+        m
+    };
+    let speaker_of = |id: &str, names: &HashMap<String, String>| -> Option<String> {
+        if library_mode {
+            names.get(id).cloned()
+        } else {
+            mapping.get(id).cloned()
+        }
+    };
+    let judge = |row: usize, shown: &Option<String>, names: &HashMap<String, String>| {
+        let t: f64 = under[row].values().sum();
+        match shown {
+            None => (0.0, 0.0, t),
+            Some(id) => match speaker_of(id, names) {
+                Some(s) => {
+                    let right = under[row].get(&s).copied().unwrap_or(0.0);
+                    (right, t - right, 0.0)
+                }
+                None => (0.0, t, 0.0),
+            },
+        }
+    };
+
+    let (mut fr, mut fw, mut fu) = (0.0, 0.0, 0.0);
+    for (row, shown) in replay.final_display.iter().enumerate() {
+        let (r, w, u) = judge(row, shown, &replay.final_names);
+        fr += r;
+        fw += w;
+        fu += u;
+    }
+    let (mut lr, mut lw, mut lu, mut lt) = (0.0, 0.0, 0.0, 0.0);
+    let mut first_shown: HashMap<usize, (f64, f64)> = HashMap::new();
+    let mut latency: HashMap<usize, i64> = HashMap::new();
+    for ((t, snap), names) in replay.snapshots.iter().zip(&replay.names) {
+        for (&row, shown) in snap {
+            let (r, w, u) = judge(row, shown, names);
+            lr += r;
+            lw += w;
+            lu += u;
+            lt += r + w + u;
+            if shown.is_some() && !first_shown.contains_key(&row) {
+                first_shown.insert(row, (r, r + w));
+                latency.insert(row, (t - replay.arrival[row]).max(0));
+            }
+        }
+    }
+    let (fs_right, fs_total) = first_shown
+        .values()
+        .fold((0.0, 0.0), |(a, b), (r, t)| (a + r, b + t));
+    let mut lat: Vec<i64> = latency.values().copied().collect();
+    lat.sort_unstable();
+    let pct = |x: f64, d: f64| if d > 0.0 { 100.0 * x / d } else { 0.0 };
+    let final_clusters = replay
+        .final_display
+        .iter()
+        .flatten()
+        .collect::<HashSet<_>>()
+        .len();
+    Score {
+        rows: rows.len(),
+        truth_speakers: truth_speakers.len(),
+        final_clusters,
+        final_correct_pct: pct(fr, total),
+        final_wrong_pct: pct(fw, total),
+        final_unnamed_pct: pct(fu, total),
+        live_correct_pct: pct(lr, lt),
+        live_wrong_pct: pct(lw, lt),
+        live_unnamed_pct: pct(lu, lt),
+        first_shown_correct_pct: pct(fs_right, fs_total),
+        flips: replay.flips,
+        median_name_latency_ms: lat.get(lat.len() / 2).copied(),
+        p90_name_latency_ms: lat.get(lat.len() * 9 / 10).copied(),
+        never_named_rows: rows.len() - first_shown.len(),
+        passes: replay.passes,
+        refused_passes: replay.refused,
+    }
+}
+
+#[test]
+#[ignore = "needs installed speaker models and a meeting fixture; see module docs"]
+fn live_row_attribution_replay() {
+    let wav = env("LUMEN_LRA_WAV").expect("LUMEN_LRA_WAV");
+    let pcm = crate::speaker_engine::der_eval::load_16k(Path::new(&wav)).expect("meeting wav");
+    let lag: i64 = env("LUMEN_LRA_LAG_MS").map_or(1_000, |v| v.parse().expect("lag"));
+    let rows = match (env("LUMEN_LRA_CAPTURE"), env("LUMEN_LRA_ROWS")) {
+        (Some(capture), _) => load_capture_rows(Path::new(&capture)),
+        (None, Some(plain)) => load_plain_rows(Path::new(&plain), lag),
+        _ => panic!("LUMEN_LRA_CAPTURE or LUMEN_LRA_ROWS"),
+    };
+    let truth: Vec<TruthSegment> = serde_json::from_slice(
+        &std::fs::read(env("LUMEN_LRA_TRUTH").expect("LUMEN_LRA_TRUTH")).expect("truth"),
+    )
+    .expect("truth segments");
+    let policy = Policy::parse(&env("LUMEN_LRA_POLICY").unwrap_or_default());
+    let cadence: i64 = env("LUMEN_LRA_CADENCE_MS").map_or(1_000, |v| v.parse().expect("cadence"));
+    let embedder_path = embedder::embedding_model_path().expect("embedding model");
+    let emb = SpeakerEmbedder::load(&embedder_path).expect("load embedder");
+    let library = match env("LUMEN_LRA_PROFILES") {
+        Some(p) => {
+            let map: BTreeMap<String, String> =
+                serde_json::from_slice(&std::fs::read(p).expect("profiles")).expect("profiles");
+            enrol(&map, &emb)
+        }
+        None => Vec::new(),
+    };
+    let segmenter = (env("LUMEN_LRA_SEPARATIONS").as_deref() == Some("1")).then(|| {
+        let path = crate::speaker_engine::segmentation::segmentation_model_path()
+            .expect("segmentation model");
+        crate::speaker_engine::segmentation::PyannoteSegmenter::load(&path).expect("load segmenter")
+    });
+    let opts = Opts {
+        library_separates: env("LUMEN_LRA_LIBRARY_SEPARATES")
+            .map_or(Opts::default().library_separates, |v| v == "1"),
+        ..Opts::default()
+    };
+    let started = std::time::Instant::now();
+    let result = replay(
+        &pcm,
+        &rows,
+        &library,
+        &emb,
+        segmenter.as_ref(),
+        policy,
+        cadence,
+        opts,
+    );
+    let elapsed = started.elapsed();
+    let s = score(&rows, &truth, &result, !library.is_empty());
+    let label = env("LUMEN_LRA_LABEL").unwrap_or_default();
+    println!(
+        "LRA {label} policy={policy:?} cadence={cadence}ms library={} separations={} audio={:.1}s wall={:.1}s",
+        library.len(),
+        segmenter.is_some(),
+        pcm.len() as f64 / SAMPLE_RATE as f64,
+        elapsed.as_secs_f64()
+    );
+    println!(
+        "LRA {label} final: correct={:.1}% wrong={:.1}% unnamed={:.1}% clusters={}/{} | live: correct={:.1}% wrong={:.1}% unnamed={:.1}% | first-shown correct={:.1}% | flips={} | name latency median={:?}ms p90={:?}ms never={} | rows={} passes={} refused={}",
+        s.final_correct_pct,
+        s.final_wrong_pct,
+        s.final_unnamed_pct,
+        s.final_clusters,
+        s.truth_speakers,
+        s.live_correct_pct,
+        s.live_wrong_pct,
+        s.live_unnamed_pct,
+        s.first_shown_correct_pct,
+        s.flips,
+        s.median_name_latency_ms,
+        s.p90_name_latency_ms,
+        s.never_named_rows,
+        s.rows,
+        s.passes,
+        s.refused_passes
+    );
+    println!(
+        "LRA-JSON {}",
+        serde_json::to_string(&s).expect("score json")
+    );
+    if let Some(dump) = env("LUMEN_LRA_DUMP") {
+        let rows_json: Vec<_> = rows
+            .iter()
+            .zip(&result.final_display)
+            .enumerate()
+            .map(|(i, (r, shown))| {
+                // Display history: (pass time, id) at every change.
+                let mut history: Vec<(i64, Option<String>)> = Vec::new();
+                for (t, snap) in &result.snapshots {
+                    if let Some(now) = snap.get(&i) {
+                        if history.last().map(|(_, id)| id) != Some(now) {
+                            history.push((*t, now.clone()));
+                        }
+                    }
+                }
+                serde_json::json!({"start_ms": r.start_ms, "end_ms": r.end_ms, "arrival_ms": r.arrival_ms,
+                    "turn": r.turn, "speaker_id": shown, "history": history})
+            })
+            .collect();
+        let speakers: Vec<_> = result
+            .final_display
+            .iter()
+            .flatten()
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .map(|id| {
+                serde_json::json!({"id": id, "profile": result.final_names.get(id),
+                "match_source": "row_attribution"})
+            })
+            .collect();
+        std::fs::write(
+            &dump,
+            serde_json::to_vec(&serde_json::json!({"rows": rows_json, "speakers": speakers}))
+                .expect("dump json"),
+        )
+        .expect("write dump");
+    }
+}

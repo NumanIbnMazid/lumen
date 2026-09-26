@@ -1224,7 +1224,16 @@ fn partial_bounds_and_speaker(
     // name/reserve it; ambiguity stays neutral and keyless until timestamped
     // finals can be split truthfully.
     let evidence = buf.local_range_evidence(start_ms, end_ms);
-    let speaker_id = evidence.candidate_id().map(str::to_string);
+    // While the live row attributor owns rows, a caption carries no speaker of
+    // its own (as `partial_speaker_at` does for the other vendors): the grid's
+    // instant guess would show one name on the tail and the attributor's on
+    // the committed row. The evidence still binds the caption to its turn, so
+    // a continuing turn keeps showing its speaker.
+    let speaker_id = if buf.grid_row_writers_retired() {
+        None
+    } else {
+        evidence.candidate_id().map(str::to_string)
+    };
     (start_ms, end_ms, speaker_id, evidence)
 }
 
@@ -1501,7 +1510,9 @@ fn commit_segment<R: tauri::Runtime>(
             turn_evidence.as_ref(),
         );
         let mut speaker_id = row.speaker_id.clone();
-        if speaker_id.is_none() {
+        // The grid still cuts ElevenLabs finals at local speaker changes, but
+        // while the live row attributor owns speakers it names the pieces.
+        if speaker_id.is_none() && !buf.grid_row_writers_retired() {
             if let Some(local_speaker_id) = turn.speaker_id {
                 if buf.assign_segment_speaker(
                     &row.id,
@@ -1879,6 +1890,40 @@ mod tests {
             (Some(4_000), Some(12_000)),
             "the hypothesis spans the last commit's end to the uplink's sent clock: {partial}"
         );
+    }
+
+    #[test]
+    fn a_caption_names_nobody_while_the_live_attributor_owns_rows() {
+        let rate = 16_000_u32;
+        let buffer = Arc::new(LiveTranscriptBuffer::new("elevenlabs-attributor".into()));
+        buffer.set_local_first(true);
+        let tap = Arc::new(crate::speaker_engine::turn_audio::TurnAudioTap::new(
+            rate, 30,
+        ));
+        buffer.attach_turn_tap(Arc::clone(&tap));
+        let epoch = buffer.begin_vendor_epoch("elevenlabs");
+        tap.push(&super::super::socket_test_support::adverse_pcm(4, rate));
+        buffer.record_local_speaker_segment(0, 4_000, "speaker-a".into());
+        let (_, _, before, _) = partial_bounds_and_speaker(Some(&buffer), epoch.audio_origin_ms);
+        assert_eq!(
+            before.as_deref(),
+            Some("speaker-a"),
+            "control: the grid names it"
+        );
+
+        buffer.enable_row_attribution();
+        let (start_ms, end_ms, speaker_id, evidence) =
+            partial_bounds_and_speaker(Some(&buffer), epoch.audio_origin_ms);
+        assert_eq!(speaker_id, None);
+        assert_eq!(
+            evidence.candidate_id(),
+            Some("speaker-a"),
+            "the caption is still bound to its turn by the grid's evidence"
+        );
+        assert!(buffer
+            .observe_partial_turn(&epoch, start_ms, end_ms, None, evidence)
+            .turn_key
+            .is_some());
     }
 
     #[test]
