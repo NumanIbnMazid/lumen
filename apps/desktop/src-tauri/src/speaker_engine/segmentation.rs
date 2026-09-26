@@ -106,6 +106,33 @@ impl SpeakerTurn {
     }
 }
 
+/// Exact frame support for saved attribution. Silence, overlap, and tiny solo
+/// runs remain explicit; no padding or continuity across another mask is used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StrictMaskRun {
+    pub start: usize,
+    pub end: usize,
+    pub mask: u8,
+}
+
+fn strict_runs_from_masks(masks: &[u8], samples: usize) -> Vec<StrictMaskRun> {
+    let frames = (samples / FRAME_SHIFT).min(masks.len());
+    let mut runs: Vec<StrictMaskRun> = Vec::new();
+    for (frame, &mask) in masks[..frames].iter().enumerate() {
+        let end = (frame + 1) * FRAME_SHIFT;
+        if let Some(last) = runs.last_mut().filter(|run| run.mask == mask) {
+            last.end = end;
+        } else {
+            runs.push(StrictMaskRun {
+                start: frame * FRAME_SHIFT,
+                end,
+                mask,
+            });
+        }
+    }
+    runs
+}
+
 /// Which of pyannote's LOCAL speakers a turn is, and the window that decided it.
 ///
 /// The index alone means nothing: the model resolves up to three speakers per
@@ -274,6 +301,21 @@ impl PyannoteSegmenter {
             masks.push(POWERSET[best]);
         }
         Ok(masks)
+    }
+
+    /// Strict saved-only support for one bounded context. The final model
+    /// receptive-field tail has no frame verdict and is never assigned one.
+    pub(crate) fn strict_frame_support(&self, pcm: &[f32]) -> Result<Vec<StrictMaskRun>, String> {
+        if pcm.len() > WINDOW_SAMPLES {
+            return Err("strict_context_too_long".into());
+        }
+        if pcm.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut window = vec![0.0; WINDOW_SAMPLES];
+        window[..pcm.len()].copy_from_slice(pcm);
+        let masks = self.window_masks(&window)?;
+        Ok(strict_runs_from_masks(&masks, pcm.len()))
     }
 
     /// Speaker-aware single-speaker turns over `pcm16k`. Non-overlapping 10 s
@@ -921,5 +963,50 @@ mod tests {
         assert_eq!(turns.len(), 1);
         assert!(turns[0].turn.is_padded());
         assert_eq!(turns[0].origin.local_speaker, 0b001);
+    }
+}
+
+#[cfg(test)]
+mod strict_support_tests {
+    use super::*;
+    #[test]
+    fn strict_saved_masks_keep_tiny_changes_overlap_and_silence() {
+        let masks = [1, 1, 2, 1, 3, 1, 0, 1];
+        let runs = strict_runs_from_masks(&masks, 8 * FRAME_SHIFT);
+        assert_eq!(
+            runs.iter().map(|r| r.mask).collect::<Vec<_>>(),
+            vec![1, 2, 1, 3, 1, 0, 1]
+        );
+        assert_eq!(
+            runs[1],
+            StrictMaskRun {
+                start: 540,
+                end: 810,
+                mask: 2
+            }
+        );
+        assert_eq!(
+            runs.iter().map(|r| r.end - r.start).sum::<usize>(),
+            8 * FRAME_SHIFT
+        );
+    }
+    #[test]
+    fn strict_saved_masks_never_claim_padding_or_unobserved_tail() {
+        assert_eq!(
+            strict_runs_from_masks(&[1; 589], 160_000)
+                .last()
+                .unwrap()
+                .end,
+            159_030
+        );
+        assert_eq!(
+            strict_runs_from_masks(&[1; 589], 539),
+            vec![StrictMaskRun {
+                start: 0,
+                end: 270,
+                mask: 1
+            }]
+        );
+        assert!(strict_runs_from_masks(&[1; 589], 269).is_empty());
     }
 }

@@ -8,15 +8,12 @@
 //! known — so replaying causally pays an accuracy penalty for a constraint that
 //! no longer applies.
 //!
-//! This source pays nothing. It embeds each stored row's own audio between its
-//! own stored bounds, clusters every row together with average linkage, and
-//! names the clusters from the same enrolled library the live path seeds.
-//!
-//! Measured on the fixture LUM-0285 reproduced the owner's report in — same
-//! audio, same model, same enrolled voices — 21/35 rows correct through the
-//! grid against 35/35 from the row. Across all six meeting shapes the fixture
-//! generator can produce, the row arm is 0% wrong and 0% unnamed
-//! (`scripts/speaker-harness.sh rows`).
+//! This source embeds each stored row's own audio and clusters the rows
+//! together. Independent local segmentation supplies different-speaker
+//! constraints only when the rows also prefer separate acoustic anchor groups.
+//! This prevents moderate similarity between two voices from merging them,
+//! without treating every noisy segmenter change as a new person. The enrolled
+//! library names the resulting clusters.
 //!
 //! # What it deliberately does not decide
 //!
@@ -31,11 +28,11 @@
 //! guards apply to its output exactly as they apply to the live engine's.
 
 use super::{RederiveError, ReplayRequest, ReplayedRow, SpeakerReplaySource};
-use crate::speaker_engine::embedder;
 use crate::speaker_engine::row_attribution::{
     admit_attribution, attribute_rows_with_library_evidence, AttributionRow, LibraryEvidence, Opts,
-    RowVerdict, ATTRIBUTION_LIMIT, SAMPLE_RATE,
+    Reason, RowVerdict, ATTRIBUTION_LIMIT, SAMPLE_RATE,
 };
+use crate::speaker_engine::{embedder, segmentation};
 
 /// The offline replay.
 pub struct RowAnchoredReplay;
@@ -55,6 +52,15 @@ impl SpeakerReplaySource for RowAnchoredReplay {
             negatives: &request.profile_negatives,
         };
         admit_attribution(request.finals.len(), library).map_err(attribution_error)?;
+
+        let segmentation_path = segmentation::segmentation_model_path()
+            .filter(|path| path.is_file())
+            .ok_or_else(|| {
+                RederiveError::new(
+                    "model_missing",
+                    "The acoustic turn model is not installed. The transcript is unchanged.",
+                )
+            })?;
 
         // No embedder, no opinion. Saying so is important: returning "nothing
         // changed" here would read to the reader as "the fix does not help this
@@ -112,11 +118,20 @@ impl SpeakerReplaySource for RowAnchoredReplay {
             return Err(RederiveError::new("cancelled", "Stopped before deciding."));
         }
 
+        let segmenter =
+            segmentation::PyannoteSegmenter::load(&segmentation_path).map_err(|error| {
+                log::warn!("[rederive] acoustic turn model load failed: {error}");
+                RederiveError::new(
+                    "model_unreadable",
+                    "The acoustic turn model could not be loaded. The transcript is unchanged.",
+                )
+            })?;
         let verdicts = attribute_rows_with_library_evidence(
             &pcm,
             &rows,
             library,
             &embedder,
+            &segmenter,
             Opts::default(),
             cancelled,
         )
@@ -129,7 +144,10 @@ fn attribution_error(error: String) -> RederiveError {
     match error.as_str() {
         "cancelled" => RederiveError::new("cancelled", "Stopped during speaker attribution. The transcript is unchanged."),
         ATTRIBUTION_LIMIT => RederiveError::new(ATTRIBUTION_LIMIT, "This transcript exceeds the bounded speaker attribution work limit. The transcript is unchanged."),
-        _ => RederiveError::new("acoustic_analysis_failed", "Speaker attribution failed. The transcript is unchanged."),
+        _ => {
+            log::warn!("[rederive] speaker attribution or acoustic turn analysis failed: {error}");
+            RederiveError::new("acoustic_analysis_failed", "Speaker attribution failed. The transcript is unchanged.")
+        }
     }
 }
 
@@ -138,6 +156,29 @@ pub(crate) fn project_verdicts(
     rows: &[AttributionRow],
     verdicts: &[RowVerdict],
 ) -> Vec<ReplayedRow> {
+    let stored: std::collections::HashMap<_, _> = request
+        .finals
+        .iter()
+        .map(|row| (row.id.as_str(), row))
+        .collect();
+    let withheld: Vec<_> = rows
+        .iter()
+        .zip(verdicts)
+        .map(|(row, verdict)| {
+            stored.get(row.id.as_str()).is_some_and(|source| {
+                source.speaker_id.is_none()
+                    && matches!(
+                        source.speaker_update_reason.as_deref(),
+                        Some("acoustic_source_uncertain" | "late_acoustic_boundary_unknown")
+                    )
+                    && matches!(
+                        verdict.reason,
+                        Reason::Enclosed | Reason::Ambiguous | Reason::NoVoicedAudio
+                    )
+            })
+        })
+        .collect();
+
     // A refusal references the same replay identity as the admitted cluster,
     // even when neither has a library name. Manual labels are not recognitions.
     let cluster_ids: std::collections::HashMap<usize, String> = verdicts
@@ -176,10 +217,14 @@ pub(crate) fn project_verdicts(
         // A named cluster and an anonymous one both need a stable key, and
         // they must not collide: two rows belong to one turn when they
         // resolve to the same speaker, named or not.
-        let key = verdicts[i]
-            .speaker
-            .clone()
-            .or_else(|| verdicts[i].cluster.map(|c| format!("row-cluster-{c}")));
+        let key = (!withheld[i])
+            .then(|| {
+                verdicts[i]
+                    .speaker
+                    .clone()
+                    .or_else(|| verdicts[i].cluster.map(|c| format!("row-cluster-{c}")))
+            })
+            .flatten();
         // A row the engine formed no opinion about neither continues a turn
         // nor starts one the next row may join. Grouping on an absent owner
         // would be inventing one.
@@ -196,13 +241,18 @@ pub(crate) fn project_verdicts(
             *tally.entry(verdict.reason.as_str()).or_default() += 1;
         }
         log::info!(
-            "[rederive] row-anchored pass: {} row(s) {tally:?}",
-            verdicts.len()
+            "[rederive] row-anchored pass: {} row(s) {tally:?}; {} source-uncertain row(s) withheld",
+            verdicts.len(),
+            withheld.iter().filter(|value| **value).count()
         );
     }
 
+    // Even a key-only rewrite replaces the stored reason. Omitting this row
+    // preserves its uncertainty across repeated passes; its None key above
+    // still breaks the surrounding turn. Fresh row evidence remains writable.
     rows.iter()
         .enumerate()
+        .filter(|(i, _)| !withheld[*i])
         .map(|(i, row)| {
             let verdict = &verdicts[i];
             // A cluster with no library match still gets a stable
@@ -252,6 +302,7 @@ mod tests {
 
     fn segment(id: &str, start_ms: i64, end_ms: i64) -> TranscriptSegmentRow {
         TranscriptSegmentRow {
+            presentation: None,
             id: id.to_string(),
             meeting_id: "m".into(),
             start_ms,
@@ -394,6 +445,7 @@ mod end_to_end {
             pcm.extend_from_slice(&source[from..from + 2 * RATE]);
             let end_ms = (pcm.len() * 1000 / RATE) as i64;
             rows.push(TranscriptSegmentRow {
+                presentation: None,
                 id: format!("row-{index}"),
                 meeting_id: "m".into(),
                 start_ms,
@@ -550,3 +602,7 @@ mod end_to_end {
         assert!(replayed[1..].iter().any(|r| r.recognised_name.is_some()));
     }
 }
+
+#[cfg(test)]
+#[path = "row_replay/source_uncertainty_tests.rs"]
+mod source_uncertainty_tests;

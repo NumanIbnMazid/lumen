@@ -13,6 +13,8 @@
 //! download, evicted audio, short/quiet turns — all degrade to "no acoustic
 //! evidence", never to a blocked transcript path.
 
+mod source_correction;
+
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::{Arc, OnceLock, Weak};
@@ -220,13 +222,30 @@ static BOUNDARY_PLANNING_TEST_BARRIER: std::sync::Mutex<Option<BoundaryPlanningT
     std::sync::Mutex::new(None);
 
 #[cfg(test)]
-/// Installs the barrier and hands back the lock that makes it safe to use.
+#[must_use = "keep the scoped owner alive until the planner race assertions finish"]
+struct BoundaryPlanningTestOwner {
+    _owner: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(test)]
+impl Drop for BoundaryPlanningTestOwner {
+    fn drop(&mut self) {
+        // Also retire hooks that were never reached, including panic paths.
+        BOUNDARY_PLANNING_TEST_BARRIER
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
+    }
+}
+
+#[cfg(test)]
+/// Installs the barrier and hands back the owner that makes it safe to use.
 ///
-/// The returned guard is not decorative: `BOUNDARY_PLANNING_TEST_BARRIER` is one
+/// The returned owner is not decorative: `BOUNDARY_PLANNING_TEST_BARRIER` is one
 /// global slot, so a concurrent install overwrites this test's barrier and drops
 /// its `entered` sender — the waiting test then sees `Disconnected`, not a
 /// timeout, which reads as a product deadlock rather than as two tests
-/// colliding. Holding the guard for the test body is what prevents that, and
+/// colliding. Holding the owner for the test body is what prevents that, and
 /// returning it from here is what stops anyone forgetting to.
 fn install_boundary_planning_test_barrier(
     meeting_id: &str,
@@ -234,9 +253,11 @@ fn install_boundary_planning_test_barrier(
 ) -> (
     mpsc::Receiver<()>,
     mpsc::Sender<()>,
-    std::sync::MutexGuard<'static, ()>,
+    BoundaryPlanningTestOwner,
 ) {
-    let guard = crate::sync_util::test_boundary_planner_lock();
+    // Serialize only tests using this one hook. The planner and stop/teardown
+    // threads inside each test remain concurrent, with their original gates.
+    let owner = crate::sync_util::test_boundary_planner_lock();
     let (entered_tx, entered_rx) = mpsc::channel();
     let (release_tx, release_rx) = mpsc::channel();
     *BOUNDARY_PLANNING_TEST_BARRIER
@@ -247,7 +268,11 @@ fn install_boundary_planning_test_barrier(
         entered: entered_tx,
         release: release_rx,
     });
-    (entered_rx, release_tx, guard)
+    (
+        entered_rx,
+        release_tx,
+        BoundaryPlanningTestOwner { _owner: owner },
+    )
 }
 
 #[cfg(test)]
@@ -354,6 +379,82 @@ fn emit_speaker_heal(buffer: &LiveTranscriptBuffer) {
     }
 }
 
+/// Notifications are published after recognition has finished, including a
+/// withdrawal, which the engine reports as `None` rather than a naming event.
+#[derive(Default, Debug)]
+pub(crate) struct AcousticSpeakerUpdates {
+    updated: bool,
+    healed: bool,
+}
+
+impl AcousticSpeakerUpdates {
+    fn publish(self, buffer: &LiveTranscriptBuffer) {
+        if self.updated {
+            emit_speaker_updated(buffer);
+        }
+        if self.healed {
+            emit_speaker_heal(buffer);
+        }
+    }
+}
+
+/// Acoustic evidence arrives on its own clock. A vendor final may arrive after
+/// this context has passed, so row reassignment cannot schedule recognition.
+fn recognize_acoustic_clusters(
+    buffer: &LiveTranscriptBuffer,
+    clusters: impl IntoIterator<Item = String>,
+) -> AcousticSpeakerUpdates {
+    // Save labels before recognition can merge any of the clusters. Looking up
+    // those aliases immediately before each attempt follows the surviving
+    // cluster without creating a replacement for an orphaned id.
+    let labels: Vec<_> = clusters
+        .into_iter()
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .filter_map(|id| buffer.diarization_label_for_speaker_id(&id))
+        .collect();
+    let mut seen = std::collections::HashSet::new();
+    let mut updates = AcousticSpeakerUpdates::default();
+    for label in labels {
+        let Some(cluster) = buffer.speaker_id_by_label(&label) else {
+            continue;
+        };
+        if !seen.insert(cluster.clone()) {
+            continue;
+        }
+        // None can mean a name was withdrawn. Publish after all attempts even
+        // when none returned a new name, so clients cannot retain the old name.
+        updates.updated = true;
+        if let Some(recognition) = buffer.try_acoustic_recognition_for_cluster(&cluster) {
+            updates.healed |= recognition.merged.is_some();
+        }
+    }
+    updates
+}
+
+pub(crate) fn finish_local_acoustic_context(
+    buffer: &LiveTranscriptBuffer,
+    start_ms: i64,
+    end_ms: i64,
+    touched: impl IntoIterator<Item = String>,
+) -> AcousticSpeakerUpdates {
+    let boundary = buffer.repair_late_acoustic_boundaries();
+    let (owners, reassigned) =
+        buffer.attribute_segments_to_local_speakers_in_range(start_ms, end_ms);
+    let provider_reassigned = buffer.reconcile_provider_fragments_in_range(start_ms, end_ms);
+    // Retain recognition for row owners recovered by this sweep, including
+    // those whose evidence came from an earlier context.
+    let mut updates = recognize_acoustic_clusters(buffer, touched.into_iter().chain(owners));
+    updates.updated |= provider_reassigned > 0;
+    updates.healed |=
+        reassigned > 0 || provider_reassigned > 0 || boundary.repaired_memberships > 0;
+    if buffer.consolidate_local_first_speaker_clusters() {
+        updates.updated = true;
+        updates.healed = true;
+    }
+    updates
+}
+
 /// A voice seen once, clearly new, not yet allowed to exist (LUM-0244).
 ///
 /// The engine's pending-voice list remembers the *embedding*; the worker
@@ -419,6 +520,14 @@ fn drain_pending_first_sightings(
     pending: &mut Vec<PendingFirstSighting>,
 ) {
     if pending.is_empty() {
+        AcousticSpeakerUpdates {
+            updated: false,
+            healed: buf
+                .repair_terminal_acoustic_boundaries()
+                .repaired_memberships
+                > 0,
+        }
+        .publish(buf);
         return;
     }
     let total = pending.len();
@@ -466,13 +575,13 @@ fn drain_pending_first_sightings(
         })
         .collect();
     let mut assigned = 0usize;
-    let mut any_assigned = false;
+    let mut touched = Vec::new();
+    let mut reassigned_any = false;
     for (sighting, decision) in pending.drain(..).zip(decisions) {
         let id = match decision {
-            DrainDecision::Fold(matched) => {
-                buf.attach_embedding_to_cluster(&matched, &sighting.embedding, true);
-                Some(matched)
-            }
+            DrainDecision::Fold(matched) => buf
+                .attach_embedding_to_cluster(&matched, &sighting.embedding, true)
+                .then_some(matched),
             DrainDecision::Originate => buf.originate_pending_voice(&sighting.embedding),
             DrainDecision::Skip => None,
         };
@@ -480,28 +589,32 @@ fn drain_pending_first_sightings(
             continue;
         };
         assigned += 1;
-        any_assigned = true;
+        touched.push(id.clone());
         buf.record_local_speaker_segment(sighting.start_ms, sighting.end_ms, id.clone());
         let (_clusters, reassigned) =
             buf.attribute_segments_to_local_speakers_in_range(sighting.start_ms, sighting.end_ms);
-        if reassigned > 0 {
-            emit_speaker_heal(buf);
-        }
+        reassigned_any |= reassigned > 0;
     }
     log::info!(
         "[speaker-engine] stop-time drain: {assigned}/{total} remembered first sighting(s) recorded, {} refused (gray zone or unusable)",
         total - assigned
     );
-    if any_assigned {
-        emit_speaker_updated(buf);
-    }
+    let mut updates = recognize_acoustic_clusters(buf, touched);
+    // Repair is a required side effect even when a sighting assigned a row.
+    updates.healed |= buf
+        .repair_terminal_acoustic_boundaries()
+        .repaired_memberships
+        > 0;
+    updates.healed |= reassigned_any;
+    updates.publish(buf);
 }
 
 /// One committed final segment to embed.
 #[derive(Debug, Clone)]
 pub struct TurnJob {
-    /// Vendor diarization label, or empty when the vendor gave none (the turn
-    /// is then clustered acoustically and bound back by `segment_id`).
+    /// Epoch-scoped engine alias for the vendor diarization label, or empty
+    /// when the vendor gave none (the turn is then clustered acoustically and
+    /// bound back by `segment_id`). Legacy callers may use unscoped labels.
     pub label: String,
     /// The committed segment this turn belongs to (for label-less late binding).
     pub segment_id: String,
@@ -1314,6 +1427,7 @@ fn worker_loop(
     // one or two contexts after its first, and this list is what lets the
     // first sighting's rows heal when the voice is finally born.
     let mut pending_first_sightings: Vec<PendingFirstSighting> = Vec::new();
+    let mut source_corrections = source_correction::SourceCorrections::default();
     while let Some(input) =
         receive_next_work_or_plan(&rx, &priority_rx, &boundary_rx, boundary_planner.results())
     {
@@ -1334,6 +1448,9 @@ fn worker_loop(
                     debug_assert!(receipt.operation_count <= 2);
                     debug_assert!(receipt.row_swaps <= 64);
                     debug_assert!(receipt.attempt <= 1);
+                    // Allocating text/ledger repair stays outside the sealed commit.
+                    let late_repaired =
+                        buf.repair_late_acoustic_boundaries().repaired_memberships > 0;
                     let advisory_current = buf
                         .turn_tap_stream_end_for_boundary_planner()
                         .is_some_and(|clock_ms| {
@@ -1346,7 +1463,7 @@ fn worker_loop(
                             Arc::downgrade(&buf),
                         );
                     }
-                    if advisory_current && receipt.notify_heal {
+                    if advisory_current && (receipt.notify_heal || late_repaired) {
                         crate::transcription::live_common::submit_boundary_advisory(
                             crate::transcription::live_common::BoundaryAdvisory::SpeakerHeal,
                             result.job.generation,
@@ -1392,6 +1509,7 @@ fn worker_loop(
                 // context, followed by the drain barrier the caller waits on.
                 if let Some(buf) = buffer.upgrade() {
                     drain_pending_first_sightings(&buf, &mut pending_first_sightings);
+                    source_corrections.finish_stop(&buf, &tap, (&embedder, segmenter.as_ref()));
                 }
                 continue;
             }
@@ -1504,6 +1622,10 @@ fn worker_loop(
                     );
                 }
             }
+            if finalize_pending_after_job {
+                drain_pending_first_sightings(&buf, &mut pending_first_sightings);
+                source_corrections.finish_stop(&buf, &tap, (&embedder, segmenter.as_ref()));
+            }
             acknowledge_pending_drains(&mut pending_drain_acks);
             continue;
         };
@@ -1585,6 +1707,8 @@ fn worker_loop(
         let mut dominant: Option<(usize, String)> = None; // (samples, cluster_id)
         let mut label_forked = false;
         let mut had_embedding = false;
+        let mut touched_clusters = std::collections::BTreeSet::new();
+        let mut source_candidates = Vec::new();
         // Sub-turns the segmentation model has already put together.
         //
         // `speaker_turn_spans` assigns every run in this window a local speaker,
@@ -1651,9 +1775,22 @@ fn worker_loop(
                 ranges
             };
         let Some(speaker_transition) = buf.begin_speaker_state_transition() else {
+            if finalize_pending_after_job {
+                drain_pending_first_sightings(&buf, &mut pending_first_sightings);
+                source_corrections.finish_stop(&buf, &tap, (&embedder, segmenter.as_ref()));
+            }
             acknowledge_pending_drains(&mut pending_drain_acks);
             continue;
         };
+        if !buf.provider_revision_allows_job(&job.segment_id) {
+            drop(speaker_transition);
+            if finalize_pending_after_job {
+                drain_pending_first_sightings(&buf, &mut pending_first_sightings);
+                source_corrections.finish_stop(&buf, &tap, (&embedder, segmenter.as_ref()));
+            }
+            acknowledge_pending_drains(&mut pending_drain_acks);
+            continue;
+        }
         for segmented in &ranges {
             let turn = &segmented.turn;
             let (a, b) = (turn.start, turn.end.min(pcm_16k.len()));
@@ -1666,255 +1803,48 @@ fn worker_loop(
                     consecutive_errors = 0;
                     had_embedding = true;
                     let sub_cluster = if job.label.is_empty() {
-                        // Already decided for this local speaker in this window:
-                        // fold the audio in and reuse the answer, so the group
-                        // cannot split itself across clusters.
-                        let already = group_cluster.iter().find(|(origin, _)| {
-                            segmented.origin.same_speaker_as(*origin) == Some(true)
-                        });
-                        if let Some((_, id)) = already {
-                            let id = id.clone();
-                            // The group's verdict is a PRIOR, never an override.
-                            //
-                            // Ask this turn's own audio first: `attribute_turn_to_
-                            // known_voice` matches an existing voice and can never
-                            // originate one. If it recognises somebody, that is
-                            // acoustic evidence about THIS audio and it wins —
-                            // including when it names a different person from the
-                            // group. pyannote resolves up to three speakers per
-                            // window and is not always right about which run is
-                            // whose; forcing every member onto the group's answer
-                            // made a wrong grouping outrank a correct recognition,
-                            // and speakers the engine used to identify correctly
-                            // stopped being identified at all (owner report,
-                            // 2026-08-07, Soniox).
-                            //
-                            // Only when this turn's audio says nothing — the short
-                            // or padded fragment the grouping exists for — does the
-                            // group answer for it.
-                            //
-                            // Either way the cluster learns only from audio that is
-                            // mostly this speaker's: a padded window is partly the
-                            // neighbours' voices, and folding it would trade one
-                            // mislabelled row for a permanently dragged centroid
-                            // (LUM-0192). That is why recognition and learning are
-                            // two calls here. They used to be one on the recognised
-                            // side — `attribute_turn_to_known_voice` folded its own
-                            // match — so an unmatched padded fragment was protected
-                            // while a *matched* one, the same borrowed audio, was
-                            // folded into whoever it resembled.
-                            //
-                            // "Mostly", not "only": a non-padded turn may have
-                            // survived brief interjections, so up to a bounded
-                            // share of its frames (each stretch ≤ ~0.1 s, aggregate
-                            // under a third even adversarially — segmentation.rs,
-                            // MAX_SURVIVED_OVERLAP_FRAMES) can carry a second
-                            // voice. Measured on AMI the centroid effect is nil
-                            // (confusion flat); if that ever moves, the lever is
-                            // carrying the overlapped share on the turn and
-                            // refusing to teach above a threshold, not padding.
-                            let bind = |cluster: String| {
-                                // `false` means the embedding was unusable or the
-                                // cluster was merged away on another thread since
-                                // the group decided. Either way there is nothing to
-                                // attribute, and recording a span anyway would
-                                // point the timeline at a dead or unearned identity.
-                                buf.attach_embedding_to_cluster(
-                                    &cluster,
-                                    &embedding,
-                                    !turn.is_padded(),
-                                )
-                                .then_some(cluster)
-                            };
-                            // The group's prior verdict — from a sibling that
-                            // did not need to borrow another voice — stays
-                            // authoritative instead of being overridable by
-                            // this turn's own audio when that audio is not
-                            // trustworthy (LUM-0265; see
-                            // `acoustic_candidate_for_turn`).
-                            match acoustic_candidate_for_turn(&buf, &embedding, turn) {
-                                Some(recognised) => bind(recognised),
-                                None => bind(id),
-                            }
-                        } else {
-                            // A padded window is partly the neighbours' voices, so it
-                            // may recognise someone but must not declare a new person
-                            // (LUM-0192).
-                            let decided = if turn.is_padded() {
-                                // pyannote already told us, inside this same window,
-                                // that a sibling now bound to a different cluster is
-                                // NOT this speaker. A padded window borrows exactly
-                                // that sibling's audio, so acoustic resemblance to
-                                // their cluster is what padding produces by
-                                // construction, not evidence about who this is.
-                                //
-                                // `acoustic_candidate_for_turn` additionally refuses
-                                // the recognition attempt outright when the window
-                                // crossed into a DIFFERENT local speaker's frames
-                                // (LUM-0265) — the cannot-link origination door below
-                                // is untouched, since it can only mint a NEW cluster,
-                                // and only when pyannote's own verdict says so.
-                                let candidate = acoustic_candidate_for_turn(&buf, &embedding, turn);
-                                let refused = refuse_match_bound_to_a_cannot_link_sibling(
-                                    candidate,
-                                    segmented.origin,
-                                    &group_cluster,
-                                );
-                                // Recognition found nobody it may keep — either
-                                // no match at all, or only the sibling it must
-                                // not borrow. Try the ORIGINATION door instead of
-                                // giving up: when pyannote's own verdict for
-                                // THIS turn, against a sibling already decided in
-                                // this SAME window, is a genuine cannot-link,
-                                // that verdict stands in for the second acoustic
-                                // sighting `attribute_turn_to_known_voice` can
-                                // never demand on its own (see the two "Known
-                                // risk" paragraphs on `attribute_turn_with_
-                                // cannot_link`'s doc comment before touching
-                                // this). `cannot_link_verdict_from_group` can
-                                // only ever produce `Some(false)` or `None` —
-                                // never `Some(true)` — so this call site cannot
-                                // spell a must-link or an absent opinion as a
-                                // cannot-link.
-                                //
-                                // The retry re-runs the identical nearest-cluster
-                                // search against `st.clusters`, which nothing
-                                // between the two calls mutates, so a refused
-                                // match resurfaces unchanged and must be refused
-                                // again here — this is what stops a wrong
-                                // recognition from slipping back in through the
-                                // origination door rather than being redundant
-                                // with the refusal above.
-                                //
-                                // Cluster state only, though: whenever this retry
-                                // goes on to originate, `attribute_turn_to_
-                                // known_voice` above has already reached
-                                // `EngineState::corroborate_pending_voice` on
-                                // this same embedding (same `distinct` verdict,
-                                // its own `cannot_link` is hardcoded `false`) and
-                                // pushed it onto `pending_voices`. The retry then
-                                // originates through `cannot_link`, which
-                                // short-circuits past the second
-                                // `corroborate_pending_voice` call and never
-                                // drains that push — this caller hits the
-                                // "short-circuiting never drains the pending
-                                // sighting" Known risk on `attribute_turn_with_
-                                // cannot_link`'s doc comment on every cannot-link
-                                // origination, not only sometimes.
-                                refused.or_else(|| {
-                                    attribute_padded_turn_via_cannot_link_door(
-                                        &buf,
-                                        &embedding,
-                                        segmented.origin,
-                                        &group_cluster,
-                                    )
-                                })
-                            } else {
-                                // LUM-0244: unpadded origination is gated on
-                                // corroboration now — one odd window (a mixed
-                                // boundary, a cough) no longer mints a phantom
-                                // `A{n}` that lives for the rest of the
-                                // meeting. A genuinely new voice speaks again
-                                // one context later and originates then, and
-                                // this first sighting's span is re-pointed to
-                                // the cluster at that moment instead of
-                                // staying "Unknown speaker" forever.
-                                match buf.assign_turn_acoustically_corroborated(&embedding) {
-                                    crate::speaker_engine::AcousticAssignment::Matched(id) => {
-                                        Some(id)
-                                    }
-                                    crate::speaker_engine::AcousticAssignment::Originated(id) => {
-                                        if let Some(sighting) =
-                                            take_corroborating_sighting(
-                                                &mut pending_first_sightings,
-                                                &embedding,
-                                            )
-                                        {
-                                            // The born cluster must not start
-                                            // life at one observation when the
-                                            // voice was already heard twice:
-                                            // fold the corroborated first
-                                            // sighting in, so the cluster
-                                            // carries the same evidence it
-                                            // would have had without the gate
-                                            // — the authority-grade bars (and
-                                            // the acoustically-distinct
-                                            // promotion escape) measure it
-                                            // fairly.
-                                            buf.attach_embedding_to_cluster(
-                                                &id,
-                                                &sighting.embedding,
-                                                true,
-                                            );
-                                            buf.record_local_speaker_segment(
-                                                sighting.start_ms,
-                                                sighting.end_ms,
-                                                id.clone(),
-                                            );
-                                            let (_clusters, reassigned) = buf
-                                                .attribute_segments_to_local_speakers_in_range(
-                                                    sighting.start_ms, sighting.end_ms,
-                                                );
-                                            if reassigned > 0 {
-                                                emit_speaker_heal(&buf);
-                                            }
-                                        }
-                                        Some(id)
-                                    }
-                                    crate::speaker_engine::AcousticAssignment::PendingFirstSighting => {
-                                        remember_first_sighting(
-                                            &mut pending_first_sightings,
-                                            PendingFirstSighting {
-                                                embedding: embedding.clone(),
-                                                start_ms: acoustic_start_ms + (a as i64) / 16,
-                                                end_ms: acoustic_start_ms + (b as i64) / 16,
-                                            },
-                                        );
-                                        buf.record_unresolved_local_speaker_segment(
-                                            acoustic_start_ms + (a as i64) / 16,
-                                            acoustic_start_ms + (b as i64) / 16,
-                                        );
-                                        None
-                                    }
-                                    crate::speaker_engine::AcousticAssignment::Refused => {
-                                        // The gray zone can never name this
-                                        // speaker, but the segmenter and the
-                                        // embedder agree someone spoke here —
-                                        // the same unresolved marker the
-                                        // padded neither-door path records.
-                                        buf.record_unresolved_local_speaker_segment(
-                                            acoustic_start_ms + (a as i64) / 16,
-                                            acoustic_start_ms + (b as i64) / 16,
-                                        );
-                                        None
-                                    }
-                                }
-                            };
-                            if let Some(id) = decided.clone() {
-                                group_cluster.push((segmented.origin, id));
-                            } else if turn.is_padded() {
-                                // Neither door named this speaker, but the
-                                // segmenter and the embedder agree someone
-                                // spoke here. Record that much rather than
-                                // dropping the span outright — see
-                                // `record_unresolved_local_speaker_segment`.
-                                buf.record_unresolved_local_speaker_segment(
-                                    acoustic_start_ms + (a as i64) / 16,
-                                    acoustic_start_ms + (b as i64) / 16,
-                                );
-                            }
-                            decided
-                        }
+                        resolve_local_group_turn(
+                            &buf,
+                            &embedding,
+                            turn,
+                            segmented.origin,
+                            &group_cluster,
+                            &mut pending_first_sightings,
+                            (
+                                acoustic_start_ms + (a as i64) / 16,
+                                acoustic_start_ms + (b as i64) / 16,
+                            ),
+                        )
                     } else {
-                        buf.observe_turn_embedding_for_label(&job.label, &embedding)
-                            .map(|o| {
-                                if o.forked {
-                                    label_forked = true;
-                                }
-                                o.cluster_id
-                            })
+                        source_correction::observe_labelled_source(
+                            &buf,
+                            &speaker_transition,
+                            &job,
+                            acoustic_start_ms,
+                            turn,
+                            &embedding,
+                            &mut source_corrections,
+                        )
+                        .map(|o| {
+                            if o.forked {
+                                label_forked = true;
+                            }
+                            o.cluster_id
+                        })
                     };
                     if let Some(cluster_id) = sub_cluster {
+                        if turn.is_padded() && source_candidates.len() < MAX_PENDING_FIRST_SIGHTINGS
+                        {
+                            source_candidates.push((*turn, cluster_id.clone()));
+                        }
+                        if job.label.is_empty() {
+                            remember_group_identity(
+                                &mut group_cluster,
+                                segmented.origin,
+                                &cluster_id,
+                            );
+                        }
+                        touched_clusters.insert(cluster_id.clone());
                         // Queue this single-speaker sub-turn for the local speaker
                         // timeline (LUM-0073a1) — the source of truth for
                         // local-first attribution (Track A). pcm_16k is 16 kHz, so
@@ -1958,6 +1888,15 @@ fn worker_loop(
                         // them here would silently lose attribution that the
                         // pre-batching code had already recorded.
                         flush_spans(&buf, &mut pending_spans);
+                        drop(speaker_transition);
+                        if finalize_pending_after_job {
+                            drain_pending_first_sightings(&buf, &mut pending_first_sightings);
+                            source_corrections.finish_stop(
+                                &buf,
+                                &tap,
+                                (&embedder, segmenter.as_ref()),
+                            );
+                        }
                         acknowledge_pending_drains(&mut pending_drain_acks);
                         return;
                     }
@@ -1969,6 +1908,10 @@ fn worker_loop(
         drop(speaker_transition);
 
         if !had_embedding {
+            if finalize_pending_after_job {
+                drain_pending_first_sightings(&buf, &mut pending_first_sightings);
+                source_corrections.finish_stop(&buf, &tap, (&embedder, segmenter.as_ref()));
+            }
             acknowledge_pending_drains(&mut pending_drain_acks);
             continue;
         }
@@ -1978,38 +1921,26 @@ fn worker_loop(
 
         // Local-first attribution (LUM-0073a2): one rolling acoustic window may
         // resolve several earlier short finals. Re-point every overlapping row
-        // and retry recognition for every local owner; provisional vendor-only
-        // clusters then lose evidence and disappear from UI/final persistence.
+        // and name every acoustically touched cluster even when the vendor has
+        // not committed its words yet. Publish only after the names settle.
         if buf.local_first() {
-            let (local_clusters, reassigned) = buf
-                .attribute_segments_to_local_speakers_in_range(acoustic_start_ms, acoustic_end_ms);
-            let provider_reassigned =
-                buf.reconcile_provider_fragments_in_range(acoustic_start_ms, acoustic_end_ms);
-            if !local_clusters.is_empty() || provider_reassigned > 0 {
-                emit_speaker_updated(&buf);
-            }
-            if reassigned > 0 || provider_reassigned > 0 {
-                emit_speaker_heal(&buf);
-            }
-            for local_cluster in local_clusters {
-                if let Some(rec) = buf.try_acoustic_recognition_for_cluster(&local_cluster) {
-                    log::info!(
-                        "[speaker-embedder] acoustically recognized '{}' (cos {:.3}, local-first)",
-                        rec.name,
-                        rec.cosine
-                    );
-                    emit_speaker_updated(&buf);
-                    if rec.merged.is_some() {
-                        emit_speaker_heal(&buf);
-                    }
-                }
-            }
-            if buf.consolidate_local_first_speaker_clusters() {
-                emit_speaker_updated(&buf);
-                emit_speaker_heal(&buf);
-            }
+            finish_local_acoustic_context(
+                &buf,
+                acoustic_start_ms,
+                acoustic_end_ms,
+                touched_clusters,
+            )
+            .publish(&buf);
+            source_corrections.finish_context(
+                &buf,
+                &tap,
+                (&embedder, segmenter.as_ref()),
+                acoustic_start_ms,
+                &source_candidates,
+            );
             if finalize_pending_after_job {
                 drain_pending_first_sightings(&buf, &mut pending_first_sightings);
+                source_corrections.finish_stop(&buf, &tap, (&embedder, segmenter.as_ref()));
             }
             acknowledge_pending_drains(&mut pending_drain_acks);
             continue;
@@ -2065,8 +1996,16 @@ fn worker_loop(
             emit_speaker_updated(&buf);
             emit_speaker_heal(&buf);
         }
+        source_corrections.finish_context(
+            &buf,
+            &tap,
+            (&embedder, segmenter.as_ref()),
+            acoustic_start_ms,
+            &source_candidates,
+        );
         if finalize_pending_after_job {
             drain_pending_first_sightings(&buf, &mut pending_first_sightings);
+            source_corrections.finish_stop(&buf, &tap, (&embedder, segmenter.as_ref()));
         }
         acknowledge_pending_drains(&mut pending_drain_acks);
     }
@@ -2077,6 +2016,7 @@ fn worker_loop(
     // already empty by the time the loop ends.
     if let Some(buf) = buffer.upgrade() {
         drain_pending_first_sightings(&buf, &mut pending_first_sightings);
+        source_corrections.finish_stop(&buf, &tap, (&embedder, segmenter.as_ref()));
     }
 }
 
@@ -2668,11 +2608,15 @@ fn apply_local_boundary_result(
     let Ok(receipt) = buffer.commit_soniox_boundary_plan(plan) else {
         return false;
     };
+    let late_repaired = buffer
+        .repair_late_acoustic_boundaries()
+        .repaired_memberships
+        > 0;
     debug_assert!(receipt.operation_count <= 2);
     debug_assert!(receipt.row_swaps <= 64);
     debug_assert!(receipt.attempt <= 1);
     #[cfg(test)]
-    if receipt.notify_updated || receipt.notify_heal {
+    if receipt.notify_updated || receipt.notify_heal || late_repaired {
         buffer.record_boundary_event_attempt_for_test();
     }
     true
@@ -2746,7 +2690,7 @@ fn exercise_paused_planner_with_real_worker_for_test(
     drop(metrics_plan);
     let boundary_epoch = request.job.boundary_epoch;
     let generation = request.job.generation;
-    let (entered, release, _planner_guard) =
+    let (entered, release, _barrier_owner) =
         install_boundary_planning_test_barrier(buffer.meeting_id(), stage);
     let (planner, plan_rx) = spawn_boundary_planner(Arc::downgrade(&buffer));
 
@@ -3771,6 +3715,159 @@ pub(crate) fn dominant_turn(
         .max_by(|a, b| (a.end.saturating_sub(a.start)).cmp(&(b.end.saturating_sub(b.start))))
 }
 
+/// Publish remembered evidence only after attachment succeeds. A refused old
+/// sighting cannot invalidate the new current turn's independent assignment.
+fn attach_remembered_sighting(
+    buf: &LiveTranscriptBuffer,
+    id: &str,
+    sighting: &PendingFirstSighting,
+) -> bool {
+    if !buf.attach_embedding_to_cluster(id, &sighting.embedding, true) {
+        buf.record_unresolved_local_speaker_segment(sighting.start_ms, sighting.end_ms);
+        return false;
+    }
+    buf.record_local_speaker_segment(sighting.start_ms, sighting.end_ms, id.to_string());
+    let (_, reassigned) =
+        buf.attribute_segments_to_local_speakers_in_range(sighting.start_ms, sighting.end_ms);
+    if reassigned > 0 {
+        emit_speaker_heal(buf);
+    }
+    true
+}
+
+/// Preserve the first sibling as the group's prior and retain every accepted
+/// override for later cannot-link exclusions. History is bounded by this job's
+/// processed runs and stores each origin/cluster pair only once.
+fn remember_group_identity(
+    groups: &mut Vec<(segmentation::TurnOrigin, String)>,
+    origin: segmentation::TurnOrigin,
+    id: &str,
+) {
+    if !groups
+        .iter()
+        .any(|(seen, known)| *seen == origin && known == id)
+    {
+        groups.push((origin, id.to_string()));
+    }
+}
+
+fn assign_unpadded_group_turn(
+    buf: &LiveTranscriptBuffer,
+    embedding: &[f32],
+    origin: segmentation::TurnOrigin,
+    groups: &[(segmentation::TurnOrigin, String)],
+) -> crate::speaker_engine::AcousticAssignment {
+    let excluded: Vec<&str> = groups
+        .iter()
+        .filter(|(sibling, _)| origin.same_speaker_as(*sibling) == Some(false))
+        .map(|(_, id)| id.as_str())
+        .collect();
+    buf.assign_corroborated_excluding(embedding, &excluded)
+}
+
+/// Apply a local run once. Clean own-speech evidence uses the ordinary typed
+/// admission path even when segmentation groups it with an earlier voice.
+/// Only a padded run may borrow a same-window prior without teaching it.
+fn resolve_local_group_turn(
+    buf: &LiveTranscriptBuffer,
+    embedding: &[f32],
+    turn: &segmentation::SpeakerTurn,
+    origin: segmentation::TurnOrigin,
+    groups: &[(segmentation::TurnOrigin, String)],
+    pending: &mut Vec<PendingFirstSighting>,
+    (start_ms, end_ms): (i64, i64),
+) -> Option<String> {
+    use crate::speaker_engine::AcousticAssignment;
+    let selected = if turn.is_padded() {
+        if let Some((_, prior)) = groups
+            .iter()
+            .find(|(sibling, _)| origin.same_speaker_as(*sibling) == Some(true))
+        {
+            bind_same_window_group_turn(buf, embedding, turn, origin, groups, prior)
+        } else {
+            refuse_match_bound_to_a_cannot_link_sibling(
+                acoustic_candidate_for_turn(buf, embedding, turn),
+                origin,
+                groups,
+            )
+            .or_else(|| attribute_padded_turn_via_cannot_link_door(buf, embedding, origin, groups))
+        }
+    } else {
+        match assign_unpadded_group_turn(buf, embedding, origin, groups) {
+            AcousticAssignment::Matched(id) => Some(id),
+            AcousticAssignment::Originated(id) => {
+                if let Some(sighting) = take_corroborating_sighting(pending, embedding) {
+                    attach_remembered_sighting(buf, &id, &sighting);
+                }
+                Some(id)
+            }
+            AcousticAssignment::PendingFirstSighting => {
+                // The general recovery queue cannot carry segmentation exclusions
+                // through later cluster merges. Leave such spans unresolved; only
+                // independent source evidence may recover them safely.
+                if !groups
+                    .iter()
+                    .any(|(sibling, _)| origin.same_speaker_as(*sibling) == Some(false))
+                {
+                    remember_first_sighting(
+                        pending,
+                        PendingFirstSighting {
+                            embedding: embedding.to_vec(),
+                            start_ms,
+                            end_ms,
+                        },
+                    );
+                }
+                None
+            }
+            AcousticAssignment::Refused => None,
+        }
+    };
+    if selected.is_none() {
+        buf.record_unresolved_local_speaker_segment(start_ms, end_ms);
+    }
+    selected
+}
+
+/// Resolve a run with an independently established same-window sibling.
+/// Contaminated embeddings may reuse that prior but never teach or veto it.
+fn bind_same_window_group_turn(
+    buf: &LiveTranscriptBuffer,
+    embedding: &[f32],
+    turn: &segmentation::SpeakerTurn,
+    origin: segmentation::TurnOrigin,
+    groups: &[(segmentation::TurnOrigin, String)],
+    prior: &str,
+) -> Option<String> {
+    if !turn.is_padded()
+        || !groups
+            .iter()
+            .any(|(sibling, id)| origin.same_speaker_as(*sibling) == Some(true) && id == prior)
+    {
+        return None;
+    }
+    let prior_conflicts = groups
+        .iter()
+        .any(|(sibling, id)| origin.same_speaker_as(*sibling) == Some(false) && id == prior);
+    if turn.embed_crossed_speaker || window_is_mostly_borrowed(turn) {
+        if prior_conflicts {
+            return None;
+        }
+        return buf.bind_borrowed_sibling(prior).then(|| prior.to_string());
+    }
+    let candidate = refuse_match_bound_to_a_cannot_link_sibling(
+        acoustic_candidate_for_turn(buf, embedding, turn),
+        origin,
+        groups,
+    );
+    if candidate.is_none() && prior_conflicts {
+        return None;
+    }
+    let chosen = candidate.as_deref().unwrap_or(prior);
+    buf.attach_embedding_to_cluster(chosen, embedding, false)
+        .then(|| chosen.to_string())
+}
+
 /// Whether a padded turn's own embedding is trustworthy enough to even
 /// ATTEMPT acoustic recognition against the session's clusters (LUM-0265).
 ///
@@ -3987,23 +4084,619 @@ mod worker_tests {
 
     use super::{
         acoustic_candidate_for_turn, apply_and_publish_local_boundary_result,
-        attribute_padded_turn_via_cannot_link_door, borrowed_window_fraction,
-        cannot_link_verdict_from_group, dominant_turn, drain_pending_first_sightings,
+        assign_unpadded_group_turn, attach_remembered_sighting,
+        attribute_padded_turn_via_cannot_link_door, bind_same_window_group_turn,
+        borrowed_window_fraction, cannot_link_verdict_from_group, dominant_turn,
+        drain_pending_first_sightings, finish_local_acoustic_context,
         install_boundary_apply_test_barrier, local_cadence_start_ms, local_context_start_ms,
         pump_local_context_clock_once, receive_next_work, record_boundary_commit_attempt,
         record_boundary_commit_outcome, record_boundary_inference_outcome,
         record_boundary_job_consumption, refuse_match_bound_to_a_cannot_link_sibling,
-        select_boundary_ranges, test_job_channel, AcousticEngineStatus, AcousticJob,
-        BoundaryCommitCounterOutcome, BoundaryInputs, EmbeddingJobSender, EmbeddingWorkerMessage,
-        LocalBoundaryEmbedding, LocalBoundaryJob, LocalContextClock, PendingFirstSighting,
-        PriorityEmbeddingWorkerMessage, TurnJob, WorkerInput, EARLY_FIRST_CONTEXT_MS,
-        MAX_BORROWED_FRACTION_FOR_IDENTITY,
+        remember_group_identity, resolve_local_group_turn, select_boundary_ranges,
+        test_job_channel, AcousticEngineStatus, AcousticJob, BoundaryCommitCounterOutcome,
+        BoundaryInputs, EmbeddingJobSender, EmbeddingWorkerMessage, LocalBoundaryEmbedding,
+        LocalBoundaryJob, LocalContextClock, PendingFirstSighting, PriorityEmbeddingWorkerMessage,
+        TurnJob, WorkerInput, EARLY_FIRST_CONTEXT_MS, MAX_BORROWED_FRACTION_FOR_IDENTITY,
     };
     use crate::live_transcript_buffer::{
         BoundaryStability, LiveTranscriptBuffer, SonioxBoundaryPipelineCounter,
     };
     use crate::speaker_engine::segmentation::{SpeakerTurn, TurnOrigin};
     use crate::speaker_engine::turn_audio::TurnAudioTap;
+
+    fn known_voice_buffer() -> (LiveTranscriptBuffer, String) {
+        let buffer = LiveTranscriptBuffer::new("recognition-scheduling".into());
+        buffer.set_local_first(true);
+        let voice = vec![1.0, 0.0, 0.0, 0.0];
+        buffer.load_profile_embeddings(vec![("profile-a".into(), voice.clone())]);
+        buffer.load_profile_names(vec![("profile-a".into(), "Person A".into())]);
+        let cluster = buffer.assign_turn_acoustically(&voice).unwrap();
+        (buffer, cluster)
+    }
+
+    fn cluster_name(buffer: &LiveTranscriptBuffer, cluster: &str) -> Option<String> {
+        buffer
+            .snapshot_speakers()
+            .into_iter()
+            .find(|speaker| speaker.id == cluster)
+            .and_then(|speaker| speaker.name)
+    }
+
+    #[test]
+    fn late_final_does_not_delay_acoustic_library_recognition() {
+        let (buffer, cluster) = known_voice_buffer();
+        assert!(buffer.snapshot_segments().is_empty());
+        buffer.record_local_speaker_segment(0, 4_000, cluster.clone());
+        let updates = finish_local_acoustic_context(&buffer, 0, 4_000, [cluster.clone()]);
+        assert_eq!(cluster_name(&buffer, &cluster).as_deref(), Some("Person A"));
+        assert!(
+            updates.updated,
+            "publish the name after recognition completes"
+        );
+        let row = buffer
+            .push_final_segment(0, 4_000, "synthetic words".into(), None, None, None)
+            .0;
+        assert_eq!(row.speaker_id.as_deref(), Some(cluster.as_str()));
+        assert_eq!(cluster_name(&buffer, &cluster).as_deref(), Some("Person A"));
+    }
+
+    #[test]
+    fn terminal_row_ownership_does_not_suppress_library_recognition() {
+        let (buffer, cluster) = known_voice_buffer();
+        let row = buffer
+            .push_final_segment(0, 4_000, "synthetic words".into(), None, None, None)
+            .0;
+        assert!(buffer.assign_segment_speaker(&row.id, &cluster, "acoustic_cluster"));
+        buffer.record_local_speaker_segment(0, 4_000, cluster.clone());
+        let before = serde_json::to_value(buffer.snapshot_segments()).unwrap();
+        let updates = finish_local_acoustic_context(&buffer, 0, 4_000, [cluster.clone()]);
+        assert_eq!(cluster_name(&buffer, &cluster).as_deref(), Some("Person A"));
+        assert!(updates.updated);
+        assert_eq!(
+            serde_json::to_value(buffer.snapshot_segments()).unwrap(),
+            before
+        );
+    }
+
+    #[test]
+    fn acoustic_recognition_still_refuses_ambiguity_and_preserves_manual_names() {
+        let (buffer, cluster) = known_voice_buffer();
+        // Equally close, distinct profiles: the ordinary runner-up gate refuses.
+        buffer.load_profile_embeddings(vec![
+            ("profile-a".into(), vec![0.8, 0.6, 0.0, 0.0]),
+            ("profile-b".into(), vec![0.8, -0.6, 0.0, 0.0]),
+        ]);
+        buffer.load_profile_names(vec![("profile-b".into(), "Person B".into())]);
+        finish_local_acoustic_context(&buffer, 0, 4_000, [cluster.clone()]);
+        assert_eq!(cluster_name(&buffer, &cluster), None);
+        assert!(buffer
+            .apply_speaker_name_if_in_buffer(&cluster, "Chosen name")
+            .is_some());
+        finish_local_acoustic_context(&buffer, 0, 4_000, [cluster.clone()]);
+        assert_eq!(
+            cluster_name(&buffer, &cluster).as_deref(),
+            Some("Chosen name")
+        );
+    }
+
+    #[test]
+    fn acoustic_name_withdrawal_requests_publication_without_a_new_name() {
+        let (buffer, cluster) = known_voice_buffer();
+        assert!(buffer
+            .try_acoustic_recognition_for_cluster(&cluster)
+            .is_some());
+        // A retained historical centroid can contradict its old automatic name.
+        // Current attachment must refuse this mixture (covered separately).
+        buffer.restore_historical_embedding_for_test(&cluster, vec![0.0, 1.0, 0.0, 0.0], 9);
+        let updates = finish_local_acoustic_context(&buffer, 0, 4_000, [cluster.clone()]);
+        assert_eq!(cluster_name(&buffer, &cluster), None);
+        assert!(updates.updated, "withdrawal must also notify the frontend");
+    }
+
+    #[test]
+    fn acoustic_recognition_merges_duplicate_owners_and_keeps_aliases_valid() {
+        let (buffer, first) = known_voice_buffer();
+        let second = buffer
+            .observe_partial_label("other-label")
+            .unwrap()
+            .cluster_id;
+        assert!(buffer.attach_embedding_to_cluster(&second, &[1.0, 0.0, 0.0, 0.0], true));
+        let first_label = buffer.diarization_label_for_speaker_id(&first).unwrap();
+        let row = buffer
+            .push_final_segment(0, 4_000, "synthetic words".into(), None, None, None)
+            .0;
+        assert!(buffer.assign_segment_speaker(&row.id, &second, "acoustic_cluster"));
+        buffer.record_local_speaker_segment(0, 4_000, second.clone());
+        let updates = finish_local_acoustic_context(
+            &buffer,
+            0,
+            4_000,
+            [first.clone(), second.clone(), first],
+        );
+        assert!(updates.updated && updates.healed);
+        let speakers = buffer.snapshot_speakers();
+        assert_eq!(speakers.len(), 1);
+        let survivor = &speakers[0];
+        assert_eq!(survivor.name.as_deref(), Some("Person A"));
+        assert_eq!(
+            buffer.speaker_id_by_label(&first_label).as_deref(),
+            Some(survivor.id.as_str())
+        );
+        assert_eq!(
+            buffer.speaker_id_by_label("other-label").as_deref(),
+            Some(survivor.id.as_str())
+        );
+        assert_eq!(
+            buffer.snapshot_segments()[0].speaker_id.as_deref(),
+            Some(survivor.id.as_str())
+        );
+        assert_eq!(
+            buffer.local_speaker_at(0, 4_000).as_deref(),
+            Some(survivor.id.as_str())
+        );
+    }
+
+    #[test]
+    fn incoming_rejected_remembered_sighting_keeps_the_current_turn_and_old_span_unresolved() {
+        let buffer = LiveTranscriptBuffer::new("remembered-refusal".into());
+        buffer.set_local_first(true);
+        let a = vec![1.0, 0.0, 0.0, 0.0];
+        let c = vec![0.7, 0.7141428, 0.0, 0.0];
+        buffer.load_profile_embeddings(vec![("a".into(), a.clone()), ("c".into(), c.clone())]);
+        let current = buffer.assign_turn_acoustically(&c).unwrap();
+        buffer.record_local_speaker_segment(2000, 4000, current.clone());
+        assert!(!attach_remembered_sighting(
+            &buffer,
+            &current,
+            &PendingFirstSighting {
+                embedding: a,
+                start_ms: 0,
+                end_ms: 2000
+            }
+        ));
+        assert!(buffer.local_speaker_at(0, 2000).is_none());
+        assert_eq!(buffer.local_speaker_at(2000, 4000), Some(current));
+    }
+
+    #[test]
+    fn incoming_unpadded_cannot_link_corroborates_gray_zone_voice_without_library() {
+        let a = vec![1.0, 0.0, 0.0, 0.0];
+        let c1 = vec![0.52, 0.85416627, 0.0, 0.0];
+        // A second independent observation in the existing corroboration band,
+        // not an identical duplicate embedding (which cannot corroborate).
+        let c2 = vec![0.52, 0.65, 0.5541661, 0.0];
+        for relation in 0..3 {
+            let buffer = LiveTranscriptBuffer::new(format!("gray-group-{relation}"));
+            let aid = buffer.assign_turn_acoustically(&a).unwrap();
+            let before = buffer.embedding_for_speaker(&aid);
+            let first = TurnOrigin {
+                window: 0,
+                local_speaker: 1,
+            };
+            let incoming = match relation {
+                0 => TurnOrigin {
+                    window: 0,
+                    local_speaker: 2,
+                },
+                1 => first,
+                _ => TurnOrigin {
+                    window: 1,
+                    local_speaker: 2,
+                },
+            };
+            let groups = vec![(first, aid.clone())];
+            let one = assign_unpadded_group_turn(&buffer, &c1, incoming, &groups);
+            let two = assign_unpadded_group_turn(&buffer, &c2, incoming, &groups);
+            if relation == 0 {
+                assert!(matches!(
+                    one,
+                    crate::speaker_engine::AcousticAssignment::PendingFirstSighting
+                ));
+                assert!(
+                    matches!(two,crate::speaker_engine::AcousticAssignment::Originated(id) if id!=aid)
+                );
+                assert_eq!(buffer.embedding_for_speaker(&aid), before);
+            } else {
+                assert!(
+                    matches!(one,crate::speaker_engine::AcousticAssignment::Matched(id) if id==aid)
+                );
+                assert!(
+                    matches!(two,crate::speaker_engine::AcousticAssignment::Matched(id) if id==aid)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn same_window_cannot_link_survives_pending_stop_drain() {
+        let buffer = Arc::new(LiveTranscriptBuffer::new(
+            "same-window-stop-exclusion".into(),
+        ));
+        let a = vec![1.0, 0.0, 0.0, 0.0];
+        let b = vec![0.0, 1.0, 0.0, 0.0];
+        let aid = buffer.assign_turn_acoustically(&a).unwrap();
+        let bid = buffer.assign_turn_acoustically(&b).unwrap();
+        let before_a = buffer.embedding_for_speaker(&aid);
+        let before_b = buffer.embedding_for_speaker(&bid);
+        let origin = TurnOrigin {
+            window: 0,
+            local_speaker: 1,
+        };
+        let other = TurnOrigin {
+            window: 0,
+            local_speaker: 2,
+        };
+        let groups = vec![(origin, aid.clone()), (other, bid.clone())];
+        let turn = SpeakerTurn {
+            start: 0,
+            end: 32000,
+            embed_start: 0,
+            embed_end: 32000,
+            embed_crossed_speaker: false,
+        };
+        let mut pending = Vec::new();
+        assert_eq!(
+            resolve_local_group_turn(&buffer, &b, &turn, origin, &groups, &mut pending, (0, 2000)),
+            None
+        );
+        assert!(
+            pending.is_empty(),
+            "cannot-link evidence must not enter unconstrained recovery"
+        );
+        assert_eq!(buffer.embedding_for_speaker(&aid), before_a);
+        assert_eq!(buffer.embedding_for_speaker(&bid), before_b);
+        // A real cluster merge retires the excluded ID before deferred work.
+        // No remembered span may then regain authority under the survivor.
+        let speakers = buffer.snapshot_speakers();
+        let target = speakers.iter().find(|row| row.id == aid).unwrap().clone();
+        let old_label = speakers
+            .iter()
+            .find(|row| row.id == bid)
+            .unwrap()
+            .label
+            .clone();
+        assert!(buffer.redirect_diarization_label_to_speaker(&old_label, target, "manual_merge"));
+        assert!(buffer.embedding_for_speaker(&bid).is_none());
+        let after_merge = buffer.embedding_for_speaker(&aid);
+        drain_pending_first_sightings(&buffer, &mut pending);
+        assert!(pending.is_empty());
+        assert_eq!(buffer.embedding_for_speaker(&aid), after_merge);
+        assert_eq!(buffer.snapshot_speakers().len(), 1);
+        assert_eq!(buffer.local_speaker_at(0, 2000), None);
+    }
+
+    #[test]
+    fn same_window_clean_continuation_keeps_the_prior() {
+        let buffer = LiveTranscriptBuffer::new("same-window-continuation".into());
+        let a = vec![1.0, 0.0, 0.0, 0.0];
+        let aid = buffer.assign_turn_acoustically(&a).unwrap();
+        let origin = TurnOrigin {
+            window: 0,
+            local_speaker: 1,
+        };
+        let groups = vec![(origin, aid.clone())];
+        let turn = SpeakerTurn {
+            start: 0,
+            end: 32000,
+            embed_start: 0,
+            embed_end: 32000,
+            embed_crossed_speaker: false,
+        };
+        assert_eq!(
+            resolve_local_group_turn(
+                &buffer,
+                &a,
+                &turn,
+                origin,
+                &groups,
+                &mut Vec::new(),
+                (0, 2000)
+            ),
+            Some(aid)
+        );
+        assert_eq!(buffer.snapshot_speakers().len(), 1);
+    }
+
+    #[test]
+    fn same_window_new_voice_does_not_teach_prior() {
+        let buffer = LiveTranscriptBuffer::new("same-window-new-voice".into());
+        let a = vec![1.0, 0.0, 0.0, 0.0];
+        let b = vec![0.0, 1.0, 0.0, 0.0];
+        let aid = buffer.assign_turn_acoustically(&a).unwrap();
+        let before = buffer.embedding_for_speaker(&aid);
+        let origin = TurnOrigin {
+            window: 0,
+            local_speaker: 1,
+        };
+        let groups = vec![(origin, aid.clone())];
+        let turn = SpeakerTurn {
+            start: 0,
+            end: 32000,
+            embed_start: 0,
+            embed_end: 32000,
+            embed_crossed_speaker: false,
+        };
+        let mut pending = Vec::new();
+        assert_eq!(
+            resolve_local_group_turn(&buffer, &b, &turn, origin, &groups, &mut pending, (0, 2000)),
+            None,
+            "a usable acoustic refusal cannot inherit the segmentation prior"
+        );
+        assert_eq!(buffer.embedding_for_speaker(&aid), before);
+        assert_eq!(
+            buffer.snapshot_speakers().len(),
+            1,
+            "one odd run must not found a person"
+        );
+        // A separately observed related voice can clear the existing corroboration
+        // policy, without learning from or renaming the original speaker.
+        let b_later = vec![0.0, 0.8, 0.6, 0.0];
+        assert_eq!(pending.len(), 1);
+        let bid = resolve_local_group_turn(
+            &buffer,
+            &b_later,
+            &turn,
+            origin,
+            &groups,
+            &mut pending,
+            (2000, 4000),
+        )
+        .unwrap();
+        assert_ne!(bid, aid);
+        assert!(pending.is_empty());
+        assert_eq!(buffer.embedding_for_speaker(&bid).unwrap().1, 2);
+        assert_eq!(buffer.local_speaker_at(0, 2000), Some(bid));
+        assert_eq!(buffer.embedding_for_speaker(&aid), before);
+    }
+
+    #[test]
+    fn incoming_same_group_override_is_excluded_for_later_other_groups_before_teaching() {
+        let buffer = LiveTranscriptBuffer::new("group-history".into());
+        let a = vec![1.0, 0.0, 0.0, 0.0];
+        let b = vec![0.0, 1.0, 0.0, 0.0];
+        let aid = buffer.assign_turn_acoustically(&a).unwrap();
+        let bid = buffer.assign_turn_acoustically(&b).unwrap();
+        let first = TurnOrigin {
+            window: 0,
+            local_speaker: 1,
+        };
+        let other = TurnOrigin {
+            window: 0,
+            local_speaker: 2,
+        };
+        let clean = SpeakerTurn {
+            start: 0,
+            end: 16000,
+            embed_start: 0,
+            embed_end: 16000,
+            embed_crossed_speaker: false,
+        };
+        let mut groups = vec![(first, aid.clone())];
+        let override_id = resolve_local_group_turn(
+            &buffer,
+            &b,
+            &clean,
+            first,
+            &groups,
+            &mut Vec::new(),
+            (0, 1000),
+        )
+        .unwrap();
+        assert_eq!(override_id, bid);
+        remember_group_identity(&mut groups, first, &override_id);
+        remember_group_identity(&mut groups, first, &override_id);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].1, aid);
+        let before = buffer.embedding_for_speaker(&bid);
+        assert!(matches!(
+            assign_unpadded_group_turn(&buffer, &b, other, &groups),
+            crate::speaker_engine::AcousticAssignment::PendingFirstSighting
+        ));
+        assert_eq!(buffer.embedding_for_speaker(&bid), before);
+    }
+
+    #[test]
+    fn incoming_refused_stop_drain_does_not_record_a_wrong_identity() {
+        let buffer = Arc::new(LiveTranscriptBuffer::new("refused-drain".into()));
+        buffer.set_local_first(true);
+        let a = vec![1.0, 0.0, 0.0, 0.0];
+        let c = vec![0.7, 0.7141428, 0.0, 0.0];
+        buffer.load_profile_embeddings(vec![("a".into(), a.clone()), ("c".into(), c.clone())]);
+        buffer.load_profile_names(vec![
+            ("a".into(), "Synthetic A".into()),
+            ("c".into(), "Synthetic C".into()),
+        ]);
+        let id = buffer.assign_turn_acoustically(&a).unwrap();
+        let mut pending = vec![PendingFirstSighting {
+            embedding: c,
+            start_ms: 0,
+            end_ms: 2000,
+        }];
+        drain_pending_first_sightings(&buffer, &mut pending);
+        assert!(buffer.local_speaker_at(0, 2000).is_none());
+        assert_eq!(buffer.snapshot_speakers().len(), 1);
+        assert!(buffer.attach_embedding_to_cluster(&id, &a, false));
+    }
+
+    #[test]
+    fn incoming_contaminated_short_turn_reuses_only_an_actual_same_window_prior() {
+        use crate::speaker_engine::segmentation::{SpeakerTurn, TurnOrigin};
+        let buffer = LiveTranscriptBuffer::new("borrowed-prior".into());
+        let a = vec![1.0, 0.0, 0.0, 0.0];
+        let c = vec![0.6, 0.8, 0.0, 0.0];
+        buffer.load_profile_embeddings(vec![("a".into(), a.clone()), ("c".into(), c.clone())]);
+        let id = buffer.assign_turn_acoustically(&a).unwrap();
+        let origin = TurnOrigin {
+            window: 0,
+            local_speaker: 1,
+        };
+        let groups = vec![(origin, id.clone())];
+        for crossed in [false, true] {
+            let turn = SpeakerTurn {
+                start: 0,
+                end: 4000,
+                embed_start: 0,
+                embed_end: 16000,
+                embed_crossed_speaker: crossed,
+            };
+            assert_eq!(
+                bind_same_window_group_turn(&buffer, &c, &turn, origin, &groups, &id),
+                Some(id.clone())
+            );
+            assert_eq!(
+                bind_same_window_group_turn(
+                    &buffer,
+                    &c,
+                    &turn,
+                    TurnOrigin {
+                        window: 1,
+                        ..origin
+                    },
+                    &groups,
+                    &id
+                ),
+                None
+            );
+        }
+        // A usable padded vector is still vetted, even though it cannot teach.
+        let clean = SpeakerTurn {
+            start: 0,
+            end: 15000,
+            embed_start: 0,
+            embed_end: 16000,
+            embed_crossed_speaker: false,
+        };
+        assert_eq!(
+            bind_same_window_group_turn(&buffer, &c, &clean, origin, &groups, &id),
+            None
+        );
+    }
+
+    #[test]
+    fn terminal_boundary_repair_runs_after_pending_sighting_reassigns_another_row() {
+        use crate::db::TranscriptLexicalEvidenceJson;
+        use crate::live_transcript_buffer::{LocalRangeEvidence, TurnEvidence};
+
+        for pending_reassigns in [false, true] {
+            let buffer = Arc::new(LiveTranscriptBuffer::new(
+                "terminal-repair-after-reassign".into(),
+            ));
+            buffer.set_local_first(true);
+            let epoch = buffer.begin_vendor_epoch("assemblyai");
+            let evidence = TurnEvidence {
+                epoch,
+                provider_token: None,
+                local_evidence: LocalRangeEvidence::None,
+                continues_previous_word: false,
+            };
+            let mixed = buffer
+                .push_final_segment_with_turn_evidence(
+                    0,
+                    4_000,
+                    "Alpha beta.".into(),
+                    None,
+                    None,
+                    None,
+                    vec![
+                        TranscriptLexicalEvidenceJson {
+                            text: "Alpha".into(),
+                            start_ms: 0,
+                            end_ms: 2_000,
+                            score: None,
+                        },
+                        TranscriptLexicalEvidenceJson {
+                            text: "beta".into(),
+                            start_ms: 2_000,
+                            end_ms: 4_000,
+                            score: None,
+                        },
+                    ],
+                    Some(&evidence),
+                )
+                .0;
+            let isolated = buffer
+                .push_final_segment_with_turn_evidence(
+                    5_000,
+                    7_000,
+                    "Another.".into(),
+                    None,
+                    None,
+                    None,
+                    vec![TranscriptLexicalEvidenceJson {
+                        text: "Another".into(),
+                        start_ms: 5_000,
+                        end_ms: 7_000,
+                        score: None,
+                    }],
+                    Some(&evidence),
+                )
+                .0;
+            let mut a = vec![0.0; 256];
+            a[0] = 1.0;
+            let aid = buffer.assign_turn_acoustically(&a).unwrap();
+            let mut b = vec![0.0; 256];
+            b[1] = 1.0;
+            let bid = buffer.originate_pending_voice(&b).unwrap();
+            buffer.record_local_speaker_segment(0, 2_000, aid.clone());
+            buffer.record_local_speaker_segment(2_000, 4_000, bid.clone());
+            let mut pending = if pending_reassigns {
+                vec![PendingFirstSighting {
+                    embedding: a,
+                    start_ms: 5_000,
+                    end_ms: 7_000,
+                }]
+            } else {
+                buffer.record_local_speaker_segment(5_000, 7_000, aid.clone());
+                Vec::new()
+            };
+            assert!(isolated.speaker_id.is_none());
+            buffer.request_soniox_boundary_stop();
+            drain_pending_first_sightings(&buffer, &mut pending);
+            let rows = buffer.snapshot_segments();
+            if pending_reassigns {
+                assert_eq!(
+                    rows.iter()
+                        .find(|row| row.id == isolated.id)
+                        .unwrap()
+                        .speaker_id
+                        .as_deref(),
+                    Some(aid.as_str()),
+                    "the independent pending sighting must assign its own row"
+                );
+            }
+            assert_eq!(rows.len(), 3, "terminal boundary repair must still split the separate mixed row when pending_reassigns={pending_reassigns}");
+            assert_eq!(rows[0].id, mixed.id);
+            assert_eq!(rows[0].speaker_id.as_deref(), Some(aid.as_str()));
+            assert_eq!(rows[1].speaker_id.as_deref(), Some(bid.as_str()));
+            assert_eq!(
+                rows.iter().map(|row| row.text.as_str()).collect::<String>(),
+                "Alpha beta.Another."
+            );
+        }
+    }
+
+    #[test]
+    fn pending_sighting_drain_names_a_known_voice_without_transcript_rows() {
+        let buffer = Arc::new(LiveTranscriptBuffer::new("drain-recognition".into()));
+        buffer.set_local_first(true);
+        let voice = vec![1.0, 0.0, 0.0, 0.0];
+        buffer.load_profile_embeddings(vec![("profile-a".into(), voice.clone())]);
+        buffer.load_profile_names(vec![("profile-a".into(), "Person A".into())]);
+        let mut pending = vec![PendingFirstSighting {
+            embedding: voice,
+            start_ms: 0,
+            end_ms: 2_000,
+        }];
+        drain_pending_first_sightings(&buffer, &mut pending);
+        assert!(pending.is_empty());
+        let speakers = buffer.snapshot_speakers();
+        assert_eq!(speakers.len(), 1);
+        assert_eq!(speakers[0].name.as_deref(), Some("Person A"));
+        assert_eq!(
+            buffer.local_speaker_at(0, 2_000).as_deref(),
+            Some(speakers[0].id.as_str())
+        );
+    }
 
     // --- LUM-0206/LUM-0161 cannot-link refusal (worker-level, no ONNX model
     // needed: `attribute_turn_to_known_voice` and `assign_turn_acoustically`
@@ -4907,12 +5600,48 @@ mod worker_tests {
     }
 
     #[test]
+    fn planning_barrier_installations_keep_scoped_exclusive_ownership() {
+        let first = super::install_boundary_planning_test_barrier(
+            "barrier-owner-first",
+            super::BoundaryPlanningPause::AfterEngineProjection,
+        );
+        let (started_tx, started_rx) = mpsc::channel();
+        let (installed_tx, installed_rx) = mpsc::channel();
+        let second = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            let owned = super::install_boundary_planning_test_barrier(
+                "barrier-owner-second",
+                super::BoundaryPlanningPause::AfterEngineProjection,
+            );
+            installed_tx.send(()).unwrap();
+            drop(owned);
+        });
+        started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert!(
+            matches!(
+                installed_rx.recv_timeout(Duration::from_millis(50)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ),
+            "a second test must not replace another test's installed pause hook"
+        );
+        assert!(
+            matches!(first.0.try_recv(), Err(mpsc::TryRecvError::Empty)),
+            "the first test's sender must remain connected until its scoped owner releases it"
+        );
+        drop(first);
+        installed_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("next test installs after the prior scoped owner drops");
+        second.join().unwrap();
+    }
+
+    #[test]
     fn atomic_boundary_one_slot_input_and_result_are_bounded_and_generation_scoped() {
         let buffer = Arc::new(LiveTranscriptBuffer::new("atomic-slots".into()));
         let request = super::boundary_planning_request_fixture(&buffer);
         let second = request.clone();
         let third = request.clone();
-        let (entered, release, _planner_guard) = super::install_boundary_planning_test_barrier(
+        let (entered, release, _barrier_owner) = super::install_boundary_planning_test_barrier(
             buffer.meeting_id(),
             super::BoundaryPlanningPause::AfterEngineProjection,
         );
@@ -5113,7 +5842,7 @@ mod worker_tests {
             let request = super::boundary_planning_request_fixture(&buffer);
             let disconnected_probe = request.clone();
             let weak = Arc::downgrade(&buffer);
-            let (entered, release, _planner_guard) =
+            let (entered, release, _barrier_owner) =
                 super::install_boundary_planning_test_barrier(buffer.meeting_id(), stage);
             let (planner, result_rx) = super::spawn_boundary_planner(weak.clone());
             assert!(planner.try_submit(request));
@@ -5175,7 +5904,7 @@ mod worker_tests {
                 if reconnect { "reconnect" } else { "stop" }
             )));
             let request = super::boundary_planning_request_fixture(&buffer);
-            let (entered, release, _planner_guard) = super::install_boundary_planning_test_barrier(
+            let (entered, release, _barrier_owner) = super::install_boundary_planning_test_barrier(
                 buffer.meeting_id(),
                 super::BoundaryPlanningPause::AfterTimelineChunk,
             );
@@ -6147,7 +6876,7 @@ mod worker_tests {
         let request = super::boundary_planning_request_fixture(&buffer);
         let boundary_epoch = request.job.boundary_epoch;
         let generation = request.job.generation;
-        let (entered, release, _planner_guard) = super::install_boundary_planning_test_barrier(
+        let (entered, release, _barrier_owner) = super::install_boundary_planning_test_barrier(
             buffer.meeting_id(),
             super::BoundaryPlanningPause::AfterEngineProjection,
         );

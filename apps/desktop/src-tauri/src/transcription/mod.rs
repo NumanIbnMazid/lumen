@@ -68,6 +68,8 @@ pub struct TranscriptSegmentEvent {
     pub language: String,
     pub speaker_id: Option<String>,
     pub turn_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub presentation: Option<crate::db::transcript_document::TranscriptPresentationJson>,
     pub owner_id: Option<String>,
     pub owner_provenance: Option<String>,
     pub assignment_reason: Option<String>,
@@ -392,7 +394,7 @@ mod kickoff_latch_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, debug_assertions))]
 mod reconnect_injector;
 
 #[cfg(test)]

@@ -21,12 +21,7 @@ import { useCloudEntitlements } from '../hooks/useCloudEntitlements.js';
 import { useHtmlMediaClock } from '../hooks/useHtmlMediaClock.js';
 import { type NoteRow, useMargins } from '../hooks/useMargins.js';
 import { useRecording, useRecordingStable } from '../hooks/useRecording.js';
-import {
-  type SessionRow,
-  formatDuration,
-  formatSessionDate,
-  useSession,
-} from '../hooks/useSessions.js';
+import { type SessionRow, formatSessionDate, useSession } from '../hooks/useSessions.js';
 import { useSpeakers } from '../hooks/useSpeakers.js';
 import { useStickySpeakerNumbering } from '../hooks/useStickySpeakerNumbering.js';
 import { useSyncStatus } from '../hooks/useSyncStatus.js';
@@ -63,7 +58,13 @@ import {
   locationStateWithoutRecapJump,
   readRecapJumpMsFromLocationState,
 } from '../lib/recapJumpNavigation.js';
+import {
+  type RecordingPhase,
+  recordingPhaseHint,
+  recordingPhaseLabel,
+} from '../lib/recordingPresentation.js';
 import { clampSeekSeconds } from '../lib/seekClamp.js';
+import { formatRecordingClock } from '../lib/sessionFormat.js';
 import { boundedMeetingTitleInput } from '../lib/sessionNameCollation.js';
 import { speakerNumberingOrder } from '../lib/speakerDisplay.js';
 import { type Sentence, groupIntoSentences, speakerColor } from '../lib/transcript.js';
@@ -90,11 +91,18 @@ const TAB_DEFINITIONS: ReadonlyArray<{ id: Tab; label: string }> = [
  * `elapsedMs` heartbeat cadence — not the whole SessionDetail page (see the
  * perf note on the page component). Mounted only while `isLive`.
  */
-const LiveElapsed = memo(function LiveElapsed() {
-  const { elapsedMs } = useRecording();
+const LiveElapsed = memo(function LiveElapsed({
+  meetingId,
+  phase,
+}: { meetingId: string; phase: RecordingPhase }) {
+  const { elapsedMs, meetingId: activeId } = useRecording();
+  const last = useRef<{ id: string; ms: number } | null>(null);
+  if (activeId === meetingId && (phase === 'recording' || phase === 'paused')) {
+    last.current = { id: meetingId, ms: elapsedMs };
+  }
   return (
     <span className="lumen-tabular-nums" style={{ color: 'var(--lumen-status-live-text)' }}>
-      {formatDuration(elapsedMs)}
+      {formatRecordingClock(last.current?.id === meetingId ? last.current.ms : null)}
     </span>
   );
 });
@@ -165,11 +173,10 @@ export function SessionDetail() {
     const s = st?.session;
     return s?.id === id ? s : undefined;
   }, [location.state, id]);
-  const { session, loading, reload } = useSession(
+  const { session, loading, reload, recordingPhase, finalizationError } = useSession(
     id,
     sessionSeed ? { seed: sessionSeed } : undefined
   );
-  const { meetingId: activeMeetingId, status: recordingStatus } = useRecordingStable();
   const syncSummary = useSyncStatus();
   const cloudLastSyncedAtUnixMs = syncSummary?.lastSyncedAtUnixMs ?? null;
 
@@ -199,9 +206,9 @@ export function SessionDetail() {
   );
 
   const isLive =
-    !!id &&
-    activeMeetingId === id &&
-    (recordingStatus === 'recording' || recordingStatus === 'paused');
+    recordingPhase === 'recording' ||
+    recordingPhase === 'paused' ||
+    recordingPhase === 'finalizing';
 
   // Recap (Summary) is the default tab during live capture, so the Echo tab —
   // and the only `LiveTranscript` subscriber on this page — is usually
@@ -464,19 +471,12 @@ export function SessionDetail() {
                 {displayTitle}
               </h1>
             )}
-            {isLive && (
-              <span className="lumen-pill lumen-pill-live gap-1.5 px-2.5 py-1 text-[11px]">
-                <span className="relative flex h-1.5 w-1.5">
-                  <span
-                    className="absolute inset-0 animate-ping rounded-full opacity-75"
-                    style={{ backgroundColor: 'var(--lumen-status-live-text)' }}
-                  />
-                  <span
-                    className="relative h-1.5 w-1.5 rounded-full"
-                    style={{ backgroundColor: 'var(--lumen-status-live-text)' }}
-                  />
-                </span>
-                Live
+            {(isLive || recordingPhase === 'failed') && (
+              <span
+                className={`lumen-pill ${recordingPhase === 'recording' ? 'lumen-pill-live' : 'lumen-pill-warn'} gap-1.5 px-2.5 py-1 text-[11px]`}
+                title={recordingPhaseHint[recordingPhase]}
+              >
+                {recordingPhaseLabel[recordingPhase]}
               </span>
             )}
             {!isLive && session.status === 'interrupted' && !inTrash ? (
@@ -532,6 +532,13 @@ export function SessionDetail() {
               <MeetingOrganisation meetingId={id} />
             </div>
           )}
+          {recordingPhase === 'paused' ||
+          recordingPhase === 'finalizing' ||
+          recordingPhase === 'failed' ? (
+            <output className="block text-xs" style={{ color: 'var(--lumen-text-secondary)' }}>
+              {finalizationError || recordingPhaseHint[recordingPhase]}
+            </output>
+          ) : null}
           {/* Overview bar — the session's key properties as a scannable glass
               strip, carrying the bento language onto the reading surface. */}
           <div className="glass mt-1.5 flex flex-wrap items-center gap-x-8 gap-y-3 rounded-2xl px-5 py-3">
@@ -544,7 +551,7 @@ export function SessionDetail() {
                 the ticking elapsed timer instead of a frozen "Length". */}
             {isLive ? (
               <OverviewStat label="Elapsed">
-                <LiveElapsed />
+                <LiveElapsed meetingId={id ?? ''} phase={recordingPhase} />
               </OverviewStat>
             ) : session.durationMs != null ? (
               <OverviewStat label="Length">
@@ -552,7 +559,7 @@ export function SessionDetail() {
                   className="lumen-tabular-nums"
                   style={{ color: 'var(--lumen-text-secondary)' }}
                 >
-                  {formatDuration(session.durationMs)}
+                  {formatRecordingClock(session.durationMs)}
                 </span>
               </OverviewStat>
             ) : null}
@@ -657,6 +664,7 @@ export function SessionDetail() {
           {activeTab === 'transcript' && (
             <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
               <EchoTab
+                recordingPhase={recordingPhase}
                 meetingId={id ?? null}
                 isLive={isLive}
                 sessionTitle={displayTitle}
@@ -669,13 +677,17 @@ export function SessionDetail() {
             <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
               {/* Notes are a document too — same reading-column constraint. */}
               <div className="mx-auto w-full max-w-5xl">
-                <MarginsTab meetingId={id ?? null} isLive={isLive} />
+                <MarginsTab
+                  meetingId={id ?? null}
+                  isCapturing={recordingPhase === 'recording' || recordingPhase === 'paused'}
+                />
               </div>
             </div>
           )}
           {activeTab === 'audioPlayback' && (
             <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
               <PlaybackTab
+                recordingPhase={recordingPhase}
                 meetingId={id ?? null}
                 sessionTitle={displayTitle}
                 isLive={isLive}
@@ -771,6 +783,7 @@ export function SessionDetail() {
 }
 
 function EchoTab({
+  recordingPhase,
   meetingId,
   isLive,
   sessionTitle,
@@ -779,6 +792,7 @@ function EchoTab({
 }: {
   meetingId: string | null;
   isLive: boolean;
+  recordingPhase: RecordingPhase;
   sessionTitle: string;
   cloudLastSyncedAtUnixMs?: number | null;
   onSeek: (ms: number) => void;
@@ -914,6 +928,7 @@ function EchoTab({
           activeMs={transcriptAnchorMs}
           transcriptJumpAnchorPending={transcriptJumpAnchorPending}
           isFollowingLiveRecording={isLive}
+          recordingPhase={recordingPhase}
           layout="column-fill"
           isActive={isLive}
           cloudLastSyncedAtUnixMs={cloudLastSyncedAtUnixMs ?? null}
@@ -934,6 +949,7 @@ const DECRYPT_STAGE_LABEL: Record<DecryptStage, string> = {
 };
 
 function PlaybackTab({
+  recordingPhase,
   meetingId,
   sessionTitle,
   isLive,
@@ -942,6 +958,7 @@ function PlaybackTab({
   meetingId: string | null;
   sessionTitle: string;
   isLive: boolean;
+  recordingPhase: RecordingPhase;
   cloudLastSyncedAtUnixMs?: number | null;
 }) {
   const location = useLocation();
@@ -1254,6 +1271,7 @@ function PlaybackTab({
       return;
     }
 
+    let cancelled = false;
     setLoading(true);
     setPlaybackOsPath(null);
     // Returns the path on cache hit (server-side cache) or null when the
@@ -1265,9 +1283,10 @@ function PlaybackTab({
       meetingId,
     })
       .then((result) => {
-        applyPlaybackPathResult(result);
+        if (!cancelled) applyPlaybackPathResult(result);
       })
       .catch((err) => {
+        if (cancelled) return;
         setPlaybackOsPath(null);
         setLoading(false);
         setPlaybackUnavailable({
@@ -1278,6 +1297,9 @@ function PlaybackTab({
               : ((err as Error)?.message ?? 'Could not load this recording for playback.'),
         });
       });
+    return () => {
+      cancelled = true;
+    };
   }, [meetingId, isLive, applyPlaybackPathResult]);
 
   // If decrypt never completes (wedged worker, missed event), stop spinning forever.
@@ -1577,14 +1599,7 @@ function PlaybackTab({
     [seek]
   );
 
-  const formatClock = (ms: number) => {
-    const s = Math.floor(ms / 1000);
-    const h = Math.floor(s / 3600);
-    const m = Math.floor((s % 3600) / 60);
-    const sec = s % 60;
-    if (h > 0) return `${h}:${m.toString().padStart(2, '0')}:${sec.toString().padStart(2, '0')}`;
-    return `${m.toString().padStart(2, '0')}:${sec.toString().padStart(2, '0')}`;
-  };
+  const formatClock = formatRecordingClock;
 
   const durationMsUi = tapeClock.durationMs > 0 ? tapeClock.durationMs : 1;
   const positionMsUi =
@@ -1891,7 +1906,9 @@ function PlaybackTab({
           ) : (
             <p className="text-sm" style={{ color: 'var(--lumen-text-muted)' }}>
               {isLive
-                ? 'Stop recording to play back this session’s audio.'
+                ? recordingPhase === 'finalizing'
+                  ? recordingPhaseHint.finalizing
+                  : 'Stop recording to play back this session’s audio.'
                 : 'Recording file is not available for this recording yet.'}
             </p>
           )}
@@ -1928,6 +1945,7 @@ function PlaybackTab({
               isLive && urlAnchorSig !== '' && livePlaybackTranscriptAnchorMs == null
             }
             isFollowingLiveRecording={isLive}
+            recordingPhase={recordingPhase}
             layout="column-fill"
             isActive={isLive}
             cloudLastSyncedAtUnixMs={cloudLastSyncedAtUnixMs ?? null}
@@ -2215,12 +2233,14 @@ function PlaybackLoader({
 
 function MarginsTab({
   meetingId,
-  isLive,
+  isCapturing,
 }: {
   meetingId: string | null;
-  isLive: boolean;
+  isCapturing: boolean;
 }) {
-  const { elapsedMs } = useRecording();
+  const { elapsedMs, meetingId: activeMeetingId, status } = useRecording();
+  const canAnchor =
+    isCapturing && meetingId === activeMeetingId && (status === 'recording' || status === 'paused');
   const { notes, loading, addNote, updateNote, deleteNote } = useMargins(meetingId);
   const [input, setInput] = useState('');
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -2235,9 +2255,9 @@ function MarginsTab({
     // notes anchor to the elapsed position; completed-session notes carry the
     // explicit "no anchor" sentinel instead of Date.now() (which would sort/seek
     // ~54,000 years past the recording).
-    await addNote(text, resolveNoteAnchorMs(isLive, elapsedMs));
+    await addNote(text, resolveNoteAnchorMs(canAnchor, elapsedMs));
     textareaRef.current?.focus();
-  }, [input, isLive, elapsedMs, addNote]);
+  }, [input, canAnchor, elapsedMs, addNote]);
 
   const startEdit = useCallback((note: NoteRow) => {
     setEditingId(note.id);
@@ -2267,9 +2287,9 @@ function MarginsTab({
             · {notes.length} note{notes.length === 1 ? '' : 's'}
           </span>
         )}
-        {isLive && (
+        {canAnchor && (
           <span className="text-[10px] ml-auto" style={{ color: 'var(--lumen-text-muted)' }}>
-            anchors to {formatDuration(elapsedMs)}
+            anchors to {formatRecordingClock(elapsedMs)}
           </span>
         )}
       </div>

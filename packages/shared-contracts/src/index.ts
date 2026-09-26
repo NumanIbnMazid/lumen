@@ -178,6 +178,7 @@ export { APP_USER_STATUSES, AppUser, AppUserStatus } from './app-user.js';
 export { LiveGrant } from './live-provisioning.js';
 export {
   CheckoutConfigResponse,
+  CreateLiveRateCardRequest,
   CreatePlanRevisionRequest,
   PlanTechnicalProfileUpdate,
   PublicPlansResponse,

@@ -584,6 +584,80 @@ fn spawn_past_session_reembed(
     std::thread::spawn(move || reembed_profile_from_past_recording(&db, &meeting_id, &profile_id))
 }
 
+fn enroll_speaker_acoustic(
+    db: &Arc<DbHandle>,
+    speaker_id: &str,
+    profile_id: &str,
+    buf: &crate::live_transcript_buffer::LiveTranscriptBuffer,
+    manual_meeting: Option<&str>,
+) {
+    // Once per (cluster, profile) per session: the DB save is a
+    // count-weighted merge, so re-enrolling the same live cluster (rename
+    // then link, or a repeat link) would fold its observations in twice and
+    // over-weight this one session. The claim returns false on repeats.
+    if let Some((embedding, count)) = buf.embedding_for_speaker(speaker_id) {
+        if buf.claim_acoustic_enrollment(speaker_id, profile_id) {
+            let tag = crate::speaker_engine::embedder::EMBEDDING_MODEL_TAG;
+            let saved = if let Some(meeting_id) = manual_meeting {
+                db.save_manual_speaker_acoustic_embedding(
+                    profile_id, &embedding, tag, count, meeting_id, speaker_id,
+                )
+            } else {
+                db.save_voice_profile_acoustic_embedding(profile_id, &embedding, tag, count)
+            };
+            if matches!(saved, Ok(true)) {
+                seal_voiceprint_for_sync(db, profile_id);
+                // Tell the RUNNING session about the voice it just learned
+                // (LUM-0245). The library is otherwise seeded exactly once,
+                // at record start, so without this the engine spends the
+                // rest of the meeting unable to recognise somebody the user
+                // has just named: if that person's cluster forks later — a
+                // vendor relabel, a gap, a fresh context — it comes back as
+                // another "Speaker N" while their name sits in the library.
+                //
+                // Read the merged vector back rather than reusing the
+                // cluster centroid: the DB save is a count-weighted merge
+                // across sessions, and the canonical library vector is what
+                // every other session would match against.
+                let tag = crate::speaker_engine::embedder::EMBEDDING_MODEL_TAG;
+                match db.get_voice_library_snapshot(tag) {
+                    Ok(library) => {
+                        if buf.load_voice_library(library) {
+                            log::info!("[lumen] enrolled voice library refreshed in this session");
+                        }
+                    }
+                    Err(error) => {
+                        log::warn!("[lumen] refreshing complete voice library failed: {error}")
+                    }
+                }
+            } else {
+                buf.release_acoustic_enrollment(speaker_id, profile_id);
+                if let Err(error) = saved {
+                    log::warn!("[lumen] saving acoustic voiceprint on enrollment failed: {error}");
+                }
+            }
+        }
+    }
+}
+
+/// Complete previously requested enrollment once the final acoustic queue has
+/// drained. Automatic guesses are never enrollment consent.
+pub(crate) fn retry_confirmed_acoustic_enrollments(
+    db: &Arc<DbHandle>,
+    meeting_id: &str,
+    buf: &crate::live_transcript_buffer::LiveTranscriptBuffer,
+) {
+    for speaker in buf.snapshot_speakers() {
+        if speaker.meeting_id != meeting_id || speaker.match_source != "manual" {
+            continue;
+        }
+        let Some(profile_id) = speaker.voice_profile_id.filter(|id| !id.is_empty()) else {
+            continue;
+        };
+        enroll_speaker_acoustic(db, &speaker.id, &profile_id, buf, Some(meeting_id));
+    }
+}
+
 /// Promote every stashed Speechmatics print for `speaker_id` into the voice library
 /// so the next session's `StartRecognition` enrollment can recognise this voice.
 fn enroll_speaker_voice_prints(
@@ -592,64 +666,10 @@ fn enroll_speaker_voice_prints(
     profile_id: &str,
     live_buf: Option<&crate::live_transcript_buffer::LiveTranscriptBuffer>,
 ) {
-    // Acoustic enrollment (LUM-0055): a rename/link is a user assertion that
-    // this cluster IS this person — the cluster's acoustic centroid becomes
-    // (or reinforces) the profile's canonical voiceprint. This is the
-    // vendor-neutral identity of record; the vendor prints below are only a
-    // cheap prior.
     if let Some(buf) = live_buf {
-        // Once per (cluster, profile) per session: the DB save is a
-        // count-weighted merge, so re-enrolling the same live cluster (rename
-        // then link, or a repeat link) would fold its observations in twice and
-        // over-weight this one session. The claim returns false on repeats.
-        if buf.claim_acoustic_enrollment(speaker_id, profile_id) {
-            if let Some((embedding, count)) = buf.embedding_for_speaker(speaker_id) {
-                if let Err(e) = db.save_voice_profile_acoustic_embedding(
-                    profile_id,
-                    &embedding,
-                    crate::speaker_engine::embedder::EMBEDDING_MODEL_TAG,
-                    count,
-                ) {
-                    log::warn!("[lumen] saving acoustic voiceprint on enrollment failed: {e}");
-                } else {
-                    seal_voiceprint_for_sync(db, profile_id);
-                    // Tell the RUNNING session about the voice it just learned
-                    // (LUM-0245). The library is otherwise seeded exactly once,
-                    // at record start, so without this the engine spends the
-                    // rest of the meeting unable to recognise somebody the user
-                    // has just named: if that person's cluster forks later — a
-                    // vendor relabel, a gap, a fresh context — it comes back as
-                    // another "Speaker N" while their name sits in the library.
-                    //
-                    // Read the merged vector back rather than reusing the
-                    // cluster centroid: the DB save is a count-weighted merge
-                    // across sessions, and the canonical library vector is what
-                    // every other session would match against.
-                    let tag = crate::speaker_engine::embedder::EMBEDDING_MODEL_TAG;
-                    if let Ok(rows) = db.get_voice_profile_acoustic_embeddings(tag) {
-                        if let Some((id, name, merged)) =
-                            rows.into_iter().find(|(id, _, _)| id == profile_id)
-                        {
-                            buf.load_profile_embeddings(vec![(id.clone(), merged)]);
-                            buf.load_profile_names(vec![(id, name)]);
-                            log::info!(
-                                "[lumen] enrolled voice is now live in this session's engine"
-                            );
-                        }
-                    }
-                }
-            }
-        }
-    } else {
-        // Past-session rename (LUM-0089): no live buffer means the recording has
-        // stopped, so nothing stamped the vendor-neutral voiceprint. Rebuild it
-        // from the persisted recording so this profile is recognised across
-        // vendors instead of being invisible to the acoustic matcher. Runs on a
-        // background thread so the rename command returns without blocking on the
-        // model load + decrypt + inference.
-        if let Ok(Some(meeting_id)) = db.meeting_id_for_speaker(speaker_id) {
-            drop(spawn_past_session_reembed(db, &meeting_id, profile_id));
-        }
+        enroll_speaker_acoustic(db, speaker_id, profile_id, buf, None);
+    } else if let Ok(Some(meeting_id)) = db.meeting_id_for_speaker(speaker_id) {
+        drop(spawn_past_session_reembed(db, &meeting_id, profile_id));
     }
 
     let mut identifiers = db
@@ -849,11 +869,9 @@ pub enum LineCorrectionTarget {
 ///
 /// `restrict_to_current_owner` narrows that further, to the rows in the span
 /// that currently belong to `from_speaker_id` (absent = the rows attributed to
-/// nobody). A span covering one row does not need it — the half-open bounds
-/// already spare the touching neighbours. A span covering a whole on-screen
-/// block does: a genuinely overlapping row from another speaker sits inside
-/// those bounds, and moving it would be the exact defect a correction exists
-/// to repair. Absent, it defaults false and the command behaves as before.
+/// nobody). Transcript pickers supply it for both single rows and blocks,
+/// because other speakers may overlap either range. Absent, it defaults false
+/// for callers that intentionally correct every overlapping owner.
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub fn speaker_correct_lines(
@@ -3077,9 +3095,8 @@ mod line_correction_target_tests {
         );
     }
 
-    /// The unrestricted call is what the single-row picker still sends, so its
-    /// behaviour is pinned rather than left to drift: it moves whatever the
-    /// span covers.
+    /// Explicitly unrestricted callers retain the ability to move every row
+    /// the span covers. Transcript pickers use the owner-restricted path.
     #[test]
     fn unrestricted_correction_still_moves_every_row_in_the_span() {
         let db = DbHandle::open_in_memory().expect("open in-memory DB");
@@ -3419,5 +3436,242 @@ mod enrollment_reseed_tests {
         enroll_speaker_voice_prints(&db, "spk-1", &profile, Some(&buf));
 
         assert_eq!(buf.enrolled_profile_count(), 1);
+    }
+
+    #[test]
+    fn early_enrollment_can_retry_when_acoustic_evidence_arrives() {
+        let db = Arc::new(DbHandle::open_in_memory().unwrap());
+        let buf = LiveTranscriptBuffer::new("synthetic-early-enrollment".into());
+        assert!(buf.register_manual_speaker(crate::db::SpeakerRow {
+            id: "early-speaker".into(),
+            meeting_id: "synthetic-early-enrollment".into(),
+            label: "S1".into(),
+            name: None,
+            voice_profile_id: None,
+            match_source: "unknown".into(),
+            created_at: 0,
+            updated_at: None,
+        }));
+        let profile = db.upsert_voice_profile_by_name("Synthetic A").unwrap();
+        enroll_speaker_voice_prints(&db, "early-speaker", &profile, Some(&buf));
+        assert!(db
+            .get_voice_profile_acoustic_blob(&profile)
+            .unwrap()
+            .is_none());
+        assert!(buf.attach_embedding_to_cluster("early-speaker", &[1.0, 0.0, 0.0, 0.0], true));
+        enroll_speaker_voice_prints(&db, "early-speaker", &profile, Some(&buf));
+        assert!(
+            db.get_voice_profile_acoustic_blob(&profile)
+                .unwrap()
+                .is_some(),
+            "an early rename must not consume a later valid enrollment"
+        );
+        assert_eq!(buf.enrolled_profile_count(), 1);
+    }
+
+    #[test]
+    fn failed_enrollment_can_retry_without_double_counting() {
+        let db = Arc::new(DbHandle::open_in_memory().unwrap());
+        let buf = LiveTranscriptBuffer::new("synthetic-retry-enrollment".into());
+        assert!(buf.register_manual_speaker(crate::db::SpeakerRow {
+            id: "retry-speaker".into(),
+            meeting_id: "synthetic-retry-enrollment".into(),
+            label: "S1".into(),
+            name: None,
+            voice_profile_id: None,
+            match_source: "unknown".into(),
+            created_at: 0,
+            updated_at: None,
+        }));
+        assert!(buf.attach_embedding_to_cluster("retry-speaker", &[1.0, 0.0, 0.0, 0.0], true));
+        let profile = db.upsert_voice_profile_by_name("Synthetic B").unwrap();
+        db.with_test_conn(|conn| conn.execute_batch("CREATE TRIGGER fail_test_enrollment BEFORE UPDATE OF acoustic_embedding ON voice_profile BEGIN SELECT RAISE(ABORT, 'synthetic write failure'); END;").unwrap());
+        enroll_speaker_voice_prints(&db, "retry-speaker", &profile, Some(&buf));
+        assert!(db
+            .get_voice_profile_acoustic_blob(&profile)
+            .unwrap()
+            .is_none());
+        db.with_test_conn(|conn| {
+            conn.execute_batch("DROP TRIGGER fail_test_enrollment;")
+                .unwrap()
+        });
+        enroll_speaker_voice_prints(&db, "retry-speaker", &profile, Some(&buf));
+        enroll_speaker_voice_prints(&db, "retry-speaker", &profile, Some(&buf));
+        assert!(
+            db.get_voice_profile_acoustic_blob(&profile)
+                .unwrap()
+                .is_some(),
+            "a failed write must release its enrollment reservation"
+        );
+        let count: i64 = db.with_test_conn(|conn| {
+            conn.query_row(
+                "SELECT acoustic_embedding_count FROM voice_profile WHERE id=?1",
+                [&profile],
+                |row| row.get(0),
+            )
+            .unwrap()
+        });
+        assert_eq!(
+            count, 1,
+            "successful retry and repeat must count the source once"
+        );
+    }
+
+    #[test]
+    fn missing_profile_does_not_consume_an_enrollment_reservation() {
+        let db = Arc::new(DbHandle::open_in_memory().unwrap());
+        let buf = LiveTranscriptBuffer::new("synthetic-profile-retry".into());
+        assert!(buf.register_manual_speaker(crate::db::SpeakerRow {
+            id: "retry-speaker".into(),
+            meeting_id: "synthetic-profile-retry".into(),
+            label: "S1".into(),
+            name: None,
+            voice_profile_id: None,
+            match_source: "unknown".into(),
+            created_at: 0,
+            updated_at: None,
+        }));
+        assert!(buf.attach_embedding_to_cluster("retry-speaker", &[1.0, 0.0, 0.0, 0.0], true));
+        let profile = db.upsert_voice_profile_by_name("Synthetic C").unwrap();
+        db.with_test_conn(|conn| {
+            conn.execute(
+                "UPDATE voice_profile SET deleted_at=1 WHERE id=?1",
+                [&profile],
+            )
+            .unwrap()
+        });
+        enroll_speaker_voice_prints(&db, "retry-speaker", &profile, Some(&buf));
+        db.with_test_conn(|conn| {
+            conn.execute(
+                "UPDATE voice_profile SET deleted_at=NULL WHERE id=?1",
+                [&profile],
+            )
+            .unwrap()
+        });
+        enroll_speaker_voice_prints(&db, "retry-speaker", &profile, Some(&buf));
+        assert!(db
+            .get_voice_profile_acoustic_blob(&profile)
+            .unwrap()
+            .is_some());
+    }
+
+    #[test]
+    fn stop_retry_enrolls_only_current_manual_links_once() {
+        let db = Arc::new(DbHandle::open_in_memory().unwrap());
+        let meeting = "synthetic-stop-enroll";
+        db.insert_meeting(meeting).unwrap();
+        let buf = LiveTranscriptBuffer::new(meeting.into());
+        let mut profiles = Vec::new();
+        for (index, source) in ["manual", "voice_library", "manual"].iter().enumerate() {
+            let profile = db
+                .upsert_voice_profile_by_name(&format!("Synthetic {index}"))
+                .unwrap();
+            let row = crate::db::SpeakerRow {
+                id: format!("stop-speaker-{index}"),
+                meeting_id: meeting.into(),
+                label: format!("S{index}"),
+                name: Some(format!("Synthetic {index}")),
+                voice_profile_id: Some(profile.clone()),
+                match_source: (*source).into(),
+                created_at: 0,
+                updated_at: None,
+            };
+            db.upsert_speaker_row_for_enrollment(&row, &[]).unwrap();
+            assert!(buf.register_manual_speaker(row.clone()));
+            // Early naming has no vector; the automatic stop retry must wait.
+            retry_confirmed_acoustic_enrollments(&db, meeting, &buf);
+            assert!(db
+                .get_voice_profile_acoustic_blob(&profile)
+                .unwrap()
+                .is_none());
+            profiles.push(profile);
+        }
+        for index in 0..3 {
+            let mut vector = [0.0; 4];
+            vector[index] = 1.0;
+            assert!(buf.attach_embedding_to_cluster(
+                &format!("stop-speaker-{index}"),
+                &vector,
+                true
+            ));
+        }
+        // The buffer snapshot is stale after a manual relink in the database.
+        db.with_test_conn(|conn| {
+            conn.execute(
+                "UPDATE speaker SET voice_profile_id=?1 WHERE id='stop-speaker-2'",
+                [&profiles[0]],
+            )
+            .unwrap()
+        });
+        retry_confirmed_acoustic_enrollments(&db, "another-meeting", &buf);
+        assert!(db
+            .get_voice_profile_acoustic_blob(&profiles[0])
+            .unwrap()
+            .is_none());
+        retry_confirmed_acoustic_enrollments(&db, meeting, &buf);
+        retry_confirmed_acoustic_enrollments(&db, meeting, &buf);
+        assert!(db
+            .get_voice_profile_acoustic_blob(&profiles[0])
+            .unwrap()
+            .is_some());
+        assert!(
+            db.get_voice_profile_acoustic_blob(&profiles[1])
+                .unwrap()
+                .is_none(),
+            "an automatic guess is not enrollment consent"
+        );
+        assert!(
+            db.get_voice_profile_acoustic_blob(&profiles[2])
+                .unwrap()
+                .is_none(),
+            "a stale manual link must not teach its former profile"
+        );
+        let count: i64 = db.with_test_conn(|conn| {
+            conn.query_row(
+                "SELECT acoustic_embedding_count FROM voice_profile WHERE id=?1",
+                [&profiles[0]],
+                |row| row.get(0),
+            )
+            .unwrap()
+        });
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn concurrent_enrollment_counts_one_acoustic_source_once() {
+        let db = Arc::new(DbHandle::open_in_memory().unwrap());
+        let buf = Arc::new(LiveTranscriptBuffer::new(
+            "synthetic-concurrent-enroll".into(),
+        ));
+        assert!(buf.register_manual_speaker(crate::db::SpeakerRow {
+            id: "concurrent-speaker".into(),
+            meeting_id: "synthetic-concurrent-enroll".into(),
+            label: "S1".into(),
+            name: None,
+            voice_profile_id: None,
+            match_source: "unknown".into(),
+            created_at: 0,
+            updated_at: None,
+        }));
+        assert!(buf.attach_embedding_to_cluster("concurrent-speaker", &[1.0, 0.0, 0.0, 0.0], true));
+        let profile = db.upsert_voice_profile_by_name("Synthetic D").unwrap();
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            for _ in 0..2 {
+                scope.spawn(|| {
+                    barrier.wait();
+                    enroll_speaker_voice_prints(&db, "concurrent-speaker", &profile, Some(&buf));
+                });
+            }
+        });
+        let count: i64 = db.with_test_conn(|conn| {
+            conn.query_row(
+                "SELECT acoustic_embedding_count FROM voice_profile WHERE id=?1",
+                [&profile],
+                |row| row.get(0),
+            )
+            .unwrap()
+        });
+        assert_eq!(count, 1);
     }
 }

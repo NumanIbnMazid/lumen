@@ -70,6 +70,9 @@ use std::collections::BTreeMap;
 
 use super::embedder::SpeakerEmbedder;
 
+#[path = "row_attribution/local_separation.rs"]
+mod local_separation;
+
 /// Sample rate every input here is expected to be at. Callers resample first.
 pub const SAMPLE_RATE: usize = 16_000;
 
@@ -517,9 +520,11 @@ pub fn cohort_stats(v: &[f32], cohort: &[&[f32]], topn: usize) -> (f32, f32) {
 /// where `gates.rs` had assumed ~0.97. **The ordering transfers; the scale does
 /// not.**
 ///
-/// Normalising against a fixed cohort removes the scale. What survives is "how
-/// much more alike than typical", which is the question clustering actually
-/// wants to ask, and it is already how the online path gates a cluster match
+/// Normalising expresses the score relative to the reference cohort; it does
+/// not guarantee separation for every recording. Distinct voices can both be
+/// unusually similar relative to that cohort. Independently corroborated local
+/// speaker changes therefore remain hard exclusions even above the score bar.
+/// The online match gate also uses cohort scores
 /// ([`super::gates::MIN_COHORT_Z_FOR_CLUSTER_MATCH`]).
 pub fn asnorm(cos: f32, a: (f32, f32), b: (f32, f32)) -> f32 {
     0.5 * ((cos - a.0) / a.1 + (cos - b.0) / b.1)
@@ -646,6 +651,32 @@ pub fn attribute_rows(
     embedder: &SpeakerEmbedder,
     opts: Opts,
 ) -> Vec<RowVerdict> {
+    // Fixture callers have no acoustic turn model, so they supply no local
+    // separations: the row-audio algorithm with its admission and work budget.
+    admit_attribution(
+        rows.len(),
+        LibraryEvidence {
+            profiles: library,
+            negatives: &[],
+        },
+    )
+    .expect("fixture attribution must fit the explicit work budget");
+    let observed = observe_rows(pcm16k, rows, embedder, opts);
+    attribute_observed_rows(rows, library, opts, &observed)
+}
+
+/// Row attribution with independent acoustic turn constraints. Inference runs
+/// one bounded context or row at a time so cancellation stops further work.
+#[cfg(test)]
+pub fn attribute_rows_with_local_turns(
+    pcm16k: &[f32],
+    rows: &[AttributionRow],
+    library: &[LibraryProfile],
+    embedder: &SpeakerEmbedder,
+    segmenter: &super::segmentation::PyannoteSegmenter,
+    opts: Opts,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Vec<RowVerdict>, String> {
     attribute_rows_with_library_evidence(
         pcm16k,
         rows,
@@ -654,19 +685,22 @@ pub fn attribute_rows(
             negatives: &[],
         },
         embedder,
+        segmenter,
         opts,
-        &|| false,
+        cancelled,
     )
-    .expect("fixture attribution must fit the explicit work budget")
 }
 
 /// Saved attribution: retain the original row-audio algorithm, but refuse work
 /// beyond its budget and stop before returning any partial result on cancellation.
+/// Independent local acoustic turns only add different-speaker constraints;
+/// they never assign an owner on their own.
 pub fn attribute_rows_with_library_evidence(
     pcm16k: &[f32],
     rows: &[AttributionRow],
     library: LibraryEvidence<'_>,
     embedder: &SpeakerEmbedder,
+    segmenter: &super::segmentation::PyannoteSegmenter,
     opts: Opts,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Vec<RowVerdict>, String> {
@@ -674,8 +708,25 @@ pub fn attribute_rows_with_library_evidence(
         return Err("cancelled".into());
     }
     admit_attribution(rows.len(), library)?;
+    let separations = local_separation::collect(
+        rows,
+        pcm16k.len(),
+        |start, end| segmenter.speaker_turn_spans_with_origin(&pcm16k[start..end]),
+        cancelled,
+    )?;
     let observed = observe_rows_cancellable(pcm16k, rows, embedder, opts, cancelled)?;
-    attribute_observed_rows_cancellable(rows, library, opts, &observed, cancelled)
+    let verdicts = attribute_observed_rows_cancellable(
+        rows,
+        library,
+        opts,
+        &observed,
+        &separations,
+        cancelled,
+    )?;
+    if cancelled() {
+        return Err("cancelled".into());
+    }
+    Ok(verdicts)
 }
 
 #[derive(Clone)]
@@ -683,6 +734,17 @@ struct Observed {
     index: usize,
     embedding: Vec<f32>,
     voiced: usize,
+}
+
+#[cfg(test)]
+fn observe_rows(
+    pcm16k: &[f32],
+    rows: &[AttributionRow],
+    embedder: &SpeakerEmbedder,
+    opts: Opts,
+) -> Vec<Observed> {
+    observe_rows_cancellable(pcm16k, rows, embedder, opts, &|| false)
+        .expect("uncancellable observation cannot be cancelled")
 }
 
 fn observe_rows_cancellable(
@@ -727,11 +789,44 @@ fn observe_rows_cancellable(
     Ok(observed)
 }
 
+#[cfg(test)]
+fn attribute_observed_rows(
+    rows: &[AttributionRow],
+    library: &[LibraryProfile],
+    opts: Opts,
+    observed: &[Observed],
+) -> Vec<RowVerdict> {
+    attribute_observed_rows_with_separations(rows, library, opts, observed, &[])
+}
+
+#[cfg(test)]
+fn attribute_observed_rows_with_separations(
+    rows: &[AttributionRow],
+    library: &[LibraryProfile],
+    opts: Opts,
+    observed: &[Observed],
+    separations: &[(usize, usize)],
+) -> Vec<RowVerdict> {
+    attribute_observed_rows_cancellable(
+        rows,
+        LibraryEvidence {
+            profiles: library,
+            negatives: &[],
+        },
+        opts,
+        observed,
+        separations,
+        &|| false,
+    )
+    .expect("uncancellable constraints cannot be cancelled")
+}
+
 fn attribute_observed_rows_cancellable(
     rows: &[AttributionRow],
     library: LibraryEvidence<'_>,
     opts: Opts,
     observed: &[Observed],
+    separations: &[(usize, usize)],
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Vec<RowVerdict>, String> {
     let mut work = AttributionWork::new(cancelled);
@@ -822,9 +917,11 @@ fn attribute_observed_rows_cancellable(
             sim[i][j] = asnorm(raw, stats[i], stats[j]);
         }
     }
-    let overlaps = |a: usize, b: usize| {
-        let (x, y) = (&rows[observed[a].index], &rows[observed[b].index]);
-        rows_overlap(x, y)
+    let corroborated =
+        local_separation::corroborate(rows, observed, &sim, &stats, opts, separations, cancelled)?;
+    let cannot_link = |a: usize, b: usize| {
+        let (a, b) = (observed[a].index, observed[b].index);
+        rows_overlap(&rows[a], &rows[b]) || corroborated.conflicts(a, b)
     };
 
     // ---- 3. stage 1: found the speaker set from rows long enough to trust ---
@@ -833,9 +930,10 @@ fn attribute_observed_rows_cancellable(
     // person exists. That bar is measured, not guessed: below about two seconds
     // the same-speaker and different-speaker score distributions OVERLAP on
     // both fixtures, so a short row cannot settle the question either way. At
-    // and above it they separate cleanly — same-speaker z ≥ 2.3 against
-    // different-speaker z ≤ 1.5 on clean speech and on a degraded VoIP leg
-    // alike.
+    // and above it the original clean/VoIP fixtures separated — same-speaker
+    // z ≥ 2.3 against different-speaker z ≤ 1.5. That calibration is not a
+    // universal guarantee: independent local constraints veto unsupported
+    // merges when new voices also pass the similarity gates.
     //
     // Letting short rows found was the previous shape and it is what made a
     // five-person call render as twelve speakers: every brief row failed to
@@ -886,7 +984,7 @@ fn attribute_observed_rows_cancellable(
     let founder_labels = average_linkage_matrix_cancellable(
         &founder_sim,
         opts.found_z,
-        |i, j| overlaps(founder_set[i], founder_set[j]),
+        |i, j| cannot_link(founder_set[i], founder_set[j]),
         &mut work,
     )?;
     let mut cluster_count = founder_labels.iter().copied().max().map_or(0, |m| m + 1);
@@ -934,7 +1032,7 @@ fn attribute_observed_rows_cancellable(
         }
         if let Some((c, _)) = best_two_z(&centroids, &centroid_stats, &o.embedding, stats[k]).0 {
             work.spend(rows.len())?;
-            if row_can_join_cluster(rows, o.index, c, &verdicts) {
+            if row_can_join_cluster(rows, o.index, c, &verdicts, &corroborated) {
                 verdicts[o.index].cluster = Some(c);
             }
         }
@@ -967,7 +1065,7 @@ fn attribute_observed_rows_cancellable(
         work.spend(rows.len())?;
         if score >= opts.assign_z
             && margin >= opts.assign_z_margin
-            && row_can_join_cluster(rows, o.index, c, &verdicts)
+            && row_can_join_cluster(rows, o.index, c, &verdicts, &corroborated)
         {
             verdicts[o.index].cluster = Some(c);
             verdicts[o.index].score = score;
@@ -1002,7 +1100,7 @@ fn attribute_observed_rows_cancellable(
         let labels = average_linkage_matrix_cancellable(
             &residual_sim,
             opts.corroborate_z,
-            |i, j| overlaps(residual[i], residual[j]),
+            |i, j| cannot_link(residual[i], residual[j]),
             &mut work,
         )?;
         let groups = labels.iter().copied().max().map_or(0, |m| m + 1);
@@ -1134,7 +1232,7 @@ fn attribute_observed_rows_cancellable(
             }
             if let Some(&c) = cluster_for_profile.get(&winner) {
                 work.spend(rows.len())?;
-                if !row_can_join_cluster(rows, o.index, c, &verdicts) {
+                if !row_can_join_cluster(rows, o.index, c, &verdicts, &corroborated) {
                     membership_refusals[o.index].insert(c);
                     continue;
                 }
@@ -1358,7 +1456,7 @@ fn attribute_observed_rows_cancellable(
             });
             work.spend(rows.len().saturating_mul(3))?;
             let compatible_name = before_owner.0.as_ref().is_none_or(|owner| {
-                row_can_join_members(rows, index, &verdicts, |v| {
+                row_can_join_members(rows, index, &verdicts, &corroborated, |v| {
                     v.speaker.as_ref() == Some(owner)
                 })
             });
@@ -1366,8 +1464,8 @@ fn attribute_observed_rows_cancellable(
                 || rejected_owner
                 || before_gap < 0
                 || after_gap < 0
-                || !row_can_join_cluster(rows, index, before_owner.1, &verdicts)
-                || !row_can_join_cluster(rows, index, after_owner.1, &verdicts)
+                || !row_can_join_cluster(rows, index, before_owner.1, &verdicts, &corroborated)
+                || !row_can_join_cluster(rows, index, after_owner.1, &verdicts, &corroborated)
                 || !compatible_name
                 || before_gap > opts.neighbour_fill_gap_ms
                 || after_gap > opts.neighbour_fill_gap_ms
@@ -1433,16 +1531,20 @@ fn rows_overlap(a: &AttributionRow, b: &AttributionRow) -> bool {
     a.start_ms < b.end_ms && b.start_ms < a.end_ms
 }
 
-/// Every later membership join must retain linkage's half-open cannot-link.
+/// Every later membership join must retain linkage's cannot-link: half-open
+/// row overlap, plus any independently corroborated local speaker change.
 /// Read current verdicts so earlier short/rescued/filled rows count too.
 fn row_can_join_members(
     rows: &[AttributionRow],
     index: usize,
     verdicts: &[RowVerdict],
+    separations: &local_separation::CorroboratedSeparations,
     is_member: impl Fn(&RowVerdict) -> bool,
 ) -> bool {
     verdicts.iter().enumerate().all(|(other, verdict)| {
-        other == index || !is_member(verdict) || !rows_overlap(&rows[index], &rows[other])
+        other == index
+            || !is_member(verdict)
+            || !(rows_overlap(&rows[index], &rows[other]) || separations.conflicts(index, other))
     })
 }
 
@@ -1451,8 +1553,11 @@ fn row_can_join_cluster(
     index: usize,
     cluster: usize,
     verdicts: &[RowVerdict],
+    separations: &local_separation::CorroboratedSeparations,
 ) -> bool {
-    row_can_join_members(rows, index, verdicts, |v| v.cluster == Some(cluster))
+    row_can_join_members(rows, index, verdicts, separations, |v| {
+        v.cluster == Some(cluster)
+    })
 }
 
 /// A cluster and how well it fits, when one fits at all.
@@ -1618,6 +1723,10 @@ mod tests {
         assert_eq!(cosine(&[1.0, 0.0], &[1.0, 0.0, 0.0]), -1.0);
     }
 }
+
+#[cfg(test)]
+#[path = "row_attribution/reliability_tests.rs"]
+mod reliability_tests;
 
 #[cfg(test)]
 #[path = "row_attribution/saved_safety_tests.rs"]

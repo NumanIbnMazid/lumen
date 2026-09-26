@@ -1,0 +1,23 @@
+{
+  "runId": "20260908-speaker-provider-continuity",
+  "mode": "M1",
+  "ticket": "LUM-0288",
+  "goal": "Configurable local and vendor diarization with portable speaker identities, AssemblyAI and Muse integration, and measured desktop verification",
+  "started": "2026-09-08 19:58:43",
+  "ceilings": {
+    "maxCostUsd": 10000,
+    "maxHours": 10000,
+    "maxIterations": 500
+  },
+  "windDownAtPct": 85,
+  "baseCommit": "58f358dce7c9249473648322cc0e21ec874b58cd",
+  "models": {
+    "planningReview": "frontier",
+    "implementation": "mid",
+    "mechanical": "cheap"
+  },
+  "recordKind": "published run snapshot",
+  "snapshotDate": "2026-09-09",
+  "status": "unfinished",
+  "cost": "unmetered"
+}

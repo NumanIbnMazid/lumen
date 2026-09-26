@@ -1,6 +1,3 @@
-import { readFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import {
   CAPTURE_AUDIBLE_LEVEL,
@@ -12,6 +9,7 @@ import {
   type CaptureProgressInput,
   captureProgressState,
 } from './captureProgress.js';
+import { recordingPhaseHint } from './recordingPresentation.js';
 import { userMessageForQuotaReason } from './userFacingError.js';
 
 function state(overrides: Partial<CaptureProgressInput> = {}) {
@@ -119,12 +117,10 @@ describe('captureProgressState (LUM-0134)', () => {
   });
 
   it('keeps one vocabulary with the expanded panel placeholder', () => {
-    // Guards against the collapsed header and the panel drifting into two
-    // different sets of copy for the same wait.
-    const here = dirname(fileURLToPath(import.meta.url));
-    const panel = readFileSync(join(here, '../windows/PulseTranscriptPanel.tsx'), 'utf8');
-    expect(panel).toContain(CAPTURE_LISTENING_LABEL);
-    expect(panel).toContain(CAPTURE_FIRST_CAPTION_HINT);
+    const collapsed = state({ elapsedMs: 1_500 });
+    expect(collapsed.label).toBe(CAPTURE_LISTENING_LABEL);
+    expect(recordingPhaseHint.recording).toBe(CAPTURE_FIRST_CAPTION_HINT);
+    expect(collapsed.detail).toBe(recordingPhaseHint.recording);
   });
 });
 

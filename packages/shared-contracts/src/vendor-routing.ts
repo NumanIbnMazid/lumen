@@ -33,6 +33,7 @@ export type VendorId = z.infer<typeof VendorId>;
 export const KNOWN_VENDOR_IDS = [
   'speechmatics',
   'assemblyai',
+  'meta',
   'deepgram',
   'soniox',
   'elevenlabs',

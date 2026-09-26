@@ -179,36 +179,57 @@ fn emit_live_captions_kickoff_failure(app: &tauri::AppHandle, meeting_id: &str, 
 /// each profile's canonical embedding (powers the D-SPK-2 recognition veto +
 /// acoustic library matching) and the correction negatives (LUM-0025 —
 /// "this voice is NOT profile X" examples from past user corrections).
-/// Failures degrade to "no acoustic evidence"; they never block captions.
+/// A failed read preserves the last complete seed; a new session stays anonymous.
 fn seed_acoustic_voice_library(
     db: &Arc<DbHandle>,
     live_buffer: &Arc<crate::live_transcript_buffer::LiveTranscriptBuffer>,
 ) {
     let tag = crate::speaker_engine::embedder::EMBEDDING_MODEL_TAG;
-    match db.get_voice_profile_acoustic_embeddings(tag) {
-        Ok(rows) => {
-            if !rows.is_empty() {
-                log::info!(
-                    "[speaker-engine] seeded {} acoustic voice-library embedding(s)",
-                    rows.len()
-                );
+    match db.get_voice_library_snapshot(tag) {
+        Ok(library) => {
+            let count = library.profiles.len();
+            if live_buffer.load_voice_library(library) && count > 0 {
+                log::info!("[speaker-engine] seeded {count} complete voice-library profile(s)");
             }
-            // Names seed the acoustic-recognition path (LUM-0064); embeddings
-            // power the veto + match. Keep both from the same rows.
-            live_buffer.load_profile_names(
-                rows.iter()
-                    .map(|(pid, name, _)| (pid.clone(), name.clone()))
-                    .collect(),
-            );
-            live_buffer.load_profile_embeddings(
-                rows.into_iter().map(|(pid, _, emb)| (pid, emb)).collect(),
-            );
         }
-        Err(e) => log::warn!("[speaker-engine] loading acoustic voice library failed: {e}"),
+        Err(error) => log::warn!("[speaker-engine] loading complete voice library failed: {error}"),
     }
-    match db.list_voice_profile_negative_embeddings(tag) {
-        Ok(negatives) => live_buffer.load_profile_negative_examples(negatives),
-        Err(e) => log::warn!("[speaker-engine] loading negative examples failed: {e}"),
+}
+
+#[cfg(test)]
+mod library_seed_tests {
+    use super::*;
+
+    #[test]
+    fn failed_negative_read_does_not_publish_positive_live_authority() {
+        let db = Arc::new(DbHandle::open_in_memory().unwrap());
+        let profile = db.upsert_voice_profile_by_name("Synthetic A").unwrap();
+        db.save_voice_profile_acoustic_embedding(
+            &profile,
+            &[1.0, 0.0, 0.0, 0.0],
+            crate::speaker_engine::embedder::EMBEDDING_MODEL_TAG,
+            2,
+        )
+        .unwrap();
+        let successful = Arc::new(crate::live_transcript_buffer::LiveTranscriptBuffer::new(
+            "successful-empty-negatives".into(),
+        ));
+        seed_acoustic_voice_library(&db, &successful);
+        assert_eq!(successful.enrolled_profile_count(), 1);
+        let successful_revision = successful.acoustic_source_revision();
+
+        db.with_test_conn(|conn| {
+            conn.execute_batch("DROP TABLE voice_profile_negative_embedding")
+                .unwrap();
+        });
+        let failed = Arc::new(crate::live_transcript_buffer::LiveTranscriptBuffer::new(
+            "failed-negative-read".into(),
+        ));
+        seed_acoustic_voice_library(&db, &failed);
+        assert_eq!(failed.enrolled_profile_count(), 0);
+        seed_acoustic_voice_library(&db, &successful);
+        assert_eq!(successful.enrolled_profile_count(), 1);
+        assert_eq!(successful.acoustic_source_revision(), successful_revision);
     }
 }
 

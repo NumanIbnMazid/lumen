@@ -1,10 +1,50 @@
 # Lumen ticket status board
 
-**Updated:** 2026-09-09
+**Updated:** 2026-09-26
 
 This board is a compact status index. Detailed scope, acceptance criteria, and verification evidence live in each ticket. Repository evidence must use registered public-labelled or fully synthetic fixtures; private runtime data and raw agent handoffs are prohibited.
 
 **Rule:** Update the ticket, GitHub issue, Project fields, and this board together whenever status changes.
+
+## In Progress — Review and integration of open PRs — 2026-09-09
+
+| Ticket | Status | Priority | Outcome |
+| --- | --- | --- | --- |
+| [LUM-0291](./tickets/operations/LUM-0291-review-and-integrate-open-pull-requests.md) | In Progress | P0 | Four PRs landed (#345, #347, #348, #349); #418 is independently reviewed and #423 remains in progress. |
+
+Tracked in #424. Owner authorized billing-blocked CI override. Independent reviews found sync key/cursor, test isolation and saved-speaker issues; repairs precede merges.
+
+## In Review — Encrypted transcript recovery — 2026-09-14
+
+| Ticket | Status | Priority | Outcome |
+| --- | --- | --- | --- |
+| [LUM-0269](./tickets/cloud-platform/LUM-0269-a-reinstall-loses-every-transcript.md) | In Review | P0 | Encrypted transcript recovery landed in #345; real two-device restoration awaits QA. |
+| [LUM-0264](./tickets/cloud/LUM-0264-folders-and-tags-never-leave-this-device.md) | In Review | P1 | Folder/tag convergence landed in #347; real two-device account QA remains. |
+
+## In Progress — Configurable diarization and new speech providers — 2026-09-08
+
+| Ticket | Status | Priority | Outcome |
+| --- | --- | --- | --- |
+| [LUM-0288](./tickets/cloud-platform/LUM-0288-configurable-diarization-preserves-identities.md) | In Progress | P0 | Local and vendor diarization share permanent speaker identities and corrections. |
+| [LUM-0289](./tickets/cloud-platform/LUM-0289-assemblyai-live-transcription-diarization.md) | In Progress | P0 | AssemblyAI live transcription and diarization through managed routing. |
+
+Tracked in #420 and #421; [draft PR #423](https://github.com/NumanIbnMazid/lumen/pull/423) is based on the existing PR #418 branch. This extends reliability repair #419. Provider, identity, caption, admin inheritance and partial-unknown repairs are published. AssemblyAI direct and headless native tests completed, exposing remaining speaker-count and attribution gaps. The final driven Soniox desktop recording saved consistent rows and document, with zero word errors but four assigned voices against five references. Fourteen TypeScript and one Rust assertion still fail; hosted speaker CI is billing-blocked. No accuracy acceptance or main merge is claimed.
+
+## In Progress — Muse live provider verification — 2026-09-09
+
+| Ticket | Status | Priority | Outcome |
+| --- | --- | --- | --- |
+| [LUM-0290](./tickets/cloud-platform/LUM-0290-meta-muse-speech-to-text.md) | In Progress | P0 | Meta Muse speech-to-text through its documented API. |
+
+Tracked in #422 and draft PR #423. The adapter and reviewed protocol tests are implemented. The owner has configured the key and macOS permissions; both preflights passed and real-service verification resumes. The owner authorized review and merge of all six open PRs using local verification while hosted CI is billing-blocked.
+
+## Live speaker reliability across vendors — 2026-09-05
+
+| Ticket | Status | Priority | Outcome |
+| --- | --- | --- | --- |
+| LUM-0287 | In Progress | P0 | Redesign speaker identity and live/saved reading flow; repair repeated attribution chips and fragment breaks. Distinct-voice collapse and native acceptance remain open. |
+
+Tracked in #419. Baseline and held-out evaluation are being audited before implementation. Owner authorized real API testing and merge with recorded local parity while hosted CI is billing-blocked.
 
 ## Transcript recovery review repair — 2026-09-09
 
@@ -207,7 +247,7 @@ this queue true at once.
 
 | Ticket | Title | Track | Priority | Issue |
 | --- | --- | --- | --- | --- |
-| [LUM-0286](./tickets/desktop-quality/LUM-0286-speaker-attribution-goes-through-a-grid-instead-of-the-row.md) | Saved row attribution: PR418 integration is repairing negative-evidence and cancellation gaps; historical shape scores do not establish current native acceptance | desktop-quality | P0 | #417 |
+| [LUM-0286](./tickets/desktop-quality/LUM-0286-speaker-attribution-goes-through-a-grid-instead-of-the-row.md) | Saved row attribution: PR #418 merged as commit 447b13c7 on 2026-09-26; stays In Progress because acceptance criterion 1 (`dominant-live`) measures the live path, which is not fixed yet, and native acceptance is still open | desktop-quality | P0 | #417 |
 | [LUM-0285](./tickets/desktop-quality/LUM-0285-a-host-led-call-absorbs-a-participant.md) | Two brief speakers merge on a degraded host-led call (located: the dominant speaker is not the attractor — two low-observation clusters collapse into each other) | desktop-quality | P1 | #403 |
 | [LUM-0264](./tickets/cloud/LUM-0264-folders-and-tags-never-leave-this-device.md) | Folders and tags never leave this device (2026-09-14: PR #347 convergence repairs independently accepted; integrating onto current main; exact parity and real two-device QA pending) | cloud-platform | P1 | #334 |
 | [LUM-0269](./tickets/cloud-platform/LUM-0269-a-reinstall-loses-every-transcript.md) | A reinstall loses every transcript, and the voice library forgets everyone (root cause measured: transcript bodies have never synced since the LUM-0160 containment) | cloud-platform | P0 | #344 |

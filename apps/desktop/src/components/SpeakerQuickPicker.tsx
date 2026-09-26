@@ -62,8 +62,8 @@ type LineProps = {
    */
   lineCount?: number;
   /**
-   * Set when the span is wide enough to contain a row belonging to somebody
-   * else — a whole block, not one line. See `LineAssignOwnerRestriction`.
+   * Restrict the span to its current owner, including a null owner. Even a
+   * single line can overlap another voice. See `LineAssignOwnerRestriction`.
    */
   restrictToOwner?: boolean;
 };
@@ -363,9 +363,8 @@ export function SpeakerQuickPicker(props: SpeakerQuickPickerProps) {
    * out of this picker — picking an option and typing a name — and a guard
    * that only one of them applies is not a guard.
    *
-   * A block span can contain another speaker's overlapping row, so it names
-   * its owner. A one-row span cannot reach past its half-open bounds, and
-   * restricting it would change shipped behaviour with no defect to point at.
+   * Transcript corrections name the selected owner because both a block and
+   * a single line can overlap another speaker's row.
    */
   const ownerRestriction: LineAssignOwnerRestriction | undefined =
     props.scope === 'line' && props.restrictToOwner

@@ -12,6 +12,7 @@ import {
 import type { LanguageDetector } from '@lumen/ai-providers';
 import {
   AI_CREDIT_USD,
+  MissingRateCardError,
   VENDOR_PRICING_REFERENCE,
   buildPlanStudioSuggestions,
   buildUtilizationMarginRows,
@@ -41,6 +42,7 @@ import {
   AdvanceConfigRolloutRequest,
   BulkUserConfigOverrideRequest,
   CreateConfigRolloutRequest,
+  CreateLiveRateCardRequest,
   CreatePlanRevisionRequest,
   ManualSpeechmaticsPortalSnapshotRequest,
   ManualVendorSnapshotRequest,
@@ -100,6 +102,8 @@ import type { LlmChatRequest, LlmGateway, LlmMessage } from './providers/llm.js'
 import { SpeechmaticsBatchAdapter } from './providers/registry.js';
 import type { SpeechmaticsTokenMinter } from './providers/speechmatics.js';
 import { createRateLimiter } from './rate-limit.js';
+import { isAssemblyAiStreamingLanguage } from './relay/assemblyai-upstream.js';
+import { isMetaStreamingLanguage } from './relay/meta-upstream.js';
 import { RETENTION_POLICY, retentionCutoffMs } from './retention.js';
 import { buildAccountSummary, createBillingPortalUrl } from './services/account.js';
 import {
@@ -215,6 +219,8 @@ const ASSEMBLYAI_UNCONFIGURED_BODY = {
 
 function liveVendorConfigurationError(env: ApiEnv, vendor: string): string | null {
   if (process.env.VITEST === 'true') return null;
+  if (vendor === 'assemblyai') return env.assemblyAiApiKey ? null : 'assemblyai_unconfigured';
+  if (vendor === 'meta') return env.metaApiKey ? null : 'meta_unconfigured';
   if (vendor === 'soniox') {
     return env.sonioxApiKey ? null : 'soniox_unconfigured';
   }
@@ -962,10 +968,29 @@ export function createApp(deps: AppDeps): Hono {
         ? speechmaticsChannel('live', config.liveAccuracy.value)
         : `stt.live.${selectedLiveVendor}`;
     let attemptedVendorCount = 0;
+    let unsupportedLanguageCount = 0;
+    let unsupportedDiarizationCount = 0;
+    const selectedLanguage = body.data.language?.trim().toLowerCase();
     for (const candidateVendor of provisioningVendors) {
-      if (liveVendorConfigurationError(deps.env, candidateVendor)) continue;
       const candidate = routeSeed.find((vendor) => vendor.id === candidateVendor);
       if (!candidate) continue;
+      if (
+        selectedLanguage &&
+        selectedLanguage !== 'auto' &&
+        ((candidateVendor === 'assemblyai' && !isAssemblyAiStreamingLanguage(selectedLanguage)) ||
+          (candidateVendor === 'meta' && !isMetaStreamingLanguage(selectedLanguage)))
+      ) {
+        unsupportedLanguageCount += 1;
+        continue;
+      }
+      if (
+        config.speakerIdentitySource === 'vendor' &&
+        !candidate.capabilities.includes('diarization')
+      ) {
+        unsupportedDiarizationCount += 1;
+        continue;
+      }
+      if (liveVendorConfigurationError(deps.env, candidateVendor)) continue;
       attemptedVendorCount += 1;
       try {
         const candidateGrant = await provisionLive(
@@ -973,6 +998,8 @@ export function createApp(deps: AppDeps): Hono {
             speechmatics: deps.speechmatics,
             elevenLabsApiKey: deps.env.elevenLabsApiKey,
             sonioxApiKey: deps.env.sonioxApiKey,
+            assemblyAiApiKey: deps.env.assemblyAiApiKey,
+            metaApiKey: deps.env.metaApiKey ?? null,
             relayWssBaseUrl: deps.env.relayWssBaseUrl,
             signingPrivateKey: deps.signer.privateKey,
           },
@@ -983,6 +1010,8 @@ export function createApp(deps: AppDeps): Hono {
             userId: user.userId,
             sessionId: body.data.sessionId,
             sonioxEndpointing: config.sonioxEndpointing,
+            speakerIdentitySource: config.speakerIdentitySource,
+            language: body.data.language,
           }
         );
         if (candidateGrant.vendor !== candidateVendor) {
@@ -1003,6 +1032,25 @@ export function createApp(deps: AppDeps): Hono {
     if (!grant) {
       if (isNewSession) {
         await closeReservedLifecycle();
+      }
+      if (
+        unsupportedLanguageCount === provisioningVendors.length ||
+        unsupportedDiarizationCount === provisioningVendors.length
+      ) {
+        const languageUnsupported = unsupportedLanguageCount === provisioningVendors.length;
+        const error = languageUnsupported
+          ? 'unsupported_live_language'
+          : 'unsupported_live_diarization';
+        await recordLiveFailure(error, 422);
+        return c.json(
+          {
+            error,
+            message: languageUnsupported
+              ? 'The selected speech provider does not support this language. Choose another language or ask an administrator to change the provider.'
+              : 'The selected speech provider does not support live speaker diarization. Ask an administrator to choose local diarization or another provider.',
+          },
+          422
+        );
       }
       await finishApiCall(apiCalls, apiCtx, {
         provider: 'routing-policy',
@@ -1668,7 +1716,34 @@ export function createApp(deps: AppDeps): Hono {
       return c.json({ error: 'bad_request' }, 400);
     }
     const events = parsed.data.events.map((e) => ({ ...e, userId: user.userId }));
-    const enriched = await enrichUsageEventsForIngest(deps.store, user.userId, events);
+    let enriched: UsageEvent[];
+    try {
+      enriched = await enrichUsageEventsForIngest(deps.store, user.userId, events);
+    } catch (error) {
+      if (!(error instanceof MissingRateCardError)) throw error;
+      // No acknowledgement or partial ledger write: the desktop retains the
+      // complete batch and retries after an operator supplies verified pricing.
+      await finishApiCall(apiCalls, apiCtx, {
+        provider: 'speechmatics',
+        operation: 'usage.ingest',
+        userId: user.userId,
+        userEmail: await resolveUserEmail(deps.store, user.userId),
+        status: 'error',
+        httpStatus: 503,
+        errorCode: 'usage_rate_card_missing',
+        metadata: { vendorId: error.vendorId, sku: error.sku, eventCount: events.length },
+      });
+      c.header('Retry-After', '60');
+      return c.json(
+        {
+          error: 'usage_rate_card_missing',
+          vendorId: error.vendorId,
+          sku: error.sku,
+          retryable: true,
+        },
+        503
+      );
+    }
     const result = await deps.store.recordUsageEvents(user.userId, enriched);
     const billableSeconds = enriched.reduce((s, e) => s + (e.billableSeconds ?? 0), 0);
     const inTokens = enriched.reduce((s, e) => s + (e.inTokens ?? 0), 0);
@@ -1777,6 +1852,44 @@ export function createApp(deps: AppDeps): Hono {
     const denied = adminDenied(c, auth);
     if (denied) return denied;
     return c.json({ rateCards: await deps.store.listRateCards() });
+  });
+
+  app.post('/admin/rate-cards', async (c) => {
+    const auth = await adminUser(c.req.header('authorization'), deps);
+    const denied = adminDenied(c, auth);
+    if (denied) return denied;
+    const body = CreateLiveRateCardRequest.safeParse(await safeJson(c));
+    if (!body.success) return c.json({ error: 'bad_request' }, 400);
+    const at = now();
+    const vendor = defaultVendorSeed(at).find((entry) => entry.id === body.data.provider);
+    if (!vendor?.capabilities.includes('stt.live')) {
+      return c.json({ error: 'live_provider_unsupported' }, 422);
+    }
+    const { verified: _verified, ...pricing } = body.data;
+    const card: ProviderRateCard = {
+      ...pricing,
+      id: randomUUID(),
+      effectiveFrom: at,
+      verifiedAt: at,
+    };
+    const created = await deps.store.createLiveRateCard(card, {
+      actorUserId:
+        typeof auth === 'object' && isPersistableUserId(auth.userId) ? auth.userId : null,
+      action: 'rate_card.create',
+      target: card.id,
+      detail: {
+        provider: card.provider,
+        sku: card.sku,
+        unit: card.unit,
+        unitCostUsd: card.unitCostUsd,
+        source: card.source,
+        verifiedAt: card.verifiedAt,
+      },
+    });
+    if (!created) {
+      return c.json({ error: 'rate_card_exists', provider: card.provider, sku: card.sku }, 409);
+    }
+    return c.json({ card }, 201);
   });
 
   // Vendor registry + effective routing for the operator console (LUM-0037/LUM-0043).
@@ -2281,7 +2394,7 @@ export function createApp(deps: AppDeps): Hono {
     if (pricingProblem) return c.json(pricingProblem, 409);
     const current = await deps.store.getGlobalConfigDefaults();
     const next = Object.fromEntries(
-      Object.entries({ ...current, ...body.data }).filter(([, value]) => value !== undefined)
+      Object.entries({ ...current, ...body.data }).filter(([, value]) => value != null)
     ) as Awaited<ReturnType<ControlPlaneStore['getGlobalConfigDefaults']>>;
     await deps.store.setGlobalConfigDefaults(next);
     await recordAudit(deps.store, {

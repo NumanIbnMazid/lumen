@@ -21,6 +21,18 @@ const requests: Array<{ command: string; args: Record<string, unknown>; deferred
  */
 const pageRequests = () => requests.filter((r) => r.command === 'search_meetings_page');
 
+// This unit runs in an idle browser test, not a Tauri webview. Keep the
+// event bridge asynchronous and preserve listener registration/cleanup.
+const eventCallbacks = vi.hoisted(() => new Set<(event: { payload: unknown }) => void>());
+vi.mock('@tauri-apps/api/event', () => ({
+  listen: vi.fn(async (_name: string, callback: (event: { payload: unknown }) => void) => {
+    eventCallbacks.add(callback);
+    return () => {
+      eventCallbacks.delete(callback);
+    };
+  }),
+}));
+
 vi.mock('@tauri-apps/api/core', () => ({
   invoke: vi.fn((command: string, args: Record<string, unknown>) => {
     // The organisation lists resolve immediately and empty: they are not what
@@ -96,6 +108,7 @@ beforeEach(() => {
 
 afterEach(() => {
   act(() => root.unmount());
+  expect(eventCallbacks.size).toBe(0);
   container.remove();
   vi.clearAllMocks();
 });

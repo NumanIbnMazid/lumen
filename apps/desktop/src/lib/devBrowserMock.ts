@@ -451,14 +451,16 @@ function startLiveSim(): void {
   };
   const TICK = 220;
   state.timer = window.setInterval(() => {
-    if (state.paused) return;
     state.durationMs += TICK;
     emitEvent('recording-state', {
       durationMs: state.durationMs,
-      audioLevel: 0.15 + 0.35 * Math.abs(Math.sin(state.durationMs / 350)),
+      audioLevel: state.paused ? 0 : 0.15 + 0.35 * Math.abs(Math.sin(state.durationMs / 350)),
       muted: false,
-      isPaused: false,
+      isPaused: state.paused,
     });
+    // Native pause writes silence while its recording timeline keeps moving.
+    // Continue the heartbeat, but do not invent new words during the pause.
+    if (state.paused) return;
     const line = SIM_LINES[state.step % SIM_LINES.length] ?? '';
     const speakerId = SIM_SPEAKERS[state.step % SIM_SPEAKERS.length] ?? 'sim-spk-01';
     const allWords = line.split(' ');
@@ -663,6 +665,8 @@ function mockInvoke(cmd: string, args?: unknown): Promise<unknown> {
     if (sim) sim.paused = false;
     return Promise.resolve(null);
   }
+  if (cmd === 'get_recording_duration_ms') return Promise.resolve(sim?.durationMs ?? 0);
+  if (cmd === 'get_audio_level') return Promise.resolve(sim && !sim.paused ? 0.25 : 0);
   if (cmd === 'is_recording_active') return Promise.resolve(sim != null);
   if (cmd === 'get_active_meeting_id') return Promise.resolve(sim != null ? LIVE_MEETING_ID : null);
 

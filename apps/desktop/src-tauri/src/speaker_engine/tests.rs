@@ -1321,13 +1321,10 @@ fn single_observation_names_immediately_but_stays_revisable_below_authority() {
 }
 
 #[test]
-fn thin_single_observation_match_is_corrected_by_contradicting_second_turn() {
-    // LUM-0231, part 1's whole point: a first utterance that thinly (but
-    // confidently enough to clear the 0.60 single-obs bar) matches the WRONG
-    // enrolled voice must not stick. A second observation that pulls the
-    // cluster's centroid toward a different enrolled voice — the kind of
-    // contradiction real conversation produces — corrects the name instead
-    // of leaving the first guess printed for the rest of the meeting.
+fn thin_single_observation_match_survives_later_voice_reusing_vendor_label() {
+    // A later voice under S1 is not evidence about the original audio. Keep
+    // the original thin match revisable, but do not fold another person into
+    // it. Exact original-source repair is covered by the worker crop tests.
     let e = engine();
     e.load_profile_embeddings(vec![
         ("vp-alice".into(), voice_a()),
@@ -1353,21 +1350,39 @@ fn thin_single_observation_match_is_corrected_by_contradicting_second_turn() {
         "named below authority — must stay revisable"
     );
 
-    // Contradicting second observation: Bob's own voiceprint. The folded
-    // centroid now sits far closer to Bob than to Alice.
-    let _ = e.observe_turn_embedding("S1", &voice_b());
-    let rec = e
-        .apply_acoustic_recognition(&s1)
-        .expect("re-evaluated at authority and matched Bob");
+    let original_embedding = e.embedding_for_cluster(&s1).unwrap();
+    let conflict = e
+        .observe_turn_embedding_with_conflict("S1", &voice_b())
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(conflict.cluster_id, s1);
+    assert_eq!(e.embedding_for_cluster(&s1).unwrap(), original_embedding);
     assert_eq!(
-        rec.name, "Bob",
-        "contradicting evidence must correct the name, not keep the first guess"
+        e.row_for_cluster(&s1).unwrap().name.as_deref(),
+        Some("Alice")
     );
-    assert!(
-        !e.acoustic_match_is_below_authority(&s1),
-        "confirmed at authority — no longer revisable"
+    assert!(e.acoustic_match_is_below_authority(&s1));
+
+    // Sustained later Bob evidence can establish a new owner for S1. It still
+    // cannot rename the earlier cluster or increase its observation count.
+    let later = e
+        .observe_turn_embedding_with_conflict("S1", &voice_b())
+        .unwrap()
+        .unwrap();
+    assert!(later.forked);
+    assert_ne!(later.cluster_id, s1);
+    assert_eq!(
+        e.apply_acoustic_recognition(&later.cluster_id)
+            .unwrap()
+            .name,
+        "Bob"
     );
-    assert_eq!(e.row_for_cluster(&s1).unwrap().name.as_deref(), Some("Bob"));
+    assert_eq!(
+        e.row_for_cluster(&s1).unwrap().name.as_deref(),
+        Some("Alice")
+    );
+    assert_eq!(e.embedding_for_cluster(&s1).unwrap(), original_embedding);
+    assert!(e.acoustic_match_is_below_authority(&s1));
 }
 
 #[test]
@@ -1640,6 +1655,111 @@ fn d_spk_2_library_match_confidence_gate() {
     }
 }
 
+#[test]
+fn controlled_library_candidates_keep_canonical_duplicate_lookup() {
+    let e = engine();
+    let cluster = e.resolve_label("S1").unwrap().cluster_id;
+    let _ = e.observe_turn_embedding("S1", &voice_a());
+    let _ = e.observe_turn_embedding("S1", &voice_a());
+    e.load_profile_embeddings(vec![
+        ("candidate-a".into(), voice_a()),
+        ("candidate-b".into(), voice_a()),
+        ("excluded".into(), voice_a()),
+    ]);
+    assert!(e.register_manual_cluster("established", "M1", None, Some("candidate-b")));
+    let candidates = vec![
+        ("candidate-a".into(), rival_one()),
+        ("candidate-b".into(), rival_two()),
+    ];
+    match e.acoustic_library_match(&cluster, &candidates) {
+        LibraryMatchVerdict::Match {
+            profile_id, cosine, ..
+        } => {
+            assert_eq!(profile_id, "candidate-b");
+            assert!((cosine - std::f32::consts::FRAC_1_SQRT_2).abs() < 0.00001);
+        }
+        other => panic!("canonical duplicate identity must remain established: {other:?}"),
+    }
+    e.load_profile_embeddings(vec![("candidate-b".into(), voice_b())]);
+    assert_eq!(
+        e.acoustic_library_match(&cluster, &candidates),
+        LibraryMatchVerdict::Unknown
+    );
+}
+
+#[test]
+fn established_duplicate_must_respect_its_own_correction_negative() {
+    for blocks in [false, true] {
+        let e = engine();
+        e.load_profile_embeddings(vec![
+            ("best".into(), voice_a()),
+            ("established".into(), voice_a_take2()),
+        ]);
+        assert!(e.register_manual_cluster("holder", "M1", None, Some("established")));
+        let cluster = e.resolve_label("S1").unwrap().cluster_id;
+        e.observe_turn_embedding("S1", &voice_a()).unwrap();
+        let baseline = e.seeded_acoustic_library_match(&cluster);
+        e.load_profile_negatives(vec![(
+            "established".into(),
+            if blocks { voice_a() } else { voice_b() },
+        )]);
+        let decision = e.seeded_acoustic_library_match(&cluster);
+        if blocks {
+            assert_eq!(decision, LibraryMatchVerdict::Unknown);
+        } else {
+            assert_eq!(decision, baseline);
+            match decision {
+                LibraryMatchVerdict::Match {
+                    profile_id, cosine, ..
+                } => {
+                    assert_eq!(profile_id, "established");
+                    assert!((cosine - 1.0).abs() < 0.00001);
+                }
+                other => {
+                    panic!("unrelated negative must retain the established duplicate: {other:?}")
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn stale_library_refresh_preserves_session_corrections_after_persist_drain() {
+    for previously_loaded in [false, true] {
+        let e = engine();
+        let mut query = vec![0.0; 32];
+        query[0] = 1.0;
+        let cluster = e.resolve_label("S1").unwrap().cluster_id;
+        e.observe_turn_embedding("S1", &query).unwrap();
+        e.observe_turn_embedding("S1", &query).unwrap();
+        e.load_profile_embeddings(vec![("profile".into(), query.clone())]);
+        if previously_loaded {
+            e.load_profile_negatives(vec![("profile".into(), query.clone())]);
+        }
+        assert!(e.record_correction_negative(&cluster, "profile"));
+        let _ = e.drain_pending_negative_examples();
+        e.load_profile_negatives(
+            (1..=MAX_NEGATIVES_PER_PROFILE)
+                .map(|index| {
+                    let mut other = vec![0.0; 32];
+                    other[index] = 1.0;
+                    ("profile".into(), other)
+                })
+                .collect(),
+        );
+        assert_eq!(
+            e.seeded_acoustic_library_match(&cluster),
+            LibraryMatchVerdict::Unknown,
+            "a stale refresh must preserve an explicit session correction"
+        );
+        assert_eq!(
+            e.negative_count_for_test("profile"),
+            MAX_NEGATIVES_PER_PROFILE
+        );
+        assert!(e.drain_pending_negative_examples().is_empty());
+    }
+}
+
 /// LUM-0245. The duplicate exemption lets one voice enrolled twice be named at
 /// all — but leaves which of the two names gets printed to whichever vector
 /// scored a hair higher, and between profiles 0.97 alike that is noise. One
@@ -1731,9 +1851,10 @@ fn voice_library_unknown_decisions_have_no_routine_log_path() {
         })
         .map(|(body, _)| body)
         .expect("shared voice-library decision function source");
+    let implementation = include_str!("library_match.rs");
     for output_macro in ["log::", "println!", "eprintln!", "dbg!"] {
         assert!(
-            !decision_path.contains(output_macro),
+            !decision_path.contains(output_macro) && !implementation.contains(output_macro),
             "routine matcher decision path must remain silent; found {output_macro}"
         );
     }
@@ -2562,11 +2683,293 @@ fn feed_turn(e: &SpeakerEngine, cluster_id: &str, emb: &[f32]) {
     let _ = e.apply_acoustic_recognition(cluster_id);
 }
 
+/// Reconstruct a historical mixed centroid saved before incoming guards existed.
+/// Naming still runs normally; current attachment refusal is tested separately.
+fn feed_historical_contaminated_turn(e: &SpeakerEngine, cluster_id: &str, emb: &[f32]) {
+    {
+        let mut st = e.write_assignment().unwrap();
+        let c = st.clusters.get_mut(cluster_id).unwrap();
+        if let Some(centroid) = c.embedding.as_mut() {
+            count_weighted_fold(centroid, c.embedding_count, emb, 1);
+            c.embedding_count += 1;
+        } else {
+            let mut embedding = emb.to_vec();
+            l2_normalize(&mut embedding);
+            c.embedding = Some(embedding);
+            c.embedding_count = 1;
+        }
+    }
+    let _ = e.apply_acoustic_recognition(cluster_id);
+}
+
 fn profile_of(e: &SpeakerEngine, cluster_id: &str) -> Option<String> {
     e.snapshot_rows()
         .into_iter()
         .find(|r| r.id == cluster_id)
         .and_then(|r| r.voice_profile_id)
+}
+
+#[test]
+fn a_distinct_enrolled_voice_cannot_teach_the_previous_named_cluster() {
+    let e = engine();
+    let a = vec![1.0, 0.0, 0.0, 0.0];
+    let c = vec![0.6, 0.8, 0.0, 0.0];
+    e.load_profile_embeddings(vec![
+        ("profile-a".into(), a.clone()),
+        ("profile-c".into(), c.clone()),
+    ]);
+    e.load_profile_names(vec![
+        ("profile-a".into(), "Synthetic A".into()),
+        ("profile-c".into(), "Synthetic C".into()),
+    ]);
+    let old = e.resolve_label("S1").unwrap().cluster_id;
+    feed_turn(&e, &old, &a);
+    feed_turn(&e, &old, &a);
+    let before = e.read().clusters[&old].embedding.clone();
+    let assigned = e.assign_turn_acoustically_corroborated(&c);
+    assert_eq!(
+        e.read().clusters[&old].embedding,
+        before,
+        "a different known voice must not contaminate the old centroid"
+    );
+    let AcousticAssignment::Originated(new) = assigned else {
+        panic!("known distinct voice needs its own cluster: {assigned:?}")
+    };
+    assert_ne!(new, old);
+    e.apply_acoustic_recognition(&new).unwrap();
+    assert_eq!(profile_of(&e, &new).as_deref(), Some("profile-c"));
+    assert_eq!(profile_of(&e, &old).as_deref(), Some("profile-a"));
+}
+
+#[test]
+fn a_confident_enrolled_first_sighting_does_not_wait_for_another_utterance() {
+    let e = engine();
+    let voice = vec![1.0, 0.0, 0.0, 0.0];
+    e.load_profile_embeddings(vec![("profile-a".into(), voice.clone())]);
+    e.load_profile_names(vec![("profile-a".into(), "Synthetic A".into())]);
+    let assigned = e.assign_turn_acoustically_corroborated(&voice);
+    assert!(
+        matches!(assigned, AcousticAssignment::Originated(_)),
+        "a confident separate enrollment supplies corroboration: {assigned:?}"
+    );
+}
+
+#[test]
+fn incoming_library_evidence_preserves_ambiguity_negatives_and_padding_guards() {
+    let voice = vec![1.0, 0.0, 0.0, 0.0];
+    let ambiguous = engine();
+    ambiguous.load_profile_embeddings(vec![
+        ("a".into(), vec![0.8, 0.6, 0.0, 0.0]),
+        ("b".into(), vec![0.8, -0.6, 0.0, 0.0]),
+    ]);
+    ambiguous.load_profile_names(vec![
+        ("a".into(), "Synthetic A".into()),
+        ("b".into(), "Synthetic B".into()),
+    ]);
+    assert!(matches!(
+        ambiguous.assign_turn_acoustically_corroborated(&voice),
+        AcousticAssignment::PendingFirstSighting
+    ));
+    let negative = engine();
+    negative.load_profile_embeddings(vec![("a".into(), voice.clone())]);
+    negative.load_profile_names(vec![("a".into(), "Synthetic A".into())]);
+    negative.load_profile_negatives(vec![("a".into(), voice.clone())]);
+    assert!(matches!(
+        negative.assign_turn_acoustically_corroborated(&voice),
+        AcousticAssignment::PendingFirstSighting
+    ));
+    let padded = engine();
+    padded.load_profile_embeddings(vec![("a".into(), voice.clone())]);
+    padded.load_profile_names(vec![("a".into(), "Synthetic A".into())]);
+    assert_eq!(padded.attribute_turn_to_known_voice(&voice), None);
+    assert_eq!(padded.snapshot_rows().len(), 0);
+}
+
+#[test]
+fn conflicting_library_evidence_refuses_direct_binding_even_without_teaching() {
+    let e = engine();
+    let a = vec![1.0, 0.0, 0.0, 0.0];
+    let c = vec![0.6, 0.8, 0.0, 0.0];
+    e.load_profile_embeddings(vec![("a".into(), a.clone()), ("c".into(), c.clone())]);
+    e.load_profile_names(vec![
+        ("a".into(), "Synthetic A".into()),
+        ("c".into(), "Synthetic C".into()),
+    ]);
+    let old = e.resolve_label("S1").unwrap().cluster_id;
+    feed_turn(&e, &old, &a);
+    feed_turn(&e, &old, &a);
+    let before = e.read().clusters[&old].embedding.clone();
+    assert!(!e.attach_embedding_to_cluster(&old, &c, false));
+    assert!(!e.attach_embedding_to_cluster(&old, &c, true));
+    assert!(!e.attach_embedding_to_cluster(&old, &[0.0, 0.0, 1.0, 0.0], false));
+    assert_eq!(e.read().clusters[&old].embedding, before);
+    assert_eq!(profile_of(&e, &old).as_deref(), Some("a"));
+}
+
+#[test]
+fn settled_auto_name_yields_to_a_decisive_library_challenger() {
+    let e = engine();
+    let first_voice = vec![1.0, 0.0, 0.0, 0.0];
+    let later_voice = vec![0.6, 0.8, 0.0, 0.0];
+    e.load_profile_embeddings(vec![
+        ("profile-a".into(), first_voice.clone()),
+        ("profile-b".into(), later_voice.clone()),
+    ]);
+    e.load_profile_names(vec![
+        ("profile-a".into(), "Test voice A".into()),
+        ("profile-b".into(), "Test voice B".into()),
+    ]);
+    let cluster = e.resolve_label("S1").expect("resolved").cluster_id;
+    feed_historical_contaminated_turn(&e, &cluster, &first_voice);
+    feed_historical_contaminated_turn(&e, &cluster, &first_voice);
+    assert_eq!(profile_of(&e, &cluster).as_deref(), Some("profile-a"));
+    assert!(!e.acoustic_match_is_below_authority(&cluster));
+
+    for _ in 0..30 {
+        feed_historical_contaminated_turn(&e, &cluster, &later_voice);
+    }
+    assert!(matches!(
+        e.seeded_acoustic_library_match(&cluster),
+        LibraryMatchVerdict::Match { profile_id, .. } if profile_id == "profile-b"
+    ));
+    assert_eq!(
+        profile_of(&e, &cluster).as_deref(),
+        Some("profile-b"),
+        "a decisive later match must correct an automatic name even when the old profile remains moderately similar"
+    );
+}
+
+#[test]
+fn settled_auto_name_keeps_supported_identity_when_library_is_ambiguous() {
+    let e = engine();
+    let first_voice = vec![1.0, 0.0, 0.0, 0.0];
+    let rival = vec![0.6, 0.8, 0.0, 0.0];
+    e.load_profile_embeddings(vec![
+        ("profile-a".into(), first_voice.clone()),
+        ("profile-b".into(), rival),
+    ]);
+    e.load_profile_names(vec![
+        ("profile-a".into(), "Test voice A".into()),
+        ("profile-b".into(), "Test voice B".into()),
+    ]);
+    let cluster = e.resolve_label("S1").expect("resolved").cluster_id;
+    feed_historical_contaminated_turn(&e, &cluster, &first_voice);
+    feed_historical_contaminated_turn(&e, &cluster, &first_voice);
+    for _ in 0..30 {
+        feed_historical_contaminated_turn(&e, &cluster, &[0.88, 0.475, 0.0, 0.0]);
+    }
+    assert!(matches!(
+        e.seeded_acoustic_library_match(&cluster),
+        LibraryMatchVerdict::Unknown
+    ));
+    assert_eq!(profile_of(&e, &cluster).as_deref(), Some("profile-a"));
+}
+
+#[test]
+fn settled_manual_identity_ignores_a_decisive_library_challenger() {
+    let e = engine();
+    let first_voice = vec![1.0, 0.0, 0.0, 0.0];
+    let rival = vec![0.6, 0.8, 0.0, 0.0];
+    e.load_profile_embeddings(vec![
+        ("profile-a".into(), first_voice.clone()),
+        ("profile-b".into(), rival.clone()),
+    ]);
+    e.load_profile_names(vec![
+        ("profile-a".into(), "Test voice A".into()),
+        ("profile-b".into(), "Test voice B".into()),
+    ]);
+    let cluster = e.resolve_label("S1").expect("resolved").cluster_id;
+    feed_historical_contaminated_turn(&e, &cluster, &first_voice);
+    assert!(e.link_profile(&cluster, "profile-a"));
+    assert!(e.rename(&cluster, "Manually chosen voice"));
+    for _ in 0..30 {
+        feed_historical_contaminated_turn(&e, &cluster, &rival);
+    }
+    assert!(
+        matches!(e.seeded_acoustic_library_match(&cluster), LibraryMatchVerdict::Match { profile_id, .. } if profile_id == "profile-b")
+    );
+    assert_eq!(profile_of(&e, &cluster).as_deref(), Some("profile-a"));
+}
+
+#[test]
+fn settled_auto_name_does_not_accept_a_negatively_corrected_challenger() {
+    let e = engine();
+    let first_voice = vec![1.0, 0.0, 0.0, 0.0];
+    let rival = vec![0.6, 0.8, 0.0, 0.0];
+    e.load_profile_embeddings(vec![
+        ("profile-a".into(), first_voice.clone()),
+        ("profile-b".into(), rival.clone()),
+    ]);
+    e.load_profile_names(vec![
+        ("profile-a".into(), "Test voice A".into()),
+        ("profile-b".into(), "Test voice B".into()),
+    ]);
+    let cluster = e.resolve_label("S1").expect("resolved").cluster_id;
+    feed_historical_contaminated_turn(&e, &cluster, &first_voice);
+    feed_historical_contaminated_turn(&e, &cluster, &first_voice);
+    e.load_profile_negatives(vec![("profile-b".into(), rival.clone())]);
+    for _ in 0..30 {
+        feed_historical_contaminated_turn(&e, &cluster, &rival);
+    }
+    assert!(matches!(
+        e.seeded_acoustic_library_match(&cluster),
+        LibraryMatchVerdict::Unknown
+    ));
+    assert_eq!(profile_of(&e, &cluster).as_deref(), Some("profile-a"));
+}
+
+#[test]
+fn settled_auto_name_stays_on_the_existing_duplicate_profile() {
+    let e = engine();
+    let first_voice = vec![1.0, 0.0, 0.0, 0.0];
+    let duplicate = vec![0.99, 0.141, 0.0, 0.0];
+    e.load_profile_embeddings(vec![
+        ("profile-a".into(), first_voice.clone()),
+        ("profile-copy".into(), duplicate.clone()),
+    ]);
+    e.load_profile_names(vec![
+        ("profile-a".into(), "Test voice A".into()),
+        ("profile-copy".into(), "Duplicate test voice".into()),
+    ]);
+    let cluster = e.resolve_label("S1").expect("resolved").cluster_id;
+    feed_historical_contaminated_turn(&e, &cluster, &first_voice);
+    feed_historical_contaminated_turn(&e, &cluster, &first_voice);
+    assert_eq!(profile_of(&e, &cluster).as_deref(), Some("profile-a"));
+    for _ in 0..30 {
+        feed_historical_contaminated_turn(&e, &cluster, &duplicate);
+    }
+    assert_eq!(profile_of(&e, &cluster).as_deref(), Some("profile-a"));
+}
+
+#[test]
+fn settled_challenger_abstains_when_a_manual_partition_forbids_the_merge() {
+    let e = engine();
+    let first_voice = vec![1.0, 0.0, 0.0, 0.0];
+    let rival = vec![0.6, 0.8, 0.0, 0.0];
+    e.load_profile_embeddings(vec![
+        ("profile-a".into(), first_voice.clone()),
+        ("profile-b".into(), rival.clone()),
+    ]);
+    e.load_profile_names(vec![
+        ("profile-a".into(), "Test voice A".into()),
+        ("profile-b".into(), "Test voice B".into()),
+    ]);
+    let cluster = e.resolve_label("S1").expect("resolved").cluster_id;
+    feed_historical_contaminated_turn(&e, &cluster, &first_voice);
+    feed_historical_contaminated_turn(&e, &cluster, &first_voice);
+    assert!(e.register_manual_cluster("held-b", "M1", Some("Test voice B"), Some("profile-b")));
+    assert!(e.route_label_to_cluster("S1", "held-b"));
+    for _ in 0..30 {
+        feed_historical_contaminated_turn(&e, &cluster, &rival);
+    }
+    assert_eq!(
+        profile_of(&e, &cluster),
+        None,
+        "reject a refuted name without overriding a manual partition"
+    );
+    assert_eq!(profile_of(&e, "held-b").as_deref(), Some("profile-b"));
+    assert!(e.contains_cluster(&cluster));
+    assert!(e.contains_cluster("held-b"));
 }
 
 #[test]
@@ -2584,8 +2987,8 @@ fn a_settled_auto_name_is_withdrawn_once_the_audio_refutes_it() {
 
     // Two agreeing turns of voice A: named at authority, so it is settled —
     // NOT the still-thin below-authority case LUM-0231 already handled.
-    feed_turn(&e, &cluster, &voice_a());
-    feed_turn(&e, &cluster, &voice_a_take2());
+    feed_historical_contaminated_turn(&e, &cluster, &voice_a());
+    feed_historical_contaminated_turn(&e, &cluster, &voice_a_take2());
     assert_eq!(profile_of(&e, &cluster).as_deref(), Some("vp-a"));
     assert!(
         !e.acoustic_match_is_below_authority(&cluster),
@@ -2595,7 +2998,7 @@ fn a_settled_auto_name_is_withdrawn_once_the_audio_refutes_it() {
     // Now the cluster keeps collecting a DIFFERENT voice. The centroid walks
     // away from voice A; the name must not walk with it.
     for _ in 0..8 {
-        feed_turn(&e, &cluster, &voice_b());
+        feed_historical_contaminated_turn(&e, &cluster, &voice_b());
     }
     assert_eq!(
         profile_of(&e, &cluster),
@@ -2611,10 +3014,10 @@ fn a_supported_name_survives_and_a_manual_one_is_never_touched() {
     steady.load_profile_embeddings(vec![("vp-a".into(), voice_a())]);
     steady.load_profile_names(vec![("vp-a".into(), "Ada".into())]);
     let c = steady.resolve_label("S1").expect("r").cluster_id;
-    feed_turn(&steady, &c, &voice_a());
-    feed_turn(&steady, &c, &voice_a_take2());
+    feed_historical_contaminated_turn(&steady, &c, &voice_a());
+    feed_historical_contaminated_turn(&steady, &c, &voice_a_take2());
     for _ in 0..12 {
-        feed_turn(&steady, &c, &voice_a());
+        feed_historical_contaminated_turn(&steady, &c, &voice_a());
     }
     assert_eq!(profile_of(&steady, &c).as_deref(), Some("vp-a"));
 
@@ -2624,11 +3027,11 @@ fn a_supported_name_survives_and_a_manual_one_is_never_touched() {
     manual.load_profile_embeddings(vec![("vp-a".into(), voice_a())]);
     manual.load_profile_names(vec![("vp-a".into(), "Ada".into())]);
     let m = manual.resolve_label("S1").expect("r").cluster_id;
-    feed_turn(&manual, &m, &voice_a());
+    feed_historical_contaminated_turn(&manual, &m, &voice_a());
     assert!(manual.link_profile(&m, "vp-a"));
     assert!(manual.rename(&m, "Ada"));
     for _ in 0..12 {
-        feed_turn(&manual, &m, &voice_b());
+        feed_historical_contaminated_turn(&manual, &m, &voice_b());
     }
     assert_eq!(
         profile_of(&manual, &m).as_deref(),
@@ -2647,12 +3050,12 @@ fn re_checking_waits_for_materially_new_evidence() {
     e.load_profile_embeddings(vec![("vp-a".into(), voice_a())]);
     e.load_profile_names(vec![("vp-a".into(), "Ada".into())]);
     let c = e.resolve_label("S1").expect("r").cluster_id;
-    feed_turn(&e, &c, &voice_a());
-    feed_turn(&e, &c, &voice_a_take2());
+    feed_historical_contaminated_turn(&e, &c, &voice_a());
+    feed_historical_contaminated_turn(&e, &c, &voice_a_take2());
     assert_eq!(profile_of(&e, &c).as_deref(), Some("vp-a"));
     // One contradicting turn: the centroid is still overwhelmingly voice A,
     // and the name stays.
-    feed_turn(&e, &c, &voice_b());
+    feed_historical_contaminated_turn(&e, &c, &voice_b());
     assert_eq!(profile_of(&e, &c).as_deref(), Some("vp-a"));
 }
 
@@ -2769,4 +3172,414 @@ fn absorption_needs_a_runner_up_and_never_overrules_a_person() {
     assert!(named.rename(&mine, "Ada"));
     assert!(named.consolidate_local_first().is_empty());
     assert!(cluster_ids(&named).contains(&mine));
+}
+
+#[test]
+fn incoming_guard_rejects_negative_for_the_incumbent_without_a_library_winner() {
+    let e = engine();
+    let a = vec![1.0, 0.0, 0.0, 0.0];
+    let rejected = vec![0.6, 0.8, 0.0, 0.0];
+    e.load_profile_embeddings(vec![("a".into(), a.clone())]);
+    let id = e.resolve_label("S1").unwrap().cluster_id;
+    assert!(e.attach_embedding_to_cluster(&id, &a, true));
+    assert!(e.link_profile(&id, "a"));
+    e.load_profile_negatives(vec![("a".into(), rejected.clone())]);
+    let before = e.embedding_for_cluster(&id);
+    assert!(!e.attach_embedding_to_cluster(&id, &rejected, true));
+    assert_eq!(e.embedding_for_cluster(&id), before);
+    assert!(e.bind_borrowed_sibling(&id));
+    assert_eq!(e.embedding_for_cluster(&id), before);
+}
+
+#[test]
+fn incoming_guard_protects_unnamed_enrolled_centroids() {
+    let e = engine();
+    let a = vec![1.0, 0.0, 0.0, 0.0];
+    let c = vec![0.6, 0.8, 0.0, 0.0];
+    e.load_profile_embeddings(vec![("a".into(), a.clone()), ("c".into(), c.clone())]);
+    let id = e.resolve_label("S1").unwrap().cluster_id;
+    assert!(e.attach_embedding_to_cluster(&id, &a, true));
+    assert_eq!(profile_of(&e, &id), None);
+    let before = e.embedding_for_cluster(&id);
+    let assigned = e.assign_turn_acoustically_corroborated(&c);
+    assert!(matches!(assigned, AcousticAssignment::Originated(new) if new != id));
+    assert_eq!(e.embedding_for_cluster(&id), before);
+}
+
+#[test]
+fn incoming_cannot_link_exclusion_precedes_centroid_mutation_without_library() {
+    let e = engine();
+    let a = vec![1.0, 0.0, 0.0, 0.0];
+    let c = vec![0.6, 0.8, 0.0, 0.0];
+    let id = e.resolve_label("S1").unwrap().cluster_id;
+    assert!(e.attach_embedding_to_cluster(&id, &a, true));
+    let before = e.embedding_for_cluster(&id);
+    assert!(matches!(
+        e.assign_corroborated_excluding(&c, &[id.as_str()]),
+        AcousticAssignment::PendingFirstSighting
+    ));
+    assert_eq!(e.embedding_for_cluster(&id), before);
+}
+
+fn boundary_voice(x: f32, y: f32) -> Vec<f32> {
+    let mut v = vec![0.0; 256];
+    v[0] = x;
+    v[1] = y;
+    l2_normalize(&mut v);
+    v
+}
+
+fn boundary_input(v: &[f32]) -> Option<BoundaryEmbeddingInput> {
+    Some(BoundaryEmbeddingInput {
+        embedding: FixedBoundaryEmbedding::from_slice(v).unwrap(),
+        padded: false,
+    })
+}
+
+fn seed_boundary_library(e: &SpeakerEngine) -> (Vec<f32>, Vec<f32>) {
+    let a = boundary_voice(1.0, 0.0);
+    let c = boundary_voice(0.6, 0.8);
+    e.load_profile_embeddings(vec![("a".into(), a.clone()), ("c".into(), c.clone())]);
+    e.load_profile_names(vec![
+        ("a".into(), "Synthetic A".into()),
+        ("c".into(), "Synthetic C".into()),
+    ]);
+    (a, c)
+}
+
+#[test]
+fn incoming_boundary_guards_unnamed_centroids_and_new_first_input_candidates() {
+    for established in [false, true] {
+        let e = engine();
+        let (a, c) = seed_boundary_library(&e);
+        let id = established.then(|| {
+            let id = e.resolve_label("S1").unwrap().cluster_id;
+            assert!(e.attach_embedding_to_cluster(&id, &a, true));
+            id
+        });
+        let plan = e
+            .plan_local_boundary_assignments(
+                [boundary_input(&a), boundary_input(&c)],
+                &std::sync::atomic::AtomicBool::new(false),
+            )
+            .unwrap();
+        let ids = plan.result_cluster_ids();
+        assert_ne!(ids[0], ids[1]);
+        if let Some(id) = id {
+            assert_eq!(ids[0].unwrap().as_str(), id);
+        }
+        let mut sealed = e.prepare_local_boundary_commit(plan).unwrap();
+        sealed.apply_prevalidated();
+        drop(sealed);
+        assert_eq!(e.snapshot_rows().len(), 2);
+    }
+}
+
+#[test]
+fn incoming_boundary_second_input_rechecks_the_first_inputs_folded_centroid() {
+    let e = engine();
+    let (a, c) = seed_boundary_library(&e);
+    let midpoint = boundary_voice(0.8944272, 0.4472136);
+    let id = e.resolve_label("S1").unwrap().cluster_id;
+    assert!(e.attach_embedding_to_cluster(&id, &midpoint, true));
+    let plan = e
+        .plan_local_boundary_assignments(
+            [boundary_input(&a), boundary_input(&c)],
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .unwrap();
+    let ids = plan.result_cluster_ids();
+    assert_eq!(ids[0].unwrap().as_str(), id);
+    assert_ne!(
+        ids[0], ids[1],
+        "input two must see the decisive A centroid produced by input one"
+    );
+}
+
+#[test]
+fn incoming_boundary_same_new_voice_updates_its_insert_instead_of_missing_replacement() {
+    let e = engine();
+    let (a, _) = seed_boundary_library(&e);
+    let plan = e
+        .plan_local_boundary_assignments(
+            [boundary_input(&a), boundary_input(&a)],
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .unwrap();
+    let ids = plan.result_cluster_ids();
+    assert_eq!(ids[0], ids[1]);
+    let mut sealed = e.prepare_local_boundary_commit(plan).unwrap();
+    sealed.apply_prevalidated();
+    drop(sealed);
+    assert_eq!(
+        e.embedding_for_cluster(ids[0].unwrap().as_str()).unwrap().1,
+        2
+    );
+}
+
+#[test]
+fn incoming_boundary_uses_next_eligible_candidate_without_mutating_rejected_nearest() {
+    let e = engine();
+    let (a, c) = seed_boundary_library(&e);
+    let wrong = e.resolve_label("S1").unwrap().cluster_id;
+    assert!(e.attach_embedding_to_cluster(&wrong, &c, true));
+    assert!(e.link_profile(&wrong, "a"));
+    let right = e.resolve_label("S2").unwrap().cluster_id;
+    assert!(e.attach_embedding_to_cluster(&right, &boundary_voice(0.5, 0.866), true));
+    let before = e.embedding_for_cluster(&wrong);
+    let plan = e
+        .plan_local_boundary_assignments(
+            [boundary_input(&c), None],
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .unwrap();
+    assert_eq!(plan.result_cluster_ids()[0].unwrap().as_str(), right);
+    let mut sealed = e.prepare_local_boundary_commit(plan).unwrap();
+    sealed.apply_prevalidated();
+    drop(sealed);
+    assert_eq!(e.embedding_for_cluster(&wrong), before);
+    assert!(!e.attach_embedding_to_cluster(&wrong, &c, true));
+    let _ = a;
+}
+
+#[test]
+fn incoming_boundary_library_and_identity_changes_stale_but_names_do_not() {
+    for change in 0..6 {
+        let e = engine();
+        let (a, c) = seed_boundary_library(&e);
+        let id = e.resolve_label("S1").unwrap().cluster_id;
+        assert!(e.attach_embedding_to_cluster(&id, &a, true));
+        let plan = e
+            .plan_local_boundary_assignments(
+                [boundary_input(&a), None],
+                &std::sync::atomic::AtomicBool::new(false),
+            )
+            .unwrap();
+        match change {
+            0 => e.load_profile_embeddings(vec![("a".into(), c.clone())]),
+            1 => e.load_profile_negatives(vec![("a".into(), a.clone())]),
+            2 => {
+                assert!(e.link_profile(&id, "a"));
+            }
+            3 => {
+                e.apply_acoustic_recognition(&id).unwrap();
+            }
+            4 => {
+                assert!(e.rename(&id, "Chosen display name"));
+            }
+            _ => e.load_profile_names(vec![("a".into(), "Renamed profile".into())]),
+        }
+        let result = e.prepare_local_boundary_commit(plan);
+        if change < 4 {
+            assert!(
+                matches!(result, Err(BoundaryCommitError::Stale)),
+                "change {change}"
+            );
+        } else {
+            assert!(
+                result.is_ok(),
+                "names are not acoustic dependencies: {change}"
+            );
+        }
+    }
+    let e = engine();
+    let (a, _) = seed_boundary_library(&e);
+    let id = e.resolve_label("S1").unwrap().cluster_id;
+    assert!(e.attach_embedding_to_cluster(&id, &a, true));
+    assert!(e.link_profile(&id, "a"));
+    let plan = e
+        .plan_local_boundary_assignments(
+            [boundary_input(&a), None],
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .unwrap();
+    assert!(e.link_profile(&id, "a"));
+    assert!(e.prepare_local_boundary_commit(plan).is_ok());
+}
+
+#[test]
+fn incoming_boundary_nonempty_library_has_zero_read_lock_allocations_and_bounded_work() {
+    let e = engine();
+    let (a, c) = seed_boundary_library(&e);
+    let id = e.resolve_label("S1").unwrap().cluster_id;
+    assert!(e.attach_embedding_to_cluster(&id, &a, true));
+    let (result, metrics) =
+        crate::live_transcript_buffer::boundary_planner_test_metrics::measure(|| {
+            e.plan_local_boundary_assignments(
+                [boundary_input(&a), boundary_input(&c)],
+                &std::sync::atomic::AtomicBool::new(false),
+            )
+        });
+    let plan = result.unwrap();
+    assert!(plan.primitive_visits <= 800_000);
+    assert_eq!(metrics.engine_lock_allocations, 0);
+    assert_eq!(metrics.engine_lock_deallocations, 0);
+    assert!(plan.owned_bytes >= MAX_BOUNDARY_LIBRARY_SCRATCH_BYTES);
+}
+
+#[test]
+fn incoming_boundary_sparse_library_refuses_before_unbounded_traversal() {
+    let e = engine();
+    let (a, _) = seed_boundary_library(&e);
+    {
+        let mut st = e.write_library().unwrap();
+        st.profile_embeddings.reserve(1_000_000);
+    }
+    let before = e.snapshot_rows();
+    assert!(matches!(
+        e.plan_local_boundary_assignments(
+            [boundary_input(&a), None],
+            &std::sync::atomic::AtomicBool::new(false)
+        ),
+        Err(BoundaryPlanError::OverCapacity)
+    ));
+    assert_eq!(e.snapshot_rows().len(), before.len());
+}
+
+#[test]
+fn incoming_boundary_revision_exhaustion_refuses_without_library_or_cluster_mutation() {
+    let e = engine();
+    let (a, _) = seed_boundary_library(&e);
+    let plan = e
+        .plan_local_boundary_assignments(
+            [boundary_input(&a), None],
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .unwrap();
+    {
+        let mut st = e.state_write_lock();
+        st.library_identity_epoch = u64::MAX;
+    }
+    let before = e.profile_count();
+    e.load_profile_embeddings(vec![("new".into(), a)]);
+    assert_eq!(e.profile_count(), before);
+    assert!(matches!(
+        e.prepare_local_boundary_commit(plan),
+        Err(BoundaryCommitError::Stale) | Err(BoundaryCommitError::Exhausted)
+    ));
+    assert!(e.snapshot_rows().is_empty());
+}
+
+#[test]
+fn incoming_label_fallback_withholds_conflicting_audio_then_forks_without_teaching() {
+    let e = engine();
+    let (a, c) = seed_boundary_library(&e);
+    let id = e.resolve_label("S1").unwrap().cluster_id;
+    e.observe_turn_embedding("S1", &a).unwrap();
+    let before = e.embedding_for_cluster(&id);
+    assert!(e.observe_turn_embedding("S1", &c).is_none());
+    assert_eq!(e.embedding_for_cluster(&id), before);
+    let new = e.observe_turn_embedding("S1", &c).unwrap();
+    assert!(new.forked);
+    assert_ne!(new.cluster_id, id);
+    assert_eq!(e.embedding_for_cluster(&id), before);
+    assert!(e.link_profile(&id, "a"));
+    assert!(e.route_label_to_cluster("S1", &id));
+    assert!(e.observe_turn_embedding("S1", &c).is_none());
+    assert_eq!(e.embedding_for_cluster(&id), before);
+}
+
+#[test]
+fn incoming_library_boundary_distinctness_preserves_duplicates_manual_and_negative_controls() {
+    let e = engine();
+    let (a, c) = seed_boundary_library(&e);
+    let first = e.resolve_label("S1").unwrap().cluster_id;
+    let second = e.resolve_label("S2").unwrap().cluster_id;
+    assert!(e.attach_embedding_to_cluster(&first, &a, true));
+    assert!(e.attach_embedding_to_cluster(&second, &c, true));
+    let mut visits = 0;
+    assert!(e.trusted_distinct_library_profiles(&first, &second, &mut visits));
+    assert!(visits > 0);
+    e.load_profile_negatives(vec![("c".into(), c.clone())]);
+    assert!(!e.trusted_distinct_library_profiles(&first, &second, &mut visits));
+    let e = engine();
+    let (a, c) = seed_boundary_library(&e);
+    let first = e.resolve_label("S1").unwrap().cluster_id;
+    let second = e.resolve_label("S2").unwrap().cluster_id;
+    assert!(e.attach_embedding_to_cluster(&first, &a, true));
+    assert!(e.attach_embedding_to_cluster(&second, &c, true));
+    assert!(e.link_profile(&first, "a"));
+    assert!(!e.trusted_distinct_library_profiles(&first, &second, &mut visits));
+    let duplicate = boundary_voice(0.99, 0.141);
+    let e = engine();
+    e.load_profile_embeddings(vec![
+        ("a".into(), a.clone()),
+        ("copy".into(), duplicate.clone()),
+    ]);
+    let first = e.resolve_label("S1").unwrap().cluster_id;
+    let second = e.resolve_label("S2").unwrap().cluster_id;
+    assert!(e.attach_embedding_to_cluster(&first, &a, true));
+    assert!(e.attach_embedding_to_cluster(&second, &duplicate, true));
+    assert!(!e.trusted_distinct_library_profiles(&first, &second, &mut visits));
+}
+
+#[test]
+fn incoming_boundary_cancellation_or_library_change_between_guard_phases_is_atomic() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    for invalidate_library in [false, true] {
+        let e = engine();
+        let (a, c) = seed_boundary_library(&e);
+        let id = e.resolve_label("S1").unwrap().cluster_id;
+        assert!(e.attach_embedding_to_cluster(&id, &a, true));
+        let before = e.embedding_for_cluster(&id);
+        let projection = e.snapshot_local_boundary_candidates().unwrap();
+        let cancelled = AtomicBool::new(false);
+        let mut calls = 0;
+        let result = SpeakerEngine::plan_local_boundary_assignments_from_projection(
+            projection,
+            e.match_threshold,
+            [boundary_input(&a), boundary_input(&c)],
+            &cancelled,
+            &mut |assignment, library, candidates, input, visits| {
+                let result = e.boundary_library_eligibility(
+                    assignment, library, candidates, input, visits, &cancelled,
+                );
+                calls += 1;
+                if calls == 1 {
+                    if invalidate_library {
+                        e.load_profile_negatives(vec![("c".into(), c.clone())]);
+                    } else {
+                        cancelled.store(true, Ordering::Release);
+                    }
+                }
+                result
+            },
+        );
+        assert!(matches!(
+            result,
+            Err(BoundaryPlanError::Cancelled) | Err(BoundaryPlanError::RevisionExhausted)
+        ));
+        assert_eq!(e.embedding_for_cluster(&id), before);
+        assert_eq!(e.snapshot_rows().len(), 1);
+    }
+}
+
+#[test]
+fn incoming_boundary_rejects_oversized_borrowed_library_and_link_keys_without_truncation() {
+    for linked in [false, true] {
+        let e = engine();
+        let (a, _) = seed_boundary_library(&e);
+        let long = "x".repeat(MAX_ENGINE_KEY_BYTES + 1);
+        let id = e.resolve_label("S1").unwrap().cluster_id;
+        assert!(e.attach_embedding_to_cluster(&id, &a, true));
+        if linked {
+            assert!(e.link_profile(&id, &long));
+        } else {
+            e.load_profile_embeddings(vec![(long.clone(), a.clone())]);
+        }
+        let count = e.profile_count();
+        let before = e.embedding_for_cluster(&id);
+        assert!(matches!(
+            e.plan_local_boundary_assignments(
+                [boundary_input(&a), None],
+                &std::sync::atomic::AtomicBool::new(false)
+            ),
+            Err(BoundaryPlanError::OverCapacity)
+        ));
+        assert_eq!(e.profile_count(), count);
+        assert_eq!(e.embedding_for_cluster(&id), before);
+        if linked {
+            assert_eq!(profile_of(&e, &id).as_deref(), Some(long.as_str()));
+        }
+    }
 }

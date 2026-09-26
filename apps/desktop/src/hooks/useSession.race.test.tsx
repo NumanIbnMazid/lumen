@@ -18,11 +18,27 @@ function deferredFor(id: string) {
   return d;
 }
 
+// This unit runs in an idle browser test, not a Tauri webview. Keep the
+// event bridge asynchronous and preserve listener registration/cleanup.
+const eventCallbacks = vi.hoisted(() => new Set<(event: { payload: unknown }) => void>());
+vi.mock('@tauri-apps/api/event', () => ({
+  listen: vi.fn(async (_name: string, callback: (event: { payload: unknown }) => void) => {
+    eventCallbacks.add(callback);
+    return () => {
+      eventCallbacks.delete(callback);
+    };
+  }),
+}));
+
 vi.mock('@tauri-apps/api/core', () => ({
   invoke: vi.fn((cmd: string, args?: { id?: string }) => {
     if (cmd === 'get_meeting' && args?.id) return deferredFor(args.id).promise;
     return Promise.resolve(null);
   }),
+}));
+
+vi.mock('./useRecording.js', () => ({
+  useRecordingStable: () => ({ meetingId: null, status: 'idle' }),
 }));
 
 let api: ReturnType<typeof useSession> | null = null;
@@ -43,6 +59,7 @@ beforeEach(() => {
 
 afterEach(() => {
   act(() => root.unmount());
+  expect(eventCallbacks.size).toBe(0);
   vi.clearAllMocks();
 });
 

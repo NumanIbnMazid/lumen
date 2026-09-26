@@ -38,6 +38,7 @@ import { usageDeltasFromEvent } from '../services/usage-rollup.js';
 import {
   type ControlPlaneStore,
   type LiveSessionReservation,
+  type RateCardAuditInput,
   type RoutingPolicyApplyResult,
   type RoutingPolicySnapshot,
   STALE_LIVE_SESSION_TTL_MS,
@@ -585,6 +586,26 @@ export class InMemoryStore implements ControlPlaneStore {
   async updateRateCard(card: ProviderRateCard): Promise<void> {
     const idx = this.rateCards.findIndex((c) => c.id === card.id);
     if (idx >= 0) this.rateCards[idx] = card;
+  }
+
+  async createLiveRateCard(card: ProviderRateCard, audit: RateCardAuditInput): Promise<boolean> {
+    if (
+      this.rateCards.some(
+        (existing) =>
+          existing.id === card.id ||
+          (existing.provider === card.provider && existing.sku === card.sku)
+      )
+    )
+      return false;
+    const nextCards = [...this.rateCards, structuredClone(card)];
+    const nextAudit = [
+      { ...structuredClone(audit), id: this.auditSeq, createdAt: Date.now() },
+      ...this.auditLog,
+    ];
+    this.rateCards = nextCards;
+    this.auditLog = nextAudit;
+    this.auditSeq++;
+    return true;
   }
 
   async deleteRateCard(id: string): Promise<boolean> {

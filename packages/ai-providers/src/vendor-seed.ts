@@ -1,11 +1,9 @@
 // Default vendor registry seed for the dashboard (LUM-0037) and routing validation.
 // ADVISORY DATA, editable from the dashboard — it does not constrain VendorId.
 //
-// Honesty rule: only the two vendors we actually have adapters for (speechmatics,
-// assemblyai) are `active` with confidently-known capabilities. The rest are
-// `benchmark-only` with their advertised capabilities, and Bengali/code-switching
-// are left `false` with a note until LUM-0032 measures them — we do not assert
-// unverified vendor claims as fact.
+// Active vendors have a deployed adapter; routing also checks its operational
+// capability set. Language metadata describes documented support, while notes
+// distinguish that support from quality measured in Lumen.
 import type { Capability, Vendor, VendorRoutingPolicy } from '@lumen/shared-contracts';
 
 // trainsOnCustomerData is optional in the seed (defaults false) — we don't assert
@@ -33,13 +31,27 @@ const SEED: SeedVendor[] = [
     id: 'assemblyai',
     displayName: 'AssemblyAI',
     status: 'active',
-    capabilities: ['stt.batch', 'diarization', 'llm.recap', 'llm.chat'],
+    capabilities: ['stt.live', 'stt.batch', 'diarization', 'llm.recap', 'llm.chat'],
     regions: ['us', 'eu'],
     languages: ['en', 'es', 'fr', 'de', 'hi'],
     supportsBengali: false,
     supportsCodeSwitching: false,
     authMode: 'server-proxy',
-    notes: 'LLM recap/chat gateway + batch STT. Bengali not verified — pending LUM-0032.',
+    notes:
+      'Managed live speech and diarization through the server relay; LLM recap/chat gateway. Live Bengali is unsupported. Batch adapter is not deployed.',
+  },
+  {
+    id: 'meta',
+    displayName: 'Meta Muse',
+    status: 'active',
+    capabilities: ['stt.live', 'diarization'],
+    regions: [],
+    languages: ['en', 'bn', 'hi', 'ar', 'es', 'fr', 'de'],
+    supportsBengali: true,
+    supportsCodeSwitching: true,
+    authMode: 'server-proxy',
+    notes:
+      'Muse Voice Transcribe realtime. Turn timing only; no word confidence or timestamps. Bengali and code-switching are documented capabilities; local quality verification remains required.',
   },
   {
     id: 'deepgram',
@@ -58,7 +70,7 @@ const SEED: SeedVendor[] = [
     id: 'soniox',
     displayName: 'Soniox',
     status: 'active',
-    capabilities: ['stt.live', 'stt.batch', 'language.detect'],
+    capabilities: ['stt.live', 'stt.batch', 'diarization', 'language.detect'],
     regions: [],
     languages: ['en', 'bn', 'hi', 'ur', 'ar', 'es', 'fr', 'de'],
     supportsBengali: true,

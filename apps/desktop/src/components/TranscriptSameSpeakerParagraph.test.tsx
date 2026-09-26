@@ -58,7 +58,8 @@ function renderRows(
   lineControls?: {
     onSeek: (sentence: Sentence) => void;
     onExportClip: (sentence: Sentence) => void;
-  }
+  },
+  isEstimatedTime = false
 ) {
   const paragraphs = projectTranscriptParagraphs(rows, identities);
   const order = Array.from(new Set(rows.flatMap((row) => (row.speakerId ? [row.speakerId] : []))));
@@ -76,6 +77,7 @@ function renderRows(
             color: speakerColor(row.speakerId, order),
             order,
             displayMs: row.startMs,
+            isEstimatedTime,
             formatTime: (ms) => `00:${String(ms / 1_000).padStart(2, '0')}`,
             isLatest: false,
             isSpeakingNow: false,
@@ -359,6 +361,22 @@ describe('paragraph continuation renders the reader-visible header-reprint fix (
     expect(container.querySelector('article')?.getAttribute('aria-labelledby')).toBe(
       firstHeader?.id
     );
+  });
+
+  it('qualifies the accessible continuation position when timing is estimated', () => {
+    renderRows(
+      markSpeakerContinuations(bridgingRows, identities),
+      identities,
+      names,
+      undefined,
+      undefined,
+      true
+    );
+    const header = container.querySelectorAll('article')[2]?.querySelector('header');
+    expect(header ? accessibleText(header).trim() : '').toBe(
+      'Known person, continued at estimated position 00:2.6'
+    );
+    expect(header?.querySelector('.lumen-transcript-time')).toBeNull();
   });
 
   it('never renders as a continuation when nothing was fed the continuation pass', () => {

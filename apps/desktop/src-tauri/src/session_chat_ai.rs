@@ -2205,6 +2205,7 @@ mod tests {
     #[test]
     fn live_snapshot_never_exposes_a_provisional_cluster_label() {
         let segments = vec![crate::db::TranscriptSegmentRow {
+            presentation: None,
             id: "seg-1".into(),
             meeting_id: "meeting-1".into(),
             start_ms: 1_000,
@@ -2238,6 +2239,7 @@ mod tests {
     fn assistant_coalesces_fragments_without_merging_safe_label_collisions() {
         let segment = |id: &str, speaker_id: &str, start_ms: i64, text: &str| {
             crate::db::TranscriptSegmentRow {
+                presentation: None,
                 id: id.into(),
                 meeting_id: "meeting-1".into(),
                 start_ms,
@@ -2340,6 +2342,7 @@ mod tests {
     fn the_assistant_numbers_anonymous_speakers_the_way_the_transcript_does() {
         let segment = |id: &str, speaker_id: &str, start_ms: i64, text: &str| {
             crate::db::TranscriptSegmentRow {
+                presentation: None,
                 id: id.into(),
                 meeting_id: "meeting-1".into(),
                 start_ms,
@@ -3574,6 +3577,7 @@ mod tests {
     fn assistant_citation_ceiling_uses_captured_segment_end_not_last_start() {
         let segments = vec![
             crate::db::TranscriptSegmentRow {
+                presentation: None,
                 id: "seg-final".into(),
                 meeting_id: "meeting-1".into(),
                 start_ms: 44_880,
@@ -3588,6 +3592,7 @@ mod tests {
                 created_at: 0,
             },
             crate::db::TranscriptSegmentRow {
+                presentation: None,
                 id: "seg-empty-tail".into(),
                 meeting_id: "meeting-1".into(),
                 start_ms: 98_000,

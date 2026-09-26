@@ -16,14 +16,19 @@ describe('seedDefaultCatalog', () => {
       },
     };
 
-    await seedDefaultCatalog(pool, async () => {
-      throw new Error('existing plans must not be seeded again');
-    });
-
-    expect(statements.filter((statement) => statement.includes('provider_rate_card'))).toHaveLength(
-      SEED_RATE_CARDS.length
+    await seedDefaultCatalog(
+      { ...pool, connect: async () => ({ query: pool.query, release() {} }) } as never,
+      async () => {
+        throw new Error('existing plans must not be seeded again');
+      }
     );
-    const cardInserts = statements.filter((statement) => statement.includes('provider_rate_card'));
+
+    expect(
+      statements.filter((statement) => statement.includes('insert into provider_rate_card'))
+    ).toHaveLength(SEED_RATE_CARDS.length);
+    const cardInserts = statements.filter((statement) =>
+      statement.includes('insert into provider_rate_card')
+    );
     expect(
       cardInserts.every((statement) => statement.includes('on conflict (id) do nothing'))
     ).toBe(true);

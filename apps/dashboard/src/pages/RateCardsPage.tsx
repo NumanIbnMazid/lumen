@@ -7,6 +7,7 @@ import {
 import type { ProviderRateCard } from '@lumen/shared-contracts';
 import type { ColumnDef } from '@tanstack/react-table';
 import { useMemo, useState } from 'react';
+import { CreateLiveRateCardModal } from '../components/config/CreateLiveRateCardModal.js';
 import { AdminTable, sortableHeader } from '../components/ui/AdminTable.js';
 import { Badge } from '../components/ui/Badge.js';
 import { Button } from '../components/ui/Button.js';
@@ -24,6 +25,7 @@ import { vendorRefForCard } from '../lib/vendor-ref.js';
 export function RateCardsPage() {
   const { data, loading, reload } = useAdminData();
   const [selected, setSelected] = useState<ProviderRateCard | null>(null);
+  const [creating, setCreating] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -95,7 +97,8 @@ export function RateCardsPage() {
     <>
       <PageHeader
         title="Rate cards"
-        description="Stored COGS figures reconciled against official Speechmatics and AssemblyAI pricing pages."
+        description="Verified provider costs used for usage accounting and margin estimates."
+        action={<Button onClick={() => setCreating(true)}>Add live speech rate</Button>}
       />
       {error ? (
         <p className="mb-4 rounded-lg border border-rose-200 bg-rose-50 px-4 py-2 text-sm text-rose-800">
@@ -112,6 +115,16 @@ export function RateCardsPage() {
         />
       </Card>
 
+      {creating ? (
+        <CreateLiveRateCardModal
+          onClose={() => setCreating(false)}
+          onCreated={async (card) => {
+            await reload();
+            setSelected(card);
+          }}
+        />
+      ) : null}
+
       <DetailDrawer
         open={!!selected}
         title={selected ? formatRateCardLabel(selected) : 'Rate card'}
@@ -125,30 +138,39 @@ export function RateCardsPage() {
           ) : null
         }
       >
-        {selected && vendorRef ? (
+        {selected ? (
           <>
-            <DetailSection title="Dashboard vs vendor list price">
-              <DetailGrid
-                items={[
-                  { label: 'Stored (dashboard)', value: formatRateCardUnitCost(selected) },
-                  {
-                    label: 'Vendor list price',
-                    value:
-                      selected.unit === 'hour'
-                        ? `${formatUsd(vendorRef.unitCostUsd, 4)}/hr`
-                        : `${formatUsd(vendorRef.unitCostUsd, 4)} / 1M tokens`,
-                  },
-                  {
-                    label: 'Sync status',
-                    value: inSync ? (
-                      <Badge tone="success">Matches official page</Badge>
-                    ) : (
-                      <Badge tone="danger">Drift — run pricing monitor</Badge>
-                    ),
-                  },
-                ]}
-              />
-            </DetailSection>
+            {vendorRef ? (
+              <DetailSection title="Dashboard vs vendor list price">
+                <DetailGrid
+                  items={[
+                    { label: 'Stored (dashboard)', value: formatRateCardUnitCost(selected) },
+                    {
+                      label: 'Vendor list price',
+                      value:
+                        selected.unit === 'hour'
+                          ? `${formatUsd(vendorRef.unitCostUsd, 4)}/hr`
+                          : `${formatUsd(vendorRef.unitCostUsd, 4)} / 1M tokens`,
+                    },
+                    {
+                      label: 'Sync status',
+                      value: inSync ? (
+                        <Badge tone="success">Matches official page</Badge>
+                      ) : (
+                        <Badge tone="danger">Drift — run pricing monitor</Badge>
+                      ),
+                    },
+                  ]}
+                />
+              </DetailSection>
+            ) : null}
+            {!vendorRef ? (
+              <DetailSection title="Stored cost">
+                <p className="text-sm font-medium text-slate-900">
+                  {formatRateCardUnitCost(selected)}
+                </p>
+              </DetailSection>
+            ) : null}
             <DetailSection title="Catalog entry">
               <DetailGrid
                 items={[
@@ -159,8 +181,8 @@ export function RateCardsPage() {
                     label: 'Official source',
                     value: (
                       <VendorSourceLink
-                        url={vendorRef.sourceUrl ?? selected.source}
-                        label={vendorRef.source}
+                        url={selected.source.startsWith('http') ? selected.source : ''}
+                        label={selected.source}
                       />
                     ),
                   },
@@ -169,11 +191,11 @@ export function RateCardsPage() {
                 ]}
               />
             </DetailSection>
-            <p className="text-xs text-slate-500">
-              List prices are maintained in{' '}
-              <code className="text-xs">packages/billing-core/src/vendor-pricing.ts</code> from
-              official vendor pricing pages and checked by the drift monitor.
-            </p>
+            {!vendorRef ? (
+              <p className="text-xs text-slate-500">
+                Operator-verified rate. No maintained public comparison price is available.
+              </p>
+            ) : null}
           </>
         ) : null}
       </DetailDrawer>

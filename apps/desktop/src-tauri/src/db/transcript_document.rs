@@ -1,7 +1,8 @@
 //! Local `transcript_document` row — compressed JSON snapshot of a meeting transcript
 //! (brief 0015 phase 2 dual-write; phase 3 rebuilds relational tables from this document).
 //!
-//! Document schema v4: live final segments may carry immutable turn membership.
+//! Document schema v5 adds immutable presentation lineage beside revisable
+//! acoustic turn membership (v4).
 //! Schema v3 (LUM-0130) added bounded
 //! provider-native lexical evidence for labelled-data calibration. v2 added
 //! speaker aliases; v1/v2 documents parse through the same structs via serde
@@ -58,7 +59,7 @@ pub struct TranscriptSpeakerJson {
 
 /// Current transcript document schema written by this build. Readers accept
 /// any version ≥ 1 (fields degrade through serde defaults).
-pub const TRANSCRIPT_DOC_SCHEMA: i32 = 4;
+pub const TRANSCRIPT_DOC_SCHEMA: i32 = 5;
 
 fn normalized_live_speaker_budget(configured_max_speakers: u32) -> usize {
     configured_max_speakers.clamp(2, 20) as usize
@@ -227,7 +228,7 @@ pub struct TranscriptSegmentJson {
     pub lexical_evidence: Vec<TranscriptLexicalEvidenceJson>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub speaker_id: Option<String>,
-    /// Immutable live-turn membership. Absent from legacy and batch documents.
+    /// Acoustic turn membership, revisable by evidence-backed repair.
     #[serde(
         default,
         skip_serializing_if = "turn_key_is_absent_or_invalid",
@@ -235,6 +236,12 @@ pub struct TranscriptSegmentJson {
         serialize_with = "serialize_turn_key"
     )]
     pub turn_key: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_presentation"
+    )]
+    pub presentation: Option<TranscriptPresentationJson>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub speaker_update_reason: Option<String>,
     /// Omitted in older on-disk blobs; materialised view falls back to `now_ms` when absent.
@@ -254,6 +261,152 @@ pub fn is_valid_turn_key(value: &str) -> bool {
 
 pub fn validated_turn_key(value: Option<String>) -> Option<String> {
     value.filter(|key| is_valid_turn_key(key))
+}
+
+/// Immutable display lineage of a committed source and its acoustic descendants.
+/// Offsets count UTF-8 bytes in the original source, never UTF-16 code units.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TranscriptPresentationJson {
+    pub turn_key: String,
+    pub source_id: String,
+    /// Original monotonic commit cursor; safe to compare in JavaScript.
+    pub source_order: u64,
+    pub source_bytes: u32,
+    pub byte_start: u32,
+    pub byte_end: u32,
+}
+
+impl TranscriptPresentationJson {
+    pub fn is_valid(&self) -> bool {
+        is_valid_turn_key(&self.turn_key)
+            && self.source_id.len() == 36
+            && uuid::Uuid::parse_str(&self.source_id)
+                .is_ok_and(|id| id.to_string() == self.source_id)
+            && (1..=9_007_199_254_740_991).contains(&self.source_order)
+            && (1..=65_536).contains(&self.source_bytes)
+            && self.byte_start < self.byte_end
+            && self.byte_end <= self.source_bytes
+    }
+
+    pub fn for_source(turn_key: &str, source_id: &str, order: i64, text: &str) -> Option<Self> {
+        let value = Self {
+            turn_key: turn_key.to_owned(),
+            source_id: source_id.to_owned(),
+            source_order: u64::try_from(order).ok()?,
+            source_bytes: u32::try_from(text.len()).ok()?,
+            byte_start: 0,
+            byte_end: u32::try_from(text.len()).ok()?,
+        };
+        value.is_valid().then_some(value)
+    }
+
+    pub fn partition(&self, text: &str, start: usize, end: usize) -> Option<Self> {
+        if !self.is_valid()
+            || text.len() != (self.byte_end - self.byte_start) as usize
+            || start >= end
+            || end > text.len()
+            || !text.is_char_boundary(start)
+            || !text.is_char_boundary(end)
+        {
+            return None;
+        }
+        let mut child = self.clone();
+        child.byte_start = self.byte_start.checked_add(u32::try_from(start).ok()?)?;
+        child.byte_end = self.byte_start.checked_add(u32::try_from(end).ok()?)?;
+        child.is_valid().then_some(child)
+    }
+}
+
+fn deserialize_presentation<'de, D>(
+    deserializer: D,
+) -> Result<Option<TranscriptPresentationJson>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value::<TranscriptPresentationJson>(raw)
+        .ok()
+        .filter(TranscriptPresentationJson::is_valid))
+}
+
+/// Malformed optional lineage never removes the transcript itself.
+pub fn validated_presentation(
+    value: Option<TranscriptPresentationJson>,
+    text: &str,
+) -> Option<TranscriptPresentationJson> {
+    value.filter(|value| {
+        value.is_valid() && (value.byte_end - value.byte_start) as usize == text.len()
+    })
+}
+
+pub fn presentation_from_sql(
+    raw: Option<String>,
+    text: &str,
+) -> Option<TranscriptPresentationJson> {
+    validated_presentation(
+        raw.filter(|raw| raw.len() <= 512)
+            .and_then(|raw| serde_json::from_str(&raw).ok()),
+        text,
+    )
+}
+
+/// A full snapshot must prove complete, non-overlapping source coverage. Delta
+/// rows only prove their own range; their consumer joins them with prior rows.
+pub(super) fn validated_document_presentations(
+    segments: &[TranscriptSegmentJson],
+) -> Vec<Option<TranscriptPresentationJson>> {
+    use std::collections::{HashMap, HashSet};
+    let mut values: Vec<_> = segments
+        .iter()
+        .map(|row| validated_presentation(row.presentation.clone(), &row.text))
+        .collect();
+    let mut groups: HashMap<String, Vec<usize>> = HashMap::new();
+    for (index, value) in values.iter().enumerate() {
+        if let Some(value) = value {
+            groups
+                .entry(value.source_id.clone())
+                .or_default()
+                .push(index);
+        }
+    }
+    let mut orders: HashMap<u64, String> = HashMap::new();
+    let mut invalid = HashSet::new();
+    for (source, indices) in &mut groups {
+        indices.sort_unstable_by_key(|index| values[*index].as_ref().unwrap().byte_start);
+        let first = values[indices[0]].as_ref().unwrap();
+        let mut frontier = 0;
+        let mut ids = HashSet::new();
+        let valid = indices.len() <= 512
+            && segments[indices[0]].id == *source
+            && indices.iter().all(|index| {
+                let value = values[*index].as_ref().unwrap();
+                let contiguous = value.turn_key == first.turn_key
+                    && value.source_order == first.source_order
+                    && value.source_bytes == first.source_bytes
+                    && value.byte_start == frontier
+                    && ids.insert(&segments[*index].id);
+                frontier = value.byte_end;
+                contiguous
+            })
+            && frontier == first.source_bytes;
+        if !valid {
+            invalid.insert(source.clone());
+        }
+        if let Some(previous) = orders.insert(first.source_order, source.clone()) {
+            invalid.insert(previous);
+            invalid.insert(source.clone());
+        }
+    }
+    for value in &mut values {
+        if value
+            .as_ref()
+            .is_some_and(|value| invalid.contains(&value.source_id))
+        {
+            *value = None;
+        }
+    }
+    values
 }
 
 fn turn_key_is_absent_or_invalid(value: &Option<String>) -> bool {
@@ -325,13 +478,13 @@ fn lexical_evidence_score_kind_for_source(source: &str) -> Option<String> {
 // written into the transcript JSON document since the pyannote sidecar
 // is gone.
 
-fn build_json_from_db(
-    db: &DbHandle,
+fn build_json_from_conn(
+    conn: &Connection,
     meeting_id: &str,
     source: &str,
 ) -> Result<Option<TranscriptJson>, DbError> {
-    let segments = db.get_transcript_segments(meeting_id)?;
-    let speakers = db.get_speakers(meeting_id)?;
+    let segments = DbHandle::get_transcript_segments_conn(conn, meeting_id)?;
+    let speakers = DbHandle::get_speakers_conn(conn, meeting_id)?;
     if segments.is_empty() && speakers.is_empty() {
         return Ok(None);
     }
@@ -361,10 +514,10 @@ fn build_json_from_db(
 
     let mut speaker_json: Vec<TranscriptSpeakerJson> = Vec::with_capacity(speakers.len());
     for s in &speakers {
-        let pending_ids = db
-            .get_pending_speechmatics_identifiers_for_speaker(&s.id)
-            .unwrap_or_default();
-        let aliases = db.get_speaker_aliases(&s.id).unwrap_or_default();
+        let pending_ids =
+            DbHandle::get_pending_speechmatics_identifiers_for_speaker_conn(conn, &s.id)
+                .unwrap_or_default();
+        let aliases = DbHandle::get_speaker_aliases_conn(conn, &s.id).unwrap_or_default();
         speaker_json.push(TranscriptSpeakerJson {
             id: s.id.clone(),
             label: s.label.clone(),
@@ -394,13 +547,13 @@ fn build_json_from_db(
             continue;
         }
         seen_ids.insert(raw.to_string());
-        if let Some(sp) = db.get_speaker(raw)? {
+        if let Some(sp) = DbHandle::get_speaker_conn(conn, raw)? {
             if sp.meeting_id == meeting_id {
                 let emb_b64 = embed_b64_for(&sp.id);
-                let pending_ids = db
-                    .get_pending_speechmatics_identifiers_for_speaker(&sp.id)
-                    .unwrap_or_default();
-                let aliases = db.get_speaker_aliases(&sp.id).unwrap_or_default();
+                let pending_ids =
+                    DbHandle::get_pending_speechmatics_identifiers_for_speaker_conn(conn, &sp.id)
+                        .unwrap_or_default();
+                let aliases = DbHandle::get_speaker_aliases_conn(conn, &sp.id).unwrap_or_default();
                 speaker_json.push(TranscriptSpeakerJson {
                     id: sp.id,
                     label: sp.label,
@@ -461,6 +614,7 @@ fn build_json_from_db(
             first_lang = t.language.clone();
         }
         seg_json.push(TranscriptSegmentJson {
+            presentation: validated_presentation(t.presentation.clone(), &t.text),
             id: t.id.clone(),
             start_ms: t.start_ms,
             end_ms: t.end_ms,
@@ -530,8 +684,14 @@ pub(crate) fn transcript_json_from_live_buffer_with_budget(
     metadata_source: &str,
     live_speaker_budget: usize,
 ) -> Result<Option<TranscriptJson>, DbError> {
-    let segments = buffer.snapshot_segments();
-    let lexical_evidence = buffer.snapshot_lexical_evidence();
+    let (segments, lexical_evidence) = buffer.snapshot_segments_with_lexical_evidence();
+    #[cfg(test)]
+    AFTER_SEGMENT_SNAPSHOT.with(|hook| {
+        let callback = hook.borrow_mut().take();
+        if let Some(callback) = callback {
+            callback();
+        }
+    });
     // Filtered snapshot: anonymous zero-segment ghost rows (proactive
     // partial/SpeakersResult creations, abandoned forks) must not be
     // persisted into SQLite or the synced transcript document.
@@ -614,6 +774,7 @@ pub(crate) fn transcript_json_from_live_buffer_with_budget(
             first_lang = t.language.clone();
         }
         seg_json.push(TranscriptSegmentJson {
+            presentation: validated_presentation(t.presentation.clone(), &t.text),
             id: t.id.clone(),
             start_ms: t.start_ms,
             end_ms: t.end_ms,
@@ -1102,18 +1263,29 @@ impl DbHandle {
         meeting_id: &str,
         metadata_source: &str,
     ) -> Result<(), DbError> {
-        let stream_evidence = self.transcript_document_stream_evidence(meeting_id)?;
-        let lexical_evidence = self.transcript_document_lexical_evidence(meeting_id)?;
-        let Some(mut doc) = build_json_from_db(self, meeting_id, metadata_source)? else {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        Self::sync_transcript_document_snapshot_tx(&tx, meeting_id, metadata_source)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(super) fn sync_transcript_document_snapshot_tx(
+        tx: &Transaction<'_>,
+        meeting_id: &str,
+        metadata_source: &str,
+    ) -> Result<(), DbError> {
+        let stream_evidence = Self::transcript_document_stream_evidence_conn(tx, meeting_id)?;
+        let lexical_evidence = Self::transcript_document_lexical_evidence_conn(tx, meeting_id)?;
+        let Some(mut doc) = build_json_from_conn(tx, meeting_id, metadata_source)? else {
             // Relational transcript is empty but a stale `transcript_document` row can remain
             // (e.g. early-returned empty applies before brief 0015 hygiene). Drop it so cloud
             // snapshot / diagnostics never show a non-empty blob over an empty meeting.
-            let conn = self.conn.lock().unwrap();
-            conn.execute(
+            tx.execute(
                 "DELETE FROM sync_state WHERE table_name = 'transcript_document' AND row_id = ?1",
                 params![meeting_id],
             )?;
-            conn.execute(
+            tx.execute(
                 "DELETE FROM transcript_document WHERE meeting_id = ?1",
                 params![meeting_id],
             )?;
@@ -1128,7 +1300,19 @@ impl DbHandle {
                 segment.lexical_evidence = evidence.clone();
             }
         }
-        self.apply_transcript_document_with_rebuild_inner(meeting_id, &doc, true)
+        materialised_view::apply_transcript_document_in_transaction(tx, meeting_id, &doc)?;
+        let now = super::now_ms();
+        tx.execute(
+            "UPDATE meeting SET updated_at = ?1 WHERE id = ?2",
+            params![now, meeting_id],
+        )?;
+        Self::sync_enqueue_row_push_conn(tx, crate::sync::SyncPushTable::Meeting, meeting_id)?;
+        Self::sync_enqueue_row_push_conn(
+            tx,
+            crate::sync::SyncPushTable::TranscriptDocument,
+            meeting_id,
+        )?;
+        Ok(())
     }
 
     pub(crate) fn transcript_document_stream_evidence(
@@ -1136,6 +1320,13 @@ impl DbHandle {
         meeting_id: &str,
     ) -> Result<Option<TranscriptStreamEvidence>, DbError> {
         let conn = self.conn.lock().unwrap();
+        Self::transcript_document_stream_evidence_conn(&conn, meeting_id)
+    }
+
+    fn transcript_document_stream_evidence_conn(
+        conn: &Connection,
+        meeting_id: &str,
+    ) -> Result<Option<TranscriptStreamEvidence>, DbError> {
         let blob: Option<Vec<u8>> = conn
             .query_row(
                 "SELECT content FROM transcript_document WHERE meeting_id = ?1",
@@ -1169,14 +1360,13 @@ impl DbHandle {
         clippy::type_complexity,
         reason = "the lookup value mirrors the persisted transcript segment document shape"
     )]
-    fn transcript_document_lexical_evidence(
-        &self,
+    fn transcript_document_lexical_evidence_conn(
+        conn: &Connection,
         meeting_id: &str,
     ) -> Result<
         std::collections::HashMap<String, (i64, i64, String, Vec<TranscriptLexicalEvidenceJson>)>,
         DbError,
     > {
-        let conn = self.conn.lock().unwrap();
         let blob: Option<Vec<u8>> = conn
             .query_row(
                 "SELECT content FROM transcript_document WHERE meeting_id = ?1",
@@ -1280,6 +1470,14 @@ impl DbHandle {
 }
 
 #[cfg(test)]
+thread_local! {
+    // One-shot and local to the saving thread, so a test can schedule a buffer
+    // repair at this read boundary without affecting parallel document tests.
+    static AFTER_SEGMENT_SNAPSHOT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        std::cell::RefCell::new(None);
+}
+
+#[cfg(test)]
 mod tests {
     use super::{
         confidence_kind_for_source, document_manual_alias_redirects,
@@ -1290,6 +1488,362 @@ mod tests {
     use crate::db::SpeakerRow;
     use crate::live_transcript_buffer::{LiveTranscriptBuffer, LocalRangeEvidence, TurnEvidence};
     use std::collections::HashMap;
+
+    fn late_boundary_buffer(
+        meeting: &str,
+    ) -> (
+        LiveTranscriptBuffer,
+        crate::db::TranscriptSegmentRow,
+        Vec<super::TranscriptLexicalEvidenceJson>,
+        [String; 2],
+    ) {
+        let buffer = LiveTranscriptBuffer::new(meeting.into());
+        buffer.set_local_first(true);
+        buffer.begin_vendor_epoch("elevenlabs");
+        let mut first_voice = vec![0.0; 256];
+        first_voice[0] = 1.0;
+        let mut second_voice = vec![0.0; 256];
+        second_voice[1] = 1.0;
+        let owners = [
+            buffer.assign_turn_acoustically(&first_voice).unwrap(),
+            buffer.originate_pending_voice(&second_voice).unwrap(),
+        ];
+        assert_ne!(owners[0], owners[1]);
+        let lexical = vec![
+            super::TranscriptLexicalEvidenceJson {
+                text: "Alpha".into(),
+                start_ms: 0,
+                end_ms: 1_800,
+                score: Some(0.91),
+            },
+            super::TranscriptLexicalEvidenceJson {
+                text: "bêta".into(),
+                start_ms: 2_000,
+                end_ms: 3_800,
+                score: None,
+            },
+        ];
+        let (source, _) = buffer.push_final_segment_with_lexical_evidence(
+            0,
+            4_000,
+            "“Alpha,”  bêta!".into(),
+            Some("en".into()),
+            Some(0.83),
+            None,
+            lexical.clone(),
+        );
+        buffer.record_local_speaker_segment(0, 2_000, owners[0].clone());
+        buffer.record_local_speaker_segment(2_000, 4_000, owners[1].clone());
+        (buffer, source, lexical, owners)
+    }
+
+    #[test]
+    fn late_boundary_save_raced_with_repair_keeps_one_complete_generation() {
+        let meeting = "synthetic-save-race";
+        let (buffer, source, lexical, _) = late_boundary_buffer(meeting);
+        let buffer = std::sync::Arc::new(buffer);
+        let writer = std::sync::Arc::clone(&buffer);
+        super::AFTER_SEGMENT_SNAPSHOT.with(|hook| {
+            assert!(hook.borrow().is_none());
+            *hook.borrow_mut() = Some(Box::new(move || {
+                let repair = writer.repair_late_acoustic_boundaries();
+                assert_eq!(repair.added_rows, 1);
+            }));
+        });
+        let document = transcript_json_from_live_buffer(&buffer, "live_elevenlabs")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            buffer.snapshot_segments().len(),
+            2,
+            "repair occurred during save"
+        );
+        assert_eq!(
+            document.segments.len(),
+            1,
+            "save captured the source before repair"
+        );
+        assert_eq!(document.segments[0].id, source.id);
+        assert_eq!(document.segments[0].text, source.text);
+        assert_eq!(document.segments[0].lexical_evidence, lexical);
+        assert_eq!(document.segments[0].turn_key, source.turn_key);
+
+        let db = crate::db::DbHandle::open_in_memory().unwrap();
+        db.insert_meeting(meeting).unwrap();
+        db.apply_transcript_document_with_rebuild(meeting, &document)
+            .unwrap();
+        let reloaded = db
+            .test_read_transcript_document_json(meeting)
+            .unwrap()
+            .unwrap();
+        assert_eq!(reloaded.segments[0].text, source.text);
+        assert_eq!(reloaded.segments[0].lexical_evidence, lexical);
+    }
+
+    #[test]
+    fn late_boundary_save_reload_and_rebuild_conserve_text_evidence_and_owners() {
+        let meeting = "synthetic-repaired-save";
+        let (buffer, source, lexical, owners) = late_boundary_buffer(meeting);
+        let repair = buffer.repair_late_acoustic_boundaries();
+        assert_eq!(repair.added_rows, 1);
+        let expected = buffer.snapshot_segments();
+        let db = crate::db::DbHandle::open_in_memory().unwrap();
+        db.insert_meeting(meeting).unwrap();
+        db.flush_live_transcript_buffer_with_source(meeting, &buffer, "live_elevenlabs")
+            .unwrap();
+        for rebuild in [false, true] {
+            if rebuild {
+                db.sync_transcript_document_snapshot(meeting, "live_elevenlabs")
+                    .unwrap();
+            }
+            let document = db
+                .test_read_transcript_document_json(meeting)
+                .unwrap()
+                .unwrap();
+            assert_eq!(document.segments.len(), 2);
+            assert_eq!(document.segments[0].id, source.id);
+            assert_eq!(
+                document
+                    .segments
+                    .iter()
+                    .map(|row| row.text.as_str())
+                    .collect::<String>(),
+                source.text
+            );
+            assert_eq!(
+                document
+                    .segments
+                    .iter()
+                    .flat_map(|row| row.lexical_evidence.clone())
+                    .collect::<Vec<_>>(),
+                lexical
+            );
+            assert_ne!(document.segments[0].turn_key, document.segments[1].turn_key);
+            for (index, row) in document.segments.iter().enumerate() {
+                assert_eq!(row.id, expected[index].id);
+                assert_eq!(row.speaker_id.as_deref(), Some(owners[index].as_str()));
+                assert_eq!(row.turn_key, expected[index].turn_key);
+                assert_eq!(row.presentation, expected[index].presentation);
+                assert_eq!(row.start_ms, expected[index].start_ms);
+                assert_eq!(row.end_ms, expected[index].end_ms);
+                assert_eq!(row.text, expected[index].text);
+                assert_eq!(row.language.as_deref(), Some("en"));
+                assert_eq!(row.confidence, Some(0.83));
+            }
+            let relational = db.get_transcript_segments(meeting).unwrap();
+            let delta = db
+                .get_transcript_segments_since(meeting, source.created_at)
+                .unwrap();
+            assert_eq!(delta.len(), 2);
+            for (row, expected) in relational.iter().zip(&expected) {
+                assert_eq!(row.presentation, expected.presentation);
+            }
+            for row in delta {
+                assert_eq!(
+                    row.presentation,
+                    expected
+                        .iter()
+                        .find(|value| value.id == row.id)
+                        .unwrap()
+                        .presentation
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn presentation_lineage_rejects_malformed_metadata_without_losing_legacy_text() {
+        let lineage = super::TranscriptPresentationJson::for_source(
+            "turn-0123456789abcdef0123456789abcdef",
+            "01234567-89ab-4cde-8f01-23456789abcd",
+            1,
+            "Héllo",
+        )
+        .unwrap();
+        let valid = serde_json::to_value(&lineage).unwrap();
+        for (field, value) in [
+            ("turn_key", serde_json::json!("turn-bad")),
+            ("source_id", serde_json::json!("private-name")),
+            ("source_order", serde_json::json!(0)),
+            ("source_order", serde_json::json!(9_007_199_254_740_992u64)),
+            ("source_order", serde_json::json!(1.5)),
+            ("source_bytes", serde_json::json!(65_537)),
+            ("byte_start", serde_json::json!(6)),
+            ("byte_end", serde_json::json!(7)),
+            ("unexpected", serde_json::json!(true)),
+        ] {
+            let mut bad = valid.clone();
+            bad[field] = value;
+            let segment: TranscriptSegmentJson = serde_json::from_value(serde_json::json!({
+                "id":"legacy", "start_ms":0, "end_ms":100, "text":"Héllo", "presentation":bad,
+            }))
+            .unwrap();
+            assert!(segment.presentation.is_none(), "{field}");
+            assert_eq!(segment.text, "Héllo");
+        }
+        assert!(super::validated_presentation(Some(lineage.clone()), "short").is_none());
+        assert!(
+            lineage.partition("Héllo", 0, 2).is_none(),
+            "cannot split a UTF-8 code point"
+        );
+        let tail = lineage.partition("Héllo", 1, 6).unwrap();
+        let second = tail.partition("éllo", 2, 5).unwrap();
+        assert_eq!((second.byte_start, second.byte_end), (3, 6));
+        assert_eq!(second.source_id, lineage.source_id);
+        assert!(super::TranscriptPresentationJson::for_source(
+            &lineage.turn_key,
+            &lineage.source_id,
+            1,
+            &"x".repeat(65_537)
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn presentation_lineage_full_document_refuses_missing_overlap_and_conflicting_children() {
+        let meeting = "synthetic-lineage-invalid";
+        let (buffer, _, _, _) = late_boundary_buffer(meeting);
+        buffer.repair_late_acoustic_boundaries();
+        let original = transcript_json_from_live_buffer(&buffer, "live_elevenlabs")
+            .unwrap()
+            .unwrap();
+        assert!(super::validated_document_presentations(&original.segments)
+            .iter()
+            .all(Option::is_some));
+        for case in ["missing", "overlap", "key", "order", "total", "length"] {
+            let mut doc = original.clone();
+            match case {
+                "missing" => {
+                    doc.segments.pop();
+                }
+                "overlap" => {
+                    let value = doc.segments[1].presentation.as_mut().unwrap();
+                    value.byte_start -= 1;
+                }
+                "key" => {
+                    doc.segments[1].presentation.as_mut().unwrap().turn_key =
+                        "turn-ffffffffffffffffffffffffffffffff".into();
+                }
+                "order" => {
+                    doc.segments[1].presentation.as_mut().unwrap().source_order += 1;
+                }
+                "total" => {
+                    doc.segments[1].presentation.as_mut().unwrap().source_bytes += 1;
+                }
+                "length" => {
+                    doc.segments[1].text.push('!');
+                }
+                _ => unreachable!(),
+            }
+            let db = crate::db::DbHandle::open_in_memory().unwrap();
+            db.insert_meeting(meeting).unwrap();
+            db.apply_transcript_document_with_rebuild(meeting, &doc)
+                .unwrap();
+            let rows = db.get_transcript_segments(meeting).unwrap();
+            assert_eq!(rows.len(), doc.segments.len());
+            assert!(rows.iter().all(|row| row.presentation.is_none()), "{case}");
+            assert_eq!(
+                rows.iter().map(|row| row.text.as_str()).collect::<String>(),
+                doc.segments
+                    .iter()
+                    .map(|row| row.text.as_str())
+                    .collect::<String>()
+            );
+            assert!(db
+                .test_read_transcript_document_json(meeting)
+                .unwrap()
+                .unwrap()
+                .segments
+                .iter()
+                .all(|row| row.presentation.is_none()));
+        }
+    }
+
+    #[test]
+    fn presentation_lineage_manual_text_edit_invalidates_the_entire_turn() {
+        let meeting = "synthetic-lineage-edit";
+        let (buffer, _, _, _) = late_boundary_buffer(meeting);
+        buffer.repair_late_acoustic_boundaries();
+        let db = crate::db::DbHandle::open_in_memory().unwrap();
+        db.insert_meeting(meeting).unwrap();
+        db.flush_live_transcript_buffer_with_source(meeting, &buffer, "live_elevenlabs")
+            .unwrap();
+        let before = db.get_transcript_segments(meeting).unwrap();
+        assert_eq!(before.len(), 2);
+        assert!(before.iter().all(|row| row.presentation.is_some()));
+        let cursor = before
+            .iter()
+            .filter_map(|row| row.speaker_updated_at)
+            .max()
+            .unwrap();
+        // Same byte length is still an explicit edit of the source text.
+        let edit = "x".repeat(before[0].text.len());
+        db.edit_transcript_segment_text(meeting, before[0].start_ms, before[0].end_ms, &edit)
+            .unwrap();
+        let after = db.get_transcript_segments(meeting).unwrap();
+        assert_eq!(after[0].text, edit);
+        assert_eq!(after[1].text, before[1].text);
+        assert!(after.iter().all(|row| row.presentation.is_none()));
+        let delta = db.get_transcript_segments_since(meeting, cursor).unwrap();
+        assert_eq!(
+            delta.len(),
+            2,
+            "invalidation reaches children outside the edited span"
+        );
+        assert!(delta.iter().all(|row| row.presentation.is_none()));
+        assert!(db
+            .test_read_transcript_document_json(meeting)
+            .unwrap()
+            .unwrap()
+            .segments
+            .iter()
+            .all(|row| row.presentation.is_none()));
+    }
+
+    #[test]
+    fn presentation_lineage_text_edit_rolls_back_rows_and_document_on_abort() {
+        for stage in ["text", "document"] {
+            let meeting = "synthetic-lineage-rollback";
+            let (buffer, _, _, _) = late_boundary_buffer(meeting);
+            buffer.repair_late_acoustic_boundaries();
+            let db = crate::db::DbHandle::open_in_memory().unwrap();
+            db.insert_meeting(meeting).unwrap();
+            db.flush_live_transcript_buffer_with_source(meeting, &buffer, "live_elevenlabs")
+                .unwrap();
+            let before = db.get_transcript_segments(meeting).unwrap();
+            let before_wire = serde_json::to_value(&before).unwrap();
+            let document = db.with_test_conn(|conn| conn.query_row(
+                "SELECT content, row_version, updated_at FROM transcript_document WHERE meeting_id = ?1", [meeting],
+                |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?)),
+            ).unwrap());
+            db.with_test_conn(|conn| conn.execute_batch(if stage == "text" {
+                "CREATE TRIGGER fail_lineage_edit BEFORE UPDATE OF text ON transcript_segment BEGIN SELECT RAISE(ABORT, 'synthetic text abort'); END;"
+            } else {
+                "CREATE TRIGGER fail_lineage_document BEFORE UPDATE ON transcript_document BEGIN SELECT RAISE(ABORT, 'synthetic document abort'); END;"
+            }).unwrap());
+            assert!(db
+                .edit_transcript_segment_text(
+                    meeting,
+                    before[0].start_ms,
+                    before[0].end_ms,
+                    "Edited."
+                )
+                .is_err());
+            assert_eq!(
+                serde_json::to_value(db.get_transcript_segments(meeting).unwrap()).unwrap(),
+                before_wire,
+                "{stage}: failed edit must preserve all child text, lineage and cursors"
+            );
+            let after_document = db.with_test_conn(|conn| conn.query_row(
+                "SELECT content, row_version, updated_at FROM transcript_document WHERE meeting_id = ?1", [meeting],
+                |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?)),
+            ).unwrap());
+            assert_eq!(
+                after_document, document,
+                "{stage}: document bytes and revision must roll back"
+            );
+        }
+    }
 
     /// Builds `clusters` distinct local acoustic clusters, cluster `i` owning
     /// `i + 1` short finals. This deterministic weak-tail shape exercises a
@@ -1369,8 +1923,9 @@ mod tests {
 
     #[test]
     fn schema_v4_segment_round_trip_preserves_turn_key() {
-        assert_eq!(TRANSCRIPT_DOC_SCHEMA, 4);
+        assert_eq!(TRANSCRIPT_DOC_SCHEMA, 5);
         let segment = TranscriptSegmentJson {
+            presentation: None,
             id: "segment-v4".into(),
             start_ms: 1_000,
             end_ms: 1_900,
@@ -1414,6 +1969,7 @@ mod tests {
             assert_eq!(decoded.turn_key, None, "accepted malformed {malformed}");
 
             let encoded = serde_json::to_string(&TranscriptSegmentJson {
+                presentation: None,
                 id: "malformed".into(),
                 start_ms: 0,
                 end_ms: 900,

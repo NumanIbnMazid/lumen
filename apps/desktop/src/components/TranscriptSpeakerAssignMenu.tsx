@@ -136,9 +136,9 @@ export function TranscriptSpeakerCorrectionPortal({
       speakers={speakers}
       voiceLibraryProfiles={voiceLibraryProfiles}
       lineCount={target.lineCount}
-      // Only a block span is wide enough to contain somebody else's
-      // overlapping row; a one-row span cannot reach past its own bounds.
-      restrictToOwner={target.scope === 'block'}
+      // Even one row can overlap another voice. Null explicitly restricts
+      // an unidentified selection to rows that still have no owner.
+      restrictToOwner
       onClose={onClose}
     />
   );

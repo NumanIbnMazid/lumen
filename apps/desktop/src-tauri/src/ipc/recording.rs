@@ -45,6 +45,25 @@ struct RecordingFinalizeFailedEvent {
     message: String,
 }
 
+fn report_recording_finalization_failure(
+    app: &tauri::AppHandle,
+    db: &DbHandle,
+    meeting_id: &str,
+    duration_ms: u64,
+    message: String,
+) {
+    if let Err(error) = db.fail_recording_finalization(meeting_id, duration_ms as i64) {
+        log::warn!("[lumen] could not persist recording failure: {error}");
+    }
+    let _ = app.emit(
+        "recording-finalize-failed",
+        RecordingFinalizeFailedEvent {
+            meeting_id: meeting_id.to_owned(),
+            message,
+        },
+    );
+}
+
 struct ClearPostStopLive(Arc<RecordingHandle>);
 impl Drop for ClearPostStopLive {
     fn drop(&mut self) {
@@ -240,24 +259,14 @@ pub async fn start_recording(
     // are filtered out by the DB query), so a model swap can't poison matching.
     {
         use crate::speaker_engine::embedder::EMBEDDING_MODEL_TAG;
-        let profiles = db
-            .get_voice_profile_acoustic_embeddings(EMBEDDING_MODEL_TAG)
-            .unwrap_or_default();
-        if !profiles.is_empty() {
-            let count = profiles.len();
-            let names: Vec<(String, String)> = profiles
-                .iter()
-                .map(|(id, name, _)| (id.clone(), name.clone()))
-                .collect();
-            let embeddings: Vec<(String, Vec<f32>)> =
-                profiles.into_iter().map(|(id, _, emb)| (id, emb)).collect();
-            let negatives = db
-                .list_voice_profile_negative_embeddings(EMBEDDING_MODEL_TAG)
-                .unwrap_or_default();
-            handle.seed_active_voice_library(embeddings, names, negatives);
-            log::info!(
-                "[lumen] seeded {count} enrolled voice(s) into the acoustic engine (vendor-agnostic recognition)"
-            );
+        match db.get_voice_library_snapshot(EMBEDDING_MODEL_TAG) {
+            Ok(library) => {
+                let count = library.profiles.len();
+                if handle.seed_active_voice_library(library) && count > 0 {
+                    log::info!("[lumen] seeded {count} complete acoustic voice-library profile(s)");
+                }
+            }
+            Err(error) => log::warn!("[lumen] loading complete voice library failed: {error}"),
         }
     }
 
@@ -443,7 +452,17 @@ pub fn stop_recording(
             trx_for_stop.stop_and_join();
             let _ = asr_done_tx.send(());
         })
-        .map_err(|e| format!("failed to spawn asr stop thread: {e}"))?;
+        .map_err(|e| {
+            let message = format!("failed to spawn asr stop thread: {e}");
+            report_recording_finalization_failure(
+                &app,
+                &db,
+                &meeting_id,
+                duration_ms,
+                message.clone(),
+            );
+            message
+        })?;
 
     let _ = app.emit("recording-stopped", &meeting_id);
 
@@ -464,12 +483,8 @@ pub fn stop_recording(
                 Ok(capture) => capture,
                 Err(e) => {
                     log::warn!("[lumen] finish_capture failed: {e}");
-                    let _ = app_clone.emit(
-                        "recording-finalize-failed",
-                        RecordingFinalizeFailedEvent {
-                            meeting_id: finalize_meeting_id,
-                            message: e.to_string(),
-                        },
+                    report_recording_finalization_failure(
+                        &app_clone, &db_clone, &finalize_meeting_id, duration_ms, e.to_string(),
                     );
                     return;
                 }
@@ -489,7 +504,8 @@ pub fn stop_recording(
             // prevents stop from discarding already-computed speaker windows and
             // leaving whole spans permanently in "Identifying…".
             const ACOUSTIC_DRAIN_TIMEOUT: Duration = Duration::from_secs(45);
-            if !live_transcript.drain_embedding_pipeline(ACOUSTIC_DRAIN_TIMEOUT) {
+            let acoustic_drained = live_transcript.drain_embedding_pipeline(ACOUSTIC_DRAIN_TIMEOUT);
+            if !acoustic_drained {
                 log::warn!(
                     "Acoustic speaker drain did not complete within {:?} for meeting {meeting_id}; persisting available evidence",
                     ACOUSTIC_DRAIN_TIMEOUT
@@ -506,6 +522,10 @@ pub fn stop_recording(
                 &transcript_source,
             ) {
                 log::warn!("[lumen] flush_live_transcript_buffer failed: {e}");
+            } else if acoustic_drained {
+                crate::ipc::pipeline::retry_confirmed_acoustic_enrollments(
+                    &db_clone, &meeting_id, &live_transcript,
+                );
             }
             let speakers_changed =
                 crate::transcription::speechmatics::finalize_speaker_enrollment_after_flush(
@@ -526,12 +546,8 @@ pub fn stop_recording(
                 Ok(p) => p,
                 Err(e) => {
                     log::warn!("[lumen] stop finalize encryption failed: {e}");
-                    let _ = app_clone.emit(
-                        "recording-finalize-failed",
-                        RecordingFinalizeFailedEvent {
-                            meeting_id,
-                            message: e.to_string(),
-                        },
+                    report_recording_finalization_failure(
+                        &app_clone, &db_clone, &meeting_id, duration_ms, e.to_string(),
                     );
                     return;
                 }
@@ -542,9 +558,10 @@ pub fn stop_recording(
                 db_clone.finish_recording(&meeting_id, &encrypted_path_str, duration_ms as i64)
             {
                 log::warn!("[lumen] finish_recording failed: {e}");
-            }
-            if let Err(e) = db_clone.finish_meeting(&meeting_id, duration_ms as i64) {
-                log::warn!("[lumen] finish_meeting failed: {e}");
+                report_recording_finalization_failure(
+                    &app_clone, &db_clone, &meeting_id, duration_ms, e.to_string(),
+                );
+                return;
             }
             crate::cloud::api_client::close_session(&meeting_id);
             // Usage was queued at stop phase-1; do not bill twice on finalize.
@@ -635,7 +652,11 @@ pub fn stop_recording(
                 }
             }
         })
-        .map_err(|e| format!("failed to spawn finalize thread: {e}"))?;
+        .map_err(|e| {
+            let message = format!("failed to spawn finalize thread: {e}");
+            report_recording_finalization_failure(&app, &db, &meeting_id, duration_ms, message.clone());
+            message
+        })?;
 
     Ok(StopResponse {
         meeting_id,

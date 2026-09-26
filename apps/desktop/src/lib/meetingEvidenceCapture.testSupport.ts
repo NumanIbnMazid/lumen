@@ -1,7 +1,8 @@
 import { createHash } from 'node:crypto';
 import { constants, closeSync, fstatSync, lstatSync, openSync, readSync } from 'node:fs';
 import { basename, dirname, resolve } from 'node:path';
-import type { TranscriptSegment } from '../hooks/useTranscript.js';
+import type { TranscriptPresentation, TranscriptSegment } from '../hooks/useTranscript.js';
+import { normalizePresentation } from './transcriptPresentation.js';
 import { backendTurnKey } from './transcriptTurns.js';
 
 export const MEETING_FIXTURE_ID = 'ami-es2004a-720-840';
@@ -143,6 +144,7 @@ export type FinalLabelsResult =
 
 /** The persisted row fields shared by every public meeting-capture reader. */
 export interface CapturedTranscriptRow {
+  presentation?: TranscriptPresentation | null;
   id: string;
   meeting_id: string;
   start_ms: number;
@@ -173,6 +175,9 @@ export function capturedRowToTranscriptSegment(row: CapturedTranscriptRow): Tran
     speaker_updated_at: row.speaker_updated_at,
     speaker_update_reason: row.speaker_update_reason,
     turn_key: backendTurnKey(row),
+    ...(row.presentation !== undefined
+      ? { presentation: normalizePresentation(row.presentation, row.text) }
+      : {}),
   };
 }
 

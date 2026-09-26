@@ -1,4 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
+import { formatRecordingClock } from '../lib/sessionFormat.js';
 
 import { LogicalSize } from '@tauri-apps/api/dpi';
 import { listen } from '@tauri-apps/api/event';
@@ -10,7 +11,6 @@ import { PulseCaptureProgress } from '../components/PulseCaptureProgress.js';
 import { PulsePlanNotice } from '../components/PulsePlanNotice.js';
 import { SystemAudioNotice } from '../components/SystemAudioNotice.js';
 import { vendorLabel } from '../components/VendorIndicator.js';
-import { useCloudEntitlements } from '../hooks/useCloudEntitlements.js';
 import { useRecording, useRecordingStable } from '../hooks/useRecording.js';
 import { useSettings } from '../hooks/useSettings.js';
 import { useTranscriptFinals } from '../hooks/useTranscript.js';
@@ -28,7 +28,6 @@ import {
   TRANSCRIPTION_LANGUAGE_AUTO_HINT,
   TRANSCRIPTION_LANGUAGE_OPTIONS,
 } from '../lib/transcriptionLanguageOptions.js';
-import { userMessageForQuotaReason } from '../lib/userFacingError.js';
 import { PulseTranscriptPanel } from './PulseTranscriptPanel.js';
 
 const WAVE_BARS = 40;
@@ -80,8 +79,7 @@ export function Pulse() {
     dismissSystemAudioWarning,
     transcriptionBackend,
   } = useRecording();
-  const { meetingId: recordingMeetingId, status: recordingStatus } = useRecordingStable();
-  const { entitlement } = useCloudEntitlements();
+  const { meetingId: recordingMeetingId } = useRecordingStable();
   const { settings, save, saving } = useSettings();
   const [muted, setMuted] = useState(false);
   const [bars, setBars] = useState<number[]>(Array(WAVE_BARS).fill(0));
@@ -116,29 +114,12 @@ export function Pulse() {
   /** The event is a fast hint; the recording singleton is authoritative once populated. */
   const meetingId = resolvePulseMeetingId(recordingMeetingId, eventMeetingId);
 
-  const transcriptPlanNotice = useMemo(() => {
-    if (liveCaptionsWarning) return liveCaptionsWarning;
-    const recording = recordingStatus === 'recording' || recordingStatus === 'paused';
-    if (recording && entitlement && entitlement.minutesRemaining <= 0) {
-      return userMessageForQuotaReason('minutes_exhausted');
-    }
-    return null;
-  }, [liveCaptionsWarning, recordingStatus, entitlement]);
-
-  /**
-   * The typed cause behind `transcriptPlanNotice` (LUM-0236 review finding 4),
-   * mirroring its branches one-to-one: the client-computed `minutes_exhausted`
-   * branch has no backend `reason` to carry, so it names its own — it is
-   * never the sign-in precondition either way.
-   */
-  const transcriptPlanNoticeReason = useMemo(() => {
-    if (liveCaptionsWarning) return liveCaptionsBlockedReason;
-    const recording = recordingStatus === 'recording' || recordingStatus === 'paused';
-    if (recording && entitlement && entitlement.minutesRemaining <= 0) {
-      return 'minutes_exhausted';
-    }
-    return null;
-  }, [liveCaptionsWarning, liveCaptionsBlockedReason, recordingStatus, entitlement]);
+  // A preloaded Pulse can retain an account snapshot from before a trial,
+  // top-up or refresh in the main window. Only the recording backend can say
+  // that this stream was refused; useRecording also reconciles that durable
+  // refusal when this webview missed its event.
+  const transcriptPlanNotice = liveCaptionsWarning;
+  const transcriptPlanNoticeReason = liveCaptionsWarning ? liveCaptionsBlockedReason : null;
 
   // Keep the shared transcript store subscribed while the panel is collapsed so
   // finals accumulate and event listeners stay attached (finals-only — no partial re-renders).
@@ -492,13 +473,6 @@ export function Pulse() {
     };
   }, []);
 
-  const mins = Math.floor(elapsedMs / 60000)
-    .toString()
-    .padStart(2, '0');
-  const secs = Math.floor((elapsedMs % 60000) / 1000)
-    .toString()
-    .padStart(2, '0');
-
   const isPaused = status === 'paused';
   const isStopping = status === 'stopping';
   const isIdle = status === 'idle';
@@ -615,7 +589,7 @@ export function Pulse() {
                     className="font-mono text-[17px] font-semibold tabular-nums leading-none"
                     style={{ color: 'var(--lumen-text-primary)' }}
                   >
-                    {mins}:{secs}
+                    {formatRecordingClock(elapsedMs)}
                   </span>
                 </div>
                 <span
@@ -934,6 +908,7 @@ export function Pulse() {
 
       {showTranscript && meetingId ? (
         <PulseTranscriptPanel
+          recordingPhase={isPaused ? 'paused' : isStopping ? 'finalizing' : 'recording'}
           meetingId={meetingId}
           showRecordingChrome={showRecordingChrome}
           expandedWindowHeight={expandedWindowHeight}

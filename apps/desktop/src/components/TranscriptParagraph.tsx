@@ -135,6 +135,7 @@ export function TranscriptParagraph({ paragraph, getLineProps }: TranscriptParag
     .join(' ');
   const ownerId = `${paragraph.lines[0]?.domId ?? paragraph.key}-owner`;
   const timeSpan = paragraphTimeSpanLabel(first, last);
+  const isEstimatedTime = lineProps.some((props) => props.isEstimatedTime);
   // The block ends where its LAST line ends. A single-line block ends at its
   // own line, which is what `first` already carries.
   //
@@ -163,7 +164,9 @@ export function TranscriptParagraph({ paragraph, getLineProps }: TranscriptParag
   // fallback in the first place — see the `sr-only` span below — so nothing
   // is lost by not showing it.
   const isContinuation = paragraph.isContinuation;
-  const continuationTime = isContinuation ? (timeSpan ?? first.formatTime(first.displayMs)) : null;
+  const continuationTime = isContinuation
+    ? `${isEstimatedTime ? 'estimated position ' : ''}${timeSpan ?? first.formatTime(first.displayMs)}`
+    : null;
 
   return (
     /*
@@ -198,7 +201,7 @@ export function TranscriptParagraph({ paragraph, getLineProps }: TranscriptParag
                 className="lumen-transcript-paragraph-time-span lumen-transcript-time"
                 aria-hidden="true"
               >
-                {timeSpan}
+                {isEstimatedTime ? `≈ ${timeSpan}` : timeSpan}
               </span>
             ) : null}
           </>
@@ -217,7 +220,7 @@ export function TranscriptParagraph({ paragraph, getLineProps }: TranscriptParag
             />
             {timeSpan ? (
               <span className="lumen-transcript-paragraph-time-span lumen-transcript-time">
-                {timeSpan}
+                {isEstimatedTime ? `≈ ${timeSpan}` : timeSpan}
               </span>
             ) : null}
           </>

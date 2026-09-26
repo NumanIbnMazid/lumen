@@ -50,6 +50,213 @@ fn env_usize(key: &str, default: usize) -> usize {
         .unwrap_or(default)
 }
 
+/// Compare saved attribution paths on registered natural conversation without
+/// enrolling any public speaker. Row cuts come from a separately frozen vendor
+/// capture; their hash is retained so this is not confused with oracle cuts.
+#[test]
+#[ignore = "pinned AMI audio, installed models and frozen scalar row cuts required"]
+fn natural_saved_attribution_comparison() {
+    use sha2::{Digest, Sha256};
+    use std::io::Write;
+
+    #[derive(serde::Deserialize, PartialEq, Debug)]
+    #[serde(deny_unknown_fields)]
+    struct ScalarCut {
+        start_ms: i64,
+        end_ms: i64,
+    }
+
+    let fixture = std::env::temp_dir().join("lumen-speaker-harness");
+    let wav_path = fixture.join("ami-es2004a-720-840.wav");
+    let truth_bytes = std::fs::read(fixture.join("ami-es2004a-720-840.segments.json"))
+        .expect("registered AMI truth");
+    let truth_hash = format!("{:x}", Sha256::digest(&truth_bytes));
+    assert_eq!(
+        truth_hash,
+        "40a63a9cb1a9736f5027577d71753b52d5ac005994af2a431cfae7161b014d9a"
+    );
+    let mut wav = hound::WavReader::open(wav_path).expect("registered AMI audio");
+    assert_eq!(
+        (
+            wav.spec().sample_rate,
+            wav.spec().channels,
+            wav.spec().bits_per_sample
+        ),
+        (16_000, 1, 16)
+    );
+    assert_eq!(wav.duration(), 1_920_000);
+    let pcm16 = wav
+        .samples::<i16>()
+        .collect::<Result<Vec<_>, _>>()
+        .expect("AMI PCM16");
+    let pcm_hash = format!(
+        "{:x}",
+        Sha256::digest(
+            pcm16
+                .iter()
+                .flat_map(|s| s.to_le_bytes())
+                .collect::<Vec<_>>()
+        )
+    );
+    assert_eq!(
+        pcm_hash,
+        "e7bdcba69cb93fda0af8cbe38bdcb5738472efc3dd244837b5cf5e9affd881a3"
+    );
+    let pcm: Vec<_> = pcm16.iter().map(|s| *s as f32 / 32_768.0).collect();
+
+    let cache = std::env::var_os("XDG_CACHE_HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| dirs::home_dir().expect("home").join(".cache"))
+        .join("lumen/eval")
+        .canonicalize()
+        .expect("evaluation cache");
+    let directory = std::path::PathBuf::from(
+        env_path("LUMEN_AMI_ROW_COMPARISON_DIR").expect("comparison directory"),
+    )
+    .canonicalize()
+    .expect("comparison directory exists");
+    assert!(
+        directory.starts_with(&cache),
+        "comparison must use evaluation cache"
+    );
+    let cuts_path = directory
+        .join("rows.json")
+        .canonicalize()
+        .expect("frozen row cuts");
+    assert_eq!(cuts_path.parent(), Some(directory.as_path()));
+    assert!(std::fs::metadata(&cuts_path).expect("cuts metadata").len() <= 1_048_576);
+    let cuts = std::fs::read(cuts_path).expect("row cuts");
+    let finals: Vec<ScalarCut> = serde_json::from_slice(&cuts).expect("scalar row cuts");
+    assert!(!finals.is_empty() && finals.len() <= 1_000);
+    let confined_read = |name: &str, limit| {
+        let path = directory
+            .join(name)
+            .canonicalize()
+            .expect("frozen capture source");
+        assert_eq!(path.parent(), Some(directory.as_path()));
+        assert!(std::fs::metadata(&path).expect("source metadata").len() <= limit);
+        std::fs::read(path).expect("capture source bytes")
+    };
+    let manifest_bytes = confined_read("capture-manifest.json", 32 * 1_048_576);
+    let capture_bytes = confined_read("captured-rows.json", 32 * 1_048_576);
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&manifest_bytes).expect("capture manifest");
+    assert_eq!(manifest["fixture"]["id"], "ami-es2004a-720-840");
+    assert_eq!(manifest["fixture"]["pcm_sha256"], pcm_hash);
+    assert!(matches!(
+        manifest["vendor"].as_str(),
+        Some("soniox" | "speechmatics" | "elevenlabs")
+    ));
+    assert_eq!(manifest["event_delivery_barrier"]["stream_joined"], true);
+    assert_eq!(
+        manifest["event_delivery_barrier"]["observed_after_join"],
+        true
+    );
+    let capture_hash = format!("{:x}", Sha256::digest(&capture_bytes));
+    assert_eq!(manifest["artifacts"]["rows"]["sha256"], capture_hash);
+    assert_eq!(
+        manifest["artifacts"]["rows"]["bytes"].as_u64(),
+        Some(capture_bytes.len() as u64)
+    );
+    let frames: Vec<Vec<serde_json::Value>> =
+        serde_json::from_slice(&capture_bytes).expect("captured frames");
+    assert_eq!(
+        manifest["artifacts"]["rows"]["frame_count"].as_u64(),
+        Some(frames.len() as u64)
+    );
+    let source_cuts: Vec<_> = frames
+        .last()
+        .expect("terminal frame")
+        .iter()
+        .map(|row| ScalarCut {
+            start_ms: row["start_ms"].as_i64().expect("source start"),
+            end_ms: row["end_ms"].as_i64().expect("source end"),
+        })
+        .collect();
+    assert_eq!(
+        finals, source_cuts,
+        "cuts must match the frozen final captured frame"
+    );
+    let rows: Vec<_> = finals
+        .iter()
+        .enumerate()
+        .map(|(i, row)| {
+            // Preserve captured end overshoot; production clips audio reads to PCM.
+            assert!(row.start_ms >= 0 && row.start_ms < row.end_ms && row.start_ms < 120_000);
+            AttributionRow {
+                id: format!("r{i}"),
+                start_ms: row.start_ms,
+                end_ms: row.end_ms,
+                locked_speaker: None,
+            }
+        })
+        .collect();
+    // Reserve before inference; repeated comparisons must use a new directory.
+    let mut output = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(directory.join("comparison.json"))
+        .expect("fresh comparison output");
+    let embedding_path = embedder::embedding_model_path().expect("embedding model path");
+    let segmentation_path =
+        super::segmentation::segmentation_model_path().expect("turn model path");
+    let embedding_hash = format!(
+        "{:x}",
+        Sha256::digest(std::fs::read(&embedding_path).expect("installed embedding model"))
+    );
+    let segmentation_hash = format!(
+        "{:x}",
+        Sha256::digest(std::fs::read(&segmentation_path).expect("installed turn model"))
+    );
+    assert_eq!(embedding_hash, embedder::EMBEDDING_MODEL_SHA256);
+    assert_eq!(segmentation_hash, super::segmentation::SEG_MODEL_SHA256);
+    let emb = embedder::SpeakerEmbedder::load(&embedding_path).expect("load embedder");
+    let segmenter =
+        super::segmentation::PyannoteSegmenter::load(&segmentation_path).expect("load segmenter");
+    let legacy = attribute_rows(&pcm, &rows, &[], &emb, Opts::default());
+    let current = super::row_attribution::attribute_rows_with_local_turns(
+        &pcm,
+        &rows,
+        &[],
+        &emb,
+        &segmenter,
+        Opts::default(),
+        &|| false,
+    )
+    .expect("production saved attribution");
+    let projection = |verdicts: &[super::row_attribution::RowVerdict]| {
+        assert_eq!(verdicts.len(), rows.len());
+        rows.iter()
+            .zip(verdicts)
+            .map(|(row, verdict)| {
+                assert_eq!(verdict.id, row.id, "verdict belongs to this source row");
+                assert!(
+                    verdict.speaker.is_none(),
+                    "empty library cannot name a speaker"
+                );
+                serde_json::json!({"start_ms": row.start_ms, "end_ms": row.end_ms,
+                "cluster": verdict.cluster, "reason": verdict.reason.as_str()})
+            })
+            .collect::<Vec<_>>()
+    };
+    let result = serde_json::json!({
+        "lane": "offline_model_comparison", "fixture_id": "ami-es2004a-720-840", "library_mode": "none",
+        "pcm_sha256": pcm_hash, "truth_sha256": truth_hash, "row_cuts_sha256": format!("{:x}", Sha256::digest(&cuts)),
+        "source_capture_sha256": capture_hash, "source_manifest_sha256": format!("{:x}", Sha256::digest(&manifest_bytes)),
+        "source_vendor": manifest["vendor"], "source_phase": "terminal_captured_frame",
+        "embedding_model_sha256": embedding_hash, "segmentation_model_sha256": segmentation_hash,
+        "legacy": projection(&legacy), "current": projection(&current),
+        "limitations": ["Scalar captured rows, not word DER or live latency", "No native UI or managed routing", "Quality is scored separately; inference success is not accuracy acceptance"]
+    });
+    serde_json::to_writer(&mut output, &result).expect("write comparison");
+    output.write_all(b"\n").expect("finish comparison");
+    output.sync_all().expect("persist comparison");
+    println!(
+        "natural saved attribution comparison captured {} rows",
+        rows.len()
+    );
+}
+
 /// Truth speaker for a row: the reference segment sharing the most time with
 /// it. Overlap-weighted rather than midpoint-sampled, because on a natural
 /// meeting a row can straddle a hand-off and the midpoint then picks a winner
