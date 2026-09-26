@@ -743,10 +743,15 @@ heard so far is re-grouped about once a second. What an operator should see:
   move under their speakers. If nobody is named at all (for example with the
   speaker engine off), the whole live session reads as one `Unknown speaker`
   group; that is expected. The grouping is live only; the no-repeated-chip rule
-  applies to saved transcripts too. Known limit: the turn
-  tracker can start a new turn inside one person's speech (LUM-0292), and with
-  nobody enrolled the first names of a meeting have been measured arriving up
-  to 25 s late (LUM-0295) — record the time-to-first-name in the evidence.
+  applies to saved transcripts too. Known limit: the turn tracker can start a
+  new turn inside one person's speech (LUM-0292).
+- A speaker the engine gives a line shows on screen within about half a second:
+  the live captions poll every 400 ms and read from just below their last
+  completed read, so a line named after newer lines arrived is not skipped.
+  Names that appear in bursts, many lines at once long after they were spoken,
+  are the LUM-0295 defect returning (a first name used to wait for an unrelated
+  relabel to force a full refresh — 25 s at the start of a meeting). Record the
+  time to the first name in the evidence.
 - A name, once shown, changes only when two passes in a row agree (four once
   the line is 15 s old), and is taken away only after five passes in a row find
   no speaker for it with its audio in hand. Names should not flip or blink. A
