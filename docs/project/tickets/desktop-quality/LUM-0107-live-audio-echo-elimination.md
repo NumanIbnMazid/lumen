@@ -1,11 +1,11 @@
 # LUM-0107 — Eliminate duplicated / echoing live-capture audio
 
-**Status:** In Progress
+**Status:** Ready
 **Track:** desktop-quality
 **Priority:** P0
 **Owner:** Codex
 **Created:** 2026-07-16
-**Updated:** 2026-07-16
+**Updated:** 2026-09-26
 **Issue:** #140
 **Related:** LUM-0090, LUM-0101, LUM-0103
 
@@ -74,3 +74,7 @@ None.
   tests for 40 ms in-chunk and cross-tick loopback plus unrelated simultaneous sources. All
   three tests pass. The mixer is shared by macOS, Windows, and Linux; native system-capture
   adapters remain platform-specific. A physical-device system-audio replay remains the final gate.
+
+## Board sync — 2026-09-26
+
+Ready: Nobody is working on this now, so it moves out of In Progress. An audio-mixer echo bug, not a diarization bug; 2 of 3 boxes done, one native verification step remains, untouched 2+ months

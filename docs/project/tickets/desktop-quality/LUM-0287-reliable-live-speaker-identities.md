@@ -1,10 +1,10 @@
 # LUM-0287 — Reliable live speaker identities and turn boundaries across vendors
 
-**Status:** In Progress
+**Status:** In Review
 **Issue:** #419
 **Created:** 2026-09-05
 **Updated:** 2026-09-26
-**Landed:**
+**Landed:** commit 13dee29a79cc271460695cb0e40c3cd2bf8cda77 (PR #427, the live redesign)
 **Owner:** Numan Ibn Mazid
 **Track:** desktop-quality
 **Priority:** P0
@@ -164,4 +164,8 @@ Capabilities used: three read-only investigators (live write seam, the increment
 **Known limits, now tracked.** Live turns still follow the older grid's turn keys, whose timing varies: the same Speechmatics lines scored 85–91% across runs of the same code, and a line holding two people gets one name. Tracked in LUM-0292 (with LUM-0133 for the two-person lines). Grid work that is now discarded costs CPU: LUM-0293.
 
 **Capabilities used in this round.** An independent reviewer agent (read-only, separate context, two rounds), a linkage implementer in its own worktree (its three commits cherry-picked), a read-only frontend explorer, and a read-only board-triage worker. No skill applied (the listed skills cover browser and desktop control, which this host cannot grant, and web research, which was not needed). No new dependency.
+
+## Landed — 2026-09-26
+
+The live redesign merged to `main` as commit `13dee29a` (PR #427) under the recorded local-verification protocol: clean-commit `pnpm ci:parity` passed at the verified head, the squash commit's tree is identical to it, and the fifth independent review accepted it with no blocking item. This ticket is In Review, not Done, because native desktop acceptance in the real window is still open on this machine (it needs the owner's Accessibility grant or a restored test database; see the run's attention file). The remaining measured limits are tracked in LUM-0292 (#425) and LUM-0293 (#426).
 

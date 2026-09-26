@@ -1,11 +1,12 @@
 # LUM-0118 — Speaker attribution terminal convergence
 
-**Status:** In Progress (demoted from In Review by the 2026-08-19 tracker audit: no commit implementing it is reachable from the integration branch, which this repository's status guard requires before In Review)
+**Status:** In Review
+**Landed:** commit 447b13c72bdbad6a9ecaabdd777fc990733acade
 **Track:** desktop-quality
 **Priority:** P0
 **Owner:** Unassigned
 **Created:** 2026-07-22
-**Updated:** 2026-08-19
+**Updated:** 2026-09-26
 **Issue:** #163
 **Related:** LUM-0091, LUM-0103, LUM-0089, LUM-0146
 
@@ -84,3 +85,7 @@ and retain an audit-safe distinction between unknown and named speech.
   since 2026-07-25; no commit implementing this ticket is reachable from it, so there is nothing
   for a reviewer to review and `scripts/check-ticket-status.mjs` would refuse the claim. The work
   itself was not re-scoped — only the status was made checkable.
+
+## Board sync — 2026-09-26
+
+In Review: Asks that live assignments converge to one stable saved answer — LUM-0286's landed "saved = live" idempotent replay directly implements this

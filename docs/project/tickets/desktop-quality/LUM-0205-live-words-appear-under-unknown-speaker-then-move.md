@@ -1,18 +1,18 @@
 # LUM-0205 — Live words appear under Unknown speaker, then move to the line above
 
-**Status:** In Progress
+**Status:** In Review
 <!-- Not In Review: the caption-path fix below (267bc0d) is committed on this branch but not
      merged into `main`. `git merge-base --is-ancestor 267bc0d main` fails, so the guard's own
      rule (a status of In Review/Done must name a commit reachable from the integration
      branch) is not satisfied yet. Setting this ticket to In Review would be the exact defect
      LUM-0147 exists to prevent. -->
-**Landed:** <not merged — committed as 267bc0d on `feat/phase1-app-hardening`; `main` is at 95b44b8 and is not a descendant>
+**Landed:** <not merged — committed as 267bc0d on `feat/phase1-app-hardening`; `main` is at 95b44b8 and is not a descendant>; commit 267bc0d4e125ba4e7368bdb06d8fb8cbed30e015
 **Track:** desktop-quality
 **Priority:** P0
 **Type:** bug
 **Owner:** Unassigned
 **Created:** 2026-08-05
-**Updated:** 2026-08-11
+**Updated:** 2026-09-26
 **Issue:** #270
 **Related:** LUM-0191, LUM-0202 (both fixed a *different* half of this)
 
@@ -155,3 +155,7 @@ provisional rather than asserted, and today it does not.
 GitHub issue #270 and every required Project field are now synchronized. The implementation and
 review work selected `ai-regression-testing` to distinguish true row stability from false-green
 final-only evidence across all vendor-normalized schedules.
+
+## Board sync — 2026-09-26
+
+In Review: Ticket's own header says the fix commit is unmerged — that is now stale; the commit is confirmed on main. Ticket's own text separately admits the provisional-marker sub-item is still missing

@@ -1,6 +1,7 @@
 # LUM-0091 — New speaker's first seconds get attributed to the previous speaker
 
-**Status:** In Progress
+**Status:** In Review
+**Landed:** commit 65bbcef7200aa70057b9a7b7549a5bb27d57d4ba, commit 408ca521802f725778ca6087eacff9536f032b89, commit b4bc84316c60ba0f8b700807c5e18b1d6d355e34, commit eb7c12866d734b3c2dee776427c06c86b58a3b49, commit a8531f51f3f3225ee7172a6b5fa761fce3e9a085
 **Track:** desktop-quality
 **Priority:** P1
 **Owner:** Unassigned
@@ -247,3 +248,7 @@ the native interactive lane and by red-before/green-after tests. Commits on
 
 Measured in the native lane on the registered AMI clip: **the live-caption lag is the vendor, not
 Lumen** — every final took 4.8–5.6 s at Soniox against a 0.0–0.1 s Lumen uplink, 13 of 13.
+
+## Board sync — 2026-09-26
+
+In Review: Owner tested the shipped fix on the real app on 2026-08-12 and it held

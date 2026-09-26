@@ -1,13 +1,14 @@
 # LUM-0228 — A block of one speaker's lines can only be corrected one row at a time
 
-**Status:** In Progress
+**Status:** In Review
+**Landed:** commit bcda33ab06958b5dc258db4ce7d601c8e4dd2db1
 **Issue:** #290
 **Track:** desktop-quality
 **Priority:** P1
 **Type:** bug
 **Owner:** Unassigned
 **Created:** 2026-08-19
-**Updated:** 2026-08-19
+**Updated:** 2026-09-26
 **Related:** LUM-0194 (the accessible name of a transcript block, which this must not damage),
 LUM-0207 (the block header and its time span), LUM-0208 (correcting one row relabels its
 neighbours — the same hazard this ticket meets again, from the other direction)
@@ -160,3 +161,7 @@ Local runs, per `.rules/blocked-verification.mdc`:
 
 Still outstanding: a real desktop pass, and a screen reader confirming the control announces its
 description after its name.
+
+## Board sync — 2026-09-26
+
+In Review: Implemented, merged, all 8 acceptance criteria checked with named tests; only a manual desktop/screen-reader pass is outstanding per the ticket itself

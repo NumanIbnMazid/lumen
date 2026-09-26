@@ -1,11 +1,11 @@
 # LUM-0155 — Voiceprint consent, erasure, and name scoping
 
-**Status:** In Progress
+**Status:** Blocked
 **Track:** desktop-quality
 **Priority:** P0
 **Owner:** Unassigned
 **Created:** 2026-07-29
-**Updated:** 2026-07-30
+**Updated:** 2026-09-26
 **Issue:** #196
 **Related:** LUM-0078, LUM-0079, LUM-0122, LUM-0145, LUM-0149, LUM-0159, decision 0002
 
@@ -78,3 +78,7 @@ isolated test tenants.
 
 - **2026-07-30:** private database measurements were removed. Related changes in
   the feature stack are not merge-ready until clean-history review.
+
+## Board sync — 2026-09-26
+
+Blocked: Needs an owner decision: Same decision as LUM-0149

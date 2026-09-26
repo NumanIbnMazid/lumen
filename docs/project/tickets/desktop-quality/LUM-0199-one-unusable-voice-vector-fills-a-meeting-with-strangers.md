@@ -1,11 +1,11 @@
 # LUM-0199 — One unusable voice vector fills a meeting with strangers
 
-**Status:** In Progress
+**Status:** Ready
 **Track:** desktop-quality
 **Priority:** P0
 **Owner:** Unassigned
 **Created:** 2026-07-31
-**Updated:** 2026-07-31
+**Updated:** 2026-09-26
 **Issue:** #260
 **Landed:**
 **Related:** LUM-0193 (brief participant merged away), LUM-0192 (short turns), LUM-0198 (vendor input)
@@ -106,3 +106,7 @@ non-finite embedding.
 
 - 2026-07-31 — Found by adversarial probing of the vector layer, not from a user report. The audio
   front end was probed in the same pass and came back clean.
+
+## Board sync — 2026-09-26
+
+Ready: Nobody is working on this now, so it moves out of In Progress. **High priority.** Foundational numerical-safety gap (NaN cosine similarity, denormal/wrong-dimension vectors) in the layer both the old and new attribution methods share; 8 weeks untouched; could itself explain some "too many strangers" reports

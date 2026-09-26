@@ -1,11 +1,11 @@
 # LUM-0193 — A brief participant is merged into another speaker
 
-**Status:** In Progress
+**Status:** Deferred (superseded by LUM-0287, 2026-09-26)
 **Track:** desktop-quality
 **Priority:** P0
 **Owner:** Unassigned
 **Created:** 2026-07-31
-**Updated:** 2026-08-09
+**Updated:** 2026-09-26
 **Issue:** #254
 **Landed:**
 **Related:** LUM-0192 (short turns never get a speaker), LUM-0128/LUM-0129 (a provisional cluster
@@ -416,3 +416,7 @@ terminality above is the hypothesis it should test first.
   speaker identity; no regression to the balanced brief-speaker replay, the LibriSpeech/AMI speaker
   harness floors, or settled-caption row stability. Private meeting recordings may inform read-only
   aggregate diagnosis only and must not become fixtures or run artifacts.
+
+## Board sync — 2026-09-26
+
+Deferred: Superseded by the live redesign (LUM-0287, PR #427, commit 13dee29a): each turn is judged from its own audio, and the brief-speaker shape now scores 100% on the harness. Reopen if a real capture still absorbs a brief speaker.

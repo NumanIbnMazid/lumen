@@ -1,11 +1,11 @@
 # LUM-0133 — Words leak across speaker turn boundaries in the saved transcript
 
-**Status:** Todo
+**Status:** Ready
 **Track:** desktop-quality
 **Priority:** P2
 **Owner:** Unassigned
 **Created:** 2026-07-26
-**Updated:** 2026-07-26
+**Updated:** 2026-09-26
 **Issue:** #174
 **Related:** LUM-0103, LUM-0118, LUM-0124, LUM-0130,
 `docs/project/testing/labelled-audio-fixture-registry.md`
@@ -269,3 +269,7 @@ This reframes three tickets at once:
 Caveat: Soniox spends ~50% of its speech time in multi-speaker rows yet still
 attributes best, so row-spanning is clearly not the only factor — it bounds
 accuracy without fully determining it. Do not treat this as a complete model.
+
+## Board sync — 2026-09-26
+
+Ready: Nobody is working on this now, so it moves out of In Progress. **High priority.** This is the precise, numeric version of the redesign's own acknowledged "can't fix a line with two people in it" limit (ElevenLabs: 48-52% of rows hold 2+ real speakers); already names the fix shape and its prerequisite. The natural next ticket after the pending redesign lands, not something it resolves itself

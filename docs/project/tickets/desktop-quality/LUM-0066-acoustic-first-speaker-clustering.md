@@ -1,11 +1,11 @@
 # LUM-0066 — Acoustic-first speaker clustering (originate identity, not just refine vendor labels)
 
-**Status:** In Progress (code landed + verified; awaiting on-device DER validation)
+**Status:** Deferred (superseded by LUM-0286 and LUM-0287, 2026-09-26)
 **Track:** desktop-quality
 **Priority:** P0
 **Owner:** Unassigned
 **Created:** 2026-07-09
-**Updated:** 2026-07-09
+**Updated:** 2026-09-26
 **Issue:** #106
 **Related:** LUM-0055 (acoustic engine), LUM-0063 (tap clock — prereq), LUM-0064 (acoustic naming — prereq), LUM-0056 (DER tuning), LUM-0032 (vendor routing)
 
@@ -54,3 +54,7 @@ Extend `observe_turn_embedding` (and the final-commit path) so that when a turn 
 
 ## Risk
 Largest of the speaker slices — changes how identity is formed on the live path. Land after LUM-0063 (correct audio) and LUM-0064 (naming), with DER validation. Precision-first: when unsure, prefer "Speaker N" over a wrong split/merge.
+
+## Board sync — 2026-09-26
+
+Deferred: This ticket's whole goal — let the acoustic engine originate identity instead of only refining vendor labels — is exactly what the already-landed row-anchored attribution does, and goes further

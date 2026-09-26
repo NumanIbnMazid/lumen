@@ -1,6 +1,6 @@
 # LUM-0073 — Speaker identity v2: local-first diarization + cross-device recognition
 
-**Status:** Design (owner-approved direction; D1–D4 pending before Track B build)
+**Status:** Blocked
 **Track:** desktop-quality
 **Priority:** P0
 **Created:** 2026-07-11
@@ -36,3 +36,7 @@ test plan, rollout/reversibility, and the D1–D4 decision briefs.
 1. Build Track C (diagnostic) + Track A1 (local speaker-timeline query) — no gates.
 2. DER-gate Track A before flipping `identity_source` default to `local`.
 3. Resolve D1–D4 via /cso before Track B code.
+
+## Board sync — 2026-09-26
+
+Blocked: Needs an owner decision: The local-engine half is proceeding and largely landed; the cross-device half explicitly waits on 4 named decisions (privacy posture, key management, conflict resolution — likely already resolved by LUM-0078 — and model migration)

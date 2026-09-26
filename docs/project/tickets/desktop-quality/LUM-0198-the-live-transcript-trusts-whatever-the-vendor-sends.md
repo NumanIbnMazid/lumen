@@ -1,11 +1,11 @@
 # LUM-0198 — The live transcript trusts whatever the vendor sends
 
-**Status:** In Progress
+**Status:** Ready
 **Track:** desktop-quality
 **Priority:** P1
 **Owner:** Unassigned
 **Created:** 2026-07-31
-**Updated:** 2026-07-31
+**Updated:** 2026-09-26
 **Issue:** #259
 **Landed:**
 **Related:** LUM-0191 (live caption reflow), LUM-0197 (live captions on the main window)
@@ -86,3 +86,7 @@ behaviour, not repaired here — the defence lives at the edges and works.
 ## Notes / updates
 
 - 2026-07-31 — Found by adversarial probing rather than by a report; recorded before fixing.
+
+## Board sync — 2026-09-26
+
+Ready: Nobody is working on this now, so it moves out of In Progress. Real input-hardening work (bad timestamps, duplicate finals, non-finite confidence); 8 weeks stale; the buffer this touches keeps running for turn keys even after the redesign lands

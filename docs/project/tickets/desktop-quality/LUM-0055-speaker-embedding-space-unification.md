@@ -1,11 +1,11 @@
 # LUM-0055 — Speaker embedding-space unification + match-confidence gate (fix merge + wrong-label defects)
 
-**Status:** In Progress
+**Status:** Deferred (superseded by LUM-0286 and LUM-0287, 2026-09-26)
 **Track:** desktop-quality
 **Priority:** P0
 **Owner:** Unassigned
 **Created:** 2026-07-08
-**Updated:** 2026-07-08
+**Updated:** 2026-09-26
 **Issue:** #95
 **Related:** `docs/project/redesign/2026-lumen-ai-meeting-platform-redesign.md` (WS-A0); design doc `numanibnmazid-redesign-phase-2-design-20260708-104500.md`; supersedes framing in LUM-0017 / LUM-0025
 
@@ -114,3 +114,7 @@ Voiceprint/cluster records gain an acoustic `embedding` (vector) + `embedding_mo
   - Label churn ("Speaker 1 becomes Speaker 2"): root cause was positional numbering over a created_at-sorted list that reshuffles on fork/merge/evidence-filtering. Fixed with session-sticky numbering (`stickyNumberingOrder` + `useStickySpeakerNumbering`) in both live views — ids keep their first-seen number forever. **Verified: 14/14 vitest + tsc clean.**
   - 12 new engine/gates regression tests encode D-SPK-1/D-SPK-2/negative-learning invariants (see `tests.rs` bottom section).
   **Rust-side verification was deferred to the dev machine.** Pure-logic pieces were verified by independent means (fbank vs kaldi-native-fbank numerically, ort API against docs.rs, TS via vitest/tsc). **Next: run `bash scripts/verify-speaker-acoustic.sh`** (fmt/check/cargo tests + vitest + qa tests), then a live 2-person recording to confirm `[speaker-embedder] acoustic speaker engine active` + the D-SPK-1/D-SPK-2 behaviors.
+
+## Board sync — 2026-09-26
+
+Deferred: This built the acoustic engine (embedder, clustering, gates) that every later ticket depends on; every dependent ticket that names it (LUM-0064/0066/0069/0070/0072/0089) is already confirmed landed, so the core scope has clearly shipped even though this ticket's own boxes were never checked. One live thread remains: a 2026-08-09 large-voice-library latency note has no confirmed follow-up
