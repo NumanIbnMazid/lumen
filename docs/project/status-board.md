@@ -247,6 +247,7 @@ this queue true at once.
 
 | Ticket | Title | Track | Priority | Issue |
 | --- | --- | --- | --- | --- |
+| [LUM-0295](./tickets/desktop-quality/LUM-0295-name-the-first-speakers-in-seconds.md) | Name the first speakers within seconds, not half a minute (cause measured: the engine names a line in ~1 s but live captions only see it after an unrelated relabel) | desktop-quality | P1 | #430 |
 | [LUM-0294](./tickets/desktop-quality/LUM-0294-live-captions-keep-up-with-the-newest-line.md) | Live captions keep up with the newest line, and waiting lines stop repeating their label (found in LUM-0287's native acceptance: the recording window stops following about 8 s in) | desktop-quality | P1 | #429 |
 | [LUM-0285](./tickets/desktop-quality/LUM-0285-a-host-led-call-absorbs-a-participant.md) | Two brief speakers merge on a degraded host-led call (located: the dominant speaker is not the attractor — two low-observation clusters collapse into each other) | desktop-quality | P1 | #403 |
 | [LUM-0264](./tickets/cloud/LUM-0264-folders-and-tags-never-leave-this-device.md) | Folders and tags never leave this device (2026-09-14: PR #347 convergence repairs independently accepted; integrating onto current main; exact parity and real two-device QA pending) | cloud-platform | P1 | #334 |
@@ -397,7 +398,6 @@ this queue true at once.
 | [LUM-0090](./tickets/desktop-quality/LUM-0090-soniox-live-latency.md) | Soniox live transcription latency must remain realtime | desktop-quality | P0 | #129 |
 | [LUM-0292](./tickets/desktop-quality/LUM-0292-live-speaker-units-hold-one-person.md) | Live speaker units that hold one person each (live turns follow the grid's timing: the same Speechmatics lines scored 85–91% across runs) | desktop-quality | P1 | #425 |
 | [LUM-0293](./tickets/desktop-quality/LUM-0293-stop-discarded-grid-work.md) | Stop the grid's discarded work while the live attributor owns rows (source crops and Soniox boundary planning; CPU only) | desktop-quality | P2 | #426 |
-| [LUM-0295](./tickets/desktop-quality/LUM-0295-name-the-first-speakers-in-seconds.md) | Name the first speakers within seconds, not half a minute (native debug run: first names at 25 s with nobody enrolled; re-measure in an optimized build first) | desktop-quality | P1 | #430 |
 | [LUM-0297](./tickets/desktop-quality/LUM-0297-screen-reader-scrolling-in-live-captions.md) | Live captions honour a screen reader's scrolling while people speak (known limit of LUM-0294's follow fix) | desktop-quality | P2 | #433 |
 | [LUM-0284](./tickets/desktop-quality/LUM-0284-simultaneous-speech-is-forced-into-a-single-speaker.md) | Simultaneous speech is forced into a single speaker (13.7-16.4% of speech filed under a non-dominant speaker on AMI; every multi-speaker row is simultaneous, so no split can fix it) | desktop-quality | P1 | #401 |
 | [LUM-0282](./tickets/operations/LUM-0282-re-run-ci-on-the-locally-verified-commits.md) | Re-run CI on the commits verified only by local parity (hosted CI is billing-blocked; local parity cannot see Linux-only failures, and LUM-0281 was exactly one) | operations | P1 | https://github.com/NumanIbnMazid/lumen/issues/390 |
