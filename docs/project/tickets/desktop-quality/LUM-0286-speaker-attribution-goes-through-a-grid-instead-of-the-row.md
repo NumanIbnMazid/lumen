@@ -517,3 +517,16 @@ to the wrong person and leaves 5 (14.3%) unnamed. Criterion 1 asks for at most 2
 **Next.** The live-path work continues in PR #423 (LUM-0287). This ticket can move to In
 Review once criterion 1 is met, or once the live-path criterion is split into its own
 ticket; the issue and both Project status fields move with it.
+
+## The live path meets criterion 1 — 2026-09-26 (branch, not yet merged)
+
+With the live row attributor (LUM-0287, branch `feat/lum-0287-live-row-attribution`), the live path now judges each turn from its own audio. Headless native core lane, attributor on (`LUMEN_LIVE_REPLAY_ROW_ATTRIBUTION=1`):
+
+1. `dominant-live`: 35 of 35 rows correct (0% wrong, 0% unnamed), 5 of 5 readers — criterion 1 met in this lane.
+2. `nspk`, `meeting`, `conference`, `single-turn`, `live`, `live-paced`, `ami`: all pass; every live leg is 100% correct with as many speakers as people (`live-paced` now asserts that the retired boundary writer stays retired).
+3. AMI through the real buffer improves on every vendor with an enrolled library (Soniox 66.5 → 84.0% correct, Speechmatics 59.7 → 80.5%, ElevenLabs 72.0 → 80.7%).
+4. Disjoint enrolment: the paid held-out legs enrol four voices from audio the meeting never uses, with a fifth voice never enrolled.
+5. All three vendors through their real APIs, headless (see the LUM-0287 design record for the figures).
+
+This ticket moves to In Review once that branch lands on `main`; native acceptance in the real app is still open.
+
