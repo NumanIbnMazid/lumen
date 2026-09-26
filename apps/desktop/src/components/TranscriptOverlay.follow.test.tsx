@@ -86,6 +86,15 @@ it('stops following after a short upward wheel while captions stream', async () 
   scroller.appendChild(document.createElement('p'));
   await new Promise((resolve) => setTimeout(resolve, 0));
   scrollTo(scroller, scrollHeight - CLIENT_HEIGHT - 40);
-
   expect(scroller.scrollTop).toBe(scrollHeight - CLIENT_HEIGHT - 40);
+
+  // Well after the reader's input, another caption shifts the list: the
+  // reader who left the tail stays where they are.
+  const readerPosition = scroller.scrollTop;
+  vi.spyOn(performance, 'now').mockImplementation(() => 10_000_000);
+  scroller.appendChild(document.createElement('p'));
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  scrollHeight += 40;
+  scrollTo(scroller, readerPosition);
+  expect(scroller.scrollTop).toBe(readerPosition);
 });

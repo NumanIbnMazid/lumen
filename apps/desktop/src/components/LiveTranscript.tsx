@@ -313,7 +313,7 @@ export function LiveTranscript({
       speakerCorrectionTarget?.endMs,
     ]
   );
-  const [atBottom, setAtBottom] = useState(isLiveTailFollowMode);
+  const [atBottom, setAtBottomState] = useState(isLiveTailFollowMode);
   const scrollRef = useRef<HTMLDivElement>(null);
   const transcriptShellRef = useRef<HTMLDivElement>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
@@ -324,10 +324,16 @@ export function LiveTranscript({
   const atBottomRef = useRef(atBottom);
   const isLiveTailFollowModeRef = useRef(isLiveTailFollowMode);
   isLiveTailFollowModeRef.current = isLiveTailFollowMode;
-
-  useEffect(() => {
-    atBottomRef.current = atBottom;
-  }, [atBottom]);
+  /**
+   * Whether the list follows its newest line, written to the ref the event
+   * handlers and the live layer read and to the state rendering reads, in one
+   * place. Synchronising the ref from the state in an effect left it stale
+   * between a render and the effect, so a handler could act on the old value.
+   */
+  const setAtBottom = useCallback((next: boolean) => {
+    atBottomRef.current = next;
+    setAtBottomState(next);
+  }, []);
 
   /**
    * One-shot "jumped here" flash for the row the user just landed on
@@ -1029,32 +1035,36 @@ export function LiveTranscript({
   const scrollFrameScheduledRef = useRef(false);
   const takeScrollSignals = useLiveTailScrollSignals(scrollRef);
   const handleScroll = useCallback(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    // Read on every event, our own scrolls included, so a list change is
+    // charged to the scroll that follows it and to no later one.
+    const signals = takeScrollSignals();
+    const following = isLiveTailFollowModeRef.current;
+    const reader = following && signals.readerActive;
+    // Our own scroll is ignored for a moment after we make it — but not a
+    // reader's: a key press or wheel notch landing in that moment used to be
+    // dropped, and the next caption pulled the reader back down.
+    if (!reader && Date.now() < suppressScrollHandlerUntilRef.current) return;
+    // Judged on the event, not a frame later, so a follow already queued for
+    // the next frame sees the reader's decision instead of undoing it.
+    // Outside the live tail nothing moves under the reader, and the old
+    // 8/96 px rule applies unchanged.
+    const verdict = judgeLiveTailScroll(atBottomRef.current, {
+      distancePx: distanceFromBottom(el),
+      readerActive: reader,
+      contentChanged: following && signals.contentChanged,
+    });
+    if (verdict.pinned !== atBottomRef.current) setAtBottom(verdict.pinned);
+    if (verdict.repin) followLiveTail(el, suppressScrollHandlerUntilRef, tailFollowScheduledRef);
     if (scrollFrameScheduledRef.current) return;
     scrollFrameScheduledRef.current = true;
     requestAnimationFrame(() => {
       scrollFrameScheduledRef.current = false;
-      const el = scrollRef.current;
-      if (!el) return;
-      // Read on every handled frame, our own scrolls included, so a list
-      // change is charged to the scroll that follows it and to no later one.
-      const signals = takeScrollSignals();
-      if (Date.now() < suppressScrollHandlerUntilRef.current) return;
-      setScrollTopPx(el.scrollTop);
-      const following = isLiveTailFollowModeRef.current;
-      // A saved transcript does not move under the reader, so outside the
-      // live tail every scroll is the reader's own, as it always was.
-      const verdict = judgeLiveTailScroll(atBottomRef.current, {
-        distancePx: distanceFromBottom(el),
-        readerActive: following ? signals.readerActive : true,
-        contentChanged: signals.contentChanged,
-      });
-      atBottomRef.current = verdict.pinned;
-      setAtBottom(verdict.pinned);
-      if (verdict.repin && following) {
-        followLiveTail(el, suppressScrollHandlerUntilRef, tailFollowScheduledRef);
-      }
+      const current = scrollRef.current;
+      if (current) setScrollTopPx(current.scrollTop);
     });
-  }, [takeScrollSignals]);
+  }, [takeScrollSignals, setAtBottom]);
 
   /**
    * Jump-to-bottom request flag. We can't `scrollIntoView` immediately on
@@ -1072,7 +1082,7 @@ export function LiveTranscript({
     suppressScrollHandlerUntilRef.current = Date.now() + SMOOTH_JUMP_SUPPRESS_MS;
     pendingJumpToBottomRef.current = true;
     setAtBottom(true);
-  }, []);
+  }, [setAtBottom]);
 
   useLayoutEffect(() => {
     if (!pendingJumpToBottomRef.current) return;
@@ -1109,19 +1119,17 @@ export function LiveTranscript({
     settle();
   });
 
-  const handleWheel = useCallback((e: WheelEvent<HTMLDivElement>) => {
-    if (Date.now() < suppressScrollHandlerUntilRef.current) return;
-    if (Math.abs(e.deltaY) < Math.abs(e.deltaX)) return;
-    if (e.deltaY >= 0) return;
-    const el = scrollRef.current;
-    if (!el) return;
-    if (distanceFromBottom(el) > 24) {
-      // The scroll handler reads the ref as the prior state; left `true` until
-      // the next render, it would put the reader back on the tail.
-      atBottomRef.current = false;
-      setAtBottom(false);
-    }
-  }, []);
+  const handleWheel = useCallback(
+    (e: WheelEvent<HTMLDivElement>) => {
+      if (Date.now() < suppressScrollHandlerUntilRef.current) return;
+      if (Math.abs(e.deltaY) < Math.abs(e.deltaX)) return;
+      if (e.deltaY >= 0) return;
+      const el = scrollRef.current;
+      if (!el) return;
+      if (distanceFromBottom(el) > 24) setAtBottom(false);
+    },
+    [setAtBottom]
+  );
 
   const useViewportHeight = layout === 'viewport';
   const shellHeightPx = useLiveTranscriptShellHeightPx(useViewportHeight);

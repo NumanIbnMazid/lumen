@@ -23,6 +23,11 @@ import { type RefObject, useCallback, useEffect, useRef } from 'react';
  * WebKit on macOS also has no CSS scroll anchoring (`overflow-anchor`), so no
  * stylesheet keeps the view at the bottom for us; the follow is always done in
  * code.
+ *
+ * Known limit: while the list keeps changing — somebody is speaking — a scroll
+ * with no input behind it, such as VoiceOver's, is taken for a layout move and
+ * put back on the newest line, however far it went. Telling the two apart
+ * needs a signal this code does not have yet (LUM-0297).
  */
 
 /** At or within this many px of the bottom the view is at the newest line. */
@@ -78,7 +83,7 @@ export interface LiveTailScrollSignals {
   contentChanged: boolean;
 }
 
-/** Keys that scroll a list. Pressed outside a text field, they count as the reader scrolling. */
+/** Keys that scroll a list, when nothing else takes them. */
 const SCROLL_KEYS: ReadonlySet<string> = new Set([
   'ArrowUp',
   'ArrowDown',
@@ -97,13 +102,30 @@ function isTextEntry(target: EventTarget | null): boolean {
 }
 
 /**
+ * A key that can scroll the list: aimed at the list itself or at the page (the
+ * list is not focusable, so after a click on it keys go to the body), and not
+ * taken by anything else. Space on a button, arrows in a menu or a select, and
+ * typing in a field are not the reader scrolling — counting them let a key on
+ * the Pause button stop the follow at the next committed caption.
+ */
+function isScrollKeyFor(list: HTMLElement, event: KeyboardEvent): boolean {
+  if (event.defaultPrevented || !SCROLL_KEYS.has(event.key)) return false;
+  const target = event.target;
+  if (isTextEntry(target)) return false;
+  return (
+    target === document.body ||
+    target === document.documentElement ||
+    (target instanceof Node && list.contains(target))
+  );
+}
+
+/**
  * Records, for one scroll container, whether the reader is using a scroll
  * input and whether the list's content changed. The returned function reads
  * both and resets the content flag, so call it once per handled scroll event —
  * including one a surface then ignores as its own programmatic scroll.
  *
- * Scroll keys are heard on the window: the caption list is not focusable, so
- * a key that scrolls it is delivered to whatever element has focus.
+ * Scroll keys are heard on the window (see {@link isScrollKeyFor}).
  */
 export function useLiveTailScrollSignals(
   scrollRef: RefObject<HTMLElement | null>
@@ -127,8 +149,13 @@ export function useLiveTailScrollSignals(
       pointerHeldRef.current = false;
       noteInput();
     };
+    // A release the window never sees (focus left mid-press) must not leave
+    // the reader "holding" the list for good.
+    const pointerLost = () => {
+      pointerHeldRef.current = false;
+    };
     const scrollKey = (event: KeyboardEvent) => {
-      if (SCROLL_KEYS.has(event.key) && !isTextEntry(event.target)) noteInput();
+      if (isScrollKeyFor(element, event)) noteInput();
     };
     const inputEvents = ['wheel', 'touchstart', 'touchmove', 'focusin'] as const;
     for (const type of inputEvents) {
@@ -138,6 +165,8 @@ export function useLiveTailScrollSignals(
     window.addEventListener('pointerup', pointerUp, { passive: true });
     window.addEventListener('pointercancel', pointerUp, { passive: true });
     window.addEventListener('keydown', scrollKey, { passive: true });
+    window.addEventListener('blur', pointerLost);
+    document.addEventListener('visibilitychange', pointerLost);
     const observer = new MutationObserver(() => {
       contentChangedRef.current = true;
     });
@@ -153,6 +182,8 @@ export function useLiveTailScrollSignals(
       window.removeEventListener('pointerup', pointerUp);
       window.removeEventListener('pointercancel', pointerUp);
       window.removeEventListener('keydown', scrollKey);
+      window.removeEventListener('blur', pointerLost);
+      document.removeEventListener('visibilitychange', pointerLost);
       observer.disconnect();
     };
   }, [scrollRef]);

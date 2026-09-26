@@ -114,3 +114,26 @@ it('honours a scroll with no input while the list is quiet', async () => {
   expect(jumpPillVisible()).toBe(true);
   expect(scroller.scrollTop).toBe(300);
 });
+
+it('keeps following after Space on an unrelated button (a key that does not scroll the list)', async () => {
+  const scroller = await renderPanel();
+  const button = document.createElement('button');
+  document.body.appendChild(button);
+  try {
+    button.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true }));
+    await listChanges(scroller);
+    scrollHeight = 1_024;
+    // Within the second a real scroll key would count, the committed caption's
+    // clamp arrives.
+    clockMs += 200;
+    scroller.scrollTop = 1_024 - CLIENT_HEIGHT - 106;
+    act(() => {
+      scroller.dispatchEvent(new Event('scroll'));
+    });
+
+    expect(jumpPillVisible()).toBe(false);
+    expect(scroller.scrollTop).toBe(scrollHeight - CLIENT_HEIGHT);
+  } finally {
+    button.remove();
+  }
+});

@@ -80,23 +80,6 @@ function reflowGroup(
 }
 
 /**
- * Re-flow one paragraph's immutable turn-lines into sentence-aligned display
- * rows (LUM-0233).
- *
- * Callers pass one paragraph's own `lines` only — every merge candidate this
- * function considers therefore already shares one canonical owner, because
- * `projectTranscriptParagraphsWithWork` never puts two owners' turns in the
- * same paragraph, and never puts two unattributed turns in the same paragraph
- * either. This function adds no owner check of its own; it relies on that
- * upstream partition and never sees across it.
- *
- * A turn merges into the next when it does not end on terminal punctuation —
- * `sentence.isComplete`, computed once at grouping time as exactly that test
- * (`transcript.ts`). A run of such turns collapses into one printed line
- * ending at the first one that does. A line that is still too long once
- * joined splits back apart, but only at a sentence end.
- */
-/**
  * A line whose text can join its neighbour's: one owner for all of it. A line
  * still waiting for a speaker qualifies too — it only ever shares a paragraph
  * with other waiting lines (`groupAwaitingSpeaker`), so joining them prints no
@@ -109,6 +92,24 @@ function reflowsAsOneOwner(sentence: TranscriptParagraphLineViewModel['sentence'
   );
 }
 
+/**
+ * Re-flow one paragraph's immutable turn-lines into sentence-aligned display
+ * rows (LUM-0233).
+ *
+ * Callers pass one paragraph's own `lines` only — every merge candidate this
+ * function considers therefore already shares one canonical owner, because
+ * `projectTranscriptParagraphsWithWork` never puts two owners' turns in the
+ * same paragraph. The one paragraph that holds unattributed turns together is
+ * a live lane's group of lines still waiting for a speaker, and joining those
+ * names nobody. This function adds no owner check of its own; it relies on
+ * that upstream partition and never sees across it.
+ *
+ * A turn merges into the next when it does not end on terminal punctuation —
+ * `sentence.isComplete`, computed once at grouping time as exactly that test
+ * (`transcript.ts`). A run of such turns collapses into one printed line
+ * ending at the first one that does. A line that is still too long once
+ * joined splits back apart, but only at a sentence end.
+ */
 export function reflowParagraphDisplayLines(
   lines: readonly TranscriptParagraphLineViewModel[]
 ): TranscriptParagraphDisplayLine[] {

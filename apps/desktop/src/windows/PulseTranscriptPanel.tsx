@@ -329,7 +329,9 @@ export const PulseTranscriptPanel = memo(function PulseTranscriptPanel({
     // Read on every event, our own scrolls included, so a list change is
     // charged to the scroll event that follows it and to no later one.
     const signals = takeScrollSignals();
-    if (Date.now() < suppressScrollHandlerUntilRef.current) return;
+    // Our own scroll is ignored for a moment after we make it; a reader's
+    // scroll in that moment is not.
+    if (!signals.readerActive && Date.now() < suppressScrollHandlerUntilRef.current) return;
     syncScrollChrome(el.scrollTop);
     const verdict = judgeLiveTailScroll(atBottomRef.current, {
       distancePx: distanceFromBottom(el),

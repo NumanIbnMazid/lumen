@@ -120,23 +120,47 @@ describe('useLiveTailScrollSignals', () => {
     expect(take().readerActive).toBe(false);
   });
 
-  it('hears scroll keys anywhere in the window, but not typing', () => {
+  it('hears scroll keys aimed at the page or the list, and nothing else', () => {
     let now = 5_000;
     vi.spyOn(performance, 'now').mockImplementation(() => now);
-    const { take } = mountSignals();
+    const { element, take } = mountSignals();
     const field = document.createElement('textarea');
-    document.body.appendChild(field);
+    const button = document.createElement('button');
+    document.body.append(field, button);
     try {
       field.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowUp', bubbles: true }));
       document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'a', bubbles: true }));
+      // Space on a button presses it; it does not scroll the captions.
+      button.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true }));
+      const taken = new KeyboardEvent('keydown', {
+        key: 'PageUp',
+        bubbles: true,
+        cancelable: true,
+      });
+      taken.preventDefault();
+      document.body.dispatchEvent(taken);
       expect(take().readerActive).toBe(false);
+
       document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowUp', bubbles: true }));
       expect(take().readerActive).toBe(true);
       now += READER_SCROLL_INTENT_MS + 1;
       expect(take().readerActive).toBe(false);
+      element.dispatchEvent(new KeyboardEvent('keydown', { key: 'PageUp', bubbles: true }));
+      expect(take().readerActive).toBe(true);
     } finally {
       field.remove();
+      button.remove();
     }
+  });
+
+  it('lets go of a press the window never saw released', () => {
+    let now = 5_000;
+    vi.spyOn(performance, 'now').mockImplementation(() => now);
+    const { element, take } = mountSignals();
+    element.dispatchEvent(new Event('pointerdown', { bubbles: true }));
+    window.dispatchEvent(new Event('blur'));
+    now += READER_SCROLL_INTENT_MS + 1;
+    expect(take().readerActive).toBe(false);
   });
 
   it('holds the reader flag while the pointer is down on the list', () => {

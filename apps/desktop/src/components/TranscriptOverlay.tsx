@@ -30,7 +30,8 @@ export function TranscriptOverlay({ meetingId }: Props) {
     const el = scrollRef.current;
     if (!el) return;
     const signals = takeScrollSignals();
-    if (Date.now() < suppressScrollHandlerUntilRef.current) return; // ignore programmatic scroll
+    // Our own scroll is ignored for a moment after we make it; a reader's is not.
+    if (!signals.readerActive && Date.now() < suppressScrollHandlerUntilRef.current) return;
     const verdict = judgeLiveTailScroll(atBottomRef.current, {
       distancePx: distanceFromBottom(el),
       ...signals,

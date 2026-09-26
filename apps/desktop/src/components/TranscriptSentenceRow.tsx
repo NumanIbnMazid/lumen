@@ -2,7 +2,7 @@ import { type Ref, memo, useLayoutEffect, useRef, useState } from 'react';
 import { isUnknownSpeakerLabel } from '../lib/speakerDisplay.js';
 import { type Sentence, type SpeakerChrome, isAutoHealedSentence } from '../lib/transcript.js';
 import type { TranscriptParagraphDisplayLine } from '../lib/transcriptParagraphReflow.js';
-import { hasUniformSpeaker } from '../lib/transcriptReading.js';
+import { hasUniformSpeaker, isAwaitingSpeaker } from '../lib/transcriptReading.js';
 import { patchTailTextContent, transcriptSentenceTextClass } from '../lib/transcriptRowUi.js';
 import type { TailViewState } from '../lib/transcriptTailView.js';
 import { SpeakerAvatar } from './SpeakerAvatar.js';
@@ -598,8 +598,18 @@ export function TranscriptParagraphLineFragment({
   // the span this row covers. A surface that has not wired it keeps this row
   // exactly as inert as an unwired header does, rather than opening a picker
   // that can only reach the first of several turns.
+  //
+  // Not for lines still waiting for a speaker (LUM-0294): joining them is
+  // presentation, not evidence that one person said them, so one click must
+  // not give all of them one owner. Their slices stay correctable through
+  // "Correct a part".
+  const waitingMerge = isMerged && mergedLines.every((line) => isAwaitingSpeaker(line.sentence));
   const mergedLineCorrectionControl =
-    !mixedOwnership(sentence) && speakerCorrection?.onOpenBlock && showMeta && isMerged ? (
+    !mixedOwnership(sentence) &&
+    speakerCorrection?.onOpenBlock &&
+    showMeta &&
+    isMerged &&
+    !waitingMerge ? (
       <button
         id={`${displayLine.domId}-speaker-correction`}
         type="button"
