@@ -110,8 +110,22 @@ pub(crate) struct LiveRowAttributor {
     /// Library profile each session id is currently named after. Manual names
     /// are the caller's business; this map only ever holds automatic ones.
     id_profiles: HashMap<String, String>,
+    /// A name change each id is waiting to confirm: the proposed profile
+    /// (`None` withdraws) and how many consecutive passes proposed it.
+    name_pending: HashMap<String, (Option<String>, u8)>,
     opts: Opts,
 }
+
+/// Passes that must agree before a shown name becomes a different name.
+pub(crate) const NAME_PASSES_TO_CHANGE: u8 = 2;
+/// Passes that must fail to name a speaker before a shown name is withdrawn.
+///
+/// Higher than a change on purpose. Every pass re-decides names from scratch,
+/// and a centroid sitting near the library margin passes and fails it from one
+/// pass to the next: measured on a real Soniox session, a correctly named
+/// speaker lost and regained its name twice, 5 s and 18 s at a time. Failing to
+/// be decisive is weak evidence; being decisively somebody else is stronger.
+pub(crate) const NAME_PASSES_TO_WITHDRAW: u8 = 5;
 
 impl LiveRowAttributor {
     pub(crate) fn new(opts: Opts) -> Self {
@@ -479,22 +493,43 @@ impl LiveRowAttributor {
         }
 
         for (c, id) in mapping.ids.iter().enumerate() {
-            let profile = cluster_profiles[c].clone();
+            let proposal = cluster_profiles[c].clone();
             let current = self.id_profiles.get(id).cloned();
-            if profile != current {
-                match &profile {
-                    Some(p) => {
-                        self.id_profiles.insert(id.clone(), p.clone());
-                    }
-                    None => {
-                        self.id_profiles.remove(id);
-                    }
-                }
-                outcome.names.push((id.clone(), profile));
+            if proposal == current {
+                self.name_pending.remove(id);
+                continue;
             }
+            // A first name shows at once; changing or withdrawing a shown one
+            // waits for agreement. At Stop a decisive different name applies
+            // at once, but a withdrawal still needs its passes.
+            let needed = match (&current, &proposal) {
+                (None, _) => 1,
+                (Some(_), Some(_)) if final_pass => 1,
+                (Some(_), Some(_)) => NAME_PASSES_TO_CHANGE,
+                (Some(_), None) => NAME_PASSES_TO_WITHDRAW,
+            };
+            let count = match self.name_pending.get(id) {
+                Some((pending, count)) if *pending == proposal => count.saturating_add(1),
+                _ => 1,
+            };
+            if count < needed {
+                self.name_pending.insert(id.clone(), (proposal, count));
+                continue;
+            }
+            self.name_pending.remove(id);
+            match &proposal {
+                Some(p) => {
+                    self.id_profiles.insert(id.clone(), p.clone());
+                }
+                None => {
+                    self.id_profiles.remove(id);
+                }
+            }
+            outcome.names.push((id.clone(), proposal));
         }
         for (from, _) in &mapping.absorbed {
             self.id_profiles.remove(from);
+            self.name_pending.remove(from);
         }
         outcome
     }
@@ -679,8 +714,69 @@ mod tests {
             &mut mint,
         );
         assert!(again.names.is_empty());
+        // A pass that is merely not decisive does not withdraw the name at
+        // once: it takes NAME_PASSES_TO_WITHDRAW such passes.
+        for _ in 1..NAME_PASSES_TO_WITHDRAW {
+            let held = a.settle(12_000, false, 0, &[verdict(Some(0), None)], &mut mint);
+            assert!(held.names.is_empty());
+        }
         let lapsed = a.settle(12_000, false, 0, &[verdict(Some(0), None)], &mut mint);
         assert_eq!(lapsed.names, vec![("S1".to_string(), None)]);
+    }
+
+    #[test]
+    fn a_shown_name_changes_after_agreeing_passes_and_a_wobble_is_ignored() {
+        let mut a = attributor(&[(0, 3000)]);
+        let mut mint = minter();
+        a.settle(
+            12_000,
+            false,
+            0,
+            &[verdict(Some(0), Some("prof-a"))],
+            &mut mint,
+        );
+        // One undecided pass between two decisive ones changes nothing.
+        let wobble = a.settle(12_000, false, 0, &[verdict(Some(0), None)], &mut mint);
+        let back = a.settle(
+            12_000,
+            false,
+            0,
+            &[verdict(Some(0), Some("prof-a"))],
+            &mut mint,
+        );
+        assert!(wobble.names.is_empty() && back.names.is_empty());
+        // A decisive different name needs NAME_PASSES_TO_CHANGE passes.
+        let first = a.settle(
+            12_000,
+            false,
+            0,
+            &[verdict(Some(0), Some("prof-b"))],
+            &mut mint,
+        );
+        assert!(first.names.is_empty());
+        let second = a.settle(
+            12_000,
+            false,
+            0,
+            &[verdict(Some(0), Some("prof-b"))],
+            &mut mint,
+        );
+        assert_eq!(
+            second.names,
+            vec![("S1".to_string(), Some("prof-b".to_string()))]
+        );
+        // At Stop a decisive different name applies at once.
+        let stop = a.settle(
+            12_000,
+            true,
+            0,
+            &[verdict(Some(0), Some("prof-a"))],
+            &mut mint,
+        );
+        assert_eq!(
+            stop.names,
+            vec![("S1".to_string(), Some("prof-a".to_string()))]
+        );
     }
 
     #[test]
