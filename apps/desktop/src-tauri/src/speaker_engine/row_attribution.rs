@@ -70,8 +70,12 @@ use std::collections::BTreeMap;
 
 use super::embedder::SpeakerEmbedder;
 
+#[path = "row_attribution/linkage.rs"]
+mod linkage;
 #[path = "row_attribution/local_separation.rs"]
 mod local_separation;
+
+use linkage::average_linkage_matrix_cancellable;
 
 /// Sample rate every input here is expected to be at. Callers resample first.
 pub const SAMPLE_RATE: usize = 16_000;
@@ -568,77 +572,6 @@ pub fn average_linkage_matrix(
         &mut AttributionWork::new(&|| false),
     )
     .expect("test matrix must fit the attribution budget")
-}
-
-fn average_linkage_matrix_cancellable(
-    sim: &[Vec<f32>],
-    threshold: f32,
-    cannot_link: impl Fn(usize, usize) -> bool,
-    work: &mut AttributionWork<'_>,
-) -> Result<Vec<usize>, String> {
-    let n = sim.len();
-    if n == 0 {
-        return Ok(Vec::new());
-    }
-    work.spend(0)?;
-    work.spend(n.saturating_mul(n))?;
-    if n > MAX_ATTRIBUTION_ROWS || sim.iter().any(|row| row.len() != n) {
-        return Err(ATTRIBUTION_LIMIT.into());
-    }
-    let mut blocked = vec![vec![false; n]; n];
-    for (i, row) in blocked.iter_mut().enumerate() {
-        work.spend(0)?;
-        for (j, cell) in row.iter_mut().enumerate() {
-            *cell = i != j && cannot_link(i, j);
-        }
-    }
-    let mut members: Vec<Vec<usize>> = (0..n).map(|i| vec![i]).collect();
-    loop {
-        work.spend(0)?;
-        let mut best = f32::NEG_INFINITY;
-        let mut pair = None;
-        for a in 0..members.len() {
-            for b in (a + 1)..members.len() {
-                work.spend(
-                    members[a]
-                        .len()
-                        .saturating_mul(members[b].len())
-                        .saturating_mul(2),
-                )?;
-                if members[a]
-                    .iter()
-                    .any(|&i| members[b].iter().any(|&j| blocked[i][j]))
-                {
-                    continue;
-                }
-                let mut acc = 0.0f32;
-                for &i in &members[a] {
-                    for &j in &members[b] {
-                        acc += sim[i][j];
-                    }
-                }
-                let avg = acc / (members[a].len() * members[b].len()) as f32;
-                if avg > best {
-                    best = avg;
-                    pair = Some((a, b));
-                }
-            }
-        }
-        match pair {
-            Some((a, b)) if best >= threshold => {
-                let moved = members.remove(b);
-                members[a].extend(moved);
-            }
-            _ => break,
-        }
-    }
-    let mut labels = vec![0usize; n];
-    for (c, mem) in members.iter().enumerate() {
-        for &i in mem {
-            labels[i] = c;
-        }
-    }
-    Ok(labels)
 }
 
 /// The pass.
@@ -1870,3 +1803,7 @@ mod saved_safety_tests;
 #[cfg(test)]
 #[path = "row_attribution/integration_review_tests.rs"]
 mod integration_review_tests;
+
+#[cfg(test)]
+#[path = "row_attribution/linkage_tests.rs"]
+mod linkage_tests;
