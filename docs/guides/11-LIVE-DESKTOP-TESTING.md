@@ -284,7 +284,11 @@ Run the main workflow once without a pointer:
 6. With VoiceOver enabled, listen to one caption row, one meeting row, capture
    status transitions, a speaker-correction success, a recap error, and an
    Assistant abstention. Fields must not run together and dynamic status must
-   not announce every partial word.
+   not announce every partial word. Known limit (LUM-0294, follow-up LUM-0297):
+   while somebody is speaking, a VoiceOver scroll through the live captions is
+   put back on the newest line, because it arrives with no input event the
+   pane can tell from a layout move. Scroll with the keyboard or trackpad while
+   VoiceOver is on, or read the saved transcript.
 7. Check 200% browser zoom and a narrow window. Test daybreak plus one dark
    theme. Include hover, focus, disabled, loading, empty, success, warning, and
    error states.
@@ -732,11 +736,14 @@ heard so far is re-grouped about once a second. What an operator should see:
   No chip row (`Unknown speaker · 00:04`) repeats a heading: chips appear only
   on a line that holds more than one speaker. A line with a speaker, a line the
   engine withdrew, and a line a reader marked as nobody each keep their own
-  heading. When the names arrive the waiting lines move under their speakers.
-  Saved transcripts are unchanged. Known limit: the turn tracker can start a
-  new turn inside one person's speech (LUM-0292), and with nobody enrolled the
-  first names of a meeting have been measured arriving up to 25 s late in a
-  debug build (LUM-0295) — record the time-to-first-name in the evidence.
+  heading. The heading of such a group is a plain label, with no "change
+  speaker for all N lines": nothing says one person spoke them, so each line is
+  corrected on its own (or through **Correct a part**). When the names arrive
+  the waiting lines move under their speakers. The grouping is live only; the
+  no-repeated-chip rule applies to saved transcripts too. Known limit: the turn
+  tracker can start a new turn inside one person's speech (LUM-0292), and with
+  nobody enrolled the first names of a meeting have been measured arriving up
+  to 25 s late (LUM-0295) — record the time-to-first-name in the evidence.
 - A name, once shown, changes only when two passes in a row agree (four once
   the line is 15 s old), and is taken away only after five passes in a row find
   no speaker for it with its audio in hand. Names should not flip or blink. A
@@ -973,10 +980,13 @@ the same signal twice and contaminate both the mic and system paths.
    line must stay in view as its words arrive. A pill that appears while nobody
    touched the window is the LUM-0294 defect returning (the list shrinks and
    regrows at every committed caption; that change of size was once read as the
-   reader scrolling up). Then scroll up with the trackpad, the keyboard or the
-   scrollbar: **Jump to bottom** appears, and new captions must not pull the
-   view back down. Scrolling back to the bottom, or pressing the pill, follows
-   the newest line again.
+   reader scrolling up). Press `Space` on another control, such as **Pause
+   recording**, while captions arrive: the captions must keep following. Then
+   scroll up with the trackpad, the keyboard (after clicking the captions) or
+   the scrollbar, even a short distance: **Jump to bottom** appears, and new
+   captions must not pull the view back down. Scrolling back to the bottom, or
+   pressing the pill, follows the newest line again. These reader checks need
+   real input, so run them in the watched lane; the background lane sends none.
    Collapse **Captions** and confirm the window shrinks to the compact HUD, then
    stop and start a new recording: the rebound shell must come back **expanded**,
    because the Pulse webview is built once and only hidden, so a disclosure left

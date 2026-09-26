@@ -3,13 +3,13 @@
 **Status:** In Progress
 **Issue:** #429
 **Created:** 2026-09-26
-**Updated:** 2026-09-26
+**Updated:** 2026-09-27
 **Landed:**
 **Owner:** Numan Ibn Mazid
 **Track:** desktop-quality
 **Priority:** P1
 **Type:** bug
-**Related:** LUM-0287, LUM-0230, LUM-0192, LUM-0134, LUM-0295
+**Related:** LUM-0287, LUM-0230, LUM-0192, LUM-0134, LUM-0295, LUM-0297
 
 ## Problem
 
@@ -39,9 +39,10 @@ for several seconds before being named shows up as a stack of identical headings
 
 ## Goals
 
-- Captions follow the newest line until the reader scrolls up — wheel or trackpad, keyboard,
-  dragging the scrollbar, touch — and follow again once the reader returns to the bottom or presses
-  "Jump to bottom". The list changing size is never mistaken for the reader scrolling.
+- Captions follow the newest line until the reader scrolls up — wheel or trackpad, scroll keys
+  aimed at the page or the captions, dragging the scrollbar, touch — and follow again once the
+  reader returns to the bottom or presses "Jump to bottom". The list changing size is never
+  mistaken for the reader scrolling.
 - In live captions, consecutive lines that nobody has decided yet sit together under one
   "Unknown speaker" heading. A line that has a speaker — or that the engine or the reader decided
   belongs to no one — never joins them.
@@ -84,15 +85,29 @@ for several seconds before being named shows up as a stack of identical headings
 1. On the native lane with the registered fixture, the recording window's captions stay on the
    newest line for the whole recording with no operator input, and scrolling up still shows
    "Jump to bottom".
-2. Automated tests: a size change never stops following; a reader scroll of 96 px or more does;
-   returning within 8 px of the bottom follows again; each of the three surfaces keeps following
-   after a simulated shrink-and-grow.
-3. In live captions, consecutive waiting lines share one heading. A line with a speaker, a line
-   the engine withdrew, and a line the reader marked unknown each keep their own heading. Saved
-   transcripts are unchanged.
+2. Automated tests: a change in the list's size with no reader input never stops following; a
+   reader scroll of more than 24 px does, and is not undone by later captions; a key on another
+   control is not a reader scroll; returning within 8 px of the bottom follows again; each of the
+   three surfaces keeps following after a simulated shrink-and-grow; saved transcripts keep their
+   old 8/96 px rule.
+3. In live captions, consecutive waiting lines share one heading, and that heading offers no
+   one-click speaker change for the whole group. A line with a speaker, a line the engine
+   withdrew, and a line the reader marked unknown each keep their own heading. Saved transcripts
+   group lines as before.
 4. No chip row repeats the heading above it.
 5. Typecheck, lint and the affected test suites pass; changed states checked in daybreak and a
    dark theme.
+
+## Known limits
+
+- **Screen readers while people speak.** A scroll that arrives with no input event — VoiceOver's,
+  for instance — cannot be told apart from a layout move, so while the list is changing it is put
+  back on the newest line. Keyboard, trackpad, scrollbar and touch scrolling are unaffected, and on
+  a quiet list such a scroll is honoured. Follow-up: LUM-0297.
+- **Reader checks natively.** The background replay lane sends no input events, so trackpad,
+  keyboard and scrollbar behaviour in the real window needs the watched lane. Whether WebKit reports
+  a press on the scrollbar itself (which the follow relies on while dragging) is not yet verified.
+- **Windows.** WebView2 was not exercised.
 
 ## Verification
 
@@ -106,3 +121,9 @@ interactive run on the registered fixture with window screenshots; `pnpm ci:pari
 Capabilities: no skill loaded — the change stays inside established frontend patterns; an
 independent reviewer agent (not the author) reviews before merge; the native lane uses
 `scripts/agents/native-lane/`.
+
+2026-09-27 — Two independent reviews. The first was cut off by a usage limit; its notes were fixed
+in 81fb299a. The second found a one-click speaker change on the waiting group's heading, scroll keys
+on other controls counting as the reader, reader scrolls swallowed during the follow's own 180 ms
+window, a changed rule for saved transcripts, and missing tests. All fixed, each with a test that
+fails on the earlier code. Native run 5 (optimized build) had 0 unpins over two minutes.
