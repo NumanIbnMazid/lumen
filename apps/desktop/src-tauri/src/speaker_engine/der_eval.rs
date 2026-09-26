@@ -4132,19 +4132,41 @@ fn captured_live_local_first_replay() {
              LUMEN_LIVE_REPLAY_VENDOR_BOUNDARIES=1"
         );
         let pipeline = buffer.soniox_boundary_pipeline_snapshot();
-        assert!(
-            pipeline.commits_succeeded > 0,
-            "the bounded boundary planner never committed a plan, so this replay did not \
-             reach the second relabel writer (offered={} admitted={} jobs={} plans={} \
-             attempts={} stale_retries={} rejected={})",
-            vendor_lane.offered,
-            vendor_lane.admitted,
-            pipeline.queue_accepted,
-            pipeline.plans_completed,
-            pipeline.commits_attempted,
-            pipeline.commit_stale_retries,
-            pipeline.commits_rejected,
-        );
+        if buffer.grid_row_writers_retired() {
+            // The live row attributor owns row speakers, so this writer is
+            // retired: the lane must still reach it, and every plan it tries
+            // to commit must be refused rather than applied.
+            assert!(
+                pipeline.commits_attempted > 0,
+                "the lane never reached the retired boundary planner (offered={} admitted={})",
+                vendor_lane.offered,
+                vendor_lane.admitted,
+            );
+            assert_eq!(
+                (pipeline.commits_succeeded, boundary_writer_relabels),
+                (0, 0),
+                "a retired boundary planner changed a row the live row attributor owns"
+            );
+            println!(
+                "second relabel writer: retired while the live row attributor owns rows \
+                 ({} commit(s) refused)",
+                pipeline.commits_rejected
+            );
+        } else {
+            assert!(
+                pipeline.commits_succeeded > 0,
+                "the bounded boundary planner never committed a plan, so this replay did not \
+                 reach the second relabel writer (offered={} admitted={} jobs={} plans={} \
+                 attempts={} stale_retries={} rejected={})",
+                vendor_lane.offered,
+                vendor_lane.admitted,
+                pipeline.queue_accepted,
+                pipeline.plans_completed,
+                pipeline.commits_attempted,
+                pipeline.commit_stale_retries,
+                pipeline.commits_rejected,
+            );
+        }
     }
     // LUM-0193: the number the whole argument turns on — how close each turn was
     // to the centroid that claimed it. A live path that finds fewer speakers than
