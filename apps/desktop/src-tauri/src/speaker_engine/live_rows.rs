@@ -120,6 +120,9 @@ pub(crate) struct LiveRowAttributor {
     /// names are the reader's; a linked profile still lets the pass bring the
     /// person back to the id.
     manual_ids: HashMap<String, Option<String>>,
+    /// Every id this attributor created, so ids nobody was ever shown can be
+    /// reused instead of creating another.
+    minted_ids: std::collections::BTreeSet<String>,
     /// First unit the last pass re-clustered; 0 when it covered the meeting.
     last_window_first: usize,
     /// The library could not be admitted at all, so passes ran without it.
@@ -502,7 +505,18 @@ impl LiveRowAttributor {
             })
             .collect();
         let centroids = self.cluster_centroids(clusters, verdicts);
-        let recall = self.recall(&centroids, &cluster_profiles, &pass_rows);
+        let recall = self.recall(&centroids, &cluster_profiles, first_unit);
+        let shown_anywhere: std::collections::HashSet<&str> = self
+            .rows
+            .iter()
+            .filter_map(|row| row.display.displayed.as_deref())
+            .collect();
+        let spare: Vec<String> = self
+            .minted_ids
+            .iter()
+            .filter(|id| !shown_anywhere.contains(id.as_str()))
+            .cloned()
+            .collect();
         let mut known_profiles = self.id_profiles.clone();
         for (id, profile) in &self.manual_ids {
             if let Some(profile) = profile {
@@ -514,8 +528,10 @@ impl LiveRowAttributor {
             &cluster_profiles,
             &known_profiles,
             &recall,
+            &spare,
             mint,
         );
+        self.minted_ids.extend(mapping.minted.iter().cloned());
         let absorbed_into: HashMap<&str, &str> = mapping
             .absorbed
             .iter()
@@ -695,16 +711,25 @@ impl LiveRowAttributor {
         &self,
         centroids: &[Option<(Vec<f32>, u32)>],
         cluster_profiles: &[Option<String>],
-        pass_rows: &[PassRow],
+        first_unit: usize,
     ) -> Vec<Vec<(String, f32)>> {
-        let in_window: std::collections::HashSet<&str> = pass_rows
-            .iter()
-            .filter_map(|r| r.displayed.as_deref())
-            .collect();
+        // Only a speaker somebody saw, and whose every row has left the
+        // window, is someone to bring back. An id whose rows moved to another
+        // speaker, or that no row ever showed, is not a person: recalling one
+        // on a short meeting pulled other people's lines onto it (measured on
+        // a real Speechmatics session).
+        let mut last_unit: HashMap<&str, usize> = HashMap::new();
+        for row in &self.rows {
+            if let Some(id) = row.display.displayed.as_deref() {
+                let newest = row.units.iter().map(|&(u, _)| u).max().unwrap_or(0);
+                let entry = last_unit.entry(id).or_insert(newest);
+                *entry = (*entry).max(newest);
+            }
+        }
         let dormant: Vec<(&String, &Vec<f32>)> = self
             .id_voices
             .iter()
-            .filter(|(id, _)| !in_window.contains(id.as_str()))
+            .filter(|(id, _)| last_unit.get(id.as_str()).is_some_and(|&u| u < first_unit))
             .collect();
         if dormant.is_empty() {
             return vec![Vec::new(); centroids.len()];
@@ -799,8 +824,14 @@ fn unify_clusters_named_alike(verdicts: &mut [RowVerdict]) {
         c
     };
     let owned: Vec<Option<usize>> = verdicts.iter().map(|v| v.cluster.map(resolve)).collect();
+    // Renumber without holes: a cluster index nothing points at would
+    // otherwise be matched to nobody and given a new speaker on every pass.
+    let mut used: Vec<usize> = owned.iter().flatten().copied().collect();
+    used.sort_unstable();
+    used.dedup();
+    let dense: HashMap<usize, usize> = used.iter().enumerate().map(|(i, &c)| (c, i)).collect();
     for (v, cluster) in verdicts.iter_mut().zip(owned) {
-        v.cluster = cluster;
+        v.cluster = cluster.map(|c| dense[&c]);
     }
 }
 
@@ -1009,7 +1040,33 @@ mod tests {
         ];
         unify_clusters_named_alike(&mut v);
         let clusters: Vec<_> = v.iter().map(|v| v.cluster).collect();
-        assert_eq!(clusters, vec![Some(0), Some(1), Some(1), Some(3), Some(1)]);
+        assert_eq!(
+            clusters,
+            vec![Some(0), Some(1), Some(1), Some(2), Some(1)],
+            "merged, and renumbered without a hole"
+        );
+    }
+
+    #[test]
+    fn a_voice_whose_rows_are_not_shown_yet_does_not_mint_a_speaker_every_pass() {
+        // The row is too young to show, pass after pass.
+        let mut a = LiveRowAttributor::new(Opts::default());
+        let u = a.push_unit(0, 500);
+        a.commit_row("r0", 0, 500, vec![(u, 500)], 500, None);
+        let mut mint = minter();
+        let minted: Vec<usize> = (0..5)
+            .map(|_| {
+                a.settle(600, false, 0, &[verdict(Some(0), None)], &mut mint)
+                    .minted
+                    .len()
+            })
+            .collect();
+        assert_eq!(minted, vec![1, 0, 0, 0, 0]);
+        let shown = a.settle(5_000, false, 0, &[verdict(Some(0), None)], &mut mint);
+        assert_eq!(
+            shown.changed_rows,
+            vec![("r0".to_string(), Some("S1".to_string()))]
+        );
     }
 
     fn observed(a: &mut LiveRowAttributor, voice: &[f32]) {
@@ -1030,22 +1087,39 @@ mod tests {
         v
     }
 
+    /// Row 0 was shown as S9 and has left the window; row 1 is new.
+    fn returning(voice_now: &[f32]) -> LiveRowAttributor {
+        let mut a = attributor(&[(0, 3000), (60_000, 63_000)]);
+        observed(&mut a, voice_now);
+        a.rows[0].display.displayed = Some("S9".into());
+        a.id_voices.insert("S9".into(), voice(7));
+        a
+    }
+
     #[test]
     fn a_voice_that_left_the_window_is_recognised_when_it_returns() {
-        let mut a = attributor(&[(0, 3000)]);
-        observed(&mut a, &voice(7));
-        a.id_voices.insert("S9".into(), voice(7));
-        let out = a.settle(12_000, false, 0, &[verdict(Some(0), None)], minter());
+        let mut a = returning(&voice(7));
+        let v = [verdict(None, None), verdict(Some(0), None)];
+        let out = a.settle(70_000, false, 1, &v, minter());
         assert!(out.minted.is_empty(), "no stranger is minted");
         assert_eq!(
-            a.row("r0").unwrap().display.displayed.as_deref(),
+            a.row("r1").unwrap().display.displayed.as_deref(),
             Some("S9")
         );
         // A different voice is not recalled as S9.
-        let mut b = attributor(&[(0, 3000)]);
-        observed(&mut b, &voice(8));
-        b.id_voices.insert("S9".into(), voice(7));
-        let out = b.settle(12_000, false, 0, &[verdict(Some(0), None)], minter());
+        let mut b = returning(&voice(8));
+        let out = b.settle(70_000, false, 1, &v, minter());
+        assert_eq!(out.minted, vec!["S1".to_string()]);
+        // Nor is an id whose rows are still inside the window: those are
+        // matched by the rows they share, never by a remembered voice.
+        let mut c = returning(&voice(7));
+        let out = c.settle(
+            70_000,
+            false,
+            0,
+            &[verdict(Some(1), None), verdict(Some(0), None)],
+            minter(),
+        );
         assert_eq!(out.minted, vec!["S1".to_string()]);
     }
 

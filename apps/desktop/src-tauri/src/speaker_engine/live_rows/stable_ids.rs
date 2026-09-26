@@ -160,11 +160,17 @@ pub(crate) struct ClusterMapping {
 /// `recall[c]` lists ids heard earlier whose remembered voice is clearly
 /// cluster `c`'s, best first — the way a speaker silent for longer than the
 /// pass's window comes back as themselves instead of as somebody new.
+///
+/// A cluster no row points at gets no id at all (an empty string), and a
+/// cluster that needs a new id first takes one from `spare` — ids created
+/// earlier that no row shows — so a voice whose rows are still waiting to show
+/// does not create a new speaker on every pass.
 pub(crate) fn map_clusters(
     rows: &[PassRow],
     cluster_profiles: &[Option<String>],
     id_profiles: &HashMap<String, String>,
     recall: &[Vec<(String, f32)>],
+    spare: &[String],
     mut mint: impl FnMut() -> String,
 ) -> ClusterMapping {
     let clusters = cluster_profiles.len();
@@ -258,15 +264,31 @@ pub(crate) fn map_clusters(
             ids[c] = Some(id.clone());
         }
     }
+    let mut referenced = vec![false; clusters];
+    for row in rows {
+        if let Some(c) = row.cluster.filter(|&c| c < clusters) {
+            referenced[c] = true;
+        }
+    }
     let mut minted = Vec::new();
+    let mut spare = spare
+        .iter()
+        .filter(|id| !known_index.contains_key(id.as_str()))
+        .filter(|id| !ids.iter().flatten().any(|used| used == *id))
+        .cloned()
+        .collect::<Vec<_>>()
+        .into_iter();
     let ids: Vec<String> = ids
         .into_iter()
-        .map(|id| {
-            id.unwrap_or_else(|| {
+        .enumerate()
+        .map(|(c, id)| match id {
+            Some(id) => id,
+            None if !referenced[c] => String::new(),
+            None => spare.next().unwrap_or_else(|| {
                 let fresh = mint();
                 minted.push(fresh.clone());
                 fresh
-            })
+            }),
         })
         .collect();
     let mut absorbed = Vec::new();
@@ -477,7 +499,7 @@ mod tests {
             row(2500.0, Some(0), Some("B")),
             row(900.0, Some(0), Some("B")),
         ];
-        let map = map_clusters(&rows, &[None, None], &HashMap::new(), &[], minter());
+        let map = map_clusters(&rows, &[None, None], &HashMap::new(), &[], &[], minter());
         assert_eq!(map.ids, vec!["B".to_string(), "A".to_string()]);
         assert!(map.minted.is_empty());
         assert!(map.absorbed.is_empty());
@@ -486,7 +508,7 @@ mod tests {
     #[test]
     fn a_new_voice_gets_a_new_id_and_old_ids_survive() {
         let rows = vec![row(2000.0, Some(0), Some("A")), row(3000.0, Some(1), None)];
-        let map = map_clusters(&rows, &[None, None], &HashMap::new(), &[], minter());
+        let map = map_clusters(&rows, &[None, None], &HashMap::new(), &[], &[], minter());
         assert_eq!(map.ids, vec!["A".to_string(), "new1".to_string()]);
         assert_eq!(map.minted, vec!["new1".to_string()]);
     }
@@ -499,7 +521,7 @@ mod tests {
             row(1000.0, Some(0), Some("B")),
             row(800.0, Some(0), Some("B")),
         ];
-        let map = map_clusters(&rows, &[None], &HashMap::new(), &[], minter());
+        let map = map_clusters(&rows, &[None], &HashMap::new(), &[], &[], minter());
         assert_eq!(map.ids, vec!["A".to_string()]);
         assert_eq!(map.absorbed, vec![("B".to_string(), "A".to_string())]);
     }
@@ -512,7 +534,7 @@ mod tests {
             row(3000.0, Some(0), Some("A")),
             row(2500.0, Some(1), Some("A")),
         ];
-        let map = map_clusters(&rows, &[None, None], &HashMap::new(), &[], minter());
+        let map = map_clusters(&rows, &[None, None], &HashMap::new(), &[], &[], minter());
         assert_eq!(map.ids, vec!["A".to_string(), "new1".to_string()]);
         assert!(map.absorbed.is_empty());
     }
@@ -535,6 +557,7 @@ mod tests {
             &[None, Some("prof-b".to_string())],
             &profiles,
             &[],
+            &[],
             minter(),
         );
         assert_eq!(map.ids, vec!["A".to_string(), "B".to_string()]);
@@ -552,6 +575,7 @@ mod tests {
             &[Some("prof-b".to_string())],
             &profiles,
             &[],
+            &[],
             minter(),
         );
         assert_eq!(map.ids, vec!["B".to_string()]);
@@ -567,7 +591,7 @@ mod tests {
             locked(2000.0, Some(1), "B"),
             row(1500.0, Some(1), None),
         ];
-        let map = map_clusters(&rows, &[None, None], &HashMap::new(), &[], minter());
+        let map = map_clusters(&rows, &[None, None], &HashMap::new(), &[], &[], minter());
         assert_eq!(map.ids, vec!["A".to_string(), "B".to_string()]);
         assert!(map.minted.is_empty());
     }
@@ -581,11 +605,11 @@ mod tests {
             row(1000.0, Some(0), Some("B")),
             locked(800.0, None, "B"),
         ];
-        let map = map_clusters(&rows, &[None], &HashMap::new(), &[], minter());
+        let map = map_clusters(&rows, &[None], &HashMap::new(), &[], &[], minter());
         assert_eq!(map.ids, vec!["A".to_string()]);
         assert!(map.absorbed.is_empty());
         // Control: without the correction B is absorbed.
-        let map = map_clusters(&rows[..2], &[None], &HashMap::new(), &[], minter());
+        let map = map_clusters(&rows[..2], &[None], &HashMap::new(), &[], &[], minter());
         assert_eq!(map.absorbed, vec![("B".to_string(), "A".to_string())]);
     }
 
@@ -598,13 +622,44 @@ mod tests {
             Vec::new(),
             vec![("B".to_string(), 3.1_f32), ("C".to_string(), 2.0)],
         ];
-        let map = map_clusters(&rows, &[None, None], &HashMap::new(), &recall, minter());
+        let map = map_clusters(
+            &rows,
+            &[None, None],
+            &HashMap::new(),
+            &recall,
+            &[],
+            minter(),
+        );
         assert_eq!(map.ids, vec!["A".to_string(), "B".to_string()]);
         assert!(map.minted.is_empty());
         // An id already on screen in the window is not recalled.
         let recall = vec![Vec::new(), vec![("A".to_string(), 3.1_f32)]];
-        let map = map_clusters(&rows, &[None, None], &HashMap::new(), &recall, minter());
+        let map = map_clusters(
+            &rows,
+            &[None, None],
+            &HashMap::new(),
+            &recall,
+            &[],
+            minter(),
+        );
         assert_eq!(map.ids, vec!["A".to_string(), "new1".to_string()]);
+    }
+
+    #[test]
+    fn a_cluster_no_row_points_at_gets_no_speaker() {
+        let rows = vec![row(2000.0, Some(0), Some("A"))];
+        let map = map_clusters(&rows, &[None, None], &HashMap::new(), &[], &[], minter());
+        assert_eq!(map.ids, vec!["A".to_string(), String::new()]);
+        assert!(map.minted.is_empty());
+    }
+
+    #[test]
+    fn a_new_voice_reuses_a_speaker_nobody_was_shown_before_minting() {
+        let rows = vec![row(2000.0, Some(0), Some("A")), row(1000.0, Some(1), None)];
+        let spare = vec!["S7".to_string(), "A".to_string()];
+        let map = map_clusters(&rows, &[None, None], &HashMap::new(), &[], &spare, minter());
+        assert_eq!(map.ids, vec!["A".to_string(), "S7".to_string()]);
+        assert!(map.minted.is_empty());
     }
 
     #[test]
@@ -614,7 +669,14 @@ mod tests {
             vec![("B".to_string(), 2.2_f32)],
             vec![("B".to_string(), 3.0_f32)],
         ];
-        let map = map_clusters(&rows, &[None, None], &HashMap::new(), &recall, minter());
+        let map = map_clusters(
+            &rows,
+            &[None, None],
+            &HashMap::new(),
+            &recall,
+            &[],
+            minter(),
+        );
         assert_eq!(map.ids, vec!["new1".to_string(), "B".to_string()]);
     }
 

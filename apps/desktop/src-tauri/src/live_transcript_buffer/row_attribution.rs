@@ -131,20 +131,56 @@ impl LiveTranscriptBuffer {
     }
 
     /// Hand row speakers to a running attributor: register how Stop asks for
-    /// its final pass, then retire the grid writers. Refused once Stop has
-    /// begun, so an attributor that finished loading too late never takes
-    /// over a meeting that is already ending.
+    /// its final pass, retire the grid writers, and give the attributor every
+    /// row already committed — with the speaker each shows — so its final pass
+    /// decides the whole meeting, not only what came after it loaded. Refused
+    /// once Stop has begun, so an attributor that finished loading too late
+    /// never takes over a meeting that is already ending.
     pub(crate) fn install_row_attribution(&self, stop: RowAttributionStop) -> bool {
-        let mut slot = self
-            .row_attribution
-            .stop
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if self.row_attribution.stopping.load(Ordering::Acquire) {
-            return false;
+        {
+            let mut slot = self
+                .row_attribution
+                .stop
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if self.row_attribution.stopping.load(Ordering::Acquire) {
+                return false;
+            }
+            *slot = Some(stop);
+            self.row_attribution.active.store(true, Ordering::Release);
         }
-        *slot = Some(stop);
-        self.row_attribution.active.store(true, Ordering::Release);
+        // Rows are read after the switch, and never under the queue's lock (the
+        // commit path queues while holding the segments lock). A row committed
+        // in between is both queued and read here; it is adopted once, in
+        // commit order, ahead of anything newer.
+        let adopted: Vec<RowCommit> = self
+            .segments
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|row| RowCommit {
+                id: row.id.clone(),
+                start_ms: row.start_ms,
+                end_ms: row.end_ms,
+                turn_key: row.turn_key.as_deref().map(str::to_owned),
+                speaker_id: row.speaker_id.clone(),
+            })
+            .collect();
+        if !adopted.is_empty() {
+            let ids: std::collections::HashSet<String> =
+                adopted.iter().map(|c| c.id.clone()).collect();
+            let mut queue = self
+                .row_attribution
+                .commits
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let newer: Vec<RowCommit> = std::mem::take(&mut *queue)
+                .into_iter()
+                .filter(|c| !ids.contains(&c.id))
+                .collect();
+            *queue = adopted;
+            queue.extend(newer);
+        }
         true
     }
 
@@ -547,6 +583,25 @@ mod tests {
         // post-stop pass must still run.
         b.push_final_segment(0, 900, "late".into(), None, None, None);
         assert!(!b.row_attribution_finished());
+    }
+
+    #[test]
+    fn rows_committed_before_the_attributor_took_over_are_adopted() {
+        let b = LiveTranscriptBuffer::new("m".into());
+        b.set_local_first(true);
+        let (early, _) = b.push_final_segment(0, 900, "before".into(), None, None, None);
+        assert!(
+            b.take_row_attribution_commits().is_empty(),
+            "the grid owned it then"
+        );
+        assert!(b.install_row_attribution(Box::new(|_| true)));
+        let (late, _) = b.push_final_segment(900, 1_800, "after".into(), None, None, None);
+        let commits = b.take_row_attribution_commits();
+        assert_eq!(
+            commits.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),
+            vec![early.id.as_str(), late.id.as_str()],
+            "every row reaches the attributor, oldest first, once"
+        );
     }
 
     #[test]
