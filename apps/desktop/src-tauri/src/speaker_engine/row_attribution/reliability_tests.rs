@@ -830,6 +830,52 @@ fn two_enrolled_people_who_sound_alike_are_not_founded_as_one() {
 }
 
 #[test]
+fn one_voice_enrolled_twice_stays_one_speaker_with_one_name() {
+    // Two enrolments of one voice (cosine 0.97). Its rows sit alternately a
+    // little closer to one or the other, so each is "decisively" a different
+    // profile — which, ungrouped, split the person in two and alternated
+    // the names row by row.
+    let unit = |v: [f32; 3]| {
+        let n = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+        let mut out = vec![0.0; 256];
+        out[0] = v[0] / n;
+        out[1] = v[1] / n;
+        out[2] = v[2] / n;
+        out
+    };
+    let library = vec![
+        ("first".into(), unit([1.0, 0.0, 0.0])),
+        ("second".into(), unit([0.97, 0.0, 0.243])),
+        ("other".into(), voice(0.2)),
+    ];
+    let rows: Vec<_> = (0..4)
+        .map(|i| AttributionRow {
+            id: format!("row-{i}"),
+            start_ms: i * 4000,
+            end_ms: i * 4000 + 3000,
+            locked_speaker: None,
+        })
+        .collect();
+    let observed: Vec<_> = (0..4)
+        .map(|index| Observed {
+            index,
+            embedding: if index % 2 == 0 {
+                unit([0.995, 0.0, 0.1])
+            } else {
+                unit([0.97, 0.0, 0.243])
+            },
+            voiced: 48_000,
+        })
+        .collect();
+    let verdicts = attribute_observed_rows(&rows, &library, Opts::default(), &observed);
+    assert!(verdicts.iter().all(|v| v.cluster == verdicts[0].cluster));
+    assert!(verdicts[0].cluster.is_some());
+    let names: std::collections::BTreeSet<_> = verdicts.iter().map(|v| v.speaker.clone()).collect();
+    assert_eq!(names.len(), 1, "one person, one name: {names:?}");
+    assert!(names.iter().all(Option::is_some));
+}
+
+#[test]
 fn a_short_row_that_is_decisively_someone_else_is_not_recognised_into_a_founder() {
     let rows = vec![
         AttributionRow {

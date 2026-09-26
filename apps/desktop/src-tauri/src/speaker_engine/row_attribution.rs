@@ -934,7 +934,11 @@ fn attribute_observed_rows_cancellable(
         rows_overlap(&rows[a], &rows[b]) || corroborated.conflicts(a, b)
     };
     // Which enrolled person each observation decisively is, when the library
-    // says so and no correction rejects that person for it.
+    // says so and no correction rejects that person for it. Two enrolments of
+    // one voice are one person: without grouping them, a speaker enrolled
+    // twice was split in two, their names alternating row by row.
+    work.spend(library.len().saturating_mul(library.len()))?;
+    let person = duplicate_profile_groups(library);
     let observed_voice: Vec<Option<usize>> = observed
         .iter()
         .map(|o| {
@@ -943,6 +947,7 @@ fn attribute_observed_rows_cancellable(
             }
             decisive_profile(&o.embedding, library, opts)
                 .filter(|&p| !row_rejected[o.index][positive_rejection_indices[p]])
+                .map(|p| person[p])
         })
         .collect();
     let voices_differ = |a: usize, b: usize| matches!((observed_voice[a], observed_voice[b]), (Some(x), Some(y)) if x != y);
@@ -1085,6 +1090,7 @@ fn attribute_observed_rows_cancellable(
             (opts.library_separates && !library.is_empty() && !centroid.is_empty())
                 .then(|| decisive_profile(centroid, library, opts))
                 .flatten()
+                .map(|p| person[p])
         })
         .collect();
     for (k, o) in observed.iter().enumerate() {
@@ -1626,6 +1632,30 @@ fn decisive_profile(embedding: &[f32], library: &[LibraryProfile], opts: Opts) -
         .find(|&&(_, p)| cosine(&library[winner].1, &library[p].1) < DUPLICATE_PROFILE_COSINE)
         .map_or(-1.0, |&(s, _)| s);
     (score - rival >= opts.library_margin).then_some(winner)
+}
+
+/// For each library profile, one index shared by every enrolment of the same
+/// voice: profiles at or above [`DUPLICATE_PROFILE_COSINE`] to each other,
+/// transitively. The naming step already treats such a runner-up as the same
+/// person; this lets the library's separations agree with it.
+fn duplicate_profile_groups(library: &[LibraryProfile]) -> Vec<usize> {
+    fn root(parent: &mut [usize], mut p: usize) -> usize {
+        while parent[p] != p {
+            parent[p] = parent[parent[p]];
+            p = parent[p];
+        }
+        p
+    }
+    let mut parent: Vec<usize> = (0..library.len()).collect();
+    for a in 0..library.len() {
+        for b in a + 1..library.len() {
+            if cosine(&library[a].1, &library[b].1) >= DUPLICATE_PROFILE_COSINE {
+                let (ra, rb) = (root(&mut parent, a), root(&mut parent, b));
+                parent[ra.max(rb)] = ra.min(rb);
+            }
+        }
+    }
+    (0..library.len()).map(|p| root(&mut parent, p)).collect()
 }
 
 /// A cluster and how well it fits, when one fits at all.
