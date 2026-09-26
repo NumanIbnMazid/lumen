@@ -288,6 +288,9 @@ export const AUTO_HEAL_REASONS: ReadonlySet<string> = new Set([
   // (`LOCAL_ROW_RELABEL` in live_transcript_buffer/row_attribution.rs); its
   // first answer on a row (`local_row_attribution`) is not a correction.
   'local_row_relabel',
+  // The same attributor finding two of its speakers were one person and moving
+  // one's rows onto the other (`LOCAL_ROW_MERGE`).
+  'local_row_merge',
 ]);
 
 /**
