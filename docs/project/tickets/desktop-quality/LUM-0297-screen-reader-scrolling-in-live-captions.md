@@ -20,7 +20,14 @@ see. While the caption list is changing — somebody is speaking — such a scro
 the list moving under its own weight, and the captions put the view back on the newest line.
 
 So a VoiceOver user cannot stay on an earlier caption while a meeting is in progress, however far
-they scroll. On a quiet list the scroll is honoured, and the saved transcript is unaffected.
+they scroll. On a quiet list the scroll is honoured once it is 96 px or more from the bottom (a
+shorter one leaves the follow on, and the next caption pulls the view back), and the saved
+transcript is unaffected.
+
+The main window is worse once a session passes 200 lines: it then draws only the rows near the view,
+so scrolling itself adds and removes rows and the list never counts as quiet. Measured in a test
+(nobody speaking, one 60 px scroll with no input): with 260 lines the view was put back on the
+newest line; with 30 lines it stayed.
 
 ## Goals
 
@@ -35,6 +42,8 @@ moves that LUM-0294 fixed still never stop the follow.
   option from the LUM-0294 review: honour a scroll with no input that is larger than any layout
   move can produce (measured moves were 22–165 px), for example more than max(200 px, 0.75 × the
   pane's height). Another: listen for the accessibility focus moving into the list.
+- Long sessions in the main window: row changes caused by the reader's own scrolling (the
+  virtualized window moving) must not count as the list changing.
 
 ### Out of scope
 
@@ -61,3 +70,6 @@ Unit tests in `apps/desktop/src/lib/liveTailPin.test.tsx`; a watched native run 
 
 2026-09-27 — Opened from the second independent review of LUM-0294 (finding 3). Capabilities: none
 selected yet.
+
+2026-09-27 — The LUM-0294 re-review corrected the quiet-list sentence above and added the
+long-session case.

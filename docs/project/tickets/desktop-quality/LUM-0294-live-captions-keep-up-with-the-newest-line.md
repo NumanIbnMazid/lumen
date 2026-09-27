@@ -39,10 +39,11 @@ for several seconds before being named shows up as a stack of identical headings
 
 ## Goals
 
-- Captions follow the newest line until the reader scrolls up — wheel or trackpad, scroll keys
-  aimed at the page or the captions, dragging the scrollbar, touch — and follow again once the
-  reader returns to the bottom or presses "Jump to bottom". The list changing size is never
-  mistaken for the reader scrolling.
+- Captions follow the newest line until the reader scrolls up — an upward wheel or trackpad
+  scroll, an upward scroll key aimed at the page or the captions, dragging the scrollbar, touch —
+  and follow again once the reader returns to the bottom or presses "Jump to bottom". The list
+  changing size is never mistaken for the reader scrolling, and neither is the reader scrolling
+  back down.
 - In live captions, consecutive lines that nobody has decided yet sit together under one
   "Unknown speaker" heading. A line that has a speaker — or that the engine or the reader decided
   belongs to no one — never joins them.
@@ -69,8 +70,10 @@ for several seconds before being named shows up as a stack of identical headings
 - `apps/desktop/src/lib/liveTailPin.ts` (new): one decision shared by the three live surfaces —
   given how far the view is from the bottom, whether the reader touched a scroll input in the last
   second, and whether the list changed since the previous scroll event, decide whether captions
-  keep following and whether to snap back to the bottom. A small hook records reader input (wheel,
-  keys, pointer, touch, focus) and list changes (a `MutationObserver`).
+  keep following and whether to snap back to the bottom. A small hook records reader input that
+  can move the view up (upward wheel and keys, pointer, touch, focus) and list changes (a
+  `MutationObserver`); a list change also brings the newest line back while following. Every
+  follow re-checks that the pane still follows at the moment it writes.
 - `apps/desktop/src/windows/PulseTranscriptPanel.tsx`, `components/LiveTranscript.tsx`,
   `components/TranscriptOverlay.tsx`, `components/LiveTranscriptCaptionCore.tsx`: use it.
 - `apps/desktop/src/lib/transcriptReading.ts` and `lib/transcriptParagraphs.ts`: say which lines
@@ -86,12 +89,15 @@ for several seconds before being named shows up as a stack of identical headings
    newest line for the whole recording with no operator input, and scrolling up still shows
    "Jump to bottom".
 2. Automated tests: a change in the list's size with no reader input never stops following; a
-   reader scroll of more than 24 px does, and is not undone by later captions; a key on another
-   control is not a reader scroll; returning within 8 px of the bottom follows again; each of the
-   three surfaces keeps following after a simulated shrink-and-grow; saved transcripts keep their
-   old 8/96 px rule.
+   reader scroll of more than 24 px does, and is not undone by later captions or by a follow that
+   was already queued; input that moves the view down (a downward wheel or its momentum, End,
+   Page Down) is not a reader scroll, and neither is a key on another control; pressing
+   "Jump to bottom" forgets the reader's earlier input; returning within 8 px of the bottom
+   follows again; each of the three surfaces keeps following after a simulated shrink-and-grow;
+   saved transcripts keep their old 8/96 px rule.
 3. In live captions, consecutive waiting lines share one heading, and that heading offers no
-   one-click speaker change for the whole group. A line with a speaker, a line the engine
+   one-click speaker change for the whole group; each line stays correctable on its own, including
+   lines joined into one printed row. A line with a speaker, a line the engine
    withdrew, and a line the reader marked unknown each keep their own heading. Saved transcripts
    group lines as before.
 4. No chip row repeats the heading above it.
@@ -102,8 +108,10 @@ for several seconds before being named shows up as a stack of identical headings
 
 - **Screen readers while people speak.** A scroll that arrives with no input event — VoiceOver's,
   for instance — cannot be told apart from a layout move, so while the list is changing it is put
-  back on the newest line. Keyboard, trackpad, scrollbar and touch scrolling are unaffected, and on
-  a quiet list such a scroll is honoured. Follow-up: LUM-0297.
+  back on the newest line. Keyboard, trackpad, scrollbar and touch scrolling are unaffected. On a
+  quiet list such a scroll is honoured once it is 96 px or more from the bottom — except in the
+  main window once a session passes 200 lines, where scrolling itself redraws rows and the list
+  never counts as quiet. Follow-up: LUM-0297.
 - **Reader checks natively.** The background replay lane sends no input events, so trackpad,
   keyboard and scrollbar behaviour in the real window needs the watched lane. Whether WebKit reports
   a press on the scrollbar itself (which the follow relies on while dragging) is not yet verified.
@@ -126,4 +134,23 @@ independent reviewer agent (not the author) reviews before merge; the native lan
 in 81fb299a. The second found a one-click speaker change on the waiting group's heading, scroll keys
 on other controls counting as the reader, reader scrolls swallowed during the follow's own 180 ms
 window, a changed rule for saved transcripts, and missing tests. All fixed, each with a test that
-fails on the earlier code. Native run 5 (optimized build) had 0 unpins over two minutes.
+fails on the earlier code. Native run 5 (optimized build of 438ef671, before these fixes) had 0
+unpins over two minutes; runs 6–8 (optimized builds with LUM-0295 and LUM-0296 on top of 2f97e16a)
+had none either.
+
+2026-09-27 — Native run 8 ended with the recording window 35 px short of the bottom once speech
+stopped: a speaker label grew the list and no caption event followed it. Every live pane now follows
+the newest line on any change to its list while it is following (899d1019).
+
+2026-09-27 — Re-review of the fixes: changes required, all small, all now fixed with tests that fail
+when the fix is undone. A reader who scrolled back down to the bottom could lose the follow at the
+next caption, because a downward wheel, its momentum, End or Page Down counted as the reader
+leaving — only input that can move the view up counts now. A follow queued just before a reader's
+scroll could still pull the reader back — every follow now re-checks at the moment it writes. A
+wheel from just before "Jump to bottom" was pressed could undo the jump — the press now forgets it.
+Lines joined into one printed row while waiting for a speaker had no speaker control when they
+carried no ownership detail — "Correct a part" now lists each of them. A pointer released with the
+view on the newest line (a click on a caption, the scrollbar dragged back down) no longer counts as
+the reader leaving. The recording window's and the overlay's own wheel handlers duplicated the
+scroll rule and were removed; the main window keeps its handler, which only changes what saved
+transcripts do, and it now has a test.
