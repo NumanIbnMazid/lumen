@@ -106,3 +106,9 @@ rules are a `DisplayRules` value the offline evaluator can override
 (`LUMEN_LRA_FIRST_PASSES`, `…_CHANGE_PASSES`, `…_SETTLED_PASSES`, `…_SETTLED_MS`,
 `…_RETURN_PASSES`), and its dump now records each pass's reason and score per line. Full Rust suite
 under nextest: 2000 passed, 72 skipped.
+
+2026-09-27 — Native run 8 (real app, optimized build of this branch with LUM-0294 and LUM-0295,
+registered fixture, nobody enrolled): relabels 17 on 8 lines (run 7 with the previous rules: 31 on
+15), captions never stopped following, saved result 5 speakers for 5 voices. Time from a line
+appearing to its first speaker: median 4.0 s, 90th percentile 7.7 s (run 7: 1.8 s and 3.1 s). The
+longer tail is lines whose proposed speaker kept changing, which by design wait.

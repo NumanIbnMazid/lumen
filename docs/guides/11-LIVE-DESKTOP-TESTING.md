@@ -746,17 +746,18 @@ heard so far is re-grouped about once a second. What an operator should see:
   applies to saved transcripts too. Known limit: the turn tracker can start a
   new turn inside one person's speech (LUM-0292).
 - A speaker the engine gives a line shows on screen within about half a second
-  of the engine deciding it (about three seconds after the line appears, with
-  the wait below). Check this in the recording window, not only the main window:
-  the recording window is built hidden, and its live poll (every 400 ms) must
-  start once it is shown. The poll reads from 2 s below its newest cursor, so a
-  name stamped just before a newer line is not skipped. Names that appear in
-  bursts, many lines at once long after they were spoken, are the LUM-0295 defect
-  returning (names used to wait for an unrelated relabel to force a full refresh
-  — 25 s at the start of a meeting). A new speaker can still read `Unknown
-  speaker` for several seconds after its lines are assigned while the speaker
-  roster treats its group as provisional (LUM-0299). Record the time to the first
-  name in the evidence.
+  of the engine deciding it — measured in the real app with nobody enrolled, a
+  median of 4 s after the line appears and 8 s for the slowest tenth, most of it
+  the deliberate wait described below. Check this in the recording window, not
+  only the main window: the recording window is built hidden, and its live poll
+  (every 400 ms) must start once it is shown. The poll reads from 2 s below its
+  newest cursor, so a name stamped just before a newer line is not skipped. Names
+  that appear in bursts, many lines at once long after they were spoken, are the
+  LUM-0295 defect returning (names used to wait for an unrelated relabel to force
+  a full refresh — 25 s at the start of a meeting). A new speaker can still read
+  `Unknown speaker` for several seconds after its lines are assigned while the
+  speaker roster treats its group as provisional (LUM-0299). Record the time to
+  the first name in the evidence.
 - A line shows its first speaker only after three passes in a row agree on it
   (about two seconds; at Stop, at once), so a new person's opening words wait
   as `Unknown speaker` rather than appear under the voice they sound most like
