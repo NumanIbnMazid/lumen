@@ -18,6 +18,7 @@ import { judgeLiveTailScroll, useLiveTailScrollSignals } from '../lib/liveTailPi
 import {
   SMOOTH_JUMP_SUPPRESS_MS,
   distanceFromBottom,
+  followLiveTail,
   scheduleInstantScrollToBottom,
 } from '../lib/liveTranscriptScroll.js';
 import {
@@ -322,7 +323,17 @@ export const PulseTranscriptPanel = memo(function PulseTranscriptPanel({
     scheduleInstantScrollToBottom(scrollRef.current, suppressScrollHandlerUntilRef);
   }, [expandedWindowHeight]);
 
-  const takeScrollSignals = useLiveTailScrollSignals(scrollRef);
+  const listChangeFollowScheduledRef = useRef(false);
+  const followListChange = useCallback(() => {
+    if (!atBottomRef.current) return;
+    followLiveTail(
+      scrollRef.current,
+      suppressScrollHandlerUntilRef,
+      listChangeFollowScheduledRef,
+      () => atBottomRef.current
+    );
+  }, []);
+  const takeScrollSignals = useLiveTailScrollSignals(scrollRef, followListChange);
   const handleScroll = useCallback(() => {
     const el = scrollRef.current;
     if (!el) return;

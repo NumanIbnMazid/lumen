@@ -2,7 +2,11 @@ import { type WheelEvent, useCallback, useMemo, useRef } from 'react';
 import { useIncrementalGroupedSentences } from '../hooks/useIncrementalGroupedSentences.js';
 import { useTranscriptFinals, useTranscriptPartial } from '../hooks/useTranscript.js';
 import { judgeLiveTailScroll, useLiveTailScrollSignals } from '../lib/liveTailPin.js';
-import { distanceFromBottom, scheduleInstantScrollToBottom } from '../lib/liveTranscriptScroll.js';
+import {
+  distanceFromBottom,
+  followLiveTail,
+  scheduleInstantScrollToBottom,
+} from '../lib/liveTranscriptScroll.js';
 import { formatRecordingClock as formatTime } from '../lib/sessionFormat.js';
 import { sentencesWithPartial } from '../lib/transcriptTailView.js';
 import { LiveTranscriptCaptionCore } from './LiveTranscriptCaptionCore.js';
@@ -17,7 +21,17 @@ export function TranscriptOverlay({ meetingId }: Props) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const atBottomRef = useRef(true);
   const suppressScrollHandlerUntilRef = useRef(0);
-  const takeScrollSignals = useLiveTailScrollSignals(scrollRef);
+  const listChangeFollowScheduledRef = useRef(false);
+  const followListChange = useCallback(() => {
+    if (!atBottomRef.current) return;
+    followLiveTail(
+      scrollRef.current,
+      suppressScrollHandlerUntilRef,
+      listChangeFollowScheduledRef,
+      () => atBottomRef.current
+    );
+  }, []);
+  const takeScrollSignals = useLiveTailScrollSignals(scrollRef, followListChange);
 
   // Track whether the reader is parked at the bottom so live-tail follow only
   // auto-scrolls when they haven't scrolled up to re-read. Without this,

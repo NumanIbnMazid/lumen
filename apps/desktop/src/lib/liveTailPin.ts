@@ -128,11 +128,20 @@ function isScrollKeyFor(list: HTMLElement, event: KeyboardEvent): boolean {
  * Scroll keys are heard on the window (see {@link isScrollKeyFor}).
  */
 export function useLiveTailScrollSignals(
-  scrollRef: RefObject<HTMLElement | null>
+  scrollRef: RefObject<HTMLElement | null>,
+  /**
+   * Called whenever the list's content changes. A pane passes a follow here:
+   * a change no caption event announces — a speaker's label arriving, a line
+   * joining a group — can grow the list after the last follow, and at the end
+   * of a meeting nothing else would bring the newest line back into view.
+   */
+  onListChange?: () => void
 ): () => LiveTailScrollSignals {
   const lastInputAtRef = useRef(Number.NEGATIVE_INFINITY);
   const pointerHeldRef = useRef(false);
   const contentChangedRef = useRef(false);
+  const onListChangeRef = useRef(onListChange);
+  onListChangeRef.current = onListChange;
 
   useEffect(() => {
     const element = scrollRef.current;
@@ -169,6 +178,7 @@ export function useLiveTailScrollSignals(
     document.addEventListener('visibilitychange', pointerLost);
     const observer = new MutationObserver(() => {
       contentChangedRef.current = true;
+      onListChangeRef.current?.();
     });
     observer.observe(element, {
       childList: true,

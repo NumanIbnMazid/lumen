@@ -137,3 +137,22 @@ it('keeps following after Space on an unrelated button (a key that does not scro
     button.remove();
   }
 });
+
+it('brings the newest line back after a list change no caption announces', async () => {
+  const scroller = await renderPanel();
+  // A speaker label arrives on a line and the list grows 35 px; no partial,
+  // no new final, so nothing else would follow.
+  scrollHeight += 35;
+  await listChanges(scroller);
+  expect(scroller.scrollTop).toBe(scrollHeight - CLIENT_HEIGHT);
+});
+
+it('leaves a reader who scrolled up where they are when the list changes', async () => {
+  const scroller = await renderPanel();
+  scroller.dispatchEvent(new KeyboardEvent('keydown', { key: 'PageUp', bubbles: true }));
+  scrollTo(scroller, 400);
+  expect(jumpPillVisible()).toBe(true);
+  scrollHeight += 35;
+  await listChanges(scroller);
+  expect(scroller.scrollTop).toBe(400);
+});

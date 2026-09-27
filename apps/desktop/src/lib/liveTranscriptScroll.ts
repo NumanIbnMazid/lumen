@@ -48,7 +48,9 @@ export function liveTailContentFingerprint(
 export function followLiveTail(
   scrollEl: HTMLElement | null,
   suppressUntilMsRef: { current: number },
-  scheduledRef: { current: boolean }
+  scheduledRef: { current: boolean },
+  /** Checked when the write happens: a reader who scrolled away since is left alone. */
+  stillFollowing?: () => boolean
 ): void {
   if (!scrollEl) return;
   if (scheduledRef.current) return;
@@ -57,6 +59,7 @@ export function followLiveTail(
     requestAnimationFrame(() => {
       scheduledRef.current = false;
       if (!scrollEl.isConnected) return;
+      if (stillFollowing && !stillFollowing()) return;
       const target = Math.max(0, scrollEl.scrollHeight - scrollEl.clientHeight);
       if (Math.abs(scrollEl.scrollTop - target) < 1) return;
       suppressUntilMsRef.current = Date.now() + LIVE_TAIL_SCROLL_SUPPRESS_MS;

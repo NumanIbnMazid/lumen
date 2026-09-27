@@ -1033,7 +1033,16 @@ export function LiveTranscript({
    * glitchy" complaint on long sessions.
    */
   const scrollFrameScheduledRef = useRef(false);
-  const takeScrollSignals = useLiveTailScrollSignals(scrollRef);
+  const followListChange = useCallback(() => {
+    if (!isLiveTailFollowModeRef.current || !atBottomRef.current) return;
+    followLiveTail(
+      scrollRef.current,
+      suppressScrollHandlerUntilRef,
+      tailFollowScheduledRef,
+      () => isLiveTailFollowModeRef.current && atBottomRef.current
+    );
+  }, []);
+  const takeScrollSignals = useLiveTailScrollSignals(scrollRef, followListChange);
   const handleScroll = useCallback(() => {
     const el = scrollRef.current;
     if (!el) return;

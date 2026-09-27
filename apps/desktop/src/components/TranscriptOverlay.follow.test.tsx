@@ -98,3 +98,11 @@ it('stops following after a short upward wheel while captions stream', async () 
   scrollTo(scroller, readerPosition);
   expect(scroller.scrollTop).toBe(readerPosition);
 });
+
+it('brings the newest line back after a list change no caption announces', async () => {
+  const scroller = renderOverlay();
+  scrollHeight += 35;
+  scroller.appendChild(document.createElement('p'));
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  expect(scroller.scrollTop).toBe(scrollHeight - CLIENT_HEIGHT);
+});

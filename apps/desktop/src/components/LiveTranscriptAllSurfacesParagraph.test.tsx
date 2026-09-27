@@ -2479,6 +2479,20 @@ describe('the main window keeps following the newest line (LUM-0294)', () => {
     expect(container.textContent).toContain('Jump to bottom');
   });
 
+  it('brings the newest line back after a list change no caption announces', async () => {
+    const scroller = renderHome(30);
+    Object.defineProperties(scroller, {
+      clientHeight: { configurable: true, get: () => CLIENT_HEIGHT },
+      scrollHeight: { configurable: true, get: () => scrollHeight },
+    });
+    scrollTo(scroller, scrollHeight - CLIENT_HEIGHT);
+    // A late speaker label adds 35 px; no caption event follows it.
+    scrollHeight += 35;
+    scroller.appendChild(document.createElement('p'));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(scroller.scrollTop).toBe(scrollHeight - CLIENT_HEIGHT);
+  });
+
   it('still offers "New captions below" when the reader scrolls up', () => {
     const scroller = renderHome(30);
     Object.defineProperties(scroller, {
