@@ -479,8 +479,12 @@ export function TranscriptParagraphLineFragment({
       : 'var(--lumen-text-secondary)';
   const mergedLines = displayLine.lines;
   const isMerged = mergedLines.length > 1;
+  // Lines still waiting for a speaker (LUM-0294) join as presentation, not as
+  // evidence that one person said them: such a row is corrected line by line,
+  // so every line gets its own slice even when none carries ownership spans.
+  const waitingMerge = isMerged && mergedLines.every((line) => isAwaitingSpeaker(line.sentence));
   const correctionSentence =
-    isMerged && mergedLines.some((line) => line.sentence.ownershipSpans)
+    isMerged && (waitingMerge || mergedLines.some((line) => line.sentence.ownershipSpans))
       ? {
           ...sentence,
           text: mergedLines.map((line) => line.sentence.text).join(''),
@@ -599,11 +603,9 @@ export function TranscriptParagraphLineFragment({
   // exactly as inert as an unwired header does, rather than opening a picker
   // that can only reach the first of several turns.
   //
-  // Not for lines still waiting for a speaker (LUM-0294): joining them is
-  // presentation, not evidence that one person said them, so one click must
-  // not give all of them one owner. Their slices stay correctable through
-  // "Correct a part".
-  const waitingMerge = isMerged && mergedLines.every((line) => isAwaitingSpeaker(line.sentence));
+  // Not for lines still waiting for a speaker (`waitingMerge`): one click must
+  // not give all of them one owner. Each stays correctable through "Correct a
+  // part".
   const mergedLineCorrectionControl =
     !mixedOwnership(sentence) &&
     speakerCorrection?.onOpenBlock &&

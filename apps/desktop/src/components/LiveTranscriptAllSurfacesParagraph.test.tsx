@@ -2740,6 +2740,25 @@ describe('lines still waiting for a speaker (LUM-0294)', () => {
     expect(container.textContent).not.toMatch(/Change speaker for all \d+ lines/);
   });
 
+  it('lets each line of a joined waiting row be corrected, with or without ownership spans', () => {
+    for (const lines of [waiting, waiting.map(({ ownershipSpans: _spans, ...line }) => line)]) {
+      state.sentences = [named, ...lines];
+      act(() => root.render(surfaceElement('home')));
+      const waitingArticle = container.querySelectorAll('article')[1];
+      const correctPart = waitingArticle?.querySelector<HTMLButtonElement>(
+        'button[aria-label="Correct part of this turn"]'
+      );
+      if (!correctPart) throw new Error('the joined row offers no "Correct a part"');
+      act(() => correctPart.click());
+      const slices = Array.from(
+        waitingArticle?.querySelectorAll('[aria-label="Speakers in this caption"] button') ?? []
+      ).map((slice) => slice.getAttribute('title'));
+      expect(slices).toEqual([waiting[0]?.text, waiting[1]?.text]);
+      act(() => root.unmount());
+      root = createRoot(container);
+    }
+  });
+
   it('a saved transcript keeps one heading per waiting line, as before', () => {
     act(() => root.render(surfaceElement('saved')));
     expect(container.querySelectorAll('article')).toHaveLength(1 + waiting.length);
