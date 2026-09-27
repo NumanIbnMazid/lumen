@@ -2506,6 +2506,145 @@ describe('the main window keeps following the newest line (LUM-0294)', () => {
     expect(container.textContent).toContain('New captions below');
     expect(scroller.scrollTop).toBe(400);
   });
+
+  /** Frames run only when the test says so, to land input between a follow and its write. */
+  function queueFrames(): () => void {
+    const frames: FrameRequestCallback[] = [];
+    vi.spyOn(globalThis, 'requestAnimationFrame').mockImplementation((callback) => {
+      frames.push(callback);
+      return frames.length;
+    });
+    return () => {
+      for (let i = 0; i < 4; i++) {
+        const batch = frames.splice(0);
+        act(() => {
+          for (const callback of batch) callback(clockMs);
+        });
+      }
+    };
+  }
+
+  async function commitCaption(lines: number): Promise<void> {
+    state.sentences = liveLines(lines);
+    act(() => root.render(surfaceElement('home')));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  }
+
+  it('keeps following after the reader scrolls back down to the newest line', async () => {
+    const scroller = renderHome(30);
+    Object.defineProperties(scroller, {
+      clientHeight: { configurable: true, get: () => CLIENT_HEIGHT },
+      scrollHeight: { configurable: true, get: () => scrollHeight },
+    });
+    scrollTo(scroller, scrollHeight - CLIENT_HEIGHT);
+    // At the bottom the reader scrolls down, or a trackpad's momentum carries
+    // on after reaching it: nothing moves.
+    act(() => {
+      scroller.dispatchEvent(new WheelEvent('wheel', { deltaY: 30, bubbles: true }));
+    });
+    document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'End', bubbles: true }));
+    // Within that second, the next committed caption's layout move.
+    await commitCaption(31);
+    scrollHeight = 2_024;
+    scrollTo(scroller, scrollHeight - CLIENT_HEIGHT - 106);
+
+    expect(container.textContent).not.toContain('New captions below');
+    expect(scroller.scrollTop).toBe(scrollHeight - CLIENT_HEIGHT);
+  });
+
+  it('leaves a reader who scrolls up before a queued follow runs where they are', async () => {
+    const runFrames = queueFrames();
+    const scroller = renderHome(30);
+    Object.defineProperties(scroller, {
+      clientHeight: { configurable: true, get: () => CLIENT_HEIGHT },
+      scrollHeight: { configurable: true, get: () => scrollHeight },
+    });
+    scrollTo(scroller, scrollHeight - CLIENT_HEIGHT);
+    await commitCaption(31);
+    runFrames();
+    // The committed caption's layout move queues a follow two frames out…
+    scrollHeight = 2_024;
+    scrollTo(scroller, scrollHeight - CLIENT_HEIGHT - 106);
+    // …and before those frames run, the reader presses Page Up.
+    document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'PageUp', bubbles: true }));
+    const readerAt = scrollHeight - CLIENT_HEIGHT - 406;
+    scroller.scrollTop = readerAt;
+    act(() => {
+      scroller.dispatchEvent(new Event('scroll'));
+    });
+    expect(container.textContent).toContain('New captions below');
+
+    runFrames();
+    expect(scroller.scrollTop).toBe(readerAt);
+    expect(container.textContent).toContain('New captions below');
+  });
+
+  it('forgets a wheel from just before "New captions below" is pressed', async () => {
+    const runFrames = queueFrames();
+    const scroller = renderHome(30);
+    Object.defineProperties(scroller, {
+      clientHeight: { configurable: true, get: () => CLIENT_HEIGHT },
+      scrollHeight: { configurable: true, get: () => scrollHeight },
+    });
+    scrollTo(scroller, scrollHeight - CLIENT_HEIGHT);
+    runFrames();
+    clockMs += 1_000;
+    scroller.scrollTop = scrollHeight - CLIENT_HEIGHT - 400;
+    act(() => {
+      scroller.dispatchEvent(new WheelEvent('wheel', { deltaY: -300, bubbles: true }));
+      scroller.dispatchEvent(new Event('scroll'));
+    });
+    runFrames();
+    const pill = Array.from(container.querySelectorAll('button')).find((button) =>
+      button.textContent?.includes('New captions below')
+    );
+    if (!pill) throw new Error('"New captions below" missing');
+
+    // Within the same second the reader presses the pill, and the jump lands.
+    act(() => pill.click());
+    for (let i = 0; i < 4; i++) {
+      runFrames();
+      act(() => {
+        scroller.dispatchEvent(new Event('scroll'));
+      });
+    }
+    // 200 ms later the next caption's layout move lands.
+    clockMs += 200;
+    await commitCaption(31);
+    scrollHeight = 2_024;
+    scroller.scrollTop = scrollHeight - CLIENT_HEIGHT - 106;
+    act(() => {
+      scroller.dispatchEvent(new Event('scroll'));
+    });
+    runFrames();
+
+    expect(container.textContent).not.toContain('New captions below');
+    expect(scroller.scrollTop).toBe(scrollHeight - CLIENT_HEIGHT);
+  });
+
+  it('shows "Jump to bottom" in a saved transcript once an upward wheel is 24 px up', () => {
+    state.sentences = liveLines(30);
+    act(() => root.render(surfaceElement('saved')));
+    const scroller = container.querySelector<HTMLDivElement>('[class*="overflow-y-auto"]');
+    if (!scroller) throw new Error('saved scroller missing');
+    Object.defineProperties(scroller, {
+      clientHeight: { configurable: true, get: () => CLIENT_HEIGHT },
+      scrollHeight: { configurable: true, get: () => scrollHeight },
+    });
+    scrollTo(scroller, scrollHeight - CLIENT_HEIGHT);
+    // The first notch is read at the bottom, and its 40 px scroll stays under
+    // the saved view's 96 px rule…
+    act(() => {
+      scroller.dispatchEvent(new WheelEvent('wheel', { deltaY: -40, bubbles: true }));
+    });
+    scrollTo(scroller, scrollHeight - CLIENT_HEIGHT - 40);
+    expect(container.textContent).not.toContain('Jump to bottom');
+    // …the next notch finds the view 40 px up.
+    act(() => {
+      scroller.dispatchEvent(new WheelEvent('wheel', { deltaY: -40, bubbles: true }));
+    });
+    expect(container.textContent).toContain('Jump to bottom');
+  });
 });
 
 describe('lines still waiting for a speaker (LUM-0294)', () => {

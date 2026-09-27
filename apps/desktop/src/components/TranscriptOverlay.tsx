@@ -1,4 +1,4 @@
-import { type WheelEvent, useCallback, useMemo, useRef } from 'react';
+import { useCallback, useMemo, useRef } from 'react';
 import { useIncrementalGroupedSentences } from '../hooks/useIncrementalGroupedSentences.js';
 import { useTranscriptFinals, useTranscriptPartial } from '../hooks/useTranscript.js';
 import { judgeLiveTailScroll, useLiveTailScrollSignals } from '../lib/liveTailPin.js';
@@ -31,7 +31,7 @@ export function TranscriptOverlay({ meetingId }: Props) {
       () => atBottomRef.current
     );
   }, []);
-  const takeScrollSignals = useLiveTailScrollSignals(scrollRef, followListChange);
+  const scrollSignals = useLiveTailScrollSignals(scrollRef, followListChange);
 
   // Track whether the reader is parked at the bottom so live-tail follow only
   // auto-scrolls when they haven't scrolled up to re-read. Without this,
@@ -43,7 +43,7 @@ export function TranscriptOverlay({ meetingId }: Props) {
   const handleScroll = useCallback(() => {
     const el = scrollRef.current;
     if (!el) return;
-    const signals = takeScrollSignals();
+    const signals = scrollSignals.take();
     // Our own scroll is ignored for a moment after we make it; a reader's is not.
     if (!signals.readerActive && Date.now() < suppressScrollHandlerUntilRef.current) return;
     const verdict = judgeLiveTailScroll(atBottomRef.current, {
@@ -51,17 +51,10 @@ export function TranscriptOverlay({ meetingId }: Props) {
       ...signals,
     });
     atBottomRef.current = verdict.pinned;
-    if (verdict.repin) scheduleInstantScrollToBottom(el, suppressScrollHandlerUntilRef);
-  }, [takeScrollSignals]);
-
-  // An upward wheel stops the follow at once, before the next caption can pull
-  // the view back — the rule the recording window and main window already have.
-  const handleWheel = useCallback((event: WheelEvent<HTMLDivElement>) => {
-    if (Date.now() < suppressScrollHandlerUntilRef.current) return;
-    if (Math.abs(event.deltaY) < Math.abs(event.deltaX) || event.deltaY >= 0) return;
-    const el = scrollRef.current;
-    if (el && distanceFromBottom(el) > 24) atBottomRef.current = false;
-  }, []);
+    if (verdict.repin) {
+      scheduleInstantScrollToBottom(el, suppressScrollHandlerUntilRef, () => atBottomRef.current);
+    }
+  }, [scrollSignals]);
 
   // The same grouper as every other live caption surface. Grouping afresh here
   // recomputed row boundaries from whatever was known at that moment, so a
@@ -116,7 +109,6 @@ export function TranscriptOverlay({ meetingId }: Props) {
       <div
         ref={scrollRef}
         onScroll={handleScroll}
-        onWheel={handleWheel}
         className="lumen-live-transcript-scroll flex-1 space-y-0.5 overflow-y-auto px-3 py-2"
       >
         {listIsEmpty ? (

@@ -1,7 +1,6 @@
 import {
   type ReactNode,
   type RefObject,
-  type WheelEvent,
   createContext,
   memo,
   useCallback,
@@ -211,7 +210,8 @@ const PulseCaptionsBody = memo(function PulseCaptionsBody({
     if (!atBottomRef.current) return;
     scheduleInstantScrollToBottom(
       scrollRef.current,
-      suppressScrollHandlerUntilRef as { current: number }
+      suppressScrollHandlerUntilRef as { current: number },
+      () => atBottomRef.current === true
     );
   }, [atBottomRef, scrollRef, suppressScrollHandlerUntilRef]);
 
@@ -320,7 +320,11 @@ export const PulseTranscriptPanel = memo(function PulseTranscriptPanel({
   // biome-ignore lint/correctness/useExhaustiveDependencies: only re-pin on layout height changes
   useEffect(() => {
     if (!atBottomRef.current) return;
-    scheduleInstantScrollToBottom(scrollRef.current, suppressScrollHandlerUntilRef);
+    scheduleInstantScrollToBottom(
+      scrollRef.current,
+      suppressScrollHandlerUntilRef,
+      () => atBottomRef.current
+    );
   }, [expandedWindowHeight]);
 
   const listChangeFollowScheduledRef = useRef(false);
@@ -333,13 +337,13 @@ export const PulseTranscriptPanel = memo(function PulseTranscriptPanel({
       () => atBottomRef.current
     );
   }, []);
-  const takeScrollSignals = useLiveTailScrollSignals(scrollRef, followListChange);
+  const scrollSignals = useLiveTailScrollSignals(scrollRef, followListChange);
   const handleScroll = useCallback(() => {
     const el = scrollRef.current;
     if (!el) return;
     // Read on every event, our own scrolls included, so a list change is
     // charged to the scroll event that follows it and to no later one.
-    const signals = takeScrollSignals();
+    const signals = scrollSignals.take();
     // Our own scroll is ignored for a moment after we make it; a reader's
     // scroll in that moment is not.
     if (!signals.readerActive && Date.now() < suppressScrollHandlerUntilRef.current) return;
@@ -352,30 +356,18 @@ export const PulseTranscriptPanel = memo(function PulseTranscriptPanel({
       atBottomRef.current = verdict.pinned;
       setJumpPillVisible(!verdict.pinned);
     }
-    if (verdict.repin) scheduleInstantScrollToBottom(el, suppressScrollHandlerUntilRef);
-  }, [syncScrollChrome, setJumpPillVisible, takeScrollSignals]);
+    if (verdict.repin) {
+      scheduleInstantScrollToBottom(el, suppressScrollHandlerUntilRef, () => atBottomRef.current);
+    }
+  }, [syncScrollChrome, setJumpPillVisible, scrollSignals]);
 
   const scrollToBottom = useCallback(() => {
+    scrollSignals.forget();
     suppressScrollHandlerUntilRef.current = Date.now() + SMOOTH_JUMP_SUPPRESS_MS;
     atBottomRef.current = true;
     setJumpPillVisible(false);
     bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
-  }, [setJumpPillVisible]);
-
-  const handleWheel = useCallback(
-    (e: WheelEvent<HTMLDivElement>) => {
-      if (Date.now() < suppressScrollHandlerUntilRef.current) return;
-      if (Math.abs(e.deltaY) < Math.abs(e.deltaX)) return;
-      if (e.deltaY >= 0) return;
-      const el = scrollRef.current;
-      if (!el) return;
-      if (distanceFromBottom(el) > 24) {
-        atBottomRef.current = false;
-        setJumpPillVisible(true);
-      }
-    },
-    [setJumpPillVisible]
-  );
+  }, [setJumpPillVisible, scrollSignals]);
 
   return (
     <CaptionPhase.Provider value={recordingPhase}>
@@ -400,7 +392,6 @@ export const PulseTranscriptPanel = memo(function PulseTranscriptPanel({
           <div
             ref={scrollRef}
             onScroll={handleScroll}
-            onWheel={handleWheel}
             className="pulse-live-captions lumen-live-transcript-scroll h-full space-y-0.5 overflow-y-auto px-3 py-2 pb-14"
           >
             {planNotice ? (

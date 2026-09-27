@@ -568,7 +568,12 @@ export function LiveTranscript({
     if (inFilePlaybackSync || activeMs !== null) return;
     if (!isLiveTailFollowMode) return;
     if (!atBottom) return;
-    followLiveTail(scrollRef.current, suppressScrollHandlerUntilRef, tailFollowScheduledRef);
+    followLiveTail(
+      scrollRef.current,
+      suppressScrollHandlerUntilRef,
+      tailFollowScheduledRef,
+      () => isLiveTailFollowModeRef.current && atBottomRef.current
+    );
   }, [
     liveTailKey,
     atBottom,
@@ -585,7 +590,12 @@ export function LiveTranscript({
     const ro = new ResizeObserver(() => {
       if (!isLiveTailFollowModeRef.current) return;
       if (!atBottomRef.current) return;
-      followLiveTail(el, suppressScrollHandlerUntilRef, tailFollowScheduledRef);
+      followLiveTail(
+        el,
+        suppressScrollHandlerUntilRef,
+        tailFollowScheduledRef,
+        () => isLiveTailFollowModeRef.current && atBottomRef.current
+      );
     });
     ro.observe(el);
     return () => ro.disconnect();
@@ -1042,13 +1052,13 @@ export function LiveTranscript({
       () => isLiveTailFollowModeRef.current && atBottomRef.current
     );
   }, []);
-  const takeScrollSignals = useLiveTailScrollSignals(scrollRef, followListChange);
+  const scrollSignals = useLiveTailScrollSignals(scrollRef, followListChange);
   const handleScroll = useCallback(() => {
     const el = scrollRef.current;
     if (!el) return;
     // Read on every event, our own scrolls included, so a list change is
     // charged to the scroll that follows it and to no later one.
-    const signals = takeScrollSignals();
+    const signals = scrollSignals.take();
     const following = isLiveTailFollowModeRef.current;
     const reader = following && signals.readerActive;
     // Our own scroll is ignored for a moment after we make it — but not a
@@ -1065,7 +1075,14 @@ export function LiveTranscript({
       contentChanged: following && signals.contentChanged,
     });
     if (verdict.pinned !== atBottomRef.current) setAtBottom(verdict.pinned);
-    if (verdict.repin) followLiveTail(el, suppressScrollHandlerUntilRef, tailFollowScheduledRef);
+    if (verdict.repin) {
+      followLiveTail(
+        el,
+        suppressScrollHandlerUntilRef,
+        tailFollowScheduledRef,
+        () => isLiveTailFollowModeRef.current && atBottomRef.current
+      );
+    }
     if (scrollFrameScheduledRef.current) return;
     scrollFrameScheduledRef.current = true;
     requestAnimationFrame(() => {
@@ -1073,7 +1090,7 @@ export function LiveTranscript({
       const current = scrollRef.current;
       if (current) setScrollTopPx(current.scrollTop);
     });
-  }, [takeScrollSignals, setAtBottom]);
+  }, [scrollSignals, setAtBottom]);
 
   /**
    * Jump-to-bottom request flag. We can't `scrollIntoView` immediately on
@@ -1088,10 +1105,11 @@ export function LiveTranscript({
    */
   const pendingJumpToBottomRef = useRef(false);
   const scrollToBottom = useCallback(() => {
+    scrollSignals.forget();
     suppressScrollHandlerUntilRef.current = Date.now() + SMOOTH_JUMP_SUPPRESS_MS;
     pendingJumpToBottomRef.current = true;
     setAtBottom(true);
-  }, [setAtBottom]);
+  }, [setAtBottom, scrollSignals]);
 
   useLayoutEffect(() => {
     if (!pendingJumpToBottomRef.current) return;
@@ -1128,6 +1146,9 @@ export function LiveTranscript({
     settle();
   });
 
+  // Outside the live tail a scroll leaves the bottom only at 96 px; an upward
+  // wheel shows "Jump to bottom" once the view is 24 px up. (While following
+  // the live tail, the scroll verdict above already applies that 24 px rule.)
   const handleWheel = useCallback(
     (e: WheelEvent<HTMLDivElement>) => {
       if (Date.now() < suppressScrollHandlerUntilRef.current) return;

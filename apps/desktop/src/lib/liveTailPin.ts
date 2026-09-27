@@ -1,4 +1,5 @@
-import { type RefObject, useCallback, useEffect, useRef } from 'react';
+import { type RefObject, useEffect, useMemo, useRef } from 'react';
+import { distanceFromBottom } from './liveTranscriptScroll.js';
 
 /**
  * Whether live captions keep following the newest line — one decision shared
@@ -14,11 +15,15 @@ import { type RefObject, useCallback, useEffect, useRef } from 'react';
  * grown back — 82–106 px above the bottom with nobody touching anything. The
  * recording window stopped following about eight seconds into every recording.
  *
- * So a scroll event counts as the reader's only when the reader used a scroll
- * input recently (wheel or trackpad, keys, pointer, touch, a focus move), or
+ * So a scroll event counts as the reader's only when the reader recently used
+ * an input that can move the view up (an upward wheel or trackpad scroll, an
+ * upward scroll key, a press or touch on the list, a focus move into it), or
  * when nothing in the list changed since the previous scroll event — assistive
  * technology scrolls without any input event this code can see, and a quiet
- * list is where that scroll must still be honoured.
+ * list is where that scroll must still be honoured. Input that moves the view
+ * down cannot take it away from the newest line, so it never counts: a reader
+ * who has just scrolled back to the bottom must not lose the follow to the
+ * next caption's layout move.
  *
  * WebKit on macOS also has no CSS scroll anchoring (`overflow-anchor`), so no
  * stylesheet keeps the view at the bottom for us; the follow is always done in
@@ -83,17 +88,40 @@ export interface LiveTailScrollSignals {
   contentChanged: boolean;
 }
 
-/** Keys that scroll a list, when nothing else takes them. */
-const SCROLL_KEYS: ReadonlySet<string> = new Set([
-  'ArrowUp',
-  'ArrowDown',
-  'PageUp',
-  'PageDown',
-  'Home',
-  'End',
-  ' ',
-  'Spacebar',
-]);
+/** One scroll container's signals, from {@link useLiveTailScrollSignals}. */
+export interface LiveTailScrollSignalReader {
+  /**
+   * Reads both signals and resets the content flag, so call it once per
+   * handled scroll event — including one a surface then ignores as its own
+   * programmatic scroll.
+   */
+  take: () => LiveTailScrollSignals;
+  /**
+   * Drops the reader's earlier input. Call it when the reader asks to go back
+   * to the newest line: a wheel from just before the press is not the reader
+   * leaving again, and it must not turn the jump's own scrolling, or a layout
+   * move during it, into a verdict against following.
+   */
+  forget: () => void;
+}
+
+/**
+ * A key that scrolls the list up. Only these count: End, Page Down, the down
+ * arrow and Space move the view toward the newest line, never away from it.
+ */
+function scrollsUp(event: KeyboardEvent): boolean {
+  switch (event.key) {
+    case 'ArrowUp':
+    case 'PageUp':
+    case 'Home':
+      return true;
+    case ' ':
+    case 'Spacebar':
+      return event.shiftKey;
+    default:
+      return false;
+  }
+}
 
 function isTextEntry(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
@@ -102,14 +130,14 @@ function isTextEntry(target: EventTarget | null): boolean {
 }
 
 /**
- * A key that can scroll the list: aimed at the list itself or at the page (the
+ * A key that scrolls the list up: aimed at the list itself or at the page (the
  * list is not focusable, so after a click on it keys go to the body), and not
  * taken by anything else. Space on a button, arrows in a menu or a select, and
  * typing in a field are not the reader scrolling — counting them let a key on
  * the Pause button stop the follow at the next committed caption.
  */
-function isScrollKeyFor(list: HTMLElement, event: KeyboardEvent): boolean {
-  if (event.defaultPrevented || !SCROLL_KEYS.has(event.key)) return false;
+function isUpwardScrollKeyFor(list: HTMLElement, event: KeyboardEvent): boolean {
+  if (event.defaultPrevented || !scrollsUp(event)) return false;
   const target = event.target;
   if (isTextEntry(target)) return false;
   return (
@@ -121,11 +149,9 @@ function isScrollKeyFor(list: HTMLElement, event: KeyboardEvent): boolean {
 
 /**
  * Records, for one scroll container, whether the reader is using a scroll
- * input and whether the list's content changed. The returned function reads
- * both and resets the content flag, so call it once per handled scroll event —
- * including one a surface then ignores as its own programmatic scroll.
+ * input and whether the list's content changed.
  *
- * Scroll keys are heard on the window (see {@link isScrollKeyFor}).
+ * Scroll keys are heard on the window (see {@link isUpwardScrollKeyFor}).
  */
 export function useLiveTailScrollSignals(
   scrollRef: RefObject<HTMLElement | null>,
@@ -136,7 +162,7 @@ export function useLiveTailScrollSignals(
    * of a meeting nothing else would bring the newest line back into view.
    */
   onListChange?: () => void
-): () => LiveTailScrollSignals {
+): LiveTailScrollSignalReader {
   const lastInputAtRef = useRef(Number.NEGATIVE_INFINITY);
   const pointerHeldRef = useRef(false);
   const contentChangedRef = useRef(false);
@@ -149,6 +175,11 @@ export function useLiveTailScrollSignals(
     const noteInput = () => {
       lastInputAtRef.current = performance.now();
     };
+    const wheel = (event: WheelEvent) => {
+      // A downward wheel — including a trackpad's momentum, which keeps coming
+      // for a moment after the view reaches the bottom — is not counted.
+      if (event.deltaY < 0) noteInput();
+    };
     const pointerDown = () => {
       pointerHeldRef.current = true;
       noteInput();
@@ -156,7 +187,13 @@ export function useLiveTailScrollSignals(
     const pointerUp = () => {
       if (!pointerHeldRef.current) return;
       pointerHeldRef.current = false;
-      noteInput();
+      // Let go with the view on the newest line — a click on a caption, the
+      // scrollbar dragged back down — the reader is staying, not leaving.
+      if (distanceFromBottom(element) <= LIVE_TAIL_AT_BOTTOM_PX) {
+        lastInputAtRef.current = Number.NEGATIVE_INFINITY;
+      } else {
+        noteInput();
+      }
     };
     // A release the window never sees (focus left mid-press) must not leave
     // the reader "holding" the list for good.
@@ -164,12 +201,13 @@ export function useLiveTailScrollSignals(
       pointerHeldRef.current = false;
     };
     const scrollKey = (event: KeyboardEvent) => {
-      if (isScrollKeyFor(element, event)) noteInput();
+      if (isUpwardScrollKeyFor(element, event)) noteInput();
     };
-    const inputEvents = ['wheel', 'touchstart', 'touchmove', 'focusin'] as const;
+    const inputEvents = ['touchstart', 'touchmove', 'focusin'] as const;
     for (const type of inputEvents) {
       element.addEventListener(type, noteInput, { passive: true });
     }
+    element.addEventListener('wheel', wheel, { passive: true });
     element.addEventListener('pointerdown', pointerDown, { passive: true });
     window.addEventListener('pointerup', pointerUp, { passive: true });
     window.addEventListener('pointercancel', pointerUp, { passive: true });
@@ -188,6 +226,7 @@ export function useLiveTailScrollSignals(
     });
     return () => {
       for (const type of inputEvents) element.removeEventListener(type, noteInput);
+      element.removeEventListener('wheel', wheel);
       element.removeEventListener('pointerdown', pointerDown);
       window.removeEventListener('pointerup', pointerUp);
       window.removeEventListener('pointercancel', pointerUp);
@@ -198,12 +237,20 @@ export function useLiveTailScrollSignals(
     };
   }, [scrollRef]);
 
-  return useCallback(() => {
-    const contentChanged = contentChangedRef.current;
-    contentChangedRef.current = false;
-    const readerActive =
-      pointerHeldRef.current ||
-      performance.now() - lastInputAtRef.current < READER_SCROLL_INTENT_MS;
-    return { readerActive, contentChanged };
-  }, []);
+  return useMemo(
+    () => ({
+      take: () => {
+        const contentChanged = contentChangedRef.current;
+        contentChangedRef.current = false;
+        const readerActive =
+          pointerHeldRef.current ||
+          performance.now() - lastInputAtRef.current < READER_SCROLL_INTENT_MS;
+        return { readerActive, contentChanged };
+      },
+      forget: () => {
+        lastInputAtRef.current = Number.NEGATIVE_INFINITY;
+      },
+    }),
+    []
+  );
 }

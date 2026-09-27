@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   LIVE_TAIL_LEFT_BOTTOM_PX,
   LIVE_TAIL_READER_LEFT_PX,
+  type LiveTailScrollSignalReader,
   type LiveTailScrollSignals,
   READER_SCROLL_INTENT_MS,
   judgeLiveTailScroll,
@@ -76,15 +77,19 @@ describe('useLiveTailScrollSignals', () => {
     vi.restoreAllMocks();
   });
 
-  function mountSignals(): { element: HTMLDivElement; take: () => LiveTailScrollSignals } {
+  function mountSignals(): {
+    element: HTMLDivElement;
+    take: () => LiveTailScrollSignals;
+    forget: () => void;
+  } {
     const element = document.createElement('div');
     document.body.appendChild(element);
     const host = document.createElement('div');
     const root = createRoot(host);
     const scrollRef = { current: element };
-    let take: (() => LiveTailScrollSignals) | null = null;
+    let reader: LiveTailScrollSignalReader | null = null;
     function Probe() {
-      take = useLiveTailScrollSignals(scrollRef);
+      reader = useLiveTailScrollSignals(scrollRef);
       return null;
     }
     act(() => root.render(<Probe />));
@@ -92,8 +97,18 @@ describe('useLiveTailScrollSignals', () => {
       act(() => root.unmount());
       element.remove();
     };
-    if (!take) throw new Error('hook did not render');
-    return { element, take };
+    const mounted = reader as LiveTailScrollSignalReader | null;
+    if (!mounted) throw new Error('hook did not render');
+    return { element, take: mounted.take, forget: mounted.forget };
+  }
+
+  /** A list 1,000 px tall in a 300 px pane, scrolled to `scrollTop`. */
+  function placeView(element: HTMLDivElement, scrollTop: number): void {
+    Object.defineProperties(element, {
+      scrollHeight: { configurable: true, value: 1_000 },
+      clientHeight: { configurable: true, value: 300 },
+    });
+    element.scrollTop = scrollTop;
   }
 
   it('reports a list change once, to the next scroll only', async () => {
@@ -151,6 +166,54 @@ describe('useLiveTailScrollSignals', () => {
       field.remove();
       button.remove();
     }
+  });
+
+  it('counts only input that can move the view up (LUM-0294 review)', () => {
+    let now = 5_000;
+    vi.spyOn(performance, 'now').mockImplementation(() => now);
+    const { element, take } = mountSignals();
+    // Scrolling down — and a trackpad's momentum after the view reaches the
+    // bottom — cannot take the view away from the newest line.
+    element.dispatchEvent(new WheelEvent('wheel', { deltaY: 40 }));
+    for (const key of ['End', 'PageDown', 'ArrowDown', ' ']) {
+      document.body.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true }));
+    }
+    expect(take().readerActive).toBe(false);
+
+    element.dispatchEvent(new WheelEvent('wheel', { deltaY: -40 }));
+    expect(take().readerActive).toBe(true);
+    for (const init of [{ key: 'Home' }, { key: ' ', shiftKey: true }]) {
+      now += READER_SCROLL_INTENT_MS + 1;
+      expect(take().readerActive).toBe(false);
+      document.body.dispatchEvent(new KeyboardEvent('keydown', { ...init, bubbles: true }));
+      expect(take().readerActive).toBe(true);
+    }
+  });
+
+  it('forgets earlier input when the reader asks for the newest line', () => {
+    vi.spyOn(performance, 'now').mockImplementation(() => 5_000);
+    const { element, take, forget } = mountSignals();
+    element.dispatchEvent(new WheelEvent('wheel', { deltaY: -40 }));
+    forget();
+    expect(take().readerActive).toBe(false);
+  });
+
+  it('does not count a press released with the view on the newest line', () => {
+    let now = 5_000;
+    vi.spyOn(performance, 'now').mockImplementation(() => now);
+    const { element, take } = mountSignals();
+    // A click on the newest caption, or the scrollbar dragged back down.
+    placeView(element, 700);
+    element.dispatchEvent(new Event('pointerdown', { bubbles: true }));
+    window.dispatchEvent(new Event('pointerup'));
+    expect(take().readerActive).toBe(false);
+
+    // Let go 300 px up: the scroll that follows the release is the reader's.
+    placeView(element, 400);
+    element.dispatchEvent(new Event('pointerdown', { bubbles: true }));
+    window.dispatchEvent(new Event('pointerup'));
+    now += READER_SCROLL_INTENT_MS - 1;
+    expect(take().readerActive).toBe(true);
   });
 
   it('lets go of a press the window never saw released', () => {

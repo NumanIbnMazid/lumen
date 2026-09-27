@@ -23,7 +23,7 @@ describe('distanceFromBottom', () => {
 describe('scheduleInstantScrollToBottom', () => {
   it('no-ops when element null', () => {
     const ref = { current: 0 };
-    scheduleInstantScrollToBottom(null, ref);
+    scheduleInstantScrollToBottom(null, ref, () => true);
     expect(ref.current).toBe(0);
   });
 
@@ -44,11 +44,54 @@ describe('scheduleInstantScrollToBottom', () => {
       return rafCalls;
     });
 
-    scheduleInstantScrollToBottom(el, ref);
+    scheduleInstantScrollToBottom(el, ref, () => true);
     expect(ref.current).toBe(1_700_000_000_000 + LIVE_TAIL_SCROLL_SUPPRESS_MS);
 
     vi.unstubAllGlobals();
     vi.useRealTimers();
+  });
+});
+
+describe('a follow queued before the reader scrolled away', () => {
+  function scrollerAt(scrollTop: number): HTMLDivElement {
+    const el = document.createElement('div');
+    document.body.appendChild(el);
+    Object.defineProperties(el, {
+      scrollHeight: { value: 800, configurable: true },
+      clientHeight: { value: 200, configurable: true },
+      scrollTop: { value: scrollTop, writable: true, configurable: true },
+    });
+    return el;
+  }
+
+  function runFrames(queue: FrameRequestCallback[]): void {
+    while (queue.length > 0) queue.shift()?.(0);
+  }
+
+  it('is not written when the pane stopped following in between (LUM-0294)', () => {
+    const queue: FrameRequestCallback[] = [];
+    vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) => queue.push(cb));
+    let following = true;
+    const instant = scrollerAt(100);
+    const coalesced = scrollerAt(100);
+    scheduleInstantScrollToBottom(instant, { current: 0 }, () => following);
+    followLiveTail(coalesced, { current: 0 }, { current: false }, () => following);
+    // The reader scrolls up before the two frames run.
+    following = false;
+    runFrames(queue);
+    expect(instant.scrollTop).toBe(100);
+    expect(coalesced.scrollTop).toBe(100);
+
+    following = true;
+    scheduleInstantScrollToBottom(instant, { current: 0 }, () => following);
+    followLiveTail(coalesced, { current: 0 }, { current: false }, () => following);
+    runFrames(queue);
+    expect(instant.scrollTop).toBe(600);
+    expect(coalesced.scrollTop).toBe(600);
+
+    vi.unstubAllGlobals();
+    instant.remove();
+    coalesced.remove();
   });
 });
 
@@ -90,7 +133,7 @@ describe('followLiveTail', () => {
   it('no-ops when element null', () => {
     const suppress = { current: 0 };
     const scheduled = { current: false };
-    followLiveTail(null, suppress, scheduled);
+    followLiveTail(null, suppress, scheduled, () => true);
     expect(suppress.current).toBe(0);
     expect(scheduled.current).toBe(false);
   });
@@ -111,9 +154,9 @@ describe('followLiveTail', () => {
       return rafCalls;
     });
 
-    followLiveTail(el, suppress, scheduled);
-    followLiveTail(el, suppress, scheduled);
-    followLiveTail(el, suppress, scheduled);
+    followLiveTail(el, suppress, scheduled, () => true);
+    followLiveTail(el, suppress, scheduled, () => true);
+    followLiveTail(el, suppress, scheduled, () => true);
 
     expect(scheduled.current).toBe(true);
     // First call queues exactly one outer rAF; coalesced calls don't queue more.
@@ -142,7 +185,7 @@ describe('followLiveTail', () => {
       return rafQueue.length;
     });
 
-    followLiveTail(el, suppress, scheduled);
+    followLiveTail(el, suppress, scheduled, () => true);
     while (rafQueue.length > 0) {
       const cb = rafQueue.shift();
       cb?.(0);

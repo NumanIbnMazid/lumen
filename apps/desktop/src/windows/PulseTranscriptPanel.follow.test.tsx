@@ -156,3 +156,93 @@ it('leaves a reader who scrolled up where they are when the list changes', async
   await listChanges(scroller);
   expect(scroller.scrollTop).toBe(400);
 });
+
+it('keeps following after the reader scrolls back down to the newest line', async () => {
+  const scroller = await renderPanel();
+  // At the bottom the reader scrolls down, or a trackpad's momentum carries on
+  // after reaching it: nothing moves.
+  act(() => {
+    scroller.dispatchEvent(new WheelEvent('wheel', { deltaY: 30, bubbles: true }));
+  });
+  document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'End', bubbles: true }));
+  // Within that second, the next committed caption's layout move.
+  await listChanges(scroller);
+  scrollHeight = 1_024;
+  clockMs += 200;
+  scroller.scrollTop = 1_024 - CLIENT_HEIGHT - 106;
+  act(() => {
+    scroller.dispatchEvent(new Event('scroll'));
+  });
+
+  expect(jumpPillVisible()).toBe(false);
+  expect(scroller.scrollTop).toBe(scrollHeight - CLIENT_HEIGHT);
+});
+
+it('leaves a reader who scrolls up before a queued follow runs where they are', async () => {
+  const frames: FrameRequestCallback[] = [];
+  vi.spyOn(globalThis, 'requestAnimationFrame').mockImplementation((callback) => {
+    frames.push(callback);
+    return frames.length;
+  });
+  const runFrames = () => {
+    for (let i = 0; i < 3; i++) {
+      const batch = frames.splice(0);
+      act(() => {
+        for (const callback of batch) callback(clockMs);
+      });
+    }
+  };
+  const scroller = await renderPanel();
+  runFrames();
+  clockMs += 1_000;
+  // A caption commits; its layout move queues a follow two frames out.
+  await listChanges(scroller);
+  scrollHeight = 1_024;
+  scroller.scrollTop = 1_024 - CLIENT_HEIGHT - 106;
+  act(() => {
+    scroller.dispatchEvent(new Event('scroll'));
+  });
+  // Before those frames run, the reader presses Page Up.
+  document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'PageUp', bubbles: true }));
+  const readerAt = scroller.scrollTop - 300;
+  scroller.scrollTop = readerAt;
+  act(() => {
+    scroller.dispatchEvent(new Event('scroll'));
+  });
+  expect(jumpPillVisible()).toBe(true);
+
+  runFrames();
+  expect(scroller.scrollTop).toBe(readerAt);
+  expect(jumpPillVisible()).toBe(true);
+});
+
+it('forgets a wheel from just before "Jump to bottom" is pressed', async () => {
+  const scroller = await renderPanel();
+  act(() => {
+    scroller.dispatchEvent(new WheelEvent('wheel', { deltaY: -300, bubbles: true }));
+  });
+  scrollTo(scroller, 400);
+  expect(jumpPillVisible()).toBe(true);
+
+  // Within the same second the reader presses the pill; the smooth scroll's
+  // own events arrive half way down.
+  const pill = Array.from(container.querySelectorAll('button')).find((button) =>
+    button.textContent?.includes('Jump to bottom')
+  );
+  act(() => pill?.click());
+  clockMs += 100;
+  scroller.scrollTop = 550;
+  act(() => {
+    scroller.dispatchEvent(new Event('scroll'));
+  });
+  expect(jumpPillVisible()).toBe(false);
+
+  // The jump lands; the next caption's layout move is still followed.
+  scroller.scrollTop = scrollHeight - CLIENT_HEIGHT;
+  clockMs += 1_000;
+  await listChanges(scroller);
+  scrollHeight = 1_024;
+  scrollTo(scroller, 1_024 - CLIENT_HEIGHT - 106);
+  expect(jumpPillVisible()).toBe(false);
+  expect(scroller.scrollTop).toBe(scrollHeight - CLIENT_HEIGHT);
+});
