@@ -26,8 +26,8 @@ transcript is unaffected.
 
 The main window is worse once a session passes 200 lines: it then draws only the rows near the view,
 so scrolling itself adds and removes rows and the list never counts as quiet. Measured in a test
-(nobody speaking, one 60 px scroll with no input): with 260 lines the view was put back on the
-newest line; with 30 lines it stayed.
+(nobody speaking, one 150 px scroll with no input): with 30 lines the reader stays where they
+scrolled; with 260 lines the view is put back on the newest line.
 
 ## Goals
 

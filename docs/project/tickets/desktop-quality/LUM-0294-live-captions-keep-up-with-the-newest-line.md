@@ -154,3 +154,14 @@ view on the newest line (a click on a caption, the scrollbar dragged back down) 
 the reader leaving. The recording window's and the overlay's own wheel handlers duplicated the
 scroll rule and were removed; the main window keeps its handler, which only changes what saved
 transcripts do, and it now has a test.
+
+2026-09-27 — Native run 9 (optimized build of 5dc88952, background replay lane, registered
+fixture, Speechmatics): 100 s with nobody touching the window, 55 two-second samples, never a follow
+loss, and the view ended exactly on the newest line once speech stopped. The reader checks with
+real input (trackpad, keys, scrollbar, the pill) are scripted for the watched lane and run when the
+machine is free; results go here.
+
+2026-09-27 — Independent review of the fixes: approve with nits, no regression against main. Fixed
+from it: a touch now counts only when it drags the view up, so a swipe back down to the newest line
+keeps the follow (touchscreens; a Mac trackpad sends wheel events). LUM-0297's example now uses a
+scroll that shows the difference.
