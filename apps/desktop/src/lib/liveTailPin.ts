@@ -17,7 +17,8 @@ import { distanceFromBottom } from './liveTranscriptScroll.js';
  *
  * So a scroll event counts as the reader's only when the reader recently used
  * an input that can move the view up (an upward wheel or trackpad scroll, an
- * upward scroll key, a press or touch on the list, a focus move into it), or
+ * upward scroll key, a press on the list, a touch that drags it up, a focus
+ * move into it), or
  * when nothing in the list changed since the previous scroll event — assistive
  * technology scrolls without any input event this code can see, and a quiet
  * list is where that scroll must still be honoured. Input that moves the view
@@ -203,10 +204,21 @@ export function useLiveTailScrollSignals(
     const scrollKey = (event: KeyboardEvent) => {
       if (isUpwardScrollKeyFor(element, event)) noteInput();
     };
-    const inputEvents = ['touchstart', 'touchmove', 'focusin'] as const;
-    for (const type of inputEvents) {
-      element.addEventListener(type, noteInput, { passive: true });
-    }
+    let touchY: number | null = null;
+    const touchStart = (event: TouchEvent) => {
+      touchY = event.touches[0]?.clientY ?? null;
+    };
+    const touchMove = (event: TouchEvent) => {
+      const y = event.touches[0]?.clientY;
+      if (y === undefined) return;
+      // A finger moving down drags the view up, away from the newest line; a
+      // swipe back down to it moves the finger up and is not counted.
+      if (touchY !== null && y > touchY) noteInput();
+      touchY = y;
+    };
+    element.addEventListener('focusin', noteInput, { passive: true });
+    element.addEventListener('touchstart', touchStart, { passive: true });
+    element.addEventListener('touchmove', touchMove, { passive: true });
     element.addEventListener('wheel', wheel, { passive: true });
     element.addEventListener('pointerdown', pointerDown, { passive: true });
     window.addEventListener('pointerup', pointerUp, { passive: true });
@@ -225,7 +237,9 @@ export function useLiveTailScrollSignals(
       attributes: true,
     });
     return () => {
-      for (const type of inputEvents) element.removeEventListener(type, noteInput);
+      element.removeEventListener('focusin', noteInput);
+      element.removeEventListener('touchstart', touchStart);
+      element.removeEventListener('touchmove', touchMove);
       element.removeEventListener('wheel', wheel);
       element.removeEventListener('pointerdown', pointerDown);
       window.removeEventListener('pointerup', pointerUp);

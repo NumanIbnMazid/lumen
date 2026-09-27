@@ -190,6 +190,21 @@ describe('useLiveTailScrollSignals', () => {
     }
   });
 
+  it('counts a touch only when it drags the view up', () => {
+    vi.spyOn(performance, 'now').mockImplementation(() => 5_000);
+    const { element, take } = mountSignals();
+    const touch = (type: string, clientY: number) =>
+      element.dispatchEvent(Object.assign(new Event(type), { touches: [{ clientY }] }));
+    // A swipe back down to the newest line moves the finger up.
+    touch('touchstart', 300);
+    touch('touchmove', 250);
+    touch('touchmove', 200);
+    expect(take().readerActive).toBe(false);
+    // The finger moves down: the view goes up, away from the newest line.
+    touch('touchmove', 260);
+    expect(take().readerActive).toBe(true);
+  });
+
   it('forgets earlier input when the reader asks for the newest line', () => {
     vi.spyOn(performance, 'now').mockImplementation(() => 5_000);
     const { element, take, forget } = mountSignals();
