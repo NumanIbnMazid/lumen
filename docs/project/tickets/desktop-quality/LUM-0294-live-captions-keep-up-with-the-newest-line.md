@@ -131,16 +131,16 @@ independent reviewer agent (not the author) reviews before merge; the native lan
 `scripts/agents/native-lane/`.
 
 2026-09-27 — Two independent reviews. The first was cut off by a usage limit; its notes were fixed
-in 81fb299a. The second found a one-click speaker change on the waiting group's heading, scroll keys
+in commit 81fb299a. The second found a one-click speaker change on the waiting group's heading, scroll keys
 on other controls counting as the reader, reader scrolls swallowed during the follow's own 180 ms
 window, a changed rule for saved transcripts, and missing tests. All fixed, each with a test that
-fails on the earlier code. Native run 5 (optimized build of 438ef671, before these fixes) had 0
-unpins over two minutes; runs 6–8 (optimized builds with LUM-0295 and LUM-0296 on top of 2f97e16a)
+fails on the earlier code. Native run 5 (optimized build of commit 438ef671, before these fixes) had 0
+unpins over two minutes; runs 6–8 (optimized builds with LUM-0295 and LUM-0296 on top of commit 2f97e16a)
 had none either.
 
 2026-09-27 — Native run 8 ended with the recording window 35 px short of the bottom once speech
 stopped: a speaker label grew the list and no caption event followed it. Every live pane now follows
-the newest line on any change to its list while it is following (899d1019).
+the newest line on any change to its list while it is following (commit 899d1019).
 
 2026-09-27 — Re-review of the fixes: changes required, all small, all now fixed with tests that fail
 when the fix is undone. A reader who scrolled back down to the bottom could lose the follow at the
@@ -155,7 +155,7 @@ the reader leaving. The recording window's and the overlay's own wheel handlers 
 scroll rule and were removed; the main window keeps its handler, which only changes what saved
 transcripts do, and it now has a test.
 
-2026-09-27 — Native run 9 (optimized build of 5dc88952, background replay lane, registered
+2026-09-27 — Native run 9 (optimized build of commit 5dc88952, background replay lane, registered
 fixture, Speechmatics): 100 s with nobody touching the window, 55 two-second samples, never a follow
 loss, and the view ended exactly on the newest line once speech stopped. The reader checks with
 real input (trackpad, keys, scrollbar, the pill) are scripted for the watched lane and run when the
