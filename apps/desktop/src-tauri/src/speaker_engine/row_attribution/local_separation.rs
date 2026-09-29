@@ -5,7 +5,7 @@ use crate::speaker_engine::segmentation::SegmentedTurn;
 use std::collections::BTreeSet;
 
 const CONTEXT_SAMPLES: usize = 160_000;
-const HOP_SAMPLES: usize = CONTEXT_SAMPLES / 2;
+pub(crate) const HOP_SAMPLES: usize = CONTEXT_SAMPLES / 2;
 const MAX_SEPARATIONS: usize = 1_000_000;
 const MAX_CONTEXT_ROWS: usize = 512;
 

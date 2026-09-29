@@ -761,11 +761,16 @@ pub fn observe_row_samples(
     }
 }
 
-#[cfg(test)]
+/// How far apart consecutive [`local_separations`] windows start, in 16 kHz samples. A
+/// caller that segments audio as it arrives can stop at a multiple of it, so a window
+/// still growing is read once per hop rather than once per pass.
+pub(crate) use local_separation::HOP_SAMPLES as LOCAL_SEPARATION_HOP_SAMPLES;
+
 /// Row pairs the segmentation model heard as two different local speakers
 /// inside one context — the same evidence the saved pass collects before it
-/// clusters. `samples` is how much audio exists; contexts past it are skipped
-/// or truncated, so a live caller can ask again as audio arrives.
+/// clusters, and the live attributor gathers as audio arrives (LUM-0303).
+/// `samples` is how much audio exists; contexts past it are skipped or
+/// truncated, so a live caller can ask again as audio arrives.
 pub fn local_separations(
     rows: &[AttributionRow],
     samples: usize,
