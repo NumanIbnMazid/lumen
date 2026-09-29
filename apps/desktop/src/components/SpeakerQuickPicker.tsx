@@ -66,6 +66,13 @@ type LineProps = {
    * single line can overlap another voice. See `LineAssignOwnerRestriction`.
    */
   restrictToOwner?: boolean;
+  /**
+   * Start with "Apply to every line" ticked. The transcript sets it when the
+   * line's speaker is a numbered voice with no name yet: naming "Speaker 3"
+   * almost always means all of their lines (LUM-0302). Picking an existing
+   * person still asks before it moves them all.
+   */
+  initialApplyToWholeSpeaker?: boolean;
 };
 
 export type SpeakerQuickPickerProps = ClusterProps | LineProps;
@@ -354,7 +361,9 @@ export function SpeakerQuickPicker(props: SpeakerQuickPickerProps) {
    * range-free `speaker_correct_lines`), and none exists — so the control stays
    * hidden there rather than being offered and failing.
    */
-  const [applyToWholeSpeaker, setApplyToWholeSpeaker] = useState(false);
+  const [applyToWholeSpeaker, setApplyToWholeSpeaker] = useState(
+    props.scope === 'line' && props.initialApplyToWholeSpeaker === true
+  );
   const wholeSpeakerAvailable = scope === 'line' && props.currentSpeakerId !== null;
   // How many visible rows this correction moves before the bulk box widens it.
   const lineCount = props.scope === 'line' ? Math.max(1, props.lineCount ?? 1) : 1;
@@ -435,8 +444,16 @@ export function SpeakerQuickPicker(props: SpeakerQuickPickerProps) {
           section: 'meeting' as const,
         };
       });
+    // A library profile named like a speaker already in this meeting is offered
+    // by that speaker above; listing it again made one person look like two
+    // choices (LUM-0302).
+    const meetingNames = new Set(
+      speakers
+        .map((s) => s.name?.trim().toLowerCase())
+        .filter((name): name is string => Boolean(name))
+    );
     const library: QuickOption[] = voiceLibraryProfiles
-      .filter((vp) => !linked.has(vp.id))
+      .filter((vp) => !linked.has(vp.id) && !meetingNames.has(vp.name.trim().toLowerCase()))
       .map((vp) => ({
         key: `vp-${vp.id}`,
         label: vp.name.trim() || 'Unnamed',
@@ -804,32 +821,33 @@ export function SpeakerQuickPicker(props: SpeakerQuickPickerProps) {
         ) : null}
 
         {hasOptions ? (
-          <fieldset
-            className="lumen-speaker-quick-options m-0 min-w-0 border-0 p-0"
-            aria-label="Suggested speakers"
-          >
-            <OptionSection
-              // Cluster scope reassigns every line and folds the two speakers
-              // together (voice prints included) — say "merge" so the
-              // consequence is clear before the click.
-              title={scope === 'cluster' ? 'Merge into' : 'In this meeting'}
-              options={meetingOptions}
-              busy={busy}
-              onPick={requestTarget}
-            />
-            <OptionSection
-              title="Voice library"
-              options={libraryOptions}
-              busy={busy}
-              onPick={requestTarget}
-            />
-            <OptionSection
-              title="From the invite"
-              options={inviteOptions}
-              busy={busy}
-              onPick={requestTarget}
-            />
-          </fieldset>
+          // The list scrolls in a div: a fieldset does not clip its own overflow,
+          // so the last names were drawn under "Mark unidentified" (LUM-0302).
+          <div className="lumen-speaker-quick-options">
+            <fieldset className="m-0 min-w-0 border-0 p-0" aria-label="Suggested speakers">
+              <OptionSection
+                // Cluster scope reassigns every line and folds the two speakers
+                // together (voice prints included) — say "merge" so the
+                // consequence is clear before the click.
+                title={scope === 'cluster' ? 'Merge into' : 'In this meeting'}
+                options={meetingOptions}
+                busy={busy}
+                onPick={requestTarget}
+              />
+              <OptionSection
+                title="Voice library"
+                options={libraryOptions}
+                busy={busy}
+                onPick={requestTarget}
+              />
+              <OptionSection
+                title="From the invite"
+                options={inviteOptions}
+                busy={busy}
+                onPick={requestTarget}
+              />
+            </fieldset>
+          </div>
         ) : null}
 
         {scope === 'line' ? (

@@ -683,6 +683,12 @@ textarea:focus-visible,
   font-size: 0.8125rem;
 }
 
+/* The pencil that says an unnamed chip can be named (LUM-0302). */
+.lumen-speaker-inline-name-cue {
+  flex-shrink: 0;
+  color: var(--lumen-text-secondary);
+}
+
 .lumen-speaker-inline-more {
   padding: 0.25rem 0.45rem;
   border-radius: 0 9999px 9999px 0;

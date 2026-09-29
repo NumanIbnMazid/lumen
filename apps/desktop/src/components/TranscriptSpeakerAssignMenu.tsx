@@ -1,6 +1,7 @@
 import type { CSSProperties } from 'react';
-import type { Speaker } from '../hooks/useSpeakers.js';
+import { type Speaker, speakerIsProvisional } from '../hooks/useSpeakers.js';
 import { useVoiceLibraryProfiles } from '../hooks/useVoiceLibrary.js';
+import { speakerIsUnidentified } from '../lib/speakerDisplay.js';
 import type { Sentence } from '../lib/transcript.js';
 import { SpeakerQuickPicker } from './SpeakerQuickPicker.js';
 
@@ -139,7 +140,18 @@ export function TranscriptSpeakerCorrectionPortal({
       // Even one row can overlap another voice. Null explicitly restricts
       // an unidentified selection to rows that still have no owner.
       restrictToOwner
+      initialApplyToWholeSpeaker={isNumberedUnnamed(speakers, target.currentSpeakerId)}
       onClose={onClose}
     />
   );
+}
+
+/**
+ * A numbered voice with no name yet ("Speaker 3"), as opposed to a named person
+ * or a line nobody owns. Naming such a speaker from one of their lines almost
+ * always means all of their lines, so the picker starts with that ticked.
+ */
+function isNumberedUnnamed(speakers: Speaker[], speakerId: string | null): boolean {
+  const current = speakerId ? speakers.find((s) => s.id === speakerId) : undefined;
+  return current !== undefined && speakerIsUnidentified(current) && !speakerIsProvisional(current);
 }

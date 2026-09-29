@@ -188,9 +188,12 @@ export function SpeakerInlineChip({
         <button
           type="button"
           className="lumen-speaker-inline-chip-main lumen-interactive-hover"
+          // An unnamed chip said nothing about being nameable (LUM-0302): it now
+          // carries a pencil and says what a click does.
+          {...(unidentified ? { 'aria-label': `Name ${label}` } : {})}
           title={
             unidentified
-              ? `Assign ${label} to someone in this meeting or voice library`
+              ? `Name ${label}: pick someone in this meeting or the voice library, or type a name`
               : `Rename ${display}`
           }
           onClick={(e) => {
@@ -215,6 +218,24 @@ export function SpeakerInlineChip({
           >
             {label}
           </span>
+          {unidentified ? (
+            <svg
+              className="lumen-speaker-inline-name-cue"
+              width="11"
+              height="11"
+              viewBox="0 0 16 16"
+              fill="none"
+              aria-hidden="true"
+            >
+              <path
+                d="M11.013 1.427a1.75 1.75 0 012.474 0l.086.086a1.75 1.75 0 010 2.474l-8.61 8.61a.75.75 0 01-.38.21l-3 .75a.75.75 0 01-.916-.915l.75-3a.75.75 0 01.21-.38l8.61-8.61z"
+                stroke="currentColor"
+                strokeWidth="1.2"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+            </svg>
+          ) : null}
         </button>
         {!unidentified ? (
           <button
