@@ -586,6 +586,12 @@ mod tests {
         use crate::live_transcript_buffer::RowOwner;
         use crate::speaker_engine::row_attribution::{Reason, RowVerdict};
         let mut s = Session::default();
+        // One pass shows the rows, so the test is about corrections alone.
+        s.attributor
+            .set_display_rules(super::super::stable_ids::DisplayRules {
+                first_passes: 1,
+                ..Default::default()
+            });
         s.commit(&commit("a", 0, 2_000, "t1"), 2_000);
         s.commit(&commit("b", 2_000, 4_000, "t2"), 4_000);
         let verdict = |cluster| RowVerdict {
