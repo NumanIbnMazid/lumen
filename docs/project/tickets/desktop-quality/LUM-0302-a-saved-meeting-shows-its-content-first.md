@@ -57,9 +57,8 @@ bridge, synthetic data, 960×640 and 1440×900 windows) confirms it:
 ### In scope (in this order, each its own reviewed change)
 
 1. **Compact saved-meeting layout** (`apps/desktop/src/pages/SessionDetail.tsx` and its header
-   components): one compact header (title with inline rename, meeting facts on one line, folder/tag
-   and trash in an overflow menu), tabs directly under it, the tab content as the scroll area, and
-   one-row tab toolbars.
+   components): one compact header (title with inline rename, meeting facts on one line with the
+   folder, tag and an icon-sized Move to Trash), tabs directly under it, and one-row tab toolbars.
 2. **Transcript line layout** (`TranscriptSentenceRow.tsx` and the paragraph renderer): speaker and
    time once per turn, actions revealed on hover/focus (still reachable by keyboard), body text in
    the normal text colour with the speaker colour on the label only; no "Jump to bottom" in a saved
@@ -85,8 +84,9 @@ bridge, synthetic data, 960×640 and 1440×900 windows) confirms it:
    accessible name.
 3. Daybreak and one dark theme checked for every changed state (hover, focus, disabled, empty,
    loading, error), per `.rules/lumen-theming.mdc`.
-4. Existing SessionDetail, transcript and picker tests pass; new tests cover the header overflow
-   menu, the default "all their lines" choice for an anonymous speaker, and the picker's single list.
+4. Existing SessionDetail, transcript and picker tests pass; new tests cover the one-row toolbars
+   (the insights popover, the speaker chip rail), the default "all their lines" choice for an
+   anonymous speaker, and the picker's single list.
 
 ## Verification
 
@@ -99,3 +99,17 @@ it is visible; independent review of each change.
 2026-09-30 — Opened from the owner's report and the browser design-QA audit (run journal 20:05Z).
 Capabilities: no skill loaded yet — the change stays inside the established React and token system
 (`apps/desktop/DESIGN.md`, `.rules/lumen-theming.mdc`); an independent reviewer per change.
+
+2026-09-30 — Phase 1 (compact layout) built and checked in the browser design-QA lane (synthetic
+data; a synthetic 40-second tone stood in for recorded audio so the real player rendered). Design
+choices against the plan: the folder and tag stay visible on the facts line rather than behind an
+overflow menu — they fit, and a hidden menu would add a click to a frequent action — and Move to
+Trash becomes an icon at the end of that line, keeping its name and confirmation dialog. Measured
+(before → after): at 960×640 the Transcript tab shows 6 lines (was 2), the Recap tab shows its first
+section (was none), the Audio tab shows the player and 4 lines (was about 1); at 1440×900 the content
+below the tab bar is 82% of the window. Keyboard: every changed control is reachable by Tab with a
+visible ring (the chip rail's padding keeps rings inside its clip); Insights opens with Enter and
+closes with Escape, keeping focus. Daybreak and the default dark theme checked. Found, not changed
+here: the recap editor shows an empty paragraph under the recap title (the grouped-layout marker, an
+HTML comment, renders as an empty line), and pressing Escape in a chip's rename field leaves focus on
+the page body instead of the chip (for phase 3).

@@ -1252,8 +1252,9 @@ Open the saved meeting's **Recap** tab.
 6. Compare concise, standard, and detailed results without requiring wording
    identity. Score labelled facts: decision/action/owner recall, contradiction,
    unsupported claim, evidence validity, and omission.
-7. Toggle **Evidence visible/hidden** and copy the recap. Confirm pasted prose
-   does not leak raw internal citation markers.
+7. Toggle **Timestamps** in the recap toolbar (pressed = timestamp badges
+   shown) and copy the recap. Confirm pasted prose does not leak raw internal
+   citation markers.
 8. Reopen the meeting and verify the selected recap version/template metadata
    persists. Existing recaps keep their settings until regeneration.
 
@@ -1660,8 +1661,21 @@ this section exists to close:
   tags so the lane can reach them at all; without that seed this surface cannot
   be tested here. Check they wrap rather than overflow at tablet width — the row
   now carries five selects.
-- **Session detail — folder picker and tag chips** (LUM-0258), on the Audio
-  Playback tab. Typing a name and pressing Add creates the tag if it is new.
+- **Session detail — folder picker and tag chips** (LUM-0258), on the meeting
+  header's facts line (every tab). Typing a name and pressing Add creates the
+  tag if it is new.
+- **Session detail — compact layout** (LUM-0302). The header is two rows: back
+  arrow, title and Rename; then date, length, language, speaker avatars,
+  folder, tag and **Move to Trash** (an icon at the end of the line, named for
+  screen readers, with its confirmation dialog). Each tab has one toolbar row:
+  Recap — template, **Tune**, **Generate new version**, **Timestamps**, **Copy
+  all**; Transcript — the speaker chips (one row that scrolls sideways),
+  **Insights** (a popover; Escape or a click elsewhere closes it) and the line
+  count; Audio Playback — Play, previous/next line (icons), −10s/+10s, the
+  time, volume, speed, **Transcript** (show/hide) and **Export audio**, with the
+  seek bar under them. At 960×640 the Transcript tab shows at least six lines
+  and the Recap tab its first section; a regression looks like the old stacked
+  rows pushing the content below the fold.
 - **Audio Playback — volume slider and mute** (LUM-0255), left of the speed
   picker. The icon distinguishes muted from turned-all-the-way-down.
 - **AI Assistant is a rail, not a takeover** (LUM-0254). With it open the tab
