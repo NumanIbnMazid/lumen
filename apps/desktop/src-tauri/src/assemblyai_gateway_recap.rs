@@ -613,6 +613,20 @@ fn recap_out_as_reconciliation_source(out: &GatewayRecapOut) -> String {
     .to_string()
 }
 
+/// A chunk candidate is working material for the reconciliation and is never stored, so it is not
+/// held to the reader's word maximums: trimming it would drop the latest state of a chronological
+/// section before the reconciliation sees it, and refusing it costs a repair call. Every other
+/// rule still applies, and the reconciled recap is held to the maximums.
+fn chunk_candidate_contract(contract: &[RecapSectionContract]) -> Vec<RecapSectionContract> {
+    contract
+        .iter()
+        .map(|section| RecapSectionContract {
+            max_words: usize::MAX,
+            ..section.clone()
+        })
+        .collect()
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "chunk reconciliation mirrors the recap generation contract"
@@ -628,6 +642,7 @@ fn finish_chunked_chat(
     should_abort: &mut impl FnMut() -> bool,
 ) -> Result<GatewayRecapOut, String> {
     let total = chunks.len();
+    let candidate_contract = contract.map(chunk_candidate_contract);
     let mut candidates: Vec<String> = Vec::with_capacity(total);
     // A chunk that degraded (LUM-0171) feeds already-degraded text into the reconciliation, so
     // the final pass finds nothing to report. Carry the chunk's notice forward or the degradation
@@ -647,7 +662,7 @@ fn finish_chunked_chat(
             settings,
             chunk,
             chunk_system,
-            contract,
+            candidate_contract.as_deref(),
             source_max_s,
             source_context,
             should_abort,
@@ -822,6 +837,7 @@ enum RecapValidationClass {
     ActionSpeakerToken,
     Timestamp,
     TemplateShape,
+    SectionLength,
     TemplateContent,
     NoSupportedContent,
     Schema,
@@ -836,6 +852,7 @@ impl RecapValidationClass {
             Self::ActionSpeakerToken => "action_speaker_token",
             Self::Timestamp => "timestamp",
             Self::TemplateShape => "template_shape",
+            Self::SectionLength => "section_length",
             Self::TemplateContent => "template_content",
             Self::NoSupportedContent => "no_supported_content",
             Self::Schema => "schema",
@@ -862,10 +879,9 @@ fn recap_validation_class(error: &str) -> RecapValidationClass {
         RecapValidationClass::NoSupportedContent
     } else if error.contains("expected exactly") || error.contains("must be titled") {
         RecapValidationClass::TemplateShape
-    } else if error.contains("missing")
-        || error.contains("word maximum")
-        || error.contains("must visibly state")
-    {
+    } else if error.contains("word maximum") {
+        RecapValidationClass::SectionLength
+    } else if error.contains("missing") || error.contains("must visibly state") {
         RecapValidationClass::TemplateContent
     } else {
         RecapValidationClass::Schema
@@ -895,8 +911,13 @@ fn recap_repair_instruction(error: &str) -> &'static str {
         RecapValidationClass::TemplateShape => {
             "Emit exactly the required template sections with the exact titles and order from the system contract."
         }
+        RecapValidationClass::SectionLength => {
+            "A section is longer than its stated word maximum. Shorten it by condensing wording and \
+             merging related points, not by leaving out the latest state of anything that changed \
+             during the meeting; keep every point's own valid, in-range timestamp citation."
+        }
         RecapValidationClass::TemplateContent => {
-            "Satisfy every required template section and its stated length or empty-section rule."
+            "Satisfy every required template section and its stated empty-section rule."
         }
         RecapValidationClass::NoSupportedContent => {
             "The transcript contains substantive speech, so the recap must not be entirely empty. Populate every section the transcript can support, each factual unit ending with its own valid in-range timestamp citation. Leave a section empty only when the transcript genuinely contains nothing for it, and never invent content."
@@ -907,18 +928,19 @@ fn recap_repair_instruction(error: &str) -> &'static str {
     }
 }
 
-/// Whether a diarization token in `action_items[]` is a hard validation failure or is degraded
-/// in place.
+/// Whether a fault confined to part of the recap is a hard validation failure or is repaired in
+/// place: a diarization token in `action_items[]` (LUM-0171), and a section beyond its word
+/// allowance (LUM-0298).
 ///
 /// The first parse rejects, so the model gets its one bounded repair attempt. The second parse
-/// degrades, so a model that will not comply costs the user one owner slot instead of the whole
-/// recap. That asymmetry is deliberate: repair success is not measurable
-/// offline because it needs a live gateway round-trip, so the safe fallback
-/// cannot depend on an unknown repair rate.
-/// Every other hard-failing class is structural (schema, template shape); this one is localised
-/// to individual items.
+/// degrades — the token becomes "Unassigned", the section loses whole trailing units — and the
+/// recap says so, so a model that will not comply costs the user one owner slot or a section's
+/// last points instead of the whole recap. That asymmetry is deliberate: repair success is not
+/// measurable offline because it needs a live gateway round-trip, so the safe fallback cannot
+/// depend on an unknown repair rate. Every other hard-failing class is structural (schema,
+/// template shape).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SpeakerTokenPolicy {
+enum LocalFaultPolicy {
     Reject,
     Degrade,
 }
@@ -935,7 +957,7 @@ fn parse_recap_json_with_single_repair(
         contract,
         source_max_s,
         source_context,
-        SpeakerTokenPolicy::Reject,
+        LocalFaultPolicy::Reject,
     ) {
         Ok(out) => Ok(out),
         Err(first_error) => {
@@ -947,7 +969,7 @@ fn parse_recap_json_with_single_repair(
                 contract,
                 source_max_s,
                 source_context,
-                SpeakerTokenPolicy::Degrade,
+                LocalFaultPolicy::Degrade,
             )
             .map_err(|second_error| {
                 let second_class = recap_validation_class(&second_error);
@@ -1198,37 +1220,46 @@ fn is_recap_list_line(line: &str) -> bool {
     digits > 0 && matches!(line[digits..].chars().next(), Some('.' | ')'))
 }
 
-fn markdown_units_have_evidence(content: &str, source_max_s: Option<u64>) -> bool {
-    let mut units: Vec<String> = Vec::new();
-    let mut current = String::new();
-    let mut current_is_list = false;
-    let flush = |current: &mut String, units: &mut Vec<String>| {
-        if !current.trim().is_empty() {
-            units.push(std::mem::take(current));
-        }
-    };
-
-    for raw_line in content.lines() {
-        let line = raw_line.trim();
+/// The units a recap section is judged in: each list item, and each run of paragraph lines, with
+/// blank lines and headings between them, as line ranges of `lines`. The evidence check needs
+/// every unit to end with a citation and the length trim drops whole units, so both read this one
+/// split — a trim can never keep half a unit without the citation it ended with.
+fn recap_section_units(lines: &[&str]) -> Vec<std::ops::Range<usize>> {
+    let mut units = Vec::new();
+    // The open unit's first line, and whether it is a list item.
+    let mut open: Option<(usize, bool)> = None;
+    for (index, raw) in lines.iter().enumerate() {
+        let line = raw.trim();
         if line.is_empty() || line.starts_with('#') {
-            flush(&mut current, &mut units);
-            current_is_list = false;
+            if let Some((start, _)) = open.take() {
+                units.push(start..index);
+            }
             continue;
         }
-        let next_is_list = is_recap_list_line(line);
-        if next_is_list || (!current.is_empty() && current_is_list != next_is_list) {
-            flush(&mut current, &mut units);
+        let is_list = is_recap_list_line(line);
+        // Only a paragraph line continues an open paragraph; anything else starts a unit.
+        if is_list || !matches!(open, Some((_, false))) {
+            if let Some((start, _)) = open.take() {
+                units.push(start..index);
+            }
+            open = Some((index, is_list));
         }
-        if !current.is_empty() {
-            current.push(' ');
-        }
-        current.push_str(line);
-        current_is_list = next_is_list;
     }
-    flush(&mut current, &mut units);
+    if let Some((start, _)) = open {
+        units.push(start..lines.len());
+    }
+    units
+}
 
-    units.iter().all(|unit| {
-        safe_empty_evidence_statement(unit) || unit_ends_with_recap_citation(unit, source_max_s)
+fn markdown_units_have_evidence(content: &str, source_max_s: Option<u64>) -> bool {
+    let lines: Vec<&str> = content.lines().collect();
+    recap_section_units(&lines).into_iter().all(|range| {
+        let unit = lines[range]
+            .iter()
+            .map(|line| line.trim())
+            .collect::<Vec<_>>()
+            .join(" ");
+        safe_empty_evidence_statement(&unit) || unit_ends_with_recap_citation(&unit, source_max_s)
     })
 }
 
@@ -1258,54 +1289,57 @@ fn is_prose_word(token: &str) -> bool {
     !(marker || numbered || citation)
 }
 
-/// Keeps a section inside its word maximum by dropping whole trailing units — the same units
-/// the evidence check reads: a list item, or a run of paragraph lines — so every kept unit keeps
-/// the citation it ends with, and a heading left with nothing under it goes too. A recap whose
-/// "At a glance" runs a few words long is still worth keeping; rejecting it discarded the whole
-/// recap (LUM-0298). The first unit is never dropped, so an unbroken unit that alone exceeds the
-/// maximum still fails validation.
-fn fit_section_to_word_limit(title: &str, content: &str, max_words: usize) -> String {
-    let before = prose_word_count(content);
-    if before <= max_words {
-        return content.to_string();
-    }
+/// How long a section may run before anything is cut: its maximum plus a tenth. Models overshoot
+/// by a few words (124 against 120 in the measured recaps), which no reader notices, and cutting
+/// a unit for that loses a cited point.
+fn section_word_allowance(max_words: usize) -> usize {
+    max_words.saturating_add(max_words.div_ceil(10))
+}
+
+/// Keeps a section inside its word allowance by dropping whole trailing units
+/// (`recap_section_units`), so every kept unit keeps the citation it ends with, and a heading
+/// left with nothing under it goes too. A recap with one long section is still worth keeping;
+/// rejecting it discarded the whole recap (LUM-0298). The first unit is never dropped, so an
+/// unbroken unit over the allowance still fails validation, and a section with no units at all is
+/// returned unchanged for validation to judge. Returns the kept content and how many units went.
+fn fit_section_to_word_limit(content: &str, max_words: usize) -> (String, usize) {
+    let allowance = section_word_allowance(max_words);
     let lines: Vec<&str> = content.lines().collect();
-    let mut unit_starts: Vec<usize> = Vec::new();
-    let mut previous_is_list: Option<bool> = None;
-    for (index, raw) in lines.iter().enumerate() {
-        let line = raw.trim();
-        if line.is_empty() || line.starts_with('#') {
-            previous_is_list = None;
-            continue;
+    let units = recap_section_units(&lines);
+    let Some(last) = units.last() else {
+        return (content.to_string(), 0);
+    };
+    if prose_word_count(content) <= allowance {
+        return (content.to_string(), 0);
+    }
+    // First only what trails the last unit (an empty heading), then whole units from the end.
+    let mut kept = units.len();
+    let mut end = last.end;
+    while kept > 1 && prose_word_count(&lines[..end].join("\n")) > allowance {
+        kept -= 1;
+        end = units[kept - 1].end;
+    }
+    (lines[..end].join("\n"), units.len() - kept)
+}
+
+/// The first sentence of the recap banner when sections lost units to their length.
+fn shortened_sections_notice(shortened: &[(&str, usize)]) -> Option<String> {
+    match shortened {
+        [] => None,
+        [(title, 1)] => Some(format!(
+            "The “{title}” section ran past its length, so its last point was left out."
+        )),
+        [(title, dropped)] => Some(format!(
+            "The “{title}” section ran past its length, so its last {dropped} points were left out."
+        )),
+        [init @ .., (last, _)] => {
+            let named: Vec<String> = init.iter().map(|(title, _)| format!("“{title}”")).collect();
+            Some(format!(
+                "The {} and “{last}” sections ran past their length, so their last points were left out.",
+                named.join(", ")
+            ))
         }
-        let is_list = is_recap_list_line(line);
-        if is_list || previous_is_list != Some(false) {
-            unit_starts.push(index);
-        }
-        previous_is_list = Some(is_list);
     }
-    let mut kept_units = unit_starts.len();
-    let mut kept_lines = lines.len();
-    while kept_units > 1 && prose_word_count(&lines[..kept_lines].join("\n")) > max_words {
-        kept_units -= 1;
-        kept_lines = unit_starts[kept_units];
-    }
-    while kept_lines > 0 {
-        let line = lines[kept_lines - 1].trim();
-        if line.is_empty() || line.starts_with('#') {
-            kept_lines -= 1;
-        } else {
-            break;
-        }
-    }
-    let trimmed = lines[..kept_lines].join("\n");
-    let after = prose_word_count(&trimmed);
-    if after < before {
-        log::warn!(
-            "Recap auto-repair: section {title:?} trimmed from {before} to {after} words to fit its {max_words}-word maximum"
-        );
-    }
-    trimmed
 }
 
 fn validate_builtin_recap_output(
@@ -1336,7 +1370,7 @@ fn validate_builtin_recap_output(
             ));
         }
         let words = prose_word_count(&section.content);
-        if words > expected.max_words {
+        if words > section_word_allowance(expected.max_words) {
             return Err(format!(
                 "Recap invalid response: section {:?} exceeds its {}-word maximum (received {}).",
                 expected.title, expected.max_words, words
@@ -1513,7 +1547,7 @@ fn parse_recap_json_response_with_contract(
         contract,
         source_max_s,
         RecapSourceContext::default(),
-        SpeakerTokenPolicy::Reject,
+        LocalFaultPolicy::Reject,
     )
 }
 
@@ -1522,7 +1556,7 @@ fn parse_recap_json_response_with_contract_and_source(
     contract: Option<&[RecapSectionContract]>,
     source_max_s: Option<u64>,
     source_context: RecapSourceContext,
-    speaker_tokens: SpeakerTokenPolicy,
+    local_faults: LocalFaultPolicy,
 ) -> Result<GatewayRecapOut, String> {
     let clipped = strip_json_fence(raw);
     let trim = clipped.trim();
@@ -1628,21 +1662,43 @@ fn parse_recap_json_response_with_contract_and_source(
         key_timestamps: key_timestamps_mapped,
         degradation_notice: None,
     };
+    // LUM-0298: on the repaired answer, fit each section to its length before any check, so every
+    // check below judges the content that is stored — a check that passed on the untrimmed text
+    // says nothing about what is kept. The first answer is refused instead, so the model gets one
+    // chance to shorten the section itself.
+    let mut shortened: Vec<(&str, usize)> = Vec::new();
+    if let (Some(contract), LocalFaultPolicy::Degrade) = (contract, local_faults) {
+        for (section, expected) in out.sections.iter_mut().zip(contract) {
+            let before = prose_word_count(&section.content);
+            let (kept, dropped) = fit_section_to_word_limit(&section.content, expected.max_words);
+            if dropped > 0 {
+                log::warn!(
+                    "Recap auto-repair: section {:?} ran {before} words against its {}-word maximum; \
+                     dropped its last {dropped} unit(s), leaving {} words",
+                    expected.title,
+                    expected.max_words,
+                    prose_word_count(&kept)
+                );
+                shortened.push((expected.title.as_str(), dropped));
+            }
+            section.content = kept;
+        }
+    }
     validate_recap_identity_certainty(&out, source_context)?;
     // LUM-0171: run beside the identity guard and before the contract branch, so the
     // custom-template path — which has no builtin contract and therefore skips every
     // structural rule (LUM-0167) — is covered too.
     let tokenised = action_items_with_diarization_tokens(&out);
     if tokenised > 0 {
-        match speaker_tokens {
-            SpeakerTokenPolicy::Reject => {
+        match local_faults {
+            LocalFaultPolicy::Reject => {
                 return Err(format!(
                     "Recap invalid response: an action item addresses a diarization speaker token \
                      instead of a person ({tokenised} of {} items).",
                     out.action_items.len()
                 ));
             }
-            SpeakerTokenPolicy::Degrade => {
+            LocalFaultPolicy::Degrade => {
                 for item in &mut out.action_items {
                     *item = degrade_diarization_tokens(item);
                 }
@@ -1698,11 +1754,16 @@ fn parse_recap_json_response_with_contract_and_source(
         );
     }
     if let Some(contract) = contract {
-        for (section, expected) in out.sections.iter_mut().zip(contract) {
-            section.content =
-                fit_section_to_word_limit(&section.title, &section.content, expected.max_words);
-        }
         validate_builtin_recap_output(&out, contract, source_max_s)?;
+    }
+    // Content the reader would have seen is gone, so the recap says so (LUM-0171/0172).
+    if let Some(first) = shortened_sections_notice(&shortened) {
+        out.degradation_notice = Some(match out.degradation_notice.take() {
+            Some(existing) => format!("{first} {existing}"),
+            None => format!(
+                "{first} Your transcript and audio are unchanged — generate a new version to try again."
+            ),
+        });
     }
     Ok(out)
 }
@@ -1779,13 +1840,16 @@ fn chunk_transcript_for_recap(
 #[cfg(test)]
 mod tests {
     use super::{
-        add_transcript_coverage_instruction, build_recap_user_prompt, chunk_transcript_for_recap,
-        default_reasoning_effort, direct_recap_request, fit_section_to_word_limit,
-        parse_recap_json_response, parse_recap_json_response_with_contract,
+        add_transcript_coverage_instruction, build_recap_user_prompt, chunk_candidate_contract,
+        chunk_transcript_for_recap, default_reasoning_effort, direct_recap_request,
+        fit_section_to_word_limit, markdown_units_have_evidence, parse_recap_json_response,
+        parse_recap_json_response_with_contract,
         parse_recap_json_response_with_contract_and_source, parse_recap_json_with_single_repair,
-        prose_word_count, recap_from_raw, recap_repair_instruction, recap_source_context,
-        recap_validation_class, RecapRaw, RecapSectionContract, RecapSourceContext,
-        RecapValidationClass, SpeakerTokenPolicy, TranscriptLineJson, RECAP_TRUNCATED_MSG,
+        prose_word_count, recap_from_raw, recap_repair_instruction, recap_section_units,
+        recap_source_context, recap_validation_class, section_word_allowance,
+        shortened_sections_notice, LocalFaultPolicy, RecapRaw, RecapSectionContract,
+        RecapSourceContext, RecapValidationClass, TranscriptLineJson,
+        MIN_SUBSTANTIVE_RECAP_SOURCE_WORDS, RECAP_TRUNCATED_MSG,
     };
 
     #[test]
@@ -2189,6 +2253,10 @@ mod tests {
             recap_validation_class(
                 "Recap invalid response: section \"Private customer content\" exceeds its 10-word maximum."
             ),
+            RecapValidationClass::SectionLength
+        );
+        assert_eq!(
+            recap_validation_class("Recap invalid response: required section 2 is missing."),
             RecapValidationClass::TemplateContent
         );
         assert_eq!(
@@ -2210,6 +2278,7 @@ mod tests {
             RecapValidationClass::IdentityCertainty,
             RecapValidationClass::Timestamp,
             RecapValidationClass::TemplateShape,
+            RecapValidationClass::SectionLength,
             RecapValidationClass::TemplateContent,
             RecapValidationClass::NoSupportedContent,
             RecapValidationClass::Schema,
@@ -2257,7 +2326,7 @@ mod tests {
                 all_speakers_unidentified: false,
                 source_word_count: 158,
             },
-            SpeakerTokenPolicy::Reject,
+            LocalFaultPolicy::Reject,
         )
         .expect_err("an all-empty recap over a substantive transcript must be rejected");
         assert!(
@@ -2296,7 +2365,7 @@ mod tests {
                 all_speakers_unidentified: false,
                 source_word_count: 12,
             },
-            SpeakerTokenPolicy::Reject,
+            LocalFaultPolicy::Reject,
         )
         .expect("a thin source may legitimately yield an empty recap");
         assert_eq!(out.title, "Short recording");
@@ -2320,7 +2389,7 @@ mod tests {
                 all_speakers_unidentified: false,
                 source_word_count: 400,
             },
-            SpeakerTokenPolicy::Reject,
+            LocalFaultPolicy::Reject,
         )
         .expect_err("custom templates must also reject a fully empty recap");
         assert!(
@@ -2346,7 +2415,7 @@ mod tests {
             None,
             Some(60),
             context,
-            SpeakerTokenPolicy::Reject
+            LocalFaultPolicy::Reject
         )
         .is_ok());
 
@@ -2361,7 +2430,7 @@ mod tests {
             None,
             Some(60),
             context,
-            SpeakerTokenPolicy::Reject
+            LocalFaultPolicy::Reject
         )
         .is_ok());
     }
@@ -2404,7 +2473,7 @@ mod tests {
             None,
             Some(30),
             uncertain,
-            SpeakerTokenPolicy::Reject,
+            LocalFaultPolicy::Reject,
         )
         .expect_err("uncertain turn structure must not become a multi-party title");
         assert_eq!(
@@ -2432,7 +2501,7 @@ mod tests {
                 None,
                 Some(30),
                 uncertain,
-                SpeakerTokenPolicy::Reject,
+                LocalFaultPolicy::Reject,
             )
             .expect_err("supported recap languages must share the certainty boundary");
             assert_eq!(
@@ -2655,7 +2724,7 @@ Quote two"
             None,
             Some(60),
             RecapSourceContext::default(),
-            SpeakerTokenPolicy::Reject,
+            LocalFaultPolicy::Reject,
         )
         .expect_err("a diarization-token owner must be rejected on the first pass");
         assert_eq!(
@@ -2675,7 +2744,7 @@ Quote two"
             None,
             Some(60),
             RecapSourceContext::default(),
-            SpeakerTokenPolicy::Degrade,
+            LocalFaultPolicy::Degrade,
         )
         .expect("the recap must still persist after a failed repair");
         assert_eq!(out.action_items[0], "Unassigned to send the deck. [00:10]");
@@ -2695,7 +2764,7 @@ Quote two"
             None,
             Some(60),
             RecapSourceContext::default(),
-            SpeakerTokenPolicy::Reject,
+            LocalFaultPolicy::Reject,
         )
         .expect_err("custom templates must also reject diarization-token owners");
         assert_eq!(
@@ -2726,7 +2795,7 @@ Quote two"
             None,
             Some(600),
             substantive,
-            SpeakerTokenPolicy::Reject,
+            LocalFaultPolicy::Reject,
         )
         .expect_err("prose with nothing tying it to the recording must not persist");
         assert_eq!(
@@ -2762,7 +2831,7 @@ Quote two"
                 None,
                 Some(600),
                 substantive,
-                SpeakerTokenPolicy::Reject,
+                LocalFaultPolicy::Reject,
             )
             .unwrap_or_else(|error| panic!("one anchor must be enough, got {error:?} for {raw}"));
         }
@@ -2781,7 +2850,7 @@ Quote two"
                 all_speakers_unidentified: false,
                 source_word_count: 12,
             },
-            SpeakerTokenPolicy::Reject,
+            LocalFaultPolicy::Reject,
         )
         .expect("a thin source may still abstain without an anchor");
     }
@@ -2790,7 +2859,7 @@ Quote two"
     #[test]
     fn a_clean_recap_is_untouched_and_sets_no_notice() {
         let raw = recap_with_action("Priya to send the deck by Q3. [00:10]");
-        for policy in [SpeakerTokenPolicy::Reject, SpeakerTokenPolicy::Degrade] {
+        for policy in [LocalFaultPolicy::Reject, LocalFaultPolicy::Degrade] {
             let out = parse_recap_json_response_with_contract_and_source(
                 &raw,
                 None,
@@ -2850,42 +2919,188 @@ Quote two"
     }
 
     #[test]
-    fn an_overlong_section_loses_whole_trailing_bullets_not_the_recap() {
-        let content = "### Outcome\n- Alpha beta gamma delta. [00:01]\n\
-                       - Epsilon zeta eta theta. [00:02]\n- Iota kappa lambda mu. [00:03]\n\
-                       - Nu xi omicron pi. [00:04]";
-        assert_eq!(prose_word_count(content), 17);
+    fn a_section_a_few_words_over_its_maximum_is_kept_whole() {
+        // 13 prose words against 12: inside the allowance of a tenth, so nothing is cut and the
+        // reader sees no notice.
+        let content = "### Outcome\n- Ship the remote on Tuesday. [01:24-01:57]\n\
+                       - Budget 12.50 per unit. [09:23-10:06, 10:14-10:23]\n- Follow up now [00:12]";
+        assert_eq!(prose_word_count(content), 13);
         let out = parse_recap_json_response_with_contract(
             &recap_with(content),
             Some(&one_section_contract(12)),
-            Some(60),
+            Some(700),
         )
-        .expect("an over-long section is trimmed, not rejected");
+        .expect("a few words over is kept");
+        assert_eq!(out.sections[0].content, content);
+        assert!(out.degradation_notice.is_none());
+    }
+
+    #[test]
+    fn an_overlong_first_answer_is_sent_back_once_to_be_shortened() {
+        let long = "- Alpha beta gamma delta. [00:01]\n- Epsilon zeta eta theta. [00:02]\n\
+                    - Iota kappa lambda mu. [00:03]\n- Nu xi omicron pi. [00:04]";
+        let short = "- Alpha beta gamma delta, epsilon zeta. [00:01-00:02]";
+        let mut instruction_sent = String::new();
+        let out = parse_recap_json_with_single_repair(
+            recap_with(long),
+            Some(&one_section_contract(12)),
+            Some(60),
+            RecapSourceContext::default(),
+            |instruction| {
+                instruction_sent = instruction.to_string();
+                Ok(recap_with(short))
+            },
+        )
+        .expect("the shortened answer is kept");
+        assert!(instruction_sent.starts_with("A section is longer than its stated word maximum."));
+        assert_eq!(out.sections[0].content, short);
+        assert!(out.degradation_notice.is_none());
+    }
+
+    #[test]
+    fn an_overlong_section_loses_whole_trailing_bullets_not_the_recap() {
+        let content = "### Outcome\n- Alpha beta gamma delta. [00:01]\n\
+                       - Epsilon zeta eta theta. [00:02]\n- Iota kappa lambda mu. [00:03]\n\
+                       - Nu xi omicron pi. [00:04]\n- Rho sigma tau upsilon. [00:05]";
+        assert_eq!(prose_word_count(content), 21);
+        let mut repair_calls = 0;
+        // The model repeats itself on the repair: the section is trimmed, not the recap refused.
+        let out = parse_recap_json_with_single_repair(
+            recap_with(content),
+            Some(&one_section_contract(12)),
+            Some(60),
+            RecapSourceContext::default(),
+            |_| {
+                repair_calls += 1;
+                Ok(recap_with(content))
+            },
+        )
+        .expect("an over-long repaired section is trimmed, not rejected");
+        assert_eq!(repair_calls, 1);
+        // Allowance 14: two bullets go, 13 words stay.
         assert_eq!(
             out.sections[0].content,
-            "### Outcome\n- Alpha beta gamma delta. [00:01]\n- Epsilon zeta eta theta. [00:02]"
+            "### Outcome\n- Alpha beta gamma delta. [00:01]\n- Epsilon zeta eta theta. [00:02]\n\
+             - Iota kappa lambda mu. [00:03]"
+        );
+        // The reader is told, with the template's section name.
+        assert_eq!(
+            out.degradation_notice.as_deref(),
+            Some(
+                "The “At a glance” section ran past its length, so its last 2 points were left \
+                 out. Your transcript and audio are unchanged — generate a new version to try again."
+            )
         );
         // A heading left with nothing under it goes with its units.
         assert_eq!(
             fit_section_to_word_limit(
-                "S",
                 "- One two three four five. [00:01]\n### Later\n- Six seven eight nine ten. [00:02]",
                 6
             ),
-            "- One two three four five. [00:01]"
+            ("- One two three four five. [00:01]".to_string(), 1)
         );
     }
 
     #[test]
     fn a_single_overlong_unit_is_still_refused() {
-        let paragraph =
-            "One two three four five six seven eight nine ten eleven twelve thirteen. [00:05]";
-        let err = parse_recap_json_response_with_contract(
+        let paragraph = "One two three four five six seven eight nine ten eleven twelve thirteen \
+                         fourteen fifteen. [00:05]";
+        let err = parse_recap_json_response_with_contract_and_source(
             &recap_with(paragraph),
             Some(&one_section_contract(12)),
             Some(60),
+            RecapSourceContext::default(),
+            LocalFaultPolicy::Degrade,
         )
-        .expect_err("an unbroken unit over the maximum cannot be trimmed safely");
+        .expect_err("an unbroken unit over the allowance cannot be trimmed safely");
         assert!(err.contains("exceeds its 12-word maximum"), "{err}");
+    }
+
+    #[test]
+    fn a_long_section_of_only_headings_is_refused_not_emptied() {
+        // Review finding: with no unit to cut at, the trim used to return "" and the empty
+        // section passed, because the substance checks had judged the untrimmed text.
+        let content = "#1 priority is shipping the remote on Tuesday with the new firmware and \
+                       the printed manual for every reseller [00:05]";
+        assert!(prose_word_count(content) > section_word_allowance(12));
+        assert_eq!(
+            fit_section_to_word_limit(content, 12),
+            (content.to_string(), 0)
+        );
+        let substantive = RecapSourceContext {
+            all_speakers_unidentified: false,
+            source_word_count: MIN_SUBSTANTIVE_RECAP_SOURCE_WORDS,
+        };
+        let err = parse_recap_json_response_with_contract_and_source(
+            &recap_with(content),
+            Some(&one_section_contract(12)),
+            Some(60),
+            substantive,
+            LocalFaultPolicy::Degrade,
+        )
+        .expect_err("a section that cannot be cut on a unit boundary is refused, not emptied");
+        assert!(err.contains("exceeds its 12-word maximum"), "{err}");
+    }
+
+    #[test]
+    fn the_evidence_check_and_the_trim_read_the_same_units() {
+        let lines = [
+            "### Heading",
+            "A paragraph that wraps",
+            "onto a second line. [00:01]",
+            "- A bullet. [00:02]",
+            "A line after a bullet. [00:03]",
+            "",
+            "1. A numbered item. [00:04]",
+        ];
+        assert_eq!(recap_section_units(&lines), vec![1..3, 3..4, 4..5, 6..7]);
+        // The wrapped paragraph is one unit with one citation: it passes, and a trim keeps or
+        // drops it whole.
+        let content =
+            "A paragraph that wraps\nonto a second line. [00:01]\n- Alpha beta gamma delta \
+                       epsilon zeta eta. [00:02]";
+        assert!(markdown_units_have_evidence(content, Some(60)));
+        assert_eq!(
+            fit_section_to_word_limit(content, 8),
+            (
+                "A paragraph that wraps\nonto a second line. [00:01]".to_string(),
+                1
+            )
+        );
+    }
+
+    #[test]
+    fn chunk_candidates_are_not_held_to_word_maximums() {
+        // Review finding: a candidate's tail may be the latest state of a chronological section,
+        // and the reconciliation must see it; only the reconciled recap is trimmed.
+        let content = "- Alpha beta gamma delta. [00:01]\n- Epsilon zeta eta theta. [00:02]\n\
+                       - Iota kappa lambda mu. [00:03]\n- Nu xi omicron pi. [00:04]";
+        let candidate = chunk_candidate_contract(&one_section_contract(12));
+        assert_eq!(candidate[0].title, "At a glance");
+        let out = parse_recap_json_response_with_contract(
+            &recap_with(content),
+            Some(&candidate),
+            Some(60),
+        )
+        .expect("a long candidate is kept for reconciliation");
+        assert_eq!(out.sections[0].content, content);
+        assert!(out.degradation_notice.is_none());
+    }
+
+    #[test]
+    fn the_shortened_notice_names_every_section_it_cut() {
+        assert_eq!(shortened_sections_notice(&[]), None);
+        assert_eq!(
+            shortened_sections_notice(&[("Decisions", 1)]).as_deref(),
+            Some("The “Decisions” section ran past its length, so its last point was left out.")
+        );
+        assert_eq!(
+            shortened_sections_notice(&[("At a glance", 1), ("Decisions", 2), ("Risks", 1)])
+                .as_deref(),
+            Some(
+                "The “At a glance”, “Decisions” and “Risks” sections ran past their length, so \
+                 their last points were left out."
+            )
+        );
     }
 }
