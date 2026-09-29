@@ -164,6 +164,10 @@ pub(crate) struct PassRow {
     pub cluster: Option<usize>,
     /// The session id the row currently shows, if any.
     pub displayed: Option<String>,
+    /// The id the row is counting passes toward before it shows it or changes
+    /// to it. It only chooses among spare ids, so it never takes an id a row
+    /// shows, merges one away, or names a speaker.
+    pub pending: Option<String>,
     /// A reader's correction. It still votes — the reader said whose voice
     /// this is, which is the best evidence of which id the cluster holding it
     /// should carry — but it never moves, so its id is never merged away.
@@ -194,7 +198,11 @@ pub(crate) struct ClusterMapping {
 /// A cluster no row points at gets no id at all (an empty string), and a
 /// cluster that needs a new id first takes one from `spare` — ids created
 /// earlier that no row shows — so a voice whose rows are still waiting to show
-/// does not create a new speaker on every pass.
+/// does not create a new speaker on every pass. A spare that this cluster's
+/// rows are already counting toward goes to it first: rows wait for agreeing
+/// passes before they show a speaker, and without that vote a pass that merely
+/// numbers its clusters differently hands them another spare and every one of
+/// them starts counting again.
 pub(crate) fn map_clusters(
     rows: &[PassRow],
     cluster_profiles: &[Option<String>],
@@ -270,6 +278,31 @@ pub(crate) fn map_clusters(
             if !ids.iter().flatten().any(|used| *used == id) {
                 ids[c] = Some(id);
             }
+        }
+    }
+    // Still unmatched: the spare id this cluster's rows are counting toward.
+    let spare_pool: Vec<&String> = spare
+        .iter()
+        .filter(|id| !known_index.contains_key(id.as_str()))
+        .filter(|id| !ids.iter().flatten().any(|used| used == *id))
+        .collect();
+    let mut votes = vec![vec![0.0_f64; spare_pool.len()]; clusters];
+    for row in rows {
+        let (Some(pending), Some(c)) =
+            (row.pending.as_ref(), row.cluster.filter(|&c| c < clusters))
+        else {
+            continue;
+        };
+        if ids[c].is_some() {
+            continue;
+        }
+        if let Some(p) = spare_pool.iter().position(|id| *id == pending) {
+            votes[c][p] += row.weight.max(0.0);
+        }
+    }
+    for (c, choice) in max_weight_assignment(&votes).into_iter().enumerate() {
+        if let Some(p) = choice {
+            ids[c] = Some(spare_pool[p].clone());
         }
     }
     // Still unmatched: a voice heard before the window, recognised by its
@@ -371,8 +404,12 @@ pub(crate) struct DisplayRules {
     pub change_passes: u8,
     /// The same, once the row has been on screen [`DisplayRules::settled_after_ms`].
     pub settled_change_passes: u8,
+    /// How long a row must have been on screen before
+    /// [`DisplayRules::settled_change_passes`] applies to it.
     pub settled_after_ms: i64,
-    /// Passes needed to go back to a speaker the row already showed.
+    /// Passes needed to go back, from another speaker, to one the row already
+    /// showed. A row that lost its speaker and shows nobody gets one back like
+    /// a first show: nothing on screen flips between two names.
     pub return_passes: u8,
 }
 
@@ -395,8 +432,10 @@ impl Default for DisplayRules {
 /// name that is about to change.
 pub(crate) const MATURE_UNIT_MS: i64 = 1_500;
 
-/// However immature its unit, a row shows its best answer after this long, so
-/// a reader never watches a line sit nameless while its evidence exists.
+/// However immature its unit, a row whose passes agree shows their answer after
+/// this long. It still needs [`DisplayRules::first_passes`] agreeing passes: a
+/// row whose proposed speaker keeps changing shows nobody until they agree, or
+/// until Stop.
 pub(crate) const MAX_PENDING_MS: i64 = 4_000;
 
 /// A row on screen at least this long has been read. It changes only when
@@ -431,6 +470,7 @@ pub(crate) struct Settle<'a> {
     /// Every unit under the row was heard this pass. Without its audio a pass
     /// that finds no speaker has learned nothing, so what the row shows stays.
     pub heard: bool,
+    /// When a first show or a change is agreed enough to happen.
     pub rules: DisplayRules,
 }
 
@@ -454,11 +494,7 @@ pub(crate) fn settle_row(row: &mut RowDisplay, s: Settle<'_>) -> bool {
         row.pending = None;
         return false;
     }
-    if current.is_none() {
-        let Some(candidate) = s.candidate else {
-            row.pending = None;
-            return false;
-        };
+    if let (None, Some(candidate)) = (current, s.candidate) {
         let count = match &row.pending {
             Some((Some(pending), count)) if pending == candidate => count.saturating_add(1),
             _ => 1,
@@ -540,7 +576,15 @@ mod tests {
             weight,
             cluster,
             displayed: displayed.map(str::to_owned),
+            pending: None,
             locked: false,
+        }
+    }
+
+    fn waiting(weight: f64, cluster: usize, pending: &str) -> PassRow {
+        PassRow {
+            pending: Some(pending.to_owned()),
+            ..row(weight, Some(cluster), None)
         }
     }
 
@@ -1036,5 +1080,101 @@ mod tests {
             assert!(!settle(&mut r, Some("A"), Some("A"), true));
         }
         assert_eq!(r.displayed.as_deref(), Some("M"));
+    }
+
+    #[test]
+    fn a_waiting_voice_keeps_the_spare_its_rows_count_toward() {
+        // The same grouping, numbered the other way round. Handing spares out
+        // in order would swap the two voices' ids, and every waiting row would
+        // start counting its agreeing passes again.
+        let rows = vec![waiting(3000.0, 0, "S3"), waiting(3000.0, 1, "S2")];
+        let spare = ["S2".to_string(), "S3".to_string()];
+        let map = map_clusters(&rows, &[None, None], &HashMap::new(), &[], &spare, minter());
+        assert_eq!(map.ids, vec!["S3".to_string(), "S2".to_string()]);
+        assert!(map.minted.is_empty());
+    }
+
+    #[test]
+    fn a_pending_vote_never_takes_a_shown_id_or_one_outside_the_spares() {
+        let rows = vec![
+            row(3000.0, Some(0), Some("S1")),
+            // S1 is on screen, so it is nobody's spare.
+            waiting(9000.0, 1, "S1"),
+            // Not a spare either (a reader's speaker is never handed out).
+            waiting(9000.0, 2, "M1"),
+        ];
+        let spare = ["S2".to_string()];
+        let map = map_clusters(
+            &rows,
+            &[None, None, None],
+            &HashMap::new(),
+            &[],
+            &spare,
+            minter(),
+        );
+        assert_eq!(
+            map.ids,
+            vec!["S1".to_string(), "S2".to_string(), "new1".to_string()]
+        );
+        assert!(map.absorbed.is_empty());
+    }
+
+    #[test]
+    fn the_shipped_display_rules_are_the_measured_lum_0296_values() {
+        // LUM-0296's benchmark chose these numbers. Tests that loop up to the
+        // constants pin the mechanism, not the numbers.
+        let r = DisplayRules::default();
+        assert_eq!(
+            (
+                r.first_passes,
+                r.change_passes,
+                r.settled_change_passes,
+                r.settled_after_ms,
+                r.return_passes
+            ),
+            (3, 3, 6, 15_000, 6)
+        );
+    }
+
+    #[test]
+    fn a_change_a_settled_change_and_a_return_take_three_six_and_six_passes() {
+        let pass = |r: &mut RowDisplay, candidate: &str, age_ms: i64| {
+            settle_row(
+                r,
+                Settle {
+                    candidate: Some(candidate),
+                    mature: true,
+                    heard: true,
+                    age_ms,
+                    ..Settle::default()
+                },
+            )
+        };
+        let mut fresh = RowDisplay {
+            displayed: Some("A".into()),
+            ..Default::default()
+        };
+        assert!(!pass(&mut fresh, "B", 0));
+        assert!(!pass(&mut fresh, "B", 0));
+        assert!(pass(&mut fresh, "B", 0));
+
+        let mut read = RowDisplay {
+            displayed: Some("A".into()),
+            ..Default::default()
+        };
+        for _ in 0..5 {
+            assert!(!pass(&mut read, "B", 15_000));
+        }
+        assert!(pass(&mut read, "B", 15_000));
+
+        let mut back = RowDisplay {
+            displayed: Some("B".into()),
+            shown_before: vec!["A".into()],
+            ..Default::default()
+        };
+        for _ in 0..5 {
+            assert!(!pass(&mut back, "A", 0));
+        }
+        assert!(pass(&mut back, "A", 0));
     }
 }

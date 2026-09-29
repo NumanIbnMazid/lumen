@@ -23,8 +23,9 @@
 //! Every [`LiveRowAttributor::pass`] re-clusters ALL units heard so far, so a
 //! late, clearer row can correct an early guess, and [`stable_ids`] keeps the
 //! displayed speaker steady across passes: cluster indices are matched to the
-//! session ids already on screen, and a row that already shows a speaker only
-//! changes after two passes agree.
+//! session ids already on screen (or that waiting rows are counting toward),
+//! a row shows its first speaker once several passes agree, and a shown
+//! speaker changes only after several more agree ([`stable_ids::DisplayRules`]).
 
 pub(crate) mod engine_ops;
 pub(crate) mod runtime;
@@ -580,6 +581,10 @@ impl LiveRowAttributor {
                     *cluster
                 },
                 displayed: row.display.displayed.clone(),
+                pending: match &row.display.pending {
+                    Some((Some(id), _)) => Some(id.clone()),
+                    _ => None,
+                },
                 locked: row.locked.is_some(),
             })
             .collect();
@@ -1045,6 +1050,71 @@ mod tests {
         assert!(second.changed_rows.is_empty());
         assert!(second.minted.is_empty());
         assert_eq!(shown(&a), before);
+    }
+
+    #[test]
+    fn a_waiting_voice_shows_after_agreeing_passes_even_when_clusters_renumber() {
+        // Under the shipped rules nothing shows until three passes agree. A pass
+        // that only numbers the same groups the other way round must not make
+        // every waiting row start counting again (LUM-0296 review, F1).
+        let mut a = attributor(&[(0, 3000), (3000, 6000), (6000, 9000)]);
+        a.set_display_rules(stable_ids::DisplayRules::default());
+        let mut mint = minter();
+        let even = [
+            verdict(Some(0), None),
+            verdict(Some(1), None),
+            verdict(Some(0), None),
+        ];
+        let odd = [
+            verdict(Some(1), None),
+            verdict(Some(0), None),
+            verdict(Some(1), None),
+        ];
+        a.settle(12_000, false, 0, &even, &mut mint);
+        a.settle(12_000, false, 0, &odd, &mut mint);
+        assert_eq!(shown(&a), vec![None, None, None]);
+        let third = a.settle(12_000, false, 0, &even, &mut mint);
+        let rows = shown(&a);
+        assert!(rows[0].is_some() && rows[1].is_some());
+        assert_eq!(rows[0], rows[2]);
+        assert_ne!(rows[0], rows[1]);
+        assert!(third.minted.is_empty());
+    }
+
+    #[test]
+    fn a_one_pass_split_of_a_shown_speaker_does_not_restart_a_waiting_voice() {
+        // A shown speaker's rows split apart for one pass while a new voice
+        // waits. The split-off group must not take the waiting voice's id and
+        // send its rows back to the start of their count (LUM-0296 review, F1).
+        let mut a = attributor(&[(0, 3000), (3000, 6000)]);
+        a.set_display_rules(stable_ids::DisplayRules::default());
+        let mut mint = minter();
+        let together = [verdict(Some(0), None), verdict(Some(0), None)];
+        for _ in 0..3 {
+            a.settle(12_000, false, 0, &together, &mut mint);
+        }
+        let host = shown(&a)[0].clone();
+        assert!(host.is_some());
+        let unit = a.push_unit(6000, 9000);
+        a.commit_row("r2", 6000, 9000, vec![(unit, 3000)], 9000, None);
+        let with_new = [
+            verdict(Some(0), None),
+            verdict(Some(0), None),
+            verdict(Some(1), None),
+        ];
+        a.settle(12_000, false, 0, &with_new, &mut mint);
+        let split = [
+            verdict(Some(0), None),
+            verdict(Some(1), None),
+            verdict(Some(2), None),
+        ];
+        a.settle(12_000, false, 0, &split, &mut mint);
+        a.settle(12_000, false, 0, &with_new, &mut mint);
+        let rows = shown(&a);
+        assert_eq!(rows[0], host);
+        assert_eq!(rows[1], host);
+        assert!(rows[2].is_some());
+        assert_ne!(rows[2], host);
     }
 
     #[test]
