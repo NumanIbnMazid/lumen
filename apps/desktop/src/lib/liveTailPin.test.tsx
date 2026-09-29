@@ -231,6 +231,35 @@ describe('useLiveTailScrollSignals', () => {
     expect(take().readerActive).toBe(true);
   });
 
+  it('does not count a click on a caption, only a press on the scrollbar or a drag', () => {
+    let now = 5_000;
+    vi.spyOn(performance, 'now').mockImplementation(() => now);
+    const { element, take } = mountSignals();
+    const caption = document.createElement('p');
+    element.appendChild(caption);
+    const pointer = (target: EventTarget, type: string, clientX = 0, clientY = 0) =>
+      target.dispatchEvent(new MouseEvent(type, { bubbles: true, clientX, clientY }));
+    // A click on a caption, even one that wobbles a pixel or two (native run 9:
+    // a caption committed during such a click used to stop the follow).
+    pointer(caption, 'pointerdown', 50, 50);
+    pointer(window, 'pointermove', 51, 52);
+    expect(take().readerActive).toBe(false);
+    pointer(window, 'pointerup');
+    expect(take().readerActive).toBe(false);
+
+    // The same press dragging (a text selection carries the view along).
+    pointer(caption, 'pointerdown', 50, 50);
+    pointer(window, 'pointermove', 50, 70);
+    expect(take().readerActive).toBe(true);
+    pointer(window, 'pointerup');
+    now += READER_SCROLL_INTENT_MS + 1;
+
+    // A press on the list itself — its scrollbar — counts at once.
+    pointer(element, 'pointerdown', 290, 200);
+    expect(take().readerActive).toBe(true);
+    pointer(window, 'pointerup');
+  });
+
   it('lets go of a press the window never saw released', () => {
     let now = 5_000;
     vi.spyOn(performance, 'now').mockImplementation(() => now);

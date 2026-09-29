@@ -17,8 +17,8 @@ import { distanceFromBottom } from './liveTranscriptScroll.js';
  *
  * So a scroll event counts as the reader's only when the reader recently used
  * an input that can move the view up (an upward wheel or trackpad scroll, an
- * upward scroll key, a press on the list, a touch that drags it up, a focus
- * move into it), or
+ * upward scroll key, a press on the list's scrollbar or a drag across it, a
+ * touch that drags it up, a focus move into it), or
  * when nothing in the list changed since the previous scroll event — assistive
  * technology scrolls without any input event this code can see, and a quiet
  * list is where that scroll must still be honoured. Input that moves the view
@@ -52,11 +52,16 @@ export const LIVE_TAIL_READER_LEFT_PX = 24;
 export const LIVE_TAIL_LEFT_BOTTOM_PX = 96;
 /** How long after a scroll input a scroll event is still attributed to the reader. */
 export const READER_SCROLL_INTENT_MS = 1_000;
+/** A press on a caption that moves this far is a drag (a text selection), not a click. */
+const PRESS_DRAG_PX = 4;
 
 export interface LiveTailScrollObservation {
   /** `scrollHeight - scrollTop - clientHeight` when the scroll event is handled. */
   distancePx: number;
-  /** The reader used a scroll input within {@link READER_SCROLL_INTENT_MS}, or is holding the pointer down. */
+  /**
+   * The reader used a scroll input within {@link READER_SCROLL_INTENT_MS}, or
+   * is pressing the list's scrollbar or dragging across it.
+   */
   readerActive: boolean;
   /** The list's content changed since the previous scroll event was handled. */
   contentChanged: boolean;
@@ -181,15 +186,31 @@ export function useLiveTailScrollSignals(
       // for a moment after the view reaches the bottom — is not counted.
       if (event.deltaY < 0) noteInput();
     };
-    const pointerDown = () => {
+    // A press is the reader scrolling when it lands on the list itself — its
+    // scrollbar — or once it drags (a text selection carries the view along).
+    // A plain click on a caption is not: counting it let a caption committed
+    // during the click stop the follow (native run 9).
+    let press: { x: number; y: number } | null = null;
+    const pointerDown = (event: PointerEvent) => {
+      press = { x: event.clientX, y: event.clientY };
+      if (event.target !== element) return;
+      pointerHeldRef.current = true;
+      noteInput();
+    };
+    const pointerMove = (event: PointerEvent) => {
+      if (!press || pointerHeldRef.current) return;
+      const moved = Math.hypot(event.clientX - press.x, event.clientY - press.y);
+      if (!(moved >= PRESS_DRAG_PX)) return;
       pointerHeldRef.current = true;
       noteInput();
     };
     const pointerUp = () => {
+      if (!press) return;
+      press = null;
       if (!pointerHeldRef.current) return;
       pointerHeldRef.current = false;
-      // Let go with the view on the newest line — a click on a caption, the
-      // scrollbar dragged back down — the reader is staying, not leaving.
+      // Let go with the view on the newest line — the scrollbar dragged back
+      // down — the reader is staying, not leaving.
       if (distanceFromBottom(element) <= LIVE_TAIL_AT_BOTTOM_PX) {
         lastInputAtRef.current = Number.NEGATIVE_INFINITY;
       } else {
@@ -199,6 +220,7 @@ export function useLiveTailScrollSignals(
     // A release the window never sees (focus left mid-press) must not leave
     // the reader "holding" the list for good.
     const pointerLost = () => {
+      press = null;
       pointerHeldRef.current = false;
     };
     const scrollKey = (event: KeyboardEvent) => {
@@ -221,6 +243,7 @@ export function useLiveTailScrollSignals(
     element.addEventListener('touchmove', touchMove, { passive: true });
     element.addEventListener('wheel', wheel, { passive: true });
     element.addEventListener('pointerdown', pointerDown, { passive: true });
+    window.addEventListener('pointermove', pointerMove, { passive: true });
     window.addEventListener('pointerup', pointerUp, { passive: true });
     window.addEventListener('pointercancel', pointerUp, { passive: true });
     window.addEventListener('keydown', scrollKey, { passive: true });
@@ -242,6 +265,7 @@ export function useLiveTailScrollSignals(
       element.removeEventListener('touchmove', touchMove);
       element.removeEventListener('wheel', wheel);
       element.removeEventListener('pointerdown', pointerDown);
+      window.removeEventListener('pointermove', pointerMove);
       window.removeEventListener('pointerup', pointerUp);
       window.removeEventListener('pointercancel', pointerUp);
       window.removeEventListener('keydown', scrollKey);
