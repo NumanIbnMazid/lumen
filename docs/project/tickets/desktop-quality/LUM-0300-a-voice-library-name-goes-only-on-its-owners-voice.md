@@ -101,15 +101,21 @@ in the same meeting does — a comparison inside one recording, so its scale doe
   and a strict bar strips the enrolled person's own short lines (−15.6 points on one leg at 0.5).
 - The best fit is taken per enrolled *person*: every enrolment of one voice (profiles at 0.80 cosine
   or more, `duplicate_profile_groups`) shares one, and only groups that fit that person better than
-  anyone else count toward it. A group refused by this rule carries the refusal on its rows, so a
-  later saved-meeting pass cannot hand the same stored speaker back to it.
+  anyone else count toward it. A group refused by this rule carries the refusal, for every
+  enrolment of that person, on its rows, so a later saved-meeting pass cannot hand the same stored
+  speaker back to it. Brief groups refused below 0.4 carry it too, on purpose: the enrolled
+  person's own short fragments measured 0.43 or more. The refusal lives only in that meeting's
+  rows; nothing writes it into the voice library.
 - Caveat: the three numbers (0.6, 0.4, 4 rows) were chosen on the same two-minute AMI window the
   results below are reported on; the synthetic legs and the held-out fixture are the only
   out-of-sample checks.
 
 ## Result (offline benchmark, 2026-09-30)
 
-With one of four people enrolled (12 AMI legs, 8 held-out legs), rule off → on:
+With one of four people enrolled (12 AMI legs, 8 held-out legs), rule off → on. Library-mode
+accuracy here is scored as since commit 559b4821: an anonymous speaker counts as correct, one to one,
+for a person nobody enrolled. Library-mode figures in tickets before that commit gave it no credit,
+so they cannot be compared with these.
 
 | Leg | Final correct | Live correct | Wrong-name row-passes |
 |---|---|---|---|
@@ -182,3 +188,13 @@ reinstate the name (test); the split test now builds a real split (two groups at
 0.64 to the profile) and a new test pins the 0.6 bar for well-heard groups; the result above now
 lists every changed leg and the look-alike regressions. Recorded, not fixed: the absent-person case
 (above) — this ticket stays open after this change lands.
+
+2026-09-30 — Delta review: approved with nits, all taken. The refusal now names every enrolment of
+the refused person (test); a new test splits one person unevenly (0.71 and 0.53 to the profile) so
+the settled share cannot be raised past the enrolled person's own spread without a failure; the
+comments say which rows a group's size counts and that brief refusals are recorded on purpose.
+Follow-up for the absent-person work: a group's size counts every row recognised into it, but its
+voice centroid is built only from the rows that founded it, so a group can count as well heard
+while its centroid rests on one or two rows. Choosing the brief or settled share by the centroid's
+own rows (or voiced audio) would match the reason for the split; it changes which share applies,
+so every leg would need re-measuring. It can only ever drop a name, never add a wrong one.
