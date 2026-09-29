@@ -213,6 +213,56 @@ fn every_enrolment_of_one_person_shares_one_best_fit() {
         .zip(&voices)
         .filter(|(_, v)| cosine(v, &alice) > 0.999)
         .all(|(verdict, _)| verdict.speaker.is_some()));
+    // The refusal names both enrolments, so a saved speaker linked to either one is refused.
+    assert!(verdicts
+        .iter()
+        .zip(&voices)
+        .filter(|(_, v)| cosine(v, &stranger) > 0.999)
+        .all(|(verdict, _)| verdict
+            .rejected_profile_ids
+            .contains(&"alice-1".to_string())
+            && verdict
+                .rejected_profile_ids
+                .contains(&"alice-2".to_string())));
+}
+
+#[test]
+fn a_person_split_unevenly_keeps_their_name_on_the_weaker_group() {
+    // One person heard as two groups that fit the profile unequally (0.71 and 0.53: a share of
+    // 0.75, the least the enrolled person's own well-heard groups reached on AMI) and fit each
+    // other at 0.38, so they stay apart. The settled share must stay below that.
+    let stronger = voice3(1.0, 1.0, 0.0);
+    let weaker = voice3(1.0, 0.0, 1.6);
+    let mut voices = Vec::new();
+    for _ in 0..5 {
+        voices.push(stronger.clone());
+        voices.push(weaker.clone());
+    }
+    let profiles = vec![("profile-a".to_string(), voice3(1.0, 0.0, 0.0))];
+    let verdicts = decide(&voices, &profiles, Opts::default());
+    let a = clusters_of(&verdicts, &voices, &stronger);
+    let b = clusters_of(&verdicts, &voices, &weaker);
+    assert!(
+        a[0].is_some() && b[0].is_some() && a[0] != b[0],
+        "two groups: {a:?} {b:?}"
+    );
+    assert!(verdicts
+        .iter()
+        .all(|verdict| verdict.speaker.as_deref() == Some("profile-a")));
+    // A settled share above the person's own spread strips the weaker group.
+    let strict = decide(
+        &voices,
+        &profiles,
+        Opts {
+            library_share_of_best: 0.95,
+            ..Opts::default()
+        },
+    );
+    assert!(strict
+        .iter()
+        .zip(&voices)
+        .filter(|(_, v)| cosine(v, &weaker) > 0.999)
+        .all(|(verdict, _)| verdict.speaker.is_none()));
 }
 
 #[test]

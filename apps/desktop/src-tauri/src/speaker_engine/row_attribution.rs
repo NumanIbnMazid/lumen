@@ -236,12 +236,12 @@ pub const MIN_LIBRARY_SIMILARITY: f32 = 0.25;
 /// own groups at least 0.75.
 pub const MIN_LIBRARY_SHARE_OF_BEST: f32 = 0.6;
 
-/// The same share for a group heard only briefly. Its centroid rests on one to
-/// three rows and fits noisily, so the enrolled person's own fragments reached
-/// as little as 0.43 of the best fit and other people's as much as 0.61:
-/// nothing separates them, and a strict bar here strips the name from the
-/// enrolled person's own short lines. This bar only drops the clearly
-/// different ones.
+/// The same share for a group of one to three rows (the count includes rows
+/// recognised into the group after it was founded). So little audio fits
+/// noisily: the enrolled person's own fragments reached as little as 0.43 of
+/// the best fit and other people's as much as 0.61, so nothing separates them,
+/// and a strict bar here strips the name from the enrolled person's own short
+/// lines. This bar only drops the clearly different ones.
 pub const MIN_LIBRARY_SHARE_OF_BEST_BRIEF: f32 = 0.4;
 
 /// Rows a group needs before [`MIN_LIBRARY_SHARE_OF_BEST`] applies to it.
@@ -1361,9 +1361,12 @@ fn attribute_observed_rows_cancellable(
     let mut cluster_name_conflicts: BTreeMap<usize, std::collections::BTreeSet<String>> =
         BTreeMap::new();
     // Groups the library naming step refused for fitting a person far worse than that person's
-    // own group does (LUM-0300). Recorded as a rejection on their rows so a later saved-meeting
-    // pass cannot hand the same stored speaker back to them.
-    let mut refused_by_share: BTreeMap<usize, String> = BTreeMap::new();
+    // own group does (LUM-0300), with every enrolment of that person. Recorded as a rejection on
+    // their rows so a later saved-meeting pass cannot hand the same stored speaker back to them.
+    // A brief group refused by the brief share is recorded too, deliberately: the enrolled
+    // person's own short fragments measured at 0.43 or more of the best fit, so a group below
+    // 0.4 is somebody else.
+    let mut refused_by_share: BTreeMap<usize, Vec<String>> = BTreeMap::new();
     if !library.is_empty() && cluster_count > 0 {
         // How well the best group in this meeting fits each enrolled PERSON (every enrolment
         // of one voice counts as one, see `duplicate_profile_groups`), among the groups that fit
@@ -1431,7 +1434,13 @@ fn attribute_observed_rows_cancellable(
                 opts.library_share_of_best_brief
             };
             if score < share * best_fit[person[winner]] {
-                refused_by_share.insert(c, library[winner].0.clone());
+                let enrolments = library
+                    .iter()
+                    .enumerate()
+                    .filter(|&(q, _)| person[q] == person[winner])
+                    .map(|(_, (id, _))| id.clone())
+                    .collect();
+                refused_by_share.insert(c, enrolments);
                 continue;
             }
             cluster_named.insert(c, (library[winner].0.clone(), score));
@@ -1630,8 +1639,8 @@ fn attribute_observed_rows_cancellable(
         if let Some(conflicts) = v.cluster.and_then(|c| cluster_name_conflicts.get(&c)) {
             v.rejected_profile_ids.extend(conflicts.iter().cloned());
         }
-        if let Some(profile) = v.cluster.and_then(|c| refused_by_share.get(&c)) {
-            v.rejected_profile_ids.push(profile.clone());
+        if let Some(profiles) = v.cluster.and_then(|c| refused_by_share.get(&c)) {
+            v.rejected_profile_ids.extend(profiles.iter().cloned());
         }
         v.rejected_profile_ids.sort();
         v.rejected_profile_ids.dedup();
