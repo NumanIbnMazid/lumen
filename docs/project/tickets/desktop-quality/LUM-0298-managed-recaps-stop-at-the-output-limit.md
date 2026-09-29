@@ -174,7 +174,16 @@ section that is still over its maximum by whole units instead of rejecting the r
 - **Replay of 22 saved gateway recaps** (the probe outputs of 2026-09-29/30, smart recap template):
   3 sections a few words over (124, 124, 132) are now kept whole; 1 recap (162 words in "At a
   glance") is sent back once, and if the repair were still too long it would keep 131 words and
-  show the banner; no recap is lost to length.
+  show the banner.
+- **Delta review (approve with nits) and its fix.** Sending a long first answer back made the recap
+  depend on the retry: a retry that fails for any other reason (the call fails, stops at its
+  output limit, or comes back invalid) lost a recap that trimming would have kept. Now, when the
+  first answer was refused only for a fault the second parse repairs in place — a long section, or
+  a speaker label in an action item — and the retry cannot replace it, the first answer is kept,
+  repaired in place with its banner, provided it passes every other check. A stop by the user is
+  never rescued. So no recap is lost to length alone. Also: a chunked meeting keeps both banners
+  when its final pass trims a section, a cut line that Markdown shows as text counts as a lost
+  point, and the runbook tells the operator to record a banner's text.
 - **A further cause, not changed here.** In the same replay, 3 of 22 recaps are refused because the
   model added a framing sentence with no citation ("… rather than proposing new, unconfirmed plans",
   "no assumptions added beyond what was stated"). On main that costs one repair call and fails the
