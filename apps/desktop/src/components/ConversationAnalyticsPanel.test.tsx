@@ -75,6 +75,49 @@ describe('ConversationAnalyticsPanel', () => {
     expect(text).toContain('1 question');
   });
 
+  it('opens from its toolbar button and closes on Escape or a click elsewhere', () => {
+    // LUM-0302: the insights are a button in the transcript's toolbar row, not a row of their own.
+    act(() =>
+      root?.render(
+        <ConversationAnalyticsPanel
+          analytics={twoSpeakers}
+          nameFor={(id) => (id === 'host' ? 'Alice' : 'Bob')}
+        />
+      )
+    );
+    const button = container?.querySelector('button');
+    const panel = container?.querySelector<HTMLElement>('[aria-label="Conversation insights"]');
+    if (!button || !panel) throw new Error('insights missing');
+    expect(button.textContent).toContain('Insights');
+    expect(button.getAttribute('title')).toBe('2 speakers · 1 interruption');
+    expect(button.getAttribute('aria-controls')).toBe(panel.id);
+    expect(button.getAttribute('aria-expanded')).toBe('false');
+    expect(panel.hidden).toBe(true);
+
+    act(() => button.click());
+    expect(button.getAttribute('aria-expanded')).toBe('true');
+    expect(panel.hidden).toBe(false);
+
+    act(() => {
+      button.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    });
+    expect(panel.hidden).toBe(true);
+
+    act(() => button.click());
+    expect(panel.hidden).toBe(false);
+    act(() => {
+      document.body.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }));
+    });
+    expect(panel.hidden).toBe(true);
+
+    // A click inside the panel keeps it open.
+    act(() => button.click());
+    act(() => {
+      panel.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }));
+    });
+    expect(panel.hidden).toBe(false);
+  });
+
   it('renders nothing when nobody has spoken', () => {
     act(() =>
       root?.render(

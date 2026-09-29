@@ -107,17 +107,17 @@ const LiveElapsed = memo(function LiveElapsed({
   );
 });
 
+/**
+ * One fact about the meeting on the compact facts line (LUM-0302). The label is
+ * read to assistive technology and shown as a tooltip; the value speaks for
+ * itself on screen, so the facts take one line instead of a labelled strip.
+ */
 function OverviewStat({ label, children }: { label: string; children: React.ReactNode }) {
   return (
-    <div className="flex flex-col gap-1">
-      <span
-        className="text-[10px] font-semibold uppercase tracking-wider"
-        style={{ color: 'var(--lumen-text-muted)' }}
-      >
-        {label}
-      </span>
-      <span className="flex h-6 items-center text-sm">{children}</span>
-    </div>
+    <span className="inline-flex items-center gap-1.5" title={label}>
+      <span className="sr-only">{label}: </span>
+      {children}
+    </span>
   );
 }
 
@@ -399,25 +399,8 @@ export function SessionDetail() {
   }
 
   return (
-    <div className="flex h-full min-h-0 flex-col overflow-hidden px-8 py-8">
-      <div className="fade-up shrink-0 space-y-6">
-        {/* Back */}
-        <button
-          type="button"
-          onClick={() => navigate(inTrash ? '/trash' : '/sessions')}
-          className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition-colors lumen-interactive-hover"
-          style={{ color: 'var(--lumen-text-secondary)' }}
-        >
-          <svg viewBox="0 0 20 20" fill="currentColor" className="h-3 w-3" aria-hidden="true">
-            <path
-              fillRule="evenodd"
-              d="M17 10a.75.75 0 01-.75.75H5.612l4.158 3.96a.75.75 0 11-1.04 1.08l-5.5-5.25a.75.75 0 010-1.08l5.5-5.25a.75.75 0 111.04 1.08L5.612 9.25H16.25A.75.75 0 0117 10z"
-              clipRule="evenodd"
-            />
-          </svg>
-          {inTrash ? 'Back to Trash' : 'Back to Sessions'}
-        </button>
-
+    <div className="flex h-full min-h-0 flex-col overflow-hidden px-8 pt-5 pb-5">
+      <div className="fade-up shrink-0 space-y-3">
         {inTrash ? (
           <div
             className="glass flex flex-wrap items-center justify-between gap-3 rounded-xl border px-4 py-3"
@@ -445,9 +428,35 @@ export function SessionDetail() {
           </div>
         ) : null}
 
-        {/* Header */}
-        <div className="space-y-1.5">
-          <div className="flex items-center gap-3">
+        {/* Header — back, title and actions on one row, the meeting's facts and
+            filing on the next (LUM-0302): the stacked back link, labelled
+            facts strip and separate filing row used to take most of a small
+            window before any tab content showed. */}
+        <div className="space-y-2">
+          {/* Right padding keeps a long title clear of the sync status pill
+              pinned in the frame's top-right corner (CloudSyncActivityIndicator). */}
+          <div className="flex items-center gap-2 pr-[min(13rem,40vw)]">
+            <button
+              type="button"
+              onClick={() => navigate(inTrash ? '/trash' : '/sessions')}
+              aria-label={inTrash ? 'Back to Trash' : 'Back to Sessions'}
+              title={inTrash ? 'Back to Trash' : 'Back to Sessions'}
+              className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg transition-colors lumen-interactive-hover"
+              style={{ color: 'var(--lumen-text-secondary)' }}
+            >
+              <svg
+                viewBox="0 0 20 20"
+                fill="currentColor"
+                className="h-3.5 w-3.5"
+                aria-hidden="true"
+              >
+                <path
+                  fillRule="evenodd"
+                  d="M17 10a.75.75 0 01-.75.75H5.612l4.158 3.96a.75.75 0 11-1.04 1.08l-5.5-5.25a.75.75 0 010-1.08l5.5-5.25a.75.75 0 111.04 1.08L5.612 9.25H16.25A.75.75 0 0117 10z"
+                  clipRule="evenodd"
+                />
+              </svg>
+            </button>
             {renaming ? (
               <input
                 // biome-ignore lint/a11y/noAutofocus: user triggered inline rename, focus is expected
@@ -467,7 +476,11 @@ export function SessionDetail() {
                 style={{ color: 'var(--lumen-text-primary)' }}
               />
             ) : (
-              <h1 className="text-xl font-bold" style={{ color: 'var(--lumen-text-primary)' }}>
+              <h1
+                className="min-w-0 truncate text-xl font-bold"
+                style={{ color: 'var(--lumen-text-primary)' }}
+                title={displayTitle}
+              >
                 {displayTitle}
               </h1>
             )}
@@ -502,36 +515,7 @@ export function SessionDetail() {
               </svg>
               Rename
             </button>
-            {!isLive && (
-              <button
-                type="button"
-                onClick={() => setShowDeleteConfirm(true)}
-                className="lumen-danger-hover ml-auto inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium"
-                style={{ color: 'var(--lumen-text-tertiary)' }}
-                title={inTrash ? 'Delete permanently' : 'Move to Trash'}
-              >
-                <svg
-                  viewBox="0 0 16 16"
-                  fill="currentColor"
-                  className="h-3.5 w-3.5"
-                  aria-hidden="true"
-                >
-                  <path d="M6.5 1.75a.25.25 0 01.25-.25h2.5a.25.25 0 01.25.25V3h-3V1.75zm4.5 0V3h2.25a.75.75 0 010 1.5H2.75a.75.75 0 010-1.5H5V1.75C5 .784 5.784 0 6.75 0h2.5C10.216 0 11 .784 11 1.75zM4.496 6.675a.75.75 0 10-1.492.15l.66 6.6A1.75 1.75 0 005.41 15h5.178a1.75 1.75 0 001.746-1.577l.66-6.6a.75.75 0 00-1.492-.149l-.66 6.6a.25.25 0 01-.249.226H5.41a.25.25 0 01-.249-.226l-.66-6.6z" />
-                </svg>
-                {inTrash ? 'Delete permanently' : 'Move to Trash'}
-              </button>
-            )}
           </div>
-          {/* LUM-0258: filing lives in the header, not tucked inside one
-              playback tab, so it is reachable no matter which tab is open.
-              This is where tags come from — there is no separate manage-tags
-              screen to visit first, because a filing system nobody fills in
-              is how these features normally die. */}
-          {id && !inTrash && (
-            <div className="flex flex-wrap items-center gap-3">
-              <MeetingOrganisation meetingId={id} />
-            </div>
-          )}
           {recordingPhase === 'paused' ||
           recordingPhase === 'finalizing' ||
           recordingPhase === 'failed' ? (
@@ -539,9 +523,14 @@ export function SessionDetail() {
               {finalizationError || recordingPhaseHint[recordingPhase]}
             </output>
           ) : null}
-          {/* Overview bar — the session's key properties as a scannable glass
-              strip, carrying the bento language onto the reading surface. */}
-          <div className="glass mt-1.5 flex flex-wrap items-center gap-x-8 gap-y-3 rounded-2xl px-5 py-3">
+          {/* The meeting's facts and its filing on one line. Filing lives in the
+              header, not inside one tab, so it is reachable from every tab
+              (LUM-0258); it shares the facts line so it costs no row of its
+              own (LUM-0302). */}
+          <div
+            className="flex flex-wrap items-center gap-x-5 gap-y-2 text-xs"
+            style={{ color: 'var(--lumen-text-secondary)' }}
+          >
             <OverviewStat label={isLive ? 'Started' : 'Recorded'}>
               <span style={{ color: 'var(--lumen-text-secondary)' }}>
                 {formatSessionDate(session.createdAt)}
@@ -578,6 +567,28 @@ export function SessionDetail() {
                 <ParticipantAvatars meetingId={id ?? null} />
               </OverviewStat>
             ) : null}
+            <div className="ml-auto flex flex-wrap items-center gap-3">
+              {id && !inTrash && <MeetingOrganisation meetingId={id} />}
+              {!isLive && (
+                <button
+                  type="button"
+                  onClick={() => setShowDeleteConfirm(true)}
+                  aria-label={inTrash ? 'Delete permanently' : 'Move to Trash'}
+                  title={inTrash ? 'Delete permanently' : 'Move to Trash'}
+                  className="lumen-danger-hover inline-flex h-7 w-7 items-center justify-center rounded-lg"
+                  style={{ color: 'var(--lumen-text-tertiary)' }}
+                >
+                  <svg
+                    viewBox="0 0 16 16"
+                    fill="currentColor"
+                    className="h-3.5 w-3.5"
+                    aria-hidden="true"
+                  >
+                    <path d="M6.5 1.75a.25.25 0 01.25-.25h2.5a.25.25 0 01.25.25V3h-3V1.75zm4.5 0V3h2.25a.75.75 0 010 1.5H2.75a.75.75 0 010-1.5H5V1.75C5 .784 5.784 0 6.75 0h2.5C10.216 0 11 .784 11 1.75zM4.496 6.675a.75.75 0 10-1.492.15l.66 6.6A1.75 1.75 0 005.41 15h5.178a1.75 1.75 0 001.746-1.577l.66-6.6a.75.75 0 00-1.492-.149l-.66 6.6a.25.25 0 01-.249.226H5.41a.25.25 0 01-.249-.226l-.66-6.6z" />
+                  </svg>
+                </button>
+              )}
+            </div>
           </div>
         </div>
 
@@ -627,7 +638,7 @@ export function SessionDetail() {
         </div>
       </div>
 
-      <div className="mt-6 flex min-h-0 flex-1 gap-4 overflow-hidden">
+      <div className="mt-3 flex min-h-0 flex-1 gap-4 overflow-hidden">
         {/* Main tab content */}
         <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
           {/* Tab content — recap stays mounted (hidden off-tab) so summary pipeline UI survives tab switches */}
@@ -880,6 +891,34 @@ function EchoTab({
     [finalSegments, terminalVisibleSpeakerIds]
   );
 
+  // The speakers, the insights and the line count share the transcript's own header row
+  // (LUM-0302): three stacked rows left a 960×640 window two transcript lines. Compact on the
+  // reading surface (LUM-0092): the full instructional hint and the "needs a name" repair block
+  // belong in Speaker Studio; here one fixed-height nameable speaker rail stays put while
+  // recognition changes, so the transcript never shifts during live capture.
+  const toolbar =
+    meetingId && (isLive || speakers.length > 0) ? (
+      <div className="flex min-w-0 flex-1 items-center gap-2">
+        <div className="min-w-0 flex-1">
+          <SpeakerManagementPanel
+            meetingId={meetingId}
+            speakers={speakers}
+            compact
+            {...(!isLive ? { segments: finalSegments } : {})}
+          />
+        </div>
+        {!isLive ? (
+          <ConversationAnalyticsPanel
+            analytics={analytics}
+            nameFor={(sid) => conversationInsightSpeakerName(sid, speakerMap, speakerOrder)}
+            colorFor={(sid) =>
+              speakerColor(sid, speakerOrder).lineStyle.color ?? 'var(--lumen-text-tertiary)'
+            }
+          />
+        ) : null}
+      </div>
+    ) : null;
+
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-2 overflow-hidden">
       {liveQuotaNotice ? (
@@ -887,36 +926,8 @@ function EchoTab({
           <LiveCaptionsQuotaBanner message={liveQuotaNotice} />
         </div>
       ) : null}
-      {meetingId && (isLive || speakers.length > 0) ? (
-        <section
-          className={isLive ? 'min-h-[2.25rem] shrink-0' : 'shrink-0 space-y-2'}
-          aria-label="Transcript header"
-        >
-          {/* Compact on the reading surface (LUM-0092): the full instructional
-              hint + the "needs a name" repair block belong in Speaker Studio;
-              here we keep one fixed-height nameable speaker rail. The prior
-              active-speaker row mounted/unmounted as recognition changed and
-              shifted the entire transcript during live capture. */}
-          <SpeakerManagementPanel
-            meetingId={meetingId}
-            speakers={speakers}
-            compact
-            {...(!isLive ? { segments: finalSegments } : {})}
-          />
-          {!isLive ? (
-            <ConversationAnalyticsPanel
-              analytics={analytics}
-              nameFor={(sid) => conversationInsightSpeakerName(sid, speakerMap, speakerOrder)}
-              colorFor={(sid) =>
-                speakerColor(sid, speakerOrder).lineStyle.color ?? 'var(--lumen-text-tertiary)'
-              }
-            />
-          ) : null}
-        </section>
-      ) : null}
       <section
-        className="flex min-h-0 flex-1 flex-col overflow-hidden border-t pt-1 lumen-mount-rise"
-        style={{ borderColor: 'var(--lumen-glass-border)' }}
+        className="flex min-h-0 flex-1 flex-col overflow-hidden lumen-mount-rise"
         aria-label="Transcript content"
       >
         <LiveTranscript
@@ -934,6 +945,7 @@ function EchoTab({
           cloudLastSyncedAtUnixMs={cloudLastSyncedAtUnixMs ?? null}
           enableLineSpeakerCorrection
           compactChrome
+          toolbar={toolbar}
         />
       </section>
     </div>
@@ -1620,19 +1632,107 @@ function PlaybackTab({
   );
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-hidden">
+    <div className="flex min-h-0 flex-1 flex-col gap-2 overflow-hidden">
       <section className="shrink-0 space-y-4" aria-label="Session audio player">
-        <div ref={playbackHotkeyScopeRef} className="glass rounded-2xl p-5 space-y-5 outline-none">
-          <div className="flex items-center justify-between">
-            <div>
-              <h2 className="text-sm font-semibold" style={{ color: 'var(--lumen-text-primary)' }}>
-                Audio Playback
-              </h2>
-              <p className="text-xs" style={{ color: 'var(--lumen-text-muted)' }}>
-                Space: Play/Pause • ←/→: 5s seek
-              </p>
-            </div>
-            <div className="flex items-center gap-2">
+        <div
+          ref={playbackHotkeyScopeRef}
+          className="glass rounded-2xl space-y-2 px-4 py-3 outline-none"
+        >
+          {/* One control row (LUM-0302): the tab already names the player and the shortcuts live in
+              the buttons' tooltips, so the player spends two rows, not five, above its transcript. */}
+          <h2 className="sr-only">Audio playback</h2>
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+            {audioSrc && !playbackUnavailable && !loading ? (
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  onClick={togglePlay}
+                  title={`${isPlaying ? 'Pause' : 'Play'} (Space; ← and → seek 5 s)`}
+                  className="inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-medium lumen-interactive-hover"
+                  style={{ color: 'var(--lumen-text-primary)' }}
+                >
+                  {isPlaying ? (
+                    <svg
+                      viewBox="0 0 20 20"
+                      fill="currentColor"
+                      className="h-3.5 w-3.5"
+                      aria-hidden="true"
+                    >
+                      <path d="M5.75 4A1.75 1.75 0 004 5.75v8.5C4 15.216 4.784 16 5.75 16h.5A1.75 1.75 0 008 14.25v-8.5A1.75 1.75 0 006.25 4h-.5zm8 0A1.75 1.75 0 0012 5.75v8.5c0 .966.784 1.75 1.75 1.75h.5A1.75 1.75 0 0016 14.25v-8.5A1.75 1.75 0 0014.25 4h-.5z" />
+                    </svg>
+                  ) : (
+                    <svg
+                      viewBox="0 0 20 20"
+                      fill="currentColor"
+                      className="h-3.5 w-3.5"
+                      aria-hidden="true"
+                    >
+                      <path d="M6.5 4.25A1.25 1.25 0 004.625 5.33v9.34A1.25 1.25 0 006.5 15.75l8-4.67a1.25 1.25 0 000-2.16l-8-4.67z" />
+                    </svg>
+                  )}
+                  <span>{isPlaying ? 'Pause' : 'Play'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => seekSentence(-1)}
+                  className="inline-flex items-center rounded-lg px-2 py-1.5 lumen-interactive-hover"
+                  style={{ color: 'var(--lumen-text-secondary)' }}
+                  aria-label="Previous line"
+                  title="Previous line"
+                >
+                  <svg
+                    viewBox="0 0 20 20"
+                    fill="currentColor"
+                    className="h-3.5 w-3.5"
+                    aria-hidden="true"
+                  >
+                    <path d="M4.75 4a.75.75 0 0 1 .75.75v10.5a.75.75 0 0 1-1.5 0V4.75A.75.75 0 0 1 4.75 4Zm10.5.9a.75.75 0 0 1 0 1.3L9.5 10l5.75 3.8a.75.75 0 0 1-.83 1.25l-6.69-4.42a.75.75 0 0 1 0-1.26l6.69-4.42a.75.75 0 0 1 .83-.05Z" />
+                  </svg>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => seekBy(-10000)}
+                  title="Back 10 seconds"
+                  className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium lumen-interactive-hover"
+                  style={{ color: 'var(--lumen-text-secondary)' }}
+                >
+                  -10s
+                </button>
+                <button
+                  type="button"
+                  onClick={() => seekBy(10000)}
+                  title="Forward 10 seconds"
+                  className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium lumen-interactive-hover"
+                  style={{ color: 'var(--lumen-text-secondary)' }}
+                >
+                  +10s
+                </button>
+                <button
+                  type="button"
+                  onClick={() => seekSentence(1)}
+                  className="inline-flex items-center rounded-lg px-2 py-1.5 lumen-interactive-hover"
+                  style={{ color: 'var(--lumen-text-secondary)' }}
+                  aria-label="Next line"
+                  title="Next line"
+                >
+                  <svg
+                    viewBox="0 0 20 20"
+                    fill="currentColor"
+                    className="h-3.5 w-3.5"
+                    aria-hidden="true"
+                  >
+                    <path d="M15.25 4a.75.75 0 0 0-.75.75v10.5a.75.75 0 0 0 1.5 0V4.75a.75.75 0 0 0-.75-.75ZM4.75 4.9a.75.75 0 0 0 0 1.3L10.5 10l-5.75 3.8a.75.75 0 0 0 .83 1.25l6.69-4.42a.75.75 0 0 0 0-1.26L5.58 4.95a.75.75 0 0 0-.83-.05Z" />
+                  </svg>
+                </button>
+                <span
+                  className="ml-1 text-xs tabular-nums"
+                  style={{ color: 'var(--lumen-text-muted)' }}
+                >
+                  {formatClock(positionMsUi)} / {formatClock(tapeClock.durationMs)}
+                </span>
+              </div>
+            ) : null}
+            <div className="ml-auto flex items-center gap-2">
               <div className="flex items-center gap-1.5">
                 <button
                   type="button"
@@ -1660,7 +1760,7 @@ function PlaybackTab({
                   }}
                   aria-label="Volume"
                   aria-valuetext={`${Math.round((muted ? 0 : volume) * 100)}%`}
-                  className="w-20 accent-current"
+                  className="w-16 accent-current"
                   style={{ color: 'var(--lumen-text-secondary)' }}
                 />
               </div>
@@ -1680,6 +1780,8 @@ function PlaybackTab({
               <button
                 type="button"
                 onClick={() => setShowTranscript((s) => !s)}
+                aria-pressed={showTranscript}
+                title={showTranscript ? 'Hide the transcript' : 'Show the transcript'}
                 className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium lumen-interactive-hover"
                 style={{ color: 'var(--lumen-text-secondary)' }}
               >
@@ -1691,7 +1793,7 @@ function PlaybackTab({
                 >
                   <path d="M3.5 4.75A1.75 1.75 0 015.25 3h9.5A1.75 1.75 0 0116.5 4.75v8.5A1.75 1.75 0 0114.75 15h-3.3l-2.92 2.5a.75.75 0 01-1.23-.57V15h-2.05A1.75 1.75 0 013.5 13.25v-8.5z" />
                 </svg>
-                {showTranscript ? 'Hide Transcript' : 'Show Transcript'}
+                Transcript
               </button>
               {!isLive && meetingId && (
                 <button
@@ -1714,7 +1816,7 @@ function PlaybackTab({
                   >
                     <path d="M8 2v8m0 0 3-3m-3 3L5 7M3 13h10" />
                   </svg>
-                  {exportingAudio ? 'Exporting…' : 'Export Audio'}
+                  {exportingAudio ? 'Exporting…' : 'Export audio'}
                 </button>
               )}
             </div>
@@ -1737,7 +1839,7 @@ function PlaybackTab({
           ) : loading ? (
             <PlaybackLoader progress={decryptProgress} />
           ) : audioSrc ? (
-            <div className="space-y-3 lumen-mount-rise">
+            <div className="space-y-1 lumen-mount-rise">
               {/* explicit autoPlay=false: WebViews must not resume/decoding-prime into audible playback */}
               {/* biome-ignore lint/a11y/useMediaCaption: session audio is raw recording; transcript lives on Transcript tab */}
               <audio
@@ -1772,136 +1874,43 @@ function PlaybackTab({
                 }}
                 onEnded={() => setIsPlaying(false)}
               />
-              <div
-                className="rounded-xl border p-3"
-                style={{ borderColor: 'var(--lumen-glass-border)' }}
-              >
-                <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={togglePlay}
-                    className="inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-medium lumen-interactive-hover"
-                    style={{ color: 'var(--lumen-text-primary)' }}
+              <input
+                type="range"
+                min={0}
+                max={durationMsUi}
+                value={Math.min(Math.max(positionMsUi, 0), durationMsUi)}
+                onChange={(e) => handleSlider(Number(e.target.value))}
+                className="w-full cursor-pointer"
+              />
+              {chapterMarkers.length > 1 && (
+                <div className="mt-1">
+                  <div
+                    className="lumen-chapter-track relative h-4 w-full"
+                    role="presentation"
+                    aria-label="Transcript chapter markers"
                   >
-                    {isPlaying ? (
-                      <svg
-                        viewBox="0 0 20 20"
-                        fill="currentColor"
-                        className="h-3.5 w-3.5"
-                        aria-hidden="true"
-                      >
-                        <path d="M5.75 4A1.75 1.75 0 004 5.75v8.5C4 15.216 4.784 16 5.75 16h.5A1.75 1.75 0 008 14.25v-8.5A1.75 1.75 0 006.25 4h-.5zm8 0A1.75 1.75 0 0012 5.75v8.5c0 .966.784 1.75 1.75 1.75h.5A1.75 1.75 0 0016 14.25v-8.5A1.75 1.75 0 0014.25 4h-.5z" />
-                      </svg>
-                    ) : (
-                      <svg
-                        viewBox="0 0 20 20"
-                        fill="currentColor"
-                        className="h-3.5 w-3.5"
-                        aria-hidden="true"
-                      >
-                        <path d="M6.5 4.25A1.25 1.25 0 004.625 5.33v9.34A1.25 1.25 0 006.5 15.75l8-4.67a1.25 1.25 0 000-2.16l-8-4.67z" />
-                      </svg>
-                    )}
-                    <span>{isPlaying ? 'Pause' : 'Play'}</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => seekSentence(-1)}
-                    className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium lumen-interactive-hover"
-                    style={{ color: 'var(--lumen-text-secondary)' }}
-                    title="Previous sentence"
-                  >
-                    Prev line
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => seekBy(-10000)}
-                    className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium lumen-interactive-hover"
-                    style={{ color: 'var(--lumen-text-secondary)' }}
-                  >
-                    <svg
-                      viewBox="0 0 20 20"
-                      fill="currentColor"
-                      className="h-3.5 w-3.5"
-                      aria-hidden="true"
-                    >
-                      <path d="M9.5 5.75a.75.75 0 00-1.28-.53L4.97 8.47a1.75 1.75 0 000 2.47l3.25 3.25a.75.75 0 101.06-1.06L6.56 10.4h8.19a.75.75 0 000-1.5H6.56l2.72-2.72a.75.75 0 00.22-.53z" />
-                    </svg>
-                    -10s
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => seekBy(10000)}
-                    className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium lumen-interactive-hover"
-                    style={{ color: 'var(--lumen-text-secondary)' }}
-                  >
-                    <svg
-                      viewBox="0 0 20 20"
-                      fill="currentColor"
-                      className="h-3.5 w-3.5"
-                      aria-hidden="true"
-                    >
-                      <path d="M10.5 5.75a.75.75 0 011.28-.53l3.25 3.25a1.75 1.75 0 010 2.47l-3.25 3.25a.75.75 0 11-1.06-1.06l2.72-2.72H5.25a.75.75 0 010-1.5h8.19l-2.72-2.72a.75.75 0 01-.22-.53z" />
-                    </svg>
-                    +10s
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => seekSentence(1)}
-                    className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium lumen-interactive-hover"
-                    style={{ color: 'var(--lumen-text-secondary)' }}
-                    title="Next sentence"
-                  >
-                    Next line
-                  </button>
-                  <span
-                    className="ml-auto text-xs tabular-nums"
-                    style={{ color: 'var(--lumen-text-muted)' }}
-                  >
-                    {formatClock(positionMsUi)} / {formatClock(tapeClock.durationMs)}
-                  </span>
-                </div>
-                <input
-                  type="range"
-                  min={0}
-                  max={durationMsUi}
-                  value={Math.min(Math.max(positionMsUi, 0), durationMsUi)}
-                  onChange={(e) => handleSlider(Number(e.target.value))}
-                  className="w-full cursor-pointer"
-                />
-                {chapterMarkers.length > 1 && (
-                  <div className="mt-2">
-                    <div
-                      className="lumen-chapter-track relative h-4 w-full"
-                      role="presentation"
-                      aria-label="Transcript chapter markers"
-                    >
-                      {chapterMarkers.map((m) => {
-                        const left = Math.min(100, Math.max(0, (m.ms / durationMsUi) * 100));
-                        const tooltip = m.label
-                          ? `${formatClock(m.ms)} — ${m.label}`
-                          : `Jump to ${formatClock(m.ms)}`;
-                        return (
-                          <button
-                            key={`marker-${m.sentenceIndex}-${m.ms}`}
-                            type="button"
-                            onClick={() => seek(m.ms)}
-                            className="lumen-chapter-tick absolute top-1/2 -translate-x-1/2 -translate-y-1/2"
-                            style={{ left: `${left}%` }}
-                            title={tooltip}
-                            aria-label={tooltip}
-                          >
-                            <span className="lumen-chapter-tick-pip" aria-hidden="true" />
-                          </button>
-                        );
-                      })}
-                    </div>
-                    <p className="mt-1 text-[10px]" style={{ color: 'var(--lumen-text-muted)' }}>
-                      {chapterMarkers.length} chapter markers · hover for preview, click to jump
-                    </p>
+                    {chapterMarkers.map((m) => {
+                      const left = Math.min(100, Math.max(0, (m.ms / durationMsUi) * 100));
+                      const tooltip = m.label
+                        ? `${formatClock(m.ms)} — ${m.label}`
+                        : `Jump to ${formatClock(m.ms)}`;
+                      return (
+                        <button
+                          key={`marker-${m.sentenceIndex}-${m.ms}`}
+                          type="button"
+                          onClick={() => seek(m.ms)}
+                          className="lumen-chapter-tick absolute top-1/2 -translate-x-1/2 -translate-y-1/2"
+                          style={{ left: `${left}%` }}
+                          title={tooltip}
+                          aria-label={tooltip}
+                        >
+                          <span className="lumen-chapter-tick-pip" aria-hidden="true" />
+                        </button>
+                      );
+                    })}
                   </div>
-                )}
-              </div>
+                </div>
+              )}
             </div>
           ) : (
             <p className="text-sm" style={{ color: 'var(--lumen-text-muted)' }}>

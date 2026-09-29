@@ -933,7 +933,7 @@ function SessionRecapTabInner({
   }
 
   return (
-    <div className="space-y-4">
+    <div className="space-y-3">
       {error && (
         /* Announced, not silently swapped in: this banner appears asynchronously
            when a pipeline event arrives, and the user may be reading elsewhere.
@@ -981,7 +981,7 @@ function SessionRecapTabInner({
           className="flex items-center gap-1.5 text-xs"
           style={{ color: 'var(--lumen-text-secondary)' }}
         >
-          <span>Template</span>
+          <span className="sr-only">Template</span>
           {settings ? (
             <RecapTemplatePicker
               variant="session"
@@ -1005,9 +1005,11 @@ function SessionRecapTabInner({
             border: '1px solid var(--lumen-glass-border)',
           }}
           aria-expanded={showTuneControls}
+          aria-label="Tune this recap"
+          title="Tune this recap"
           onClick={() => setShowTuneControls((visible) => !visible)}
         >
-          Tune this recap
+          Tune
         </button>
         {showTuneControls ? (
           <label
@@ -1030,10 +1032,39 @@ function SessionRecapTabInner({
         ) : null}
         <button
           type="button"
+          onClick={() => void regenerate()}
+          disabled={summaryPipelineBusy || !settings || recapImpossible}
+          // `disabled:pointer-events-none` suppresses the native tooltip, so the
+          // reason has to be reachable by assistive tech another way. It points
+          // at the visible sentence in the empty state below.
+          {...(hasNoTranscript ? { 'aria-describedby': 'recap-needs-transcript' } : {})}
+          title={
+            recapImpossible
+              ? RECAP_NEEDS_TRANSCRIPT
+              : summaryPipelineBusy
+                ? phase === 'diarizing'
+                  ? 'Processing recording…'
+                  : 'Generating recap…'
+                : actionHint
+          }
+          className="min-h-11 rounded-lg px-3 text-xs font-semibold transition-colors disabled:opacity-50 disabled:pointer-events-none"
+          style={{
+            background: 'var(--lumen-status-info-bg)',
+            color: 'var(--lumen-status-info-text)',
+            border: '1px solid var(--lumen-status-info-border)',
+          }}
+        >
+          {summaryPipelineBusy
+            ? phase === 'diarizing'
+              ? 'Separating speakers…'
+              : 'Generating…'
+            : actionLabel}
+        </button>
+        <button
+          type="button"
           onClick={() => setShowCitations((v) => !v)}
           disabled={summaryPipelineBusy || !summary}
           aria-pressed={showCitations}
-          aria-label={showCitations ? 'Hide timestamp badges' : 'Show timestamp badges'}
           title={showCitations ? 'Hide timestamps' : 'Show timestamps'}
           className="lumen-interactive-hover ml-auto inline-flex min-h-11 items-center justify-center gap-1.5 rounded-lg px-2.5 text-xs font-medium disabled:opacity-40"
           style={{
@@ -1075,7 +1106,7 @@ function SessionRecapTabInner({
               <path d="M6.4 6.4a2 2 0 0 0 2.8 2.8" />
             </svg>
           )}
-          {showCitations ? 'Hide timestamps' : 'Show timestamps'}
+          Timestamps
         </button>
         {versions.length > 1 ? (
           <button
@@ -1126,36 +1157,6 @@ function SessionRecapTabInner({
           ) : (
             'Copy all'
           )}
-        </button>
-        <button
-          type="button"
-          onClick={() => void regenerate()}
-          disabled={summaryPipelineBusy || !settings || recapImpossible}
-          // `disabled:pointer-events-none` suppresses the native tooltip, so the
-          // reason has to be reachable by assistive tech another way. It points
-          // at the visible sentence in the empty state below.
-          {...(hasNoTranscript ? { 'aria-describedby': 'recap-needs-transcript' } : {})}
-          title={
-            recapImpossible
-              ? RECAP_NEEDS_TRANSCRIPT
-              : summaryPipelineBusy
-                ? phase === 'diarizing'
-                  ? 'Processing recording…'
-                  : 'Generating recap…'
-                : actionHint
-          }
-          className="min-h-11 rounded-lg px-3 text-xs font-semibold transition-colors disabled:opacity-50 disabled:pointer-events-none"
-          style={{
-            background: 'var(--lumen-status-info-bg)',
-            color: 'var(--lumen-status-info-text)',
-            border: '1px solid var(--lumen-status-info-border)',
-          }}
-        >
-          {summaryPipelineBusy
-            ? phase === 'diarizing'
-              ? 'Separating speakers…'
-              : 'Generating…'
-            : actionLabel}
         </button>
       </div>
 
@@ -1568,7 +1569,7 @@ function SessionRecapTabInner({
           </button>
         </div>
       ) : summary ? (
-        <div className="space-y-6">
+        <div className="space-y-3">
           {summary.fallbackNotice ? (
             <div
               className="rounded-2xl border px-4 py-3 text-sm leading-relaxed"
@@ -1594,21 +1595,17 @@ function SessionRecapTabInner({
               unchanged — generate a new version to try again.
             </output>
           ) : null}
+          {/* A quiet line rather than a card of its own (LUM-0302): the recap is what this tab
+              is for, so it starts right below the toolbar. */}
           <div
-            className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-xl px-3 py-2 text-xs"
-            style={{
-              background: 'var(--lumen-glass-fill)',
-              border: '1px solid var(--lumen-glass-border)',
-              color: 'var(--lumen-text-muted)',
-            }}
+            className="flex flex-wrap items-center gap-x-2 gap-y-1 px-1 text-[11px]"
+            style={{ color: 'var(--lumen-text-muted)' }}
           >
             <span style={{ color: 'var(--lumen-text-secondary)' }}>
               {activeTemplateRecord?.name ?? 'Recap'}
             </span>
             <span aria-hidden="true">·</span>
             <span>Generated {new Date(summary.createdAt).toLocaleString()}</span>
-            <span aria-hidden="true">·</span>
-            <span>{showCitations ? 'Evidence visible' : 'Evidence hidden'}</span>
             <span aria-hidden="true">·</span>
             <span>
               {versions.length > 1 ? `${versions.length} saved versions` : 'Version saved'}

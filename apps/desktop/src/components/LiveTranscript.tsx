@@ -1,4 +1,5 @@
 import {
+  type ReactNode,
   type WheelEvent,
   useCallback,
   useEffect,
@@ -168,6 +169,12 @@ interface Props {
   enableLineSpeakerCorrection?: boolean;
   /** Hides the inner "Transcript" title when the parent page already shows one. */
   compactChrome?: boolean;
+  /**
+   * Controls shown in the transcript's own header row, before the line count — a meeting's
+   * speakers and insights (LUM-0302), so a saved meeting spends one row, not three, before its
+   * first line. The row keeps its height whether or not anything is in it yet.
+   */
+  toolbar?: ReactNode;
 }
 
 function indexByNormalizedTimeline(
@@ -214,6 +221,7 @@ export function LiveTranscript({
   cloudLastSyncedAtUnixMs = null,
   enableLineSpeakerCorrection = false,
   compactChrome = false,
+  toolbar,
 }: Props) {
   const inFilePlaybackSync = playbackClock != null;
   const hasTranscriptDeepLinkPlayhead =
@@ -1369,12 +1377,14 @@ export function LiveTranscript({
         }
       />
 
-      {!compactChrome || isFollowingLiveRecording || sentenceCount > 0 ? (
+      {toolbar != null || !compactChrome || isFollowingLiveRecording || sentenceCount > 0 ? (
         <div
-          className="flex items-center justify-between border-b px-4 py-2"
+          className={`flex items-center justify-between gap-3 border-b px-4 ${
+            toolbar != null ? 'min-h-[2.75rem] py-1' : 'py-2'
+          }`}
           style={{ borderColor: 'var(--lumen-glass-border)' }}
         >
-          <div className="flex min-w-0 items-center gap-2">
+          <div className="flex min-w-0 flex-1 items-center gap-2">
             {isFollowingLiveRecording ? (
               <span
                 className={`lumen-pill ${recordingPhase === 'recording' ? 'lumen-pill-live' : 'lumen-pill-warn'} text-[9px]`}
@@ -1390,10 +1400,11 @@ export function LiveTranscript({
                 Transcript
               </span>
             ) : null}
+            {toolbar}
           </div>
           {sentenceCount > 0 ? (
             <span
-              className="text-[10px] tabular-nums"
+              className="shrink-0 text-[10px] tabular-nums"
               style={{ color: 'var(--lumen-text-muted)' }}
               /*
                * LUM-0164. The queryable half of the live-region design: a
