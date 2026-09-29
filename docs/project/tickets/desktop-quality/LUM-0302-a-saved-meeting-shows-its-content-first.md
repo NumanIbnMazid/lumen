@@ -187,3 +187,14 @@ button (ticked), its paragraph header and a slice chip (both unticked).
 Confirmation round follow-up: Enter in a chip's rename field no longer also presses the chip it
 hands focus back to (an emptied field reopened), and the blur a browser fires when a save disables
 the field no longer closes it early, so focus returns to the chip after a slow save.
+
+2026-09-30 — Phase 4 (voice library), stacked on phase 1 beside phases 2 and 3. Speaker Studio no
+longer opens with "Reset all voice data" as its loudest control: the reset is a named section at
+the end of the page with the same confirmation; a profile's Delete is a quiet text control that
+opens the same confirmation dialog; and merging waits behind "Same person as another profile? Merge
+them" instead of filling every profile. The page subtitle now says how a voice gets in (naming a
+speaker in any meeting enrols it — `speaker_rename` creates or updates the profile and enrols the
+speaker's stashed prints — so no separate "add a voice" command was needed). Each profile already
+shows its speaking time and session count. Checked in the browser design-QA lane at 1440×900 in
+Daybreak and Midnight, collapsed and expanded. Left for later: listing, on this page, the voices
+from recent meetings that still need a name.
