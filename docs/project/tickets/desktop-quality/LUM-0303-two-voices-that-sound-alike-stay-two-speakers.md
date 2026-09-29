@@ -1,0 +1,74 @@
+# LUM-0303 — Two voices that sound alike stay two speakers
+
+**Status:** Todo
+**Issue:** #448
+**Created:** 2026-09-30
+**Updated:** 2026-09-30
+**Landed:**
+**Owner:** Numan Ibn Mazid
+**Track:** desktop-quality
+**Priority:** P1
+**Type:** bug
+**Related:** LUM-0300, LUM-0299, LUM-0292, LUM-0287
+
+## Problem
+
+Two people whose voices sound alike can end up as one speaker: both people's lines sit under one
+"Speaker N", live and in the saved meeting, and the reader has to split them by hand. It is one
+form of the owner's 2026-09-29 report that "multiple speakers" were wrong in a real meeting of four
+or more people.
+
+Measured on the registered synthetic five-voice fixture in the real desktop binary (driven lane,
+nobody enrolled): voices A and C were saved as one speaker in 5 of 10 runs — 3 of 6 with LUM-0299's
+roster change and 2 of 4 without, so that change is not the cause (its independent review found no
+path from the roster back into grouping). Offline, the embedding model rates A and C as alike as the
+two halves of one real person split in two (group-to-group z 9.5, against 7.4–9.6 for real splits;
+LUM-0300), and whether they merge depends on timing.
+
+## Goals
+
+- Two different people stay two speakers, including when their voices are alike.
+- One person is not split in two to achieve that.
+
+## Scope
+
+### In scope
+
+- Measure the merge rate offline (the evaluator's replay of captured vendor lines with their arrival
+  times, `speaker_engine::live_rows::eval`) and natively (driven lane).
+- Find which step joins the two groups — founding, recognition of short rows, or a later merge
+  (`apps/desktop/src-tauri/src/speaker_engine/row_attribution.rs`, `live_rows/`).
+- Try evidence the runtime does not use yet: local speaker-change evidence, which the evaluator can
+  already feed (`LUMEN_LRA_SEPARATIONS`), and turn-level cues that one voice stopped and another
+  started.
+
+### Out of scope
+
+- Which library name a group gets (LUM-0300); how fast a new voice is labelled (LUM-0299); where
+  turns begin and end (LUM-0292).
+
+## Plan
+
+1. Reproduce offline: count, per pass, when the A and C rows share a group, and which stage put
+   them there.
+2. Measure candidate evidence against the same question on real splits of one person (AMI, the
+   LibriSpeech shapes), so a fix does not trade merges for splits.
+3. Implement with regression tests that fail before the fix; confirm offline and natively.
+
+## Acceptance criteria
+
+1. On the registered fixture, A and C stay separate in at least 9 of 10 native runs.
+2. Saved speaker counts stay at or below the true count on every fixture (no new over-splits).
+3. On the offline benchmark, no leg's final accuracy falls.
+
+## Verification
+
+Offline evaluator legs; native driven-lane runs; focused Rust suites; the speaker harness;
+independent review.
+
+## Notes
+
+2026-09-30 — Opened from PR #447's independent review, which asked for the A/C merge seen in the
+LUM-0299 native runs to be tracked on its own: nobody was enrolled in those runs, so it is a
+grouping problem, not LUM-0300's naming problem. Capabilities: none selected yet; the offline
+evaluator and an independent reviewer are expected.
