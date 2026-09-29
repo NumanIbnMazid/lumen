@@ -1,10 +1,12 @@
 // @vitest-environment happy-dom
 /**
  * LUM-0295: while a recording is live, the engine names rows that are already
- * on screen, usually after newer finals have arrived. The live poll used to
- * read from the newest cursor the store had seen, which those newer finals had
- * already lifted past the change, so the name stayed invisible until an
- * unrelated full refresh (measured: 25 s for the first names of a meeting).
+ * on screen. It stamps the name just before it takes the transcript's write
+ * lock, while a new row is stamped inside it, so a live poll can return a newer
+ * row before a name stamped earlier lands — and a poll that reads from the
+ * newest cursor then skips that name until an unrelated full refresh. The
+ * recording window is also built hidden, and its live poll must start once it
+ * is shown (measured in the real app: first names waited 25 s).
  */
 import { act } from 'react';
 import { type Root, createRoot } from 'react-dom/client';
@@ -26,6 +28,9 @@ interface Row {
   created_at: number;
 }
 
+/** Each test reads its own meeting, so no test inherits another's store. */
+let meetingId = 'live-read-meeting-0';
+let seq = 0;
 /** The live buffer as the backend holds it. */
 const backend: Row[] = [];
 const sinceCursors: number[] = [];
@@ -36,6 +41,7 @@ vi.mock('@tauri-apps/api/core', () => ({
     if (cmd === 'get_transcript_segments')
       return Promise.resolve(backend.map((row) => ({ ...row })));
     if (cmd === 'get_transcript_segments_since') {
+      if (args?.meeting_id !== meetingId) return Promise.resolve([]);
       const cursor = Number(args?.cursor_ms ?? 0);
       sinceCursors.push(cursor);
       // The live buffer's own filter (`snapshot_segments_since`).
@@ -71,8 +77,8 @@ import { useTranscriptFinals } from './useTranscript.js';
 
 function row(index: number, createdAt: number): Row {
   return {
-    id: `live-row-${index}`,
-    meeting_id: 'live-read-meeting',
+    id: `${meetingId}-row-${index}`,
+    meeting_id: meetingId,
     start_ms: index * 1_000,
     end_ms: index * 1_000 + 800,
     text: `Synthetic line ${index}.`,
@@ -85,8 +91,14 @@ function row(index: number, createdAt: number): Row {
   };
 }
 
+/** What `transcript-segment` really carries: no `created_at`, no speaker stamp. */
+function shipped(r: Row) {
+  const { created_at: _c, speaker_updated_at: _u, speaker_update_reason: _r, ...rest } = r;
+  return rest;
+}
+
 function Probe({ live }: { live: boolean }) {
-  const finals = useTranscriptFinals('live-read-meeting', { isActive: live });
+  const finals = useTranscriptFinals(meetingId, { isActive: live });
   return (
     <div>
       {finals.map((segment) => (
@@ -110,6 +122,8 @@ let container: HTMLDivElement;
 let root: Root;
 
 beforeEach(() => {
+  seq += 1;
+  meetingId = `live-read-meeting-${seq}`;
   backend.length = 0;
   sinceCursors.length = 0;
   listenHandlers.clear();
@@ -123,51 +137,44 @@ afterEach(() => {
   container.remove();
 });
 
-function speakerOf(id: string): string | null | undefined {
-  return container.querySelector<HTMLElement>(`[data-row-id="${id}"]`)?.dataset.speaker;
+function speakerOf(index: number): string | null | undefined {
+  return container.querySelector<HTMLElement>(`[data-row-id="${meetingId}-row-${index}"]`)?.dataset
+    .speaker;
 }
 
-async function attributeAfterANewerFinal(): Promise<void> {
-  // A first line is on screen, still waiting for its speaker.
+function name(index: number, stampMs: number) {
+  const target = backend.find((r) => r.id === `${meetingId}-row-${index}`);
+  if (!target) throw new Error(`missing row ${index}`);
+  target.speaker_id = 'cluster-a';
+  target.speaker_updated_at = stampMs;
+  target.speaker_update_reason = 'local_row_attribution';
+}
+
+it('shows a name stamped just before a newer row that a poll already returned', async () => {
   backend.push(row(1, 1_000));
+  act(() => root.render(<Probe live />));
   await flush(20);
-  expect(speakerOf('live-row-1')).toBe('none');
-  // A newer final arrives through the event channel…
+  expect(speakerOf(1)).toBe('none');
+
   const newer = row(2, 3_000);
   backend.push(newer);
-  act(() => fire('transcript-segment', { ...newer }));
-  expect(speakerOf('live-row-2')).toBe('none');
-  // …and the engine then names the first line, stamped a moment *before* that
-  // final's creation time, as the forward-only clock allows.
-  const first = backend[0];
-  if (!first) throw new Error('missing first row');
-  first.speaker_id = 'cluster-a';
-  first.speaker_updated_at = 2_500;
-  first.speaker_update_reason = 'local_row_attribution';
-}
+  act(() => fire('transcript-segment', shipped(newer)));
+  await flush(500); // a live poll completes and returns the newer row
+  expect(sinceCursors.length).toBeGreaterThan(0);
 
-it('shows a live name the engine gave a line after newer lines arrived', async () => {
-  act(() => root.render(<Probe live />));
-  await attributeAfterANewerFinal();
-  // One live poll interval (400 ms), with nothing else happening.
+  // The engine stamped the first row's name before the newer row was written.
+  name(1, 2_500);
   await flush(500);
 
-  expect(speakerOf('live-row-1')).toBe('cluster-a');
-  // Read from just below the last completed read, not from the newest final.
-  expect(Math.min(...sinceCursors)).toBeLessThan(2_500);
+  expect(speakerOf(1)).toBe('cluster-a');
 });
 
-it('keeps the saved-transcript poll on the newest cursor', async () => {
+it('a saved transcript polls from exactly the newest cursor it has read', async () => {
+  backend.push(row(1, 1_000), row(2, 3_000));
   act(() => root.render(<Probe live={false} />));
-  backend.push(row(1, 1_000));
-  await flush(20);
-  const saved = row(2, 3_000);
-  backend.push(saved);
-  act(() => fire('transcript-segment', { ...saved }));
   await flush(5_200);
 
-  expect(sinceCursors.length).toBeGreaterThan(0);
-  expect(sinceCursors.every((cursor) => cursor >= 1_000)).toBe(true);
+  expect(sinceCursors).toEqual([3_000]);
 }, 10_000);
 
 it('starts the live poll when a window built hidden is shown (the recording window)', async () => {
@@ -181,14 +188,11 @@ it('starts the live poll when a window built hidden is shown (the recording wind
     backend.push(row(1, 1_000));
     act(() => root.render(<Probe live />));
     await flush(20);
-    const first = backend[0];
-    if (!first) throw new Error('missing first row');
-    first.speaker_id = 'cluster-a';
-    first.speaker_updated_at = 1_500;
-    first.speaker_update_reason = 'local_row_attribution';
+    name(1, 1_500);
     await flush(500);
     // Hidden: no poll ran, so the name is not on screen yet.
     expect(sinceCursors).toHaveLength(0);
+    expect(speakerOf(1)).toBe('none');
 
     visibility = 'visible';
     act(() => {
@@ -197,7 +201,7 @@ it('starts the live poll when a window built hidden is shown (the recording wind
     await flush(500);
 
     expect(sinceCursors.length).toBeGreaterThan(0);
-    expect(speakerOf('live-row-1')).toBe('cluster-a');
+    expect(speakerOf(1)).toBe('cluster-a');
   } finally {
     // biome-ignore lint/performance/noDelete: restore the prototype getter
     delete (document as unknown as Record<string, unknown>).visibilityState;
