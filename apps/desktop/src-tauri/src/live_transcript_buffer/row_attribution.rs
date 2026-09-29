@@ -556,6 +556,58 @@ mod tests {
     }
 
     #[test]
+    fn two_short_attributor_fragments_wait_for_more_speech() {
+        // Two sub-second lines that merely agree have said nothing yet: numbered, or saved as a
+        // participant, they would invent one. They wait until the speaker has the attributor's
+        // founding amount of speech, and are then numbered at once.
+        let b = LiveTranscriptBuffer::new("m".into());
+        b.set_local_first(true);
+        b.enable_row_attribution();
+        let (first, _) = b.push_final_segment(0, 400, "yeah".into(), None, None, None);
+        let (second, _) = b.push_final_segment(3_000, 3_400, "right".into(), None, None, None);
+        let sid = attributor_speaker_on(&b, &[first.id, second.id]);
+        assert_eq!(roster_source(&b, &sid), "provisional");
+        let saved = crate::db::transcript_document::transcript_json_from_live_buffer_with_budget(
+            &b, "test", 20,
+        )
+        .unwrap()
+        .expect("a document");
+        let speaker = saved.speakers.iter().find(|s| s.id == sid).expect("saved");
+        assert_eq!(
+            speaker.match_source, "provisional",
+            "not saved as a participant"
+        );
+
+        let (longer, _) =
+            b.push_final_segment(5_000, 7_000, "and one more".into(), None, None, None);
+        // The line continues the speaker's turn, so it shows their speaker at commit.
+        assert_eq!(longer.speaker_id.as_deref(), Some(sid.as_str()));
+        assert_eq!(roster_source(&b, &sid), "unknown");
+    }
+
+    #[test]
+    fn a_numbered_attributor_speaker_keeps_its_number_when_a_line_is_moved_onto_it() {
+        // Once shown, a number is not taken away: a reader moving a line onto the speaker writes a
+        // reason the attributor did not, but the speaker was already promoted.
+        let b = LiveTranscriptBuffer::new("m".into());
+        b.set_local_first(true);
+        b.enable_row_attribution();
+        let (row, _) = b.push_final_segment(0, 2_400, "hello there".into(), None, None, None);
+        let (moved, _) = b.push_final_segment(3_000, 3_600, "and this".into(), None, None, None);
+        let sid = attributor_speaker_on(&b, &[row.id]);
+        assert_eq!(roster_source(&b, &sid), "unknown");
+        assert!(b.assign_segment_speaker(&moved.id, &sid, "manual_sentence_assign"));
+        assert_eq!(roster_source(&b, &sid), "unknown");
+        let saved = crate::db::transcript_document::transcript_json_from_live_buffer_with_budget(
+            &b, "test", 20,
+        )
+        .unwrap()
+        .expect("a document");
+        let speaker = saved.speakers.iter().find(|s| s.id == sid).expect("saved");
+        assert_eq!(speaker.match_source, "unknown", "saved as a participant");
+    }
+
+    #[test]
     fn committed_rows_reach_the_attributor_without_a_grid_speaker() {
         let (b, ids) = buffer_with_rows();
         let commits = b.take_row_attribution_commits();
