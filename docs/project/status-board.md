@@ -247,6 +247,7 @@ this queue true at once.
 
 | Ticket | Title | Track | Priority | Issue |
 | --- | --- | --- | --- | --- |
+| [LUM-0298](./tickets/desktop-quality/LUM-0298-managed-recaps-stop-at-the-output-limit.md) | Recaps of managed meetings stop at the model's output limit (measured: the default recap model spends its whole budget on hidden reasoning and takes 80–130 s; a reported real meeting timed out) | desktop-quality | P0 | #436 |
 | [LUM-0295](./tickets/desktop-quality/LUM-0295-name-the-first-speakers-in-seconds.md) | Name the first speakers within seconds, not half a minute (cause measured: the engine names a line in ~1 s but live captions only see it after an unrelated relabel) | desktop-quality | P1 | #430 |
 | [LUM-0294](./tickets/desktop-quality/LUM-0294-live-captions-keep-up-with-the-newest-line.md) | Live captions keep up with the newest line, and waiting lines stop repeating their label (found in LUM-0287's native acceptance: the recording window stops following about 8 s in) | desktop-quality | P1 | #429 |
 | [LUM-0285](./tickets/desktop-quality/LUM-0285-a-host-led-call-absorbs-a-participant.md) | Two brief speakers merge on a degraded host-led call (located: the dominant speaker is not the attractor — two low-observation clusters collapse into each other) | desktop-quality | P1 | #403 |
@@ -393,6 +394,7 @@ this queue true at once.
 
 | Ticket | Title | Track | Priority | Issue |
 | --- | --- | --- | --- | --- |
+| [LUM-0301](./tickets/desktop-quality/LUM-0301-recaps-on-the-eu-gateway-fail-with-the-default-model.md) | Recaps on the EU gateway fail with the default model (the EU host answers "model gpt-5-nano is not supported"; found while measuring LUM-0298) | desktop-quality | P2 | #441 |
 | [LUM-0299](./tickets/desktop-quality/LUM-0299-a-new-voice-gets-its-own-speaker-label-within-seconds.md) | A new voice gets its own speaker label within seconds (native run 7: a new speaker read "Unknown speaker" ~14 s while the roster kept its group provisional; a reported 4+-person meeting struggled with every new voice) | desktop-quality | P0 | #437 |
 | [LUM-0300](./tickets/desktop-quality/LUM-0300-a-voice-library-name-goes-only-on-its-owners-voice.md) | A voice-library name goes only on its owner's voice (a reported real meeting named library people on other voices; held-out runs show an unenrolled voice under an enrolled name for seconds) | desktop-quality | P0 | #438 |
 | [LUM-0230](./tickets/desktop-quality/LUM-0230-live-meeting-findings-2026-08-19.md) | The eight live-meeting findings, and where each one lives (index only — no scope of its own) | desktop-quality | P1 | #292 |

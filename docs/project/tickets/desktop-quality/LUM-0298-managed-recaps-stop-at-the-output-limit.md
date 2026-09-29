@@ -1,0 +1,137 @@
+# LUM-0298 — Recaps of managed meetings stop at the model's output limit
+
+**Status:** In Progress
+**Issue:** #436
+**Created:** 2026-09-27
+**Updated:** 2026-09-30
+**Landed:**
+**Owner:** Numan Ibn Mazid
+**Track:** desktop-quality
+**Priority:** P0
+**Type:** bug
+**Related:** LUM-0287, LUM-0125, LUM-0140
+
+## Problem
+
+During native desktop acceptance of the live speaker work (LUM-0287, runs 5–9 on 2026-09-26 and
+2026-09-27), the recap never completed for a managed meeting. Every run recorded the registered
+five-voice synthetic fixture (about 80 seconds of speech, sessions of one to three minutes) through
+the managed route on the local stack:
+
+- Runs 5, 7 and 9 (two meetings in run 9): the recap model stopped at its output limit before
+  finishing (`finish_reason=length`). In run 9 the desktop's repair attempt stopped at the limit
+  too. The app then says "Recap incomplete: the model stopped at its output limit before finishing,
+  so there is no complete recap to save."
+- Run 8: the recap request ended with HTTP 502 (`llm_upstream_failed`) after 240 seconds.
+- Run 6 logged no recap outcome.
+
+The recap asks for at most 16,384 output tokens (the desktop's `assemblyai_gateway_recap.rs` and
+the API's `RECAP_MAX_TOKENS`). A recap of a one-to-three-minute meeting needs a small fraction of
+that, so reaching the limit points at the request or the model, not the meeting's length. Each
+`/recap` call took 67–114 seconds.
+
+**User impact:** a managed user gets no recap for a short meeting, and the message reads as if the
+meeting were too long.
+
+**Owner report, 2026-09-29:** "most of the time the auto summarization after record end fails to
+generate summary, then I need to regenerate it manually" — the most important defect in that day's
+real-meeting test. That meeting's recap (about 33 minutes, local stack) ended with HTTP 502
+`llm_upstream_failed`, "llm gateway timed out after 120s". Raised to P0.
+
+## Goals
+
+A managed recap completes for the registered fixture meeting, and an answer that really is cut off
+still fails closed with a clear message.
+
+## Scope
+
+### In scope
+
+- Find out why the model spends its whole output budget: which recap model the managed route uses,
+  the response's token usage (including any hidden reasoning tokens), and what a truncated answer
+  contains.
+- Fix the cause — model choice or its reasoning settings, the token budget, or the prompt and
+  template — as the evidence says.
+- A regression test at the narrowest layer that reproduces it, and a native check.
+
+### Out of scope
+
+- Recap content quality (LUM-0140, LUM-0172, LUM-0173).
+- Other models' response-format compatibility (LUM-0125).
+
+## Plan
+
+1. Read the managed recap model and its settings on the local stack. Replay one fixture recap
+   request directly against the gateway and record the token usage and finish reason.
+2. Decide the fix from that evidence and implement it with a test.
+3. Native lane: record the fixture on the managed route and confirm the recap completes.
+
+## Acceptance criteria
+
+1. On the native lane, the registered fixture meeting gets a complete recap on the managed route.
+2. An answer cut off at the output limit is still refused with a clear message.
+3. The cause is recorded here with the measurement behind it.
+
+## Verification
+
+A unit or integration test for the cause; a native run with the registered fixture;
+`pnpm ci:parity` before merge.
+
+## Cause (measured 2026-09-29)
+
+The managed recap model is `gpt-5-nano` (the plan default in `packages/billing-core/src/catalog.ts`).
+It is a reasoning model: before writing, it spends hidden "reasoning" tokens, and those count against
+the same 16,384-token output budget and take time. The request never says how much to reason, so the
+model uses its default (medium) effort.
+
+Measured by sending the desktop's own managed recap request (smart recap template, standard detail,
+the prompt files on main) straight to the AssemblyAI LLM Gateway, the way `apps/api` sends it:
+
+| Setting | Short fixture (81 s, 20 lines) | AMI ES2004a (17 min, 765 lines) |
+|---|---|---|
+| Current (no effort set) | 99–130 s; 12,544–16,384 hidden tokens; **2 of 3 runs empty at the limit** | 83–103 s; 9,344–13,312 hidden tokens |
+| `reasoning_effort: low` | 18–21 s; 832–1,344 hidden tokens; complete | 16–18 s; 768–896 hidden tokens; complete |
+| `reasoning_effort: minimal` | 9–12 s; no hidden tokens; complete | 12–13 s; no hidden tokens; complete |
+
+So a short meeting can spend the entire budget reasoning and return nothing (the "stopped at its
+output limit" message), and any meeting takes 80–130 s, which is at or past the API's 120-second
+gateway deadline — the owner's 502.
+
+Quality check on the public AMI meeting (its facts are known): `low` stated the price and cost
+correctly, invented no action items and said plainly that no decision was made, like the current
+setting. `minimal` invented an action item, confused the price, and in two of four runs wrote key
+timestamps past the end of the meeting (1,980 s, 5,580 s and 12,360 s in a ~1,050 s meeting), which
+the desktop's validator rejects. `low` did that once in four runs (one key timestamp); the desktop's
+one bounded repair handles it.
+
+Other models on the same request: `gpt-5-mini` behaves the same way (51 s and 4,736 hidden tokens by
+default, 20 s at `low`); `gpt-5.2` already reasons by default at "none" (17 s, no hidden tokens) and
+rejects `reasoning_effort` together with the recap's temperature 0.25. Chat uses
+`gemini-2.5-flash-lite`, which does not reason by default.
+
+## Decision
+
+Ask the models that reason by default (`gpt-5`, `gpt-5-mini`, `gpt-5-nano`) for `low` effort, in the
+API's managed recap and chat requests and in the desktop's direct (own-key) gateway path. Leave every
+other model's request unchanged. In the API, if the gateway rejects the setting, the request is
+retried once without it; the desktop's own-key path has no such fallback, which is acceptable
+because all three models were measured to accept `low` on the US gateway (gpt-5 took 41 s at `low` on
+the short fixture — slower, but complete). The output budget, the timeouts and the desktop's recap
+validation stay as they are: a recap that really runs out still fails closed with the existing
+message.
+
+Found along the way, not changed here: the EU gateway answers "model … is not supported" for
+`gpt-5-nano` and `gpt-5-mini`, with or without the setting, so an own-key user on the EU region with
+the default model cannot get a recap at all. Tracked in LUM-0301 (#441).
+
+## Notes
+
+2026-09-27 — Opened from LUM-0287's native acceptance (run journal, entry 2026-09-27 07:30Z).
+Capabilities: none selected yet.
+
+2026-09-30 — In Progress on branch `fix/lum-0298-recap-reasoning`. Cause measured with a run-local
+probe against the real gateway (registered synthetic fixture and the public AMI meeting only; no
+private meeting text). Capabilities: no skill loaded — the change is a request parameter in existing
+provider code, and the claude-api skill does not apply (the recap models here are OpenAI and Gemini
+models behind the AssemblyAI gateway). The AssemblyAI gateway documentation confirmed
+`reasoning_effort` is supported for GPT-5 models. An independent reviewer agent before merge.

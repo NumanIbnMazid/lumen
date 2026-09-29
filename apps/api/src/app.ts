@@ -98,7 +98,12 @@ import { ApiCallRecorder, safeRequestId } from './observability/recorder.js';
 import { defaultReportSink } from './observability/report-log.js';
 import type { BatchTranscriber } from './providers/batch.js';
 import { provisionLive } from './providers/live-provisioning.js';
-import type { LlmChatRequest, LlmGateway, LlmMessage } from './providers/llm.js';
+import {
+  type LlmChatRequest,
+  type LlmGateway,
+  type LlmMessage,
+  defaultReasoningEffort,
+} from './providers/llm.js';
 import { SpeechmaticsBatchAdapter } from './providers/registry.js';
 import type { SpeechmaticsTokenMinter } from './providers/speechmatics.js';
 import { createRateLimiter } from './rate-limit.js';
@@ -3343,6 +3348,10 @@ async function proxyAi(
     temperature: kind === 'recap' ? 0.25 : 0.3,
   };
   if (kind === 'recap') llmRequest.responseFormat = { type: 'json_object' };
+  // A model that reasons by default otherwise spends the budget and the
+  // gateway deadline thinking before it writes (LUM-0298).
+  const reasoningEffort = defaultReasoningEffort(model);
+  if (reasoningEffort) llmRequest.reasoningEffort = reasoningEffort;
   let result: Awaited<ReturnType<AppDeps['llm']['chat']>>;
   try {
     result = await deps.llm.chat(llmRequest);
