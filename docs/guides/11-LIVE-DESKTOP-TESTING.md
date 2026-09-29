@@ -764,7 +764,10 @@ heard so far is re-grouped about once a second. What an operator should see:
   (LUM-0296). A shown speaker changes only when three passes in a row agree (six
   once the line is 15 s old), going back to a speaker the line already showed
   takes six, and a speaker is taken away only after five passes in a row find
-  nobody with the line's audio in hand. Names should not flip or blink; a line
+  nobody with the line's audio in hand; a line that lost its speaker gets one
+  back like a first show. A line whose proposed speaker keeps changing stays
+  `Unknown speaker` until three passes agree, or until Stop — that is the rule
+  working, not LUM-0295 or LUM-0299. Names should not flip or blink; a line
   that swings between two speakers is LUM-0296 returning. A name the engine
   corrects carries the small auto-corrected mark.
 - One enrolled person appears once in the speaker list, even when their voice

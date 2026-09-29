@@ -31,7 +31,8 @@ speakers for up to 25 seconds.
 ## Goals
 
 A live line shows a name only once the engine is sure enough of it, and a name, once shown, changes
-only for a real correction — never back and forth. The saved transcript is unchanged.
+only for a real correction — never back and forth. The Stop pass is unchanged; a line it cannot
+place and never heard keeps what it showed live, which under these rules is more often nobody.
 
 ## Scope
 
@@ -90,6 +91,30 @@ Rejected: waiting 4 passes (changes −56% but median time 3.6 s); stickier chan
 only −8%). Of wrong first names under the previous rules, about 40% were corrected within 2 s,
 25% within 4 s and 35% after more than 8 s.
 
+## Reproduced with the committed evaluator (2026-09-30)
+
+The benchmark scripts behind the table above were lost with a temporary folder, so the evaluator now
+counts returns and wrong first names itself (`live_rows::eval`, `Score::returns` and
+`Score::wrong_first_rows`). Re-run on the six AMI legs that survive (Soniox, Speechmatics and
+ElevenLabs lines, with and without an enrolled library; the native-run legs are gone), live
+accuracy, first-name time and churn, previous rules against shipped ones:
+
+| AMI leg | Median first name | Live correct | Wrong first names | Changes |
+|---|---|---|---|---|
+| Soniox, library | 0.7 s → 2.5 s | 85.5% → 83.0% | 3 → 3 | 3 → 3 |
+| Soniox, none | 0.7 s → 2.5 s | 82.7% → 80.4% | 6 → 6 | 3 → 3 |
+| Speechmatics, library | 0.8 s → 2.6 s | 81.0% → 78.8% | 19 → 14 | 28 → 20 |
+| Speechmatics, none | 0.8 s → 2.6 s | 76.7% → 74.5% | 25 → 23 | 28 → 18 |
+| ElevenLabs, library/none | 0.05 s → 2.0 s | 85.2% → 82.0% | 1 → 1 | 0 → 0 |
+
+Final accuracy is identical on every leg. On this real meeting the wait pays off only on
+Speechmatics' word-sized lines; on Soniox and ElevenLabs it is two seconds of `Unknown speaker` with no
+fewer wrong or changing names, and live accuracy falls by the time lines wait. A first show after 2
+agreeing passes (changes still sticky) keeps most of the Speechmatics gain (wrong first names 15 and
+23, changes 22 and 23) at a median of 1.0–1.7 s. The six synthetic meeting shapes do not separate the
+rules at all. The owner decides the trade-off before merge; a first show that depends on how much
+audio a line has, rather than a fixed count, is the next step (LUM-0299).
+
 ## Verification
 
 Offline replay benchmark (`live_rows::eval`), focused Rust suites, the speaker-harness legs, a native
@@ -106,6 +131,16 @@ rules are a `DisplayRules` value the offline evaluator can override
 (`LUMEN_LRA_FIRST_PASSES`, `…_CHANGE_PASSES`, `…_SETTLED_PASSES`, `…_SETTLED_MS`,
 `…_RETURN_PASSES`), and its dump now records each pass's reason and score per line. Full Rust suite
 under nextest: 2000 passed, 72 skipped.
+
+2026-09-30 — Independent review (`findings/reviewer-lum-0296-20260930.md` in the run directory):
+changes required. Fixed: rows waiting to show a speaker counted agreement on a temporary id, so a
+pass that only renumbered the groups — or a one-pass split of a shown speaker — restarted every
+waiting row's count; a waiting or changing row's pending id now chooses among the spare ids for its
+group (two tests reproduce the reviewer's probes and fail without the fix). The measured counts are
+now asserted as numbers (three undo experiments that survived before now fail). The evaluator
+counts returns and wrong first names. A row that lost its speaker gets one back like a first show
+(3 passes, not the 6 of a return between two names), now documented. On the AMI legs the fix changes
+nothing measurable.
 
 2026-09-27 — Native run 8 (real app, optimized build of this branch with LUM-0294 and LUM-0295,
 registered fixture, nobody enrolled): relabels 17 on 8 lines (run 7 with the previous rules: 31 on
