@@ -1,6 +1,6 @@
 # LUM-0303 — Two voices that sound alike stay two speakers
 
-**Status:** Todo
+**Status:** In Progress
 **Issue:** #448
 **Created:** 2026-09-30
 **Updated:** 2026-09-30
@@ -72,3 +72,16 @@ independent review.
 LUM-0299 native runs to be tracked on its own: nobody was enrolled in those runs, so it is a
 grouping problem, not LUM-0300's naming problem. Capabilities: none selected yet; the offline
 evaluator and an independent reviewer are expected.
+
+2026-09-30 — In Progress. Measured the lead offline (committed evaluator, nobody enrolled): the
+live row attributor is called with no local speaker-change evidence (`live_rows/runtime.rs`, both
+the live passes and the final pass at Stop), although the saved-meeting pass computes it — and that
+pass is skipped whenever the live final pass has decided every row, which is the normal case. Fed
+the evidence (`LUMEN_LRA_SEPARATIONS=1`: the pyannote segmentation model marks two voices inside
+one window as different people), the held-out degraded leg keeps A and C apart (final accuracy
+74.8% → 97.5%, groups 4 → 5 of 5; live 75.8% → 89.1%), and the other ten legs — the AMI meeting on
+three vendors, the six LibriSpeech shapes, held-out clean — are unchanged (no new splits). Plan:
+compute the evidence in the live attributor, cached per window, for its passes and its final pass;
+measure CPU and pass time natively and the A/C rate over ten runs. Capabilities: no skill loaded
+(engine code in the established live-rows patterns); the offline evaluator; an independent
+reviewer before merge.
