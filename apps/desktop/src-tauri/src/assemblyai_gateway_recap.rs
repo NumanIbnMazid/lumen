@@ -692,9 +692,10 @@ fn finish_chunked_chat(
         source_context,
         should_abort,
     )?;
-    if out.degradation_notice.is_none() {
-        out.degradation_notice = chunk_notice;
-    }
+    out.degradation_notice = match (out.degradation_notice.take(), chunk_notice) {
+        (Some(last), Some(chunk)) if last != chunk => Some(join_recap_notices(&last, &chunk)),
+        (last, chunk) => last.or(chunk),
+    };
     Ok(out)
 }
 
@@ -928,6 +929,19 @@ fn recap_repair_instruction(error: &str) -> &'static str {
     }
 }
 
+/// How every recap banner ends: what is safe, and what the reader can do.
+const RECAP_NOTICE_TAIL: &str =
+    "Your transcript and audio are unchanged — generate a new version to try again.";
+
+/// Two banners in one, with the shared tail said once.
+fn join_recap_notices(first: &str, second: &str) -> String {
+    let first = first
+        .strip_suffix(RECAP_NOTICE_TAIL)
+        .unwrap_or(first)
+        .trim_end();
+    format!("{first} {second}")
+}
+
 /// Whether a fault confined to part of the recap is a hard validation failure or is repaired in
 /// place: a diarization token in `action_items[]` (LUM-0171), and a section beyond its word
 /// allowance (LUM-0298).
@@ -963,7 +977,39 @@ fn parse_recap_json_with_single_repair(
         Err(first_error) => {
             let first_class = recap_validation_class(&first_error);
             let instruction = recap_repair_instruction(&first_error);
-            let repaired_raw = repair(instruction)?;
+            // LUM-0298: an answer refused for a fault the second parse repairs in place — a long
+            // section, a speaker label in an action item — is still a recap. When the repair
+            // cannot replace it (the call fails, stops at its output limit, or comes back
+            // invalid), keep the first answer repaired in place, with its banner, if it then passes
+            // every check, rather than lose the recap. Never after the user stopped processing.
+            let keep_first_repaired = |why: &str| {
+                if !matches!(
+                    first_class,
+                    RecapValidationClass::SectionLength | RecapValidationClass::ActionSpeakerToken
+                ) {
+                    return None;
+                }
+                let out = parse_recap_json_response_with_contract_and_source(
+                    &raw,
+                    contract,
+                    source_max_s,
+                    source_context,
+                    LocalFaultPolicy::Degrade,
+                )
+                .ok()?;
+                log::warn!(
+                    "[recap] {why}; kept the first answer repaired in place (class={})",
+                    first_class.as_str()
+                );
+                Some(out)
+            };
+            let repaired_raw = match repair(instruction) {
+                Ok(repaired_raw) => repaired_raw,
+                Err(error) if error == POST_PROCESSING_ABORTED_MSG => return Err(error),
+                Err(error) => {
+                    return keep_first_repaired("the repair request failed").ok_or(error);
+                }
+            };
             parse_recap_json_response_with_contract_and_source(
                 &repaired_raw,
                 contract,
@@ -971,15 +1017,23 @@ fn parse_recap_json_with_single_repair(
                 source_context,
                 LocalFaultPolicy::Degrade,
             )
-            .map_err(|second_error| {
+            .or_else(|second_error| {
                 let second_class = recap_validation_class(&second_error);
+                if let Some(out) = keep_first_repaired(&format!(
+                    "the repair came back invalid (class={})",
+                    second_class.as_str()
+                )) {
+                    return Ok(out);
+                }
                 log::warn!(
                     "[recap] bounded validation repair failed (first_class={}, second_class={})",
                     first_class.as_str(),
                     second_class.as_str()
                 );
-                "Recap remained invalid after one bounded repair attempt. Try generating it again."
-                    .to_string()
+                Err(
+                    "Recap remained invalid after one bounded repair attempt. Try generating it again."
+                        .to_string(),
+                )
             })
         }
     }
@@ -1319,7 +1373,22 @@ fn fit_section_to_word_limit(content: &str, max_words: usize) -> (String, usize)
         kept -= 1;
         end = units[kept - 1].end;
     }
-    (lines[..end].join("\n"), units.len() - kept)
+    // A cut line outside every unit that Markdown still shows as text (`#1 priority …` is not a
+    // heading) is a point the reader loses too.
+    let stray_lines = (end..lines.len())
+        .filter(|index| !units[kept..].iter().any(|unit| unit.contains(index)))
+        .filter(|&index| {
+            let line = lines[index].trim();
+            !line.is_empty() && !is_markdown_heading(line)
+        })
+        .count();
+    (lines[..end].join("\n"), units.len() - kept + stray_lines)
+}
+
+/// An ATX heading: one to six `#`, then a space or the end of the line.
+fn is_markdown_heading(line: &str) -> bool {
+    let marks = line.chars().take_while(|&c| c == '#').count();
+    (1..=6).contains(&marks) && line[marks..].chars().next().is_none_or(char::is_whitespace)
 }
 
 /// The first sentence of the recap banner when sections lost units to their length.
@@ -1680,6 +1749,13 @@ fn parse_recap_json_response_with_contract_and_source(
                     prose_word_count(&kept)
                 );
                 shortened.push((expected.title.as_str(), dropped));
+            } else if kept != section.content {
+                log::info!(
+                    "Recap auto-repair: section {:?} lost an empty trailing heading to fit its \
+                     {}-word maximum",
+                    expected.title,
+                    expected.max_words
+                );
             }
             section.content = kept;
         }
@@ -1705,8 +1781,7 @@ fn parse_recap_json_response_with_contract_and_source(
                 let plural = if tokenised == 1 { "" } else { "s" };
                 out.degradation_notice = Some(format!(
                     "{tokenised} action item{plural} named a speaker label such as “S1” instead of \
-                     a person, so the owner now reads “Unassigned”. Your transcript and audio are \
-                     unchanged — generate a new version to try again."
+                     a person, so the owner now reads “Unassigned”. {RECAP_NOTICE_TAIL}"
                 ));
                 log::warn!(
                     "[recap] LUM-0171 degraded {tokenised} action item(s) carrying diarization tokens"
@@ -1759,10 +1834,8 @@ fn parse_recap_json_response_with_contract_and_source(
     // Content the reader would have seen is gone, so the recap says so (LUM-0171/0172).
     if let Some(first) = shortened_sections_notice(&shortened) {
         out.degradation_notice = Some(match out.degradation_notice.take() {
-            Some(existing) => format!("{first} {existing}"),
-            None => format!(
-                "{first} Your transcript and audio are unchanged — generate a new version to try again."
-            ),
+            Some(existing) => join_recap_notices(&first, &existing),
+            None => format!("{first} {RECAP_NOTICE_TAIL}"),
         });
     }
     Ok(out)
@@ -1842,14 +1915,16 @@ mod tests {
     use super::{
         add_transcript_coverage_instruction, build_recap_user_prompt, chunk_candidate_contract,
         chunk_transcript_for_recap, default_reasoning_effort, direct_recap_request,
-        fit_section_to_word_limit, markdown_units_have_evidence, parse_recap_json_response,
+        fit_section_to_word_limit, is_markdown_heading, join_recap_notices,
+        markdown_units_have_evidence, parse_recap_json_response,
         parse_recap_json_response_with_contract,
         parse_recap_json_response_with_contract_and_source, parse_recap_json_with_single_repair,
         prose_word_count, recap_from_raw, recap_repair_instruction, recap_section_units,
         recap_source_context, recap_validation_class, section_word_allowance,
         shortened_sections_notice, LocalFaultPolicy, RecapRaw, RecapSectionContract,
         RecapSourceContext, RecapValidationClass, TranscriptLineJson,
-        MIN_SUBSTANTIVE_RECAP_SOURCE_WORDS, RECAP_TRUNCATED_MSG,
+        MIN_SUBSTANTIVE_RECAP_SOURCE_WORDS, POST_PROCESSING_ABORTED_MSG, RECAP_NOTICE_TAIL,
+        RECAP_TRUNCATED_MSG,
     };
 
     #[test]
@@ -3085,6 +3160,168 @@ Quote two"
         .expect("a long candidate is kept for reconciliation");
         assert_eq!(out.sections[0].content, content);
         assert!(out.degradation_notice.is_none());
+    }
+
+    fn long_first_answer() -> String {
+        recap_with(
+            "- Alpha beta gamma delta. [00:01]\n- Epsilon zeta eta theta. [00:02]\n\
+             - Iota kappa lambda mu. [00:03]\n- Nu xi omicron pi. [00:04]",
+        )
+    }
+
+    #[test]
+    fn a_long_first_answer_is_kept_trimmed_when_the_repair_cannot_replace_it() {
+        // Review finding (F3b): refusing the first answer for length must not make a recap that
+        // could have been saved depend on the repair call succeeding.
+        for repair_result in [
+            Err("LLM gateway: connection reset".to_string()),
+            Err(RECAP_TRUNCATED_MSG.to_string()),
+            Ok("{ not json".to_string()),
+        ] {
+            let out = parse_recap_json_with_single_repair(
+                long_first_answer(),
+                Some(&one_section_contract(12)),
+                Some(60),
+                RecapSourceContext::default(),
+                |_| repair_result.clone(),
+            )
+            .expect("the first answer is kept, trimmed");
+            assert_eq!(
+                out.sections[0].content,
+                "- Alpha beta gamma delta. [00:01]\n- Epsilon zeta eta theta. [00:02]\n\
+                 - Iota kappa lambda mu. [00:03]"
+            );
+            assert!(out
+                .degradation_notice
+                .as_deref()
+                .is_some_and(|notice| notice.contains("its last point was left out")));
+        }
+    }
+
+    #[test]
+    fn a_stop_or_a_structural_refusal_is_not_rescued_by_the_first_answer() {
+        let aborted = parse_recap_json_with_single_repair(
+            long_first_answer(),
+            Some(&one_section_contract(12)),
+            Some(60),
+            RecapSourceContext::default(),
+            |_| Err(POST_PROCESSING_ABORTED_MSG.to_string()),
+        )
+        .expect_err("a stop by the user stays a stop");
+        assert_eq!(aborted, POST_PROCESSING_ABORTED_MSG);
+
+        // A speaker label in an action item is repaired in place the same way.
+        let labelled = serde_json::json!({
+            "title": "Review",
+            "sections": [{"title": "At a glance", "content": "- Ship on Tuesday. [00:01]"}],
+            "action_items": ["S1 to send the deck. [00:05]"],
+            "key_timestamps": []
+        })
+        .to_string();
+        let out = parse_recap_json_with_single_repair(
+            labelled,
+            Some(&one_section_contract(12)),
+            Some(60),
+            RecapSourceContext::default(),
+            |_| Err("LLM gateway: connection reset".to_string()),
+        )
+        .expect("the first answer is kept with its owner unassigned");
+        assert!(
+            !out.action_items[0].contains("S1"),
+            "{}",
+            out.action_items[0]
+        );
+        assert!(out.degradation_notice.is_some());
+
+        let uncited = recap_with("- Alpha beta gamma delta.");
+        let err = parse_recap_json_with_single_repair(
+            uncited,
+            Some(&one_section_contract(12)),
+            Some(60),
+            RecapSourceContext::default(),
+            |_| Err("LLM gateway: connection reset".to_string()),
+        )
+        .expect_err("only a refusal for length falls back to the first answer");
+        assert_eq!(err, "LLM gateway: connection reset");
+    }
+
+    #[test]
+    fn the_trim_runs_before_the_checks_that_judge_what_is_stored() {
+        // Trimmed to its first unit, this section keeps no citation at all, so a substantive
+        // recap must be refused; judged before the trim, the dropped bullets' citations would
+        // have let "Not discussed." through as the whole recap.
+        let content =
+            "Not discussed.\n- Alpha beta gamma delta epsilon zeta eta theta iota kappa. \
+                       [00:01]\n- Lambda mu nu xi omicron pi rho sigma tau upsilon. [00:02]";
+        let substantive = RecapSourceContext {
+            all_speakers_unidentified: false,
+            source_word_count: MIN_SUBSTANTIVE_RECAP_SOURCE_WORDS,
+        };
+        let err = parse_recap_json_response_with_contract_and_source(
+            &recap_with(content),
+            Some(&one_section_contract(4)),
+            Some(60),
+            substantive,
+            LocalFaultPolicy::Degrade,
+        )
+        .expect_err("what is kept has no evidence anchor");
+        assert!(err.contains("no supported content anchor"), "{err}");
+    }
+
+    #[test]
+    fn a_trim_and_a_speaker_label_share_one_banner() {
+        let raw = serde_json::json!({
+            "title": "Review",
+            "sections": [{"title": "At a glance", "content":
+                "- Alpha beta gamma delta. [00:01]\n- Epsilon zeta eta theta. [00:02]\n\
+                 - Iota kappa lambda mu. [00:03]\n- Nu xi omicron pi. [00:04]"}],
+            "action_items": ["S1 to send the deck. [00:05]"],
+            "key_timestamps": []
+        })
+        .to_string();
+        let out = parse_recap_json_response_with_contract_and_source(
+            &raw,
+            Some(&one_section_contract(12)),
+            Some(60),
+            RecapSourceContext::default(),
+            LocalFaultPolicy::Degrade,
+        )
+        .expect("both faults are repaired in place");
+        let notice = out.degradation_notice.expect("a banner");
+        assert!(
+            notice.starts_with("The “At a glance” section ran past its length"),
+            "{notice}"
+        );
+        assert!(
+            notice.contains("named a speaker label such as “S1”"),
+            "{notice}"
+        );
+        assert_eq!(notice.matches(RECAP_NOTICE_TAIL).count(), 1, "{notice}");
+        assert!(notice.ends_with(RECAP_NOTICE_TAIL), "{notice}");
+        // The chunked path joins a chunk's banner to the final one the same way.
+        assert_eq!(
+            join_recap_notices(
+                &format!("First. {RECAP_NOTICE_TAIL}"),
+                &format!("Second. {RECAP_NOTICE_TAIL}")
+            ),
+            format!("First. Second. {RECAP_NOTICE_TAIL}")
+        );
+    }
+
+    #[test]
+    fn a_cut_line_markdown_shows_as_text_counts_as_a_lost_point() {
+        assert!(is_markdown_heading("### Later"));
+        assert!(is_markdown_heading("#"));
+        assert!(!is_markdown_heading("#1 priority is shipping"));
+        assert!(!is_markdown_heading("####### seven"));
+        assert_eq!(
+            fit_section_to_word_limit(
+                "- One two three four five. [00:01]\n- Six seven eight nine ten. [00:02]\n\
+                 #1 priority is shipping",
+                6
+            ),
+            ("- One two three four five. [00:01]".to_string(), 2)
+        );
     }
 
     #[test]
