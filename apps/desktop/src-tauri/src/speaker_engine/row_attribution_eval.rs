@@ -401,6 +401,11 @@ fn row_anchored_attribution_replay() {
             "LUMEN_ROW_LIBRARY_SHARE_BRIEF",
             d.library_share_of_best_brief,
         ),
+        library_cohort_z: env_f32("LUMEN_ROW_LIBRARY_Z", d.library_cohort_z),
+        library_cohort_z_settled: env_f32(
+            "LUMEN_ROW_LIBRARY_Z_SETTLED",
+            d.library_cohort_z_settled,
+        ),
         neighbour_fill_gap_ms: std::env::var("LUMEN_ROW_FILL_GAP_MS")
             .ok()
             .and_then(|v| v.parse().ok())
