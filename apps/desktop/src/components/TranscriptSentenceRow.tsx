@@ -2,7 +2,7 @@ import { type Ref, memo, useLayoutEffect, useRef, useState } from 'react';
 import { isUnknownSpeakerLabel } from '../lib/speakerDisplay.js';
 import { type Sentence, type SpeakerChrome, isAutoHealedSentence } from '../lib/transcript.js';
 import type { TranscriptParagraphDisplayLine } from '../lib/transcriptParagraphReflow.js';
-import { hasUniformKnownSpeaker } from '../lib/transcriptReading.js';
+import { hasUniformSpeaker, isAwaitingSpeaker } from '../lib/transcriptReading.js';
 import { patchTailTextContent, transcriptSentenceTextClass } from '../lib/transcriptRowUi.js';
 import type { TailViewState } from '../lib/transcriptTailView.js';
 import { SpeakerAvatar } from './SpeakerAvatar.js';
@@ -479,8 +479,12 @@ export function TranscriptParagraphLineFragment({
       : 'var(--lumen-text-secondary)';
   const mergedLines = displayLine.lines;
   const isMerged = mergedLines.length > 1;
+  // Lines still waiting for a speaker (LUM-0294) join as presentation, not as
+  // evidence that one person said them: such a row is corrected line by line,
+  // so every line gets its own slice even when none carries ownership spans.
+  const waitingMerge = isMerged && mergedLines.every((line) => isAwaitingSpeaker(line.sentence));
   const correctionSentence =
-    isMerged && mergedLines.some((line) => line.sentence.ownershipSpans)
+    isMerged && (waitingMerge || mergedLines.some((line) => line.sentence.ownershipSpans))
       ? {
           ...sentence,
           text: mergedLines.map((line) => line.sentence.text).join(''),
@@ -598,8 +602,16 @@ export function TranscriptParagraphLineFragment({
   // the span this row covers. A surface that has not wired it keeps this row
   // exactly as inert as an unwired header does, rather than opening a picker
   // that can only reach the first of several turns.
+  //
+  // Not for lines still waiting for a speaker (`waitingMerge`): one click must
+  // not give all of them one owner. Each stays correctable through "Correct a
+  // part".
   const mergedLineCorrectionControl =
-    !mixedOwnership(sentence) && speakerCorrection?.onOpenBlock && showMeta && isMerged ? (
+    !mixedOwnership(sentence) &&
+    speakerCorrection?.onOpenBlock &&
+    showMeta &&
+    isMerged &&
+    !waitingMerge ? (
       <button
         id={`${displayLine.domId}-speaker-correction`}
         type="button"
@@ -806,7 +818,7 @@ export function TranscriptParagraphLineFragment({
         </span>
       ) : (
         <span>
-          {!hasUniformKnownSpeaker(correctionSentence) ? (
+          {!hasUniformSpeaker(correctionSentence) ? (
             <TranscriptOwnershipControls
               sentence={correctionSentence}
               speakerName={speakerNameForId}
@@ -817,7 +829,7 @@ export function TranscriptParagraphLineFragment({
           <span className={`lumen-transcript-paragraph-line-text ${bodyClass} ${textClass}`}>
             {liveTextRef ? (
               <span ref={liveTextRef} />
-            ) : sentence.ownershipSpans && !hasUniformKnownSpeaker(sentence) ? (
+            ) : sentence.ownershipSpans && !hasUniformSpeaker(sentence) ? (
               <TranscriptOwnedText sentence={sentence} speakerName={speakerNameForId} />
             ) : (
               displayLine.text
@@ -829,7 +841,7 @@ export function TranscriptParagraphLineFragment({
               />
             ) : null}
           </span>
-          {hasUniformKnownSpeaker(correctionSentence) ? (
+          {hasUniformSpeaker(correctionSentence) ? (
             <TranscriptOwnershipControls
               sentence={correctionSentence}
               speakerName={speakerNameForId}

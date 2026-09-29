@@ -2339,3 +2339,498 @@ describe('all transcript surfaces use semantic canonical-owner paragraphs', () =
     expect(document.activeElement).toBe(correction);
   }, 15_000);
 });
+
+describe('the main window keeps following the newest line (LUM-0294)', () => {
+  const CLIENT_HEIGHT = 320;
+  let container: HTMLDivElement;
+  let root: Root;
+  let clockMs: number;
+  let scrollHeight: number;
+
+  function liveLines(count: number): Sentence[] {
+    return Array.from({ length: count }, (_, index) => {
+      const startMs = 1_000 + index * 1_000;
+      return {
+        id: turnKey(36, index),
+        turnKey: turnKey(36, index),
+        speakerId: index % 2 === 0 ? 'cluster-a' : 'cluster-c',
+        startMs,
+        endMs: startMs + 900,
+        text: `Following live line ${index}.`,
+        speakerUpdatedAt: 100 + index,
+        speakerUpdateReason: 'local_row_attribution',
+        isComplete: true,
+      };
+    });
+  }
+
+  function renderHome(lines: number): HTMLDivElement {
+    state.sentences = liveLines(lines);
+    act(() => root.render(surfaceElement('home')));
+    const scroller = container.querySelector<HTMLDivElement>('.lumen-live-transcript-scroll');
+    if (!scroller) throw new Error('home live scroller missing');
+    return scroller;
+  }
+
+  function scrollTo(scroller: HTMLDivElement, top: number): void {
+    clockMs += 1_000;
+    scroller.scrollTop = top;
+    act(() => {
+      scroller.dispatchEvent(new Event('scroll'));
+    });
+  }
+
+  beforeEach(() => {
+    state.sentences = [];
+    state.partial = null;
+    state.partialSubscribers.length = 0;
+    state.speakerRevision = 0;
+    clockMs = 1_000;
+    scrollHeight = 2_000;
+    vi.spyOn(Date, 'now').mockImplementation(() => clockMs);
+    vi.spyOn(globalThis, 'requestAnimationFrame').mockImplementation((callback) => {
+      callback(clockMs);
+      return 1;
+    });
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+  });
+
+  afterEach(() => {
+    act(() => root.unmount());
+    container.remove();
+    vi.restoreAllMocks();
+  });
+
+  it('keeps following when a committed caption shrinks and regrows the list', async () => {
+    const scroller = renderHome(30);
+    Object.defineProperties(scroller, {
+      clientHeight: { configurable: true, get: () => CLIENT_HEIGHT },
+      scrollHeight: { configurable: true, get: () => scrollHeight },
+    });
+    scrollTo(scroller, scrollHeight - CLIENT_HEIGHT);
+    expect(container.textContent).not.toContain('New captions below');
+
+    // A caption commits (the list changes), WebKit clamps the view 106 px up,
+    // and the scroll event arrives with nobody touching anything.
+    state.sentences = liveLines(31);
+    act(() => root.render(surfaceElement('home')));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    scrollHeight = 2_024;
+    scrollTo(scroller, scrollHeight - CLIENT_HEIGHT - 106);
+
+    expect(container.textContent).not.toContain('New captions below');
+    expect(scroller.scrollTop).toBe(scrollHeight - CLIENT_HEIGHT);
+  });
+
+  it('keeps a short upward trackpad scroll instead of pulling the reader back', () => {
+    const scroller = renderHome(30);
+    Object.defineProperties(scroller, {
+      clientHeight: { configurable: true, get: () => CLIENT_HEIGHT },
+      scrollHeight: { configurable: true, get: () => scrollHeight },
+    });
+    scrollTo(scroller, scrollHeight - CLIENT_HEIGHT);
+    // 40 px up: past the 24 px wheel rule, short of the old 96 px one. The
+    // wheel and the scroll it causes land before React re-renders, as they do
+    // on a trackpad, so nothing may read a follow state the wheel left stale.
+    clockMs += 1_000;
+    scroller.scrollTop = scrollHeight - CLIENT_HEIGHT - 40;
+    act(() => {
+      scroller.dispatchEvent(new WheelEvent('wheel', { deltaY: -40, bubbles: true }));
+      scroller.dispatchEvent(new Event('scroll'));
+    });
+
+    expect(container.textContent).toContain('New captions below');
+    expect(scroller.scrollTop).toBe(scrollHeight - CLIENT_HEIGHT - 40);
+
+    // Well after the reader's input, the next caption lands and shifts the
+    // list: the reader who left the tail is not pulled back to it.
+    const readerPosition = scroller.scrollTop;
+    state.sentences = liveLines(31);
+    act(() => root.render(surfaceElement('home')));
+    scrollHeight = 2_060;
+    clockMs += 2_000;
+    vi.spyOn(performance, 'now').mockImplementation(() => clockMs + 1_000_000);
+    act(() => {
+      scroller.dispatchEvent(new Event('scroll'));
+    });
+    expect(scroller.scrollTop).toBe(readerPosition);
+    expect(container.textContent).toContain('New captions below');
+  });
+
+  it('leaves a saved transcript on its old 8/96 px rule', () => {
+    state.sentences = liveLines(30);
+    act(() => root.render(surfaceElement('saved')));
+    const scroller = container.querySelector<HTMLDivElement>('[class*="overflow-y-auto"]');
+    if (!scroller) throw new Error('saved scroller missing');
+    Object.defineProperties(scroller, {
+      clientHeight: { configurable: true, get: () => CLIENT_HEIGHT },
+      scrollHeight: { configurable: true, get: () => scrollHeight },
+    });
+    scrollTo(scroller, scrollHeight - CLIENT_HEIGHT);
+    expect(container.textContent).not.toContain('Jump to bottom');
+    // One arrow key up: 40 px. A saved transcript does not move under the
+    // reader, and "Jump to bottom" has always waited for 96 px here.
+    document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowUp', bubbles: true }));
+    scrollTo(scroller, scrollHeight - CLIENT_HEIGHT - 40);
+    expect(container.textContent).not.toContain('Jump to bottom');
+    scrollTo(scroller, scrollHeight - CLIENT_HEIGHT - 120);
+    expect(container.textContent).toContain('Jump to bottom');
+  });
+
+  it('brings the newest line back after a list change no caption announces', async () => {
+    const scroller = renderHome(30);
+    Object.defineProperties(scroller, {
+      clientHeight: { configurable: true, get: () => CLIENT_HEIGHT },
+      scrollHeight: { configurable: true, get: () => scrollHeight },
+    });
+    scrollTo(scroller, scrollHeight - CLIENT_HEIGHT);
+    // A late speaker label adds 35 px; no caption event follows it.
+    scrollHeight += 35;
+    scroller.appendChild(document.createElement('p'));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(scroller.scrollTop).toBe(scrollHeight - CLIENT_HEIGHT);
+  });
+
+  it('still offers "New captions below" when the reader scrolls up', () => {
+    const scroller = renderHome(30);
+    Object.defineProperties(scroller, {
+      clientHeight: { configurable: true, get: () => CLIENT_HEIGHT },
+      scrollHeight: { configurable: true, get: () => scrollHeight },
+    });
+    scrollTo(scroller, scrollHeight - CLIENT_HEIGHT);
+    scroller.dispatchEvent(new KeyboardEvent('keydown', { key: 'PageUp', bubbles: true }));
+    scrollTo(scroller, 400);
+
+    expect(container.textContent).toContain('New captions below');
+    expect(scroller.scrollTop).toBe(400);
+  });
+
+  /** Frames run only when the test says so, to land input between a follow and its write. */
+  function queueFrames(): () => void {
+    const frames: FrameRequestCallback[] = [];
+    vi.spyOn(globalThis, 'requestAnimationFrame').mockImplementation((callback) => {
+      frames.push(callback);
+      return frames.length;
+    });
+    return () => {
+      for (let i = 0; i < 4; i++) {
+        const batch = frames.splice(0);
+        act(() => {
+          for (const callback of batch) callback(clockMs);
+        });
+      }
+    };
+  }
+
+  async function commitCaption(lines: number): Promise<void> {
+    state.sentences = liveLines(lines);
+    act(() => root.render(surfaceElement('home')));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  }
+
+  it('keeps following after the reader scrolls back down to the newest line', async () => {
+    const scroller = renderHome(30);
+    Object.defineProperties(scroller, {
+      clientHeight: { configurable: true, get: () => CLIENT_HEIGHT },
+      scrollHeight: { configurable: true, get: () => scrollHeight },
+    });
+    scrollTo(scroller, scrollHeight - CLIENT_HEIGHT);
+    // At the bottom the reader scrolls down, or a trackpad's momentum carries
+    // on after reaching it: nothing moves.
+    act(() => {
+      scroller.dispatchEvent(new WheelEvent('wheel', { deltaY: 30, bubbles: true }));
+    });
+    document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'End', bubbles: true }));
+    // Within that second, the next committed caption's layout move.
+    await commitCaption(31);
+    scrollHeight = 2_024;
+    scrollTo(scroller, scrollHeight - CLIENT_HEIGHT - 106);
+
+    expect(container.textContent).not.toContain('New captions below');
+    expect(scroller.scrollTop).toBe(scrollHeight - CLIENT_HEIGHT);
+  });
+
+  it('leaves a reader who scrolls up before a queued follow runs where they are', async () => {
+    const runFrames = queueFrames();
+    const scroller = renderHome(30);
+    Object.defineProperties(scroller, {
+      clientHeight: { configurable: true, get: () => CLIENT_HEIGHT },
+      scrollHeight: { configurable: true, get: () => scrollHeight },
+    });
+    scrollTo(scroller, scrollHeight - CLIENT_HEIGHT);
+    await commitCaption(31);
+    runFrames();
+    // The committed caption's layout move queues a follow two frames out…
+    scrollHeight = 2_024;
+    scrollTo(scroller, scrollHeight - CLIENT_HEIGHT - 106);
+    // …and before those frames run, the reader presses Page Up.
+    document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'PageUp', bubbles: true }));
+    const readerAt = scrollHeight - CLIENT_HEIGHT - 406;
+    scroller.scrollTop = readerAt;
+    act(() => {
+      scroller.dispatchEvent(new Event('scroll'));
+    });
+    expect(container.textContent).toContain('New captions below');
+
+    runFrames();
+    expect(scroller.scrollTop).toBe(readerAt);
+    expect(container.textContent).toContain('New captions below');
+  });
+
+  it('forgets a wheel from just before "New captions below" is pressed', async () => {
+    const runFrames = queueFrames();
+    const scroller = renderHome(30);
+    Object.defineProperties(scroller, {
+      clientHeight: { configurable: true, get: () => CLIENT_HEIGHT },
+      scrollHeight: { configurable: true, get: () => scrollHeight },
+    });
+    scrollTo(scroller, scrollHeight - CLIENT_HEIGHT);
+    runFrames();
+    clockMs += 1_000;
+    scroller.scrollTop = scrollHeight - CLIENT_HEIGHT - 400;
+    act(() => {
+      scroller.dispatchEvent(new WheelEvent('wheel', { deltaY: -300, bubbles: true }));
+      scroller.dispatchEvent(new Event('scroll'));
+    });
+    runFrames();
+    const pill = Array.from(container.querySelectorAll('button')).find((button) =>
+      button.textContent?.includes('New captions below')
+    );
+    if (!pill) throw new Error('"New captions below" missing');
+
+    // Within the same second the reader presses the pill, and the jump lands.
+    act(() => pill.click());
+    for (let i = 0; i < 4; i++) {
+      runFrames();
+      act(() => {
+        scroller.dispatchEvent(new Event('scroll'));
+      });
+    }
+    // 200 ms later the next caption's layout move lands.
+    clockMs += 200;
+    await commitCaption(31);
+    scrollHeight = 2_024;
+    scroller.scrollTop = scrollHeight - CLIENT_HEIGHT - 106;
+    act(() => {
+      scroller.dispatchEvent(new Event('scroll'));
+    });
+    runFrames();
+
+    expect(container.textContent).not.toContain('New captions below');
+    expect(scroller.scrollTop).toBe(scrollHeight - CLIENT_HEIGHT);
+  });
+
+  it('shows "Jump to bottom" in a saved transcript once an upward wheel is 24 px up', () => {
+    state.sentences = liveLines(30);
+    act(() => root.render(surfaceElement('saved')));
+    const scroller = container.querySelector<HTMLDivElement>('[class*="overflow-y-auto"]');
+    if (!scroller) throw new Error('saved scroller missing');
+    Object.defineProperties(scroller, {
+      clientHeight: { configurable: true, get: () => CLIENT_HEIGHT },
+      scrollHeight: { configurable: true, get: () => scrollHeight },
+    });
+    scrollTo(scroller, scrollHeight - CLIENT_HEIGHT);
+    // The first notch is read at the bottom, and its 40 px scroll stays under
+    // the saved view's 96 px rule…
+    act(() => {
+      scroller.dispatchEvent(new WheelEvent('wheel', { deltaY: -40, bubbles: true }));
+    });
+    scrollTo(scroller, scrollHeight - CLIENT_HEIGHT - 40);
+    expect(container.textContent).not.toContain('Jump to bottom');
+    // …the next notch finds the view 40 px up.
+    act(() => {
+      scroller.dispatchEvent(new WheelEvent('wheel', { deltaY: -40, bubbles: true }));
+    });
+    expect(container.textContent).toContain('Jump to bottom');
+  });
+});
+
+describe('lines still waiting for a speaker (LUM-0294)', () => {
+  let container: HTMLDivElement;
+  let root: Root;
+
+  function waitingLine(index: number, text: string): Sentence {
+    const startMs = 5_000 + index * 700;
+    const id = turnKey(37, index);
+    return {
+      id,
+      turnKey: id,
+      speakerId: null,
+      startMs,
+      endMs: startMs + 600,
+      text,
+      speakerUpdatedAt: null,
+      speakerUpdateReason: null,
+      isComplete: /[.!?]$/.test(text),
+      ownershipSpans: [
+        {
+          id: `${id}-source`,
+          segmentIds: [`${id}-source`],
+          turnKey: id,
+          speakerId: null,
+          startMs,
+          endMs: startMs + 600,
+          text,
+        },
+      ],
+    };
+  }
+
+  const named: Sentence = {
+    id: turnKey(37, 90),
+    turnKey: turnKey(37, 90),
+    speakerId: 'cluster-a',
+    startMs: 1_000,
+    endMs: 4_000,
+    text: 'That works for the smaller order.',
+    speakerUpdatedAt: 100,
+    speakerUpdateReason: 'local_row_attribution',
+    isComplete: true,
+  };
+  const waiting = [
+    waitingLine(1, 'We need to arrange the'),
+    waitingLine(2, 'delivery before the end'),
+    waitingLine(3, 'of the week.'),
+  ];
+
+  beforeEach(() => {
+    state.sentences = [named, ...waiting];
+    state.partial = null;
+    state.partialSubscribers.length = 0;
+    state.speakerRevision = 0;
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+  });
+
+  afterEach(() => {
+    act(() => root.unmount());
+    container.remove();
+  });
+
+  for (const surface of ['home', 'overlay', 'pulse'] as const) {
+    it(`${surface} prints one heading and no chip row over consecutive waiting lines`, () => {
+      act(() => root.render(surfaceElement(surface)));
+      const articles = container.querySelectorAll('article');
+      expect(articles).toHaveLength(2);
+      const waitingArticle = articles[1];
+      expect(waitingArticle?.querySelector('header')?.textContent).toContain('Unknown speaker');
+      expect(waitingArticle?.querySelectorAll('header')).toHaveLength(1);
+      for (const line of waiting) expect(waitingArticle?.textContent).toContain(line.text);
+      expect(container.querySelector('[aria-label="Speakers in this caption"]')).toBeNull();
+      // The fragments of one unfinished sentence read as one line; the newest
+      // fragment is the live tail and keeps its own.
+      const lines = Array.from(
+        waitingArticle?.querySelectorAll('.lumen-transcript-paragraph-line-text') ?? []
+      );
+      expect(lines).toHaveLength(2);
+      expect(lines[0]?.textContent).toContain(waiting[0]?.text);
+      expect(lines[0]?.textContent).toContain(waiting[1]?.text);
+    });
+  }
+
+  it('never offers to give a waiting group one speaker in one click', () => {
+    // `home` wires speaker correction, as the live session page does.
+    act(() => root.render(surfaceElement('home')));
+    const waitingArticle = container.querySelectorAll('article')[1];
+    expect(waitingArticle?.querySelector('header button')).toBeNull();
+    expect(container.querySelector('[title^="Change speaker for these"]')).toBeNull();
+    expect(container.textContent).not.toMatch(/Change speaker for all \d+ lines/);
+  });
+
+  it('lets each line of a joined waiting row be corrected, with or without ownership spans', () => {
+    for (const lines of [waiting, waiting.map(({ ownershipSpans: _spans, ...line }) => line)]) {
+      state.sentences = [named, ...lines];
+      act(() => root.render(surfaceElement('home')));
+      const waitingArticle = container.querySelectorAll('article')[1];
+      const correctPart = waitingArticle?.querySelector<HTMLButtonElement>(
+        'button[aria-label="Correct part of this turn"]'
+      );
+      if (!correctPart) throw new Error('the joined row offers no "Correct a part"');
+      act(() => correctPart.click());
+      const slices = Array.from(
+        waitingArticle?.querySelectorAll('[aria-label="Speakers in this caption"] button') ?? []
+      ).map((slice) => slice.getAttribute('title'));
+      expect(slices).toEqual([waiting[0]?.text, waiting[1]?.text]);
+      act(() => root.unmount());
+      root = createRoot(container);
+    }
+  });
+
+  it('a saved transcript keeps one heading per waiting line, as before', () => {
+    act(() => root.render(surfaceElement('saved')));
+    expect(container.querySelectorAll('article')).toHaveLength(1 + waiting.length);
+  });
+});
+
+describe('live panes keep a growing line in view (LUM-0294)', () => {
+  const CLIENT_HEIGHT = 320;
+  let container: HTMLDivElement;
+  let root: Root;
+
+  beforeEach(() => {
+    state.sentences = [];
+    state.partial = null;
+    state.partialSubscribers.length = 0;
+    state.speakerRevision = 0;
+    vi.spyOn(Date, 'now').mockImplementation(() => 50_000);
+    vi.spyOn(globalThis, 'requestAnimationFrame').mockImplementation((callback) => {
+      callback(0);
+      return 1;
+    });
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+  });
+
+  afterEach(() => {
+    act(() => root.unmount());
+    container.remove();
+    vi.restoreAllMocks();
+  });
+
+  for (const surface of ['home', 'overlay', 'pulse'] as const) {
+    it(`${surface} follows a line that wraps while its words arrive`, () => {
+      const finals = scheduleSentences(requiredSchedule(0), 0);
+      const partialBase = requiredSentence(finals, 1);
+      state.sentences = finals.slice(0, 1);
+      state.partial = {
+        id: 'partial:growing',
+        meeting_id: 'surface-meeting',
+        text: 'Word-timed',
+        language: 'en',
+        speaker_id: 'cluster-a',
+        turn_key: partialBase.turnKey,
+        start_ms: partialBase.startMs,
+        end_ms: partialBase.startMs + 400,
+      };
+      const scrollRef = { current: surface === 'home' ? null : container };
+      act(() =>
+        root.render(
+          surfaceElement(surface, { scrollRef, atBottomRef: { current: true }, followTail: true })
+        )
+      );
+      const scroller =
+        surface === 'home'
+          ? container.querySelector<HTMLDivElement>('.lumen-live-transcript-scroll')
+          : container;
+      if (!scroller) throw new Error('live pane requires a scroller');
+      let scrollHeight = 800;
+      Object.defineProperties(scroller, {
+        clientHeight: { configurable: true, get: () => CLIENT_HEIGHT },
+        scrollHeight: { configurable: true, get: () => scrollHeight },
+      });
+      scroller.scrollTop = scrollHeight - CLIENT_HEIGHT;
+      const subscriber = state.partialSubscribers.at(-1);
+      expect(subscriber).toBeTypeOf('function');
+
+      // The line wraps: the list is 60 px taller and nothing else changed.
+      scrollHeight = 860;
+      act(() => subscriber?.('Word-timed hypothesis keeps growing onto a second line'));
+
+      expect(scroller.scrollTop).toBe(scrollHeight - CLIENT_HEIGHT);
+    });
+  }
+});

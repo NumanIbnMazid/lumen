@@ -2,7 +2,7 @@ import {
   type TranscriptParagraphLineViewModel,
   transcriptParagraphLineDomId,
 } from './transcriptParagraphs.js';
-import { hasUniformKnownSpeaker } from './transcriptReading.js';
+import { hasUniformKnownSpeaker, isAwaitingSpeaker } from './transcriptReading.js';
 import { splitOverlongTurnText } from './transcriptTurns.js';
 
 /**
@@ -80,15 +80,29 @@ function reflowGroup(
 }
 
 /**
+ * A line whose text can join its neighbour's: one owner for all of it. A line
+ * still waiting for a speaker qualifies too — it only ever shares a paragraph
+ * with other waiting lines (`groupAwaitingSpeaker`), so joining them prints no
+ * name over anybody's words, and it keeps a waiting sentence from breaking at
+ * every fragment (LUM-0294).
+ */
+function reflowsAsOneOwner(sentence: TranscriptParagraphLineViewModel['sentence']): boolean {
+  return (
+    !sentence.ownershipSpans || hasUniformKnownSpeaker(sentence) || isAwaitingSpeaker(sentence)
+  );
+}
+
+/**
  * Re-flow one paragraph's immutable turn-lines into sentence-aligned display
  * rows (LUM-0233).
  *
  * Callers pass one paragraph's own `lines` only — every merge candidate this
  * function considers therefore already shares one canonical owner, because
  * `projectTranscriptParagraphsWithWork` never puts two owners' turns in the
- * same paragraph, and never puts two unattributed turns in the same paragraph
- * either. This function adds no owner check of its own; it relies on that
- * upstream partition and never sees across it.
+ * same paragraph. The one paragraph that holds unattributed turns together is
+ * a live lane's group of lines still waiting for a speaker, and joining those
+ * names nobody. This function adds no owner check of its own; it relies on
+ * that upstream partition and never sees across it.
  *
  * A turn merges into the next when it does not end on terminal punctuation —
  * `sentence.isComplete`, computed once at grouping time as exactly that test
@@ -106,8 +120,8 @@ export function reflowParagraphDisplayLines(
     if (
       openGroup &&
       openGroupTail &&
-      (!line.sentence.ownershipSpans || hasUniformKnownSpeaker(line.sentence)) &&
-      (!openGroupTail.sentence.ownershipSpans || hasUniformKnownSpeaker(openGroupTail.sentence)) &&
+      reflowsAsOneOwner(line.sentence) &&
+      reflowsAsOneOwner(openGroupTail.sentence) &&
       openGroupTail.sentence.isComplete === false
     ) {
       openGroup.push(line);

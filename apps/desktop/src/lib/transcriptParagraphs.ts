@@ -1,5 +1,5 @@
 import { type Sentence, canonicalSpeakerOwnerKey } from './transcript.js';
-import { hasUniformKnownSpeaker } from './transcriptReading.js';
+import { hasUniformKnownSpeaker, isAwaitingSpeaker } from './transcriptReading.js';
 
 export interface TranscriptParagraphLineViewModel {
   /** React/data identity for this immutable backend turn. */
@@ -77,15 +77,36 @@ function lineViewModel(sentence: Sentence, sourceIndex: number): TranscriptParag
 }
 
 /**
+ * Owner key shared by consecutive lines still waiting for a speaker when a live
+ * lane asks for them to be grouped. It can never equal a speaker's key: those
+ * are `speaker:<id>` or an identity id, and neither contains a NUL.
+ */
+export const AWAITING_SPEAKER_OWNER_KEY = '\u0000awaiting-speaker';
+
+export interface TranscriptParagraphProjectionOptions {
+  /**
+   * Live captions only: consecutive lines nobody has decided yet
+   * (`isAwaitingSpeaker`) share one paragraph and one "Unknown speaker"
+   * heading instead of printing the same heading and time over every fragment
+   * (LUM-0294). They never join a named line, a line the engine withdrew or a
+   * line a reader marked as nobody, and no name is printed over them.
+   */
+  readonly groupAwaitingSpeaker?: boolean;
+}
+
+/**
  * Project maximal adjacent canonical-owner runs for presentation only.
  *
  * Unknown ownership is a hard boundary, including between two adjacent unknown
- * rows. Display names never participate, so identically named saved profiles
- * cannot merge. The source array and every `Sentence` object stay untouched.
+ * rows — with one exception a live lane opts into: lines still waiting for a
+ * speaker ({@link TranscriptParagraphProjectionOptions.groupAwaitingSpeaker}).
+ * Display names never participate, so identically named saved profiles cannot
+ * merge. The source array and every `Sentence` object stay untouched.
  */
 export function projectTranscriptParagraphsWithWork(
   sentences: readonly Sentence[],
-  identities?: ReadonlyMap<string, string>
+  identities?: ReadonlyMap<string, string>,
+  options?: TranscriptParagraphProjectionOptions
 ): MeasuredTranscriptParagraphProjection {
   type ParagraphDraft = Omit<TranscriptParagraphViewModel, 'lines'> & {
     lines: TranscriptParagraphLineViewModel[];
@@ -96,12 +117,15 @@ export function projectTranscriptParagraphsWithWork(
 
   for (const [sourceIndex, sentence] of sentences.entries()) {
     visitedLines += 1;
+    const awaiting = options?.groupAwaitingSpeaker === true && isAwaitingSpeaker(sentence);
     // Shared profile names cannot collapse distinct acoustic IDs in current data.
-    const owner = sentence.ownershipSpans
-      ? hasUniformKnownSpeaker(sentence)
-        ? canonicalSpeakerOwnerKey(sentence.speakerId)
-        : null
-      : canonicalSpeakerOwnerKey(sentence.speakerId, identities);
+    const owner = awaiting
+      ? AWAITING_SPEAKER_OWNER_KEY
+      : sentence.ownershipSpans
+        ? hasUniformKnownSpeaker(sentence)
+          ? canonicalSpeakerOwnerKey(sentence.speakerId)
+          : null
+        : canonicalSpeakerOwnerKey(sentence.speakerId, identities);
     const line = lineViewModel(sentence, sourceIndex);
     const previous = paragraphs.at(-1);
 
@@ -114,7 +138,7 @@ export function projectTranscriptParagraphsWithWork(
     paragraphs.push({
       key: `transcript-paragraph-${line.key}`,
       canonicalOwnerKey: owner,
-      isContinuation: owner !== null && sentence.continuesSpeaker === true,
+      isContinuation: !awaiting && owner !== null && sentence.continuesSpeaker === true,
       lines: [line],
     });
     appendedLines += 1;
@@ -128,7 +152,8 @@ export function projectTranscriptParagraphsWithWork(
 
 export function projectTranscriptParagraphs(
   sentences: readonly Sentence[],
-  identities?: ReadonlyMap<string, string>
+  identities?: ReadonlyMap<string, string>,
+  options?: TranscriptParagraphProjectionOptions
 ): TranscriptParagraphViewModel[] {
-  return projectTranscriptParagraphsWithWork(sentences, identities).paragraphs;
+  return projectTranscriptParagraphsWithWork(sentences, identities, options).paragraphs;
 }
