@@ -981,7 +981,6 @@ function SessionRecapTabInner({
           className="flex items-center gap-1.5 text-xs"
           style={{ color: 'var(--lumen-text-secondary)' }}
         >
-          <span className="sr-only">Template</span>
           {settings ? (
             <RecapTemplatePicker
               variant="session"

@@ -1,5 +1,5 @@
 import type { ConversationAnalytics } from '@lumen/core';
-import { type KeyboardEvent, useEffect, useId, useRef, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import { speakerCaptionName } from '../lib/speakerDisplay.js';
 
 /** Shared safe-name boundary used by the post-meeting insights consumer. */
@@ -40,16 +40,28 @@ export function ConversationAnalyticsPanel({
 }: ConversationAnalyticsPanelProps) {
   const [open, setOpen] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
+  const buttonRef = useRef<HTMLButtonElement>(null);
   const panelId = useId();
 
-  // A click anywhere else closes the panel, like any other popover in the app.
+  // A click anywhere else, or Escape wherever focus is, closes the panel, like the other
+  // popovers in the app. Listening on the document matters in the macOS web view: a mouse
+  // click there does not focus the button, so a key handler on the panel would never hear it.
   useEffect(() => {
     if (!open) return;
     const onPointerDown = (event: PointerEvent) => {
       if (!rootRef.current?.contains(event.target as Node)) setOpen(false);
     };
+    const onKeyDown = (event: globalThis.KeyboardEvent) => {
+      if (event.key !== 'Escape') return;
+      if (rootRef.current?.contains(document.activeElement)) buttonRef.current?.focus();
+      setOpen(false);
+    };
     document.addEventListener('pointerdown', onPointerDown);
-    return () => document.removeEventListener('pointerdown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
   }, [open]);
 
   if (analytics.speakerCount === 0) {
@@ -60,18 +72,13 @@ export function ConversationAnalyticsPanel({
       ? '1 interruption'
       : `${analytics.interruptionCount} interruptions`
   }`;
-  const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
-    if (event.key === 'Escape' && open) {
-      event.stopPropagation();
-      setOpen(false);
-    }
-  };
 
   return (
     // A button in the transcript's toolbar row rather than a row of its own (LUM-0092, LUM-0302):
     // the transcript is the hero of this tab, so the chart opens over it on demand.
-    <div ref={rootRef} className="relative shrink-0" onKeyDown={onKeyDown}>
+    <div ref={rootRef} className="relative shrink-0">
       <button
+        ref={buttonRef}
         type="button"
         className="lumen-interactive-hover inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium"
         style={{ color: 'var(--lumen-text-secondary)' }}
@@ -94,7 +101,7 @@ export function ConversationAnalyticsPanel({
         id={panelId}
         aria-label="Conversation insights"
         hidden={!open}
-        className="lumen-popover-panel absolute right-0 top-full z-30 mt-1 w-72 max-w-[80vw] rounded-lg p-3"
+        className="lumen-popover-panel absolute right-0 top-full z-30 mt-1 max-h-[min(24rem,50vh)] w-72 max-w-[80vw] overflow-y-auto rounded-lg p-3"
       >
         <p className="text-[10px] lumen-tabular-nums" style={{ color: 'var(--lumen-text-muted)' }}>
           {summary}

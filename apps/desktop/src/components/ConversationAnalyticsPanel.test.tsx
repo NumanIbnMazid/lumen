@@ -118,6 +118,36 @@ describe('ConversationAnalyticsPanel', () => {
     expect(panel.hidden).toBe(false);
   });
 
+  it('closes on Escape even when a mouse click left focus outside it', () => {
+    // The macOS web view does not focus a clicked button, so Escape arrives at the page.
+    act(() =>
+      root?.render(
+        <ConversationAnalyticsPanel
+          analytics={twoSpeakers}
+          nameFor={(id) => (id === 'host' ? 'Alice' : 'Bob')}
+        />
+      )
+    );
+    const button = container?.querySelector('button');
+    const panel = container?.querySelector<HTMLElement>('[aria-label="Conversation insights"]');
+    if (!button || !panel) throw new Error('insights missing');
+    act(() => button.click());
+    (document.activeElement as HTMLElement | null)?.blur();
+    act(() => {
+      document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    });
+    expect(panel.hidden).toBe(true);
+  });
+
+  it('bounds the panel height so a long speaker list scrolls', () => {
+    act(() =>
+      root?.render(<ConversationAnalyticsPanel analytics={twoSpeakers} nameFor={(id) => id} />)
+    );
+    const panel = container?.querySelector<HTMLElement>('[aria-label="Conversation insights"]');
+    expect(panel?.className).toContain('overflow-y-auto');
+    expect(panel?.className).toMatch(/max-h-/);
+  });
+
   it('renders nothing when nobody has spoken', () => {
     act(() =>
       root?.render(

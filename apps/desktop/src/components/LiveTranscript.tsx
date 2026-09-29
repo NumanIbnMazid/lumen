@@ -1380,7 +1380,7 @@ export function LiveTranscript({
       {toolbar != null || !compactChrome || isFollowingLiveRecording || sentenceCount > 0 ? (
         <div
           className={`flex items-center justify-between gap-3 border-b px-4 ${
-            toolbar != null ? 'min-h-[2.75rem] py-1' : 'py-2'
+            toolbar != null ? 'min-h-12 py-1' : 'py-2'
           }`}
           style={{ borderColor: 'var(--lumen-glass-border)' }}
         >

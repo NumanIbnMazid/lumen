@@ -403,7 +403,7 @@ export function SessionDetail() {
       <div className="fade-up shrink-0 space-y-3">
         {inTrash ? (
           <div
-            className="glass flex flex-wrap items-center justify-between gap-3 rounded-xl border px-4 py-3"
+            className="glass mr-[min(13rem,40vw)] flex flex-wrap items-center justify-between gap-3 rounded-xl border px-4 py-3"
             style={{
               borderColor: 'var(--lumen-status-warn-border)',
               background: 'var(--lumen-status-warn-bg)',
@@ -1647,7 +1647,7 @@ function PlaybackTab({
                 <button
                   type="button"
                   onClick={togglePlay}
-                  title={`${isPlaying ? 'Pause' : 'Play'} (Space; ← and → seek 5 s)`}
+                  title={`${isPlaying ? 'Pause' : 'Play'} (Space)`}
                   className="inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-medium lumen-interactive-hover"
                   style={{ color: 'var(--lumen-text-primary)' }}
                 >
