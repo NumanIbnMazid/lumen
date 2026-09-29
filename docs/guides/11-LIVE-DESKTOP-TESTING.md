@@ -756,14 +756,18 @@ heard so far is re-grouped about once a second. What an operator should see:
   that appear in bursts, many lines at once long after they were spoken, are the
   LUM-0295 defect returning (names used to wait for an unrelated relabel to force
   a full refresh — 25 s at the start of a meeting). A new speaker's `Speaker N`
-  label appears as soon as the attributor gives them a line: the speaker list
-  no longer holds a group the attributor found back as provisional (LUM-0299).
-  Measured in the real binary (driven lane, synthetic five-voice fixture, the
-  speaker list read at every pass rather than on screen): a median of 4.4 s from
-  a speaker's first line to their label (2.6–8.7 s), against 10 s or more
-  before. A new speaker still reading `Unknown speaker` well past the two-pass
-  wait below is LUM-0299 returning. Record the time to the first name in the
-  evidence.
+  label appears once the attributor has given them lines holding about 2 s of
+  speech: the speaker list no longer holds a group the attributor found back as
+  provisional (LUM-0299). Someone who has only said something short ("yeah",
+  "right") waits until they reach 2 s, and speakers the older grid engine named
+  before the attributor took over keep the older, slower rule. Measured in the
+  real binary (driven lane, synthetic five-voice fixture, the speaker list read
+  by a temporary diagnostic at every pass rather than on screen): a median of
+  4.4 s from a speaker's first line to their label (2.6–8.7 s, four speakers,
+  one run), against a median of 8.8 s (up to 10.1 s) without the change; the
+  screen adds the recording window's 0.4 s poll. A speaker with 2 s or more of
+  speech still reading `Unknown speaker` well past the two-pass wait below is
+  LUM-0299 returning. Record the time to the first name in the evidence.
 - A line shows its first speaker only after two passes in a row agree on it
   (about a second; at Stop, at once), so a new person's opening words wait
   as `Unknown speaker` rather than appear under the voice they sound most like
