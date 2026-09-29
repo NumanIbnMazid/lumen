@@ -1,10 +1,10 @@
 # LUM-0294 — Live captions keep up with the newest line, and waiting lines stop repeating their label
 
-**Status:** In Progress
+**Status:** In Review
 **Issue:** #429
 **Created:** 2026-09-26
-**Updated:** 2026-09-27
-**Landed:**
+**Updated:** 2026-09-30
+**Landed:** commit 345bbd91d504bfebd160c9b4446a8a7797bf10e4 (PR #431)
 **Owner:** Numan Ibn Mazid
 **Track:** desktop-quality
 **Priority:** P1
@@ -165,3 +165,14 @@ machine is free; results go here.
 from it: a touch now counts only when it drags the view up, so a swipe back down to the newest line
 keeps the follow (touchscreens; a Mac trackpad sends wheel events). LUM-0297's example now uses a
 scroll that shows the difference.
+
+2026-09-29 — Landed on main as commit 345bbd91 (PR #431) under the recorded local-verification
+protocol: clean-commit `pnpm ci:parity` passed at the verified head, whose tree the squash commit
+matches, after three independent reviews. In Review until the reader checks with real input run in
+the watched lane.
+
+2026-09-30 — Follow-up from native run 9: a plain click on a caption (for example to change its
+speaker) counted as the reader holding the list, so a caption committed during the click moved the
+view and stopped the follow. A press now counts as reader scrolling only on the list itself (its
+scrollbar) or once it drags 4 px (a text selection carries the view along). Two tests fail on the
+code before the fix. Branch `fix/lum-0294-caption-click-follow`.
