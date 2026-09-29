@@ -144,3 +144,18 @@ below" again. Also: every row of a wrapped line now gets the text's side padding
 row was indented), and with a mouse a narrow window keeps a caption's time beside its text — in the
 380px recording window seven captions take 336px instead of 490px (31% less). Not fixed here:
 focus falls to the page after the line editor closes (older, noted for the focus-return work).
+
+2026-09-30 — Phase 3 (speaker correction), stacked on phase 1 beside phase 2. The line picker
+opened on a numbered speaker nobody has named ("Speaker 3") now starts with "Apply to every line"
+ticked — typing a name names them everywhere, and picking an existing person still asks before it
+moves all their lines; on a named speaker's line it starts unticked, as before. Each person is
+listed once: a voice-library profile named like a speaker already in the meeting is no longer
+repeated under "Voice library". "Mark unidentified" no longer covers the last names: the list's
+scrolling box was the fieldset itself, which does not clip its overflow (measured before: the last
+item's bottom 72px below the footer's top); it is now a div around the fieldset. An unnamed chip
+carries a pencil and the accessible name "Name Speaker N". Checked in the browser design-QA lane
+at 960×640 in Daybreak and Midnight. The picker's own default stays "one line" (its tests pin it);
+the transcript surface sets the new start value, so the chip's cluster picker and other callers
+are unchanged. Seen twice during QA and not reproduced since: the mock transcript briefly read
+"No transcript available" behind an open picker; the same flow on the phase-1 build and on this
+one kept all 10 lines.

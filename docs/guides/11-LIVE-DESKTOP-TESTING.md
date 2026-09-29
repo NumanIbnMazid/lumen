@@ -1165,6 +1165,14 @@ Open **Meetings**, select the saved meeting, then **Transcript**.
    - assign it to an unlinked voice-library profile;
    - type a new name and create the intended correction;
    - cancel with `Escape` and verify no change.
+   Opened on a line of a numbered speaker nobody has named yet (“Speaker 3”),
+   **Apply to every line from Speaker 3** starts ticked: typing a name names
+   them everywhere, and picking an existing person asks before it moves all of
+   their lines. Opened on a named speaker's line it starts unticked. Each
+   person appears once — a voice-library profile named like someone already in
+   the meeting is not listed again — and **Mark unidentified** sits below the
+   list, never over its last names (LUM-0302). An unnamed chip in the speaker
+   row shows a pencil; its accessible name is “Name Speaker N”.
 5. Verify the corrected line persists after navigating away, reopening the
    meeting, and restarting the isolated app.
 6. Verify an existing-name collision asks before merging identities. Never
