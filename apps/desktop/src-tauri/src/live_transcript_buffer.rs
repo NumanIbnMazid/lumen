@@ -790,13 +790,18 @@ const MIN_CONFIRMED_LOCAL_FINALS: usize = 3;
 /// provider to split it. This preserves the 15-reader × 8 s acceptance gate.
 const MIN_SUSTAINED_LOCAL_SPEECH_MS: i64 = 8_000;
 /// Speech a speaker the live row attributor founded needs before it is numbered
-/// (LUM-0299): the attributor's own founding amount, two seconds. Its bars have
-/// already decided the speaker exists, so the grid's budget above only kept a
-/// person it had found under "Unknown speaker" for ten seconds more; but a group
-/// corroborated from two sub-second fragments that merely agree has said
+/// (LUM-0299): the attributor's own founding amount, two seconds
+/// ([`crate::speaker_engine::row_attribution::MIN_VOICED_SAMPLES_TO_FOUND`]).
+/// That bar counts voiced audio in one row; this counts line time across all of
+/// the speaker's lines, a looser measure of the same amount. The attributor's
+/// bars have already decided the speaker exists, so the grid's budget above only
+/// kept a person it had found under "Unknown speaker" for ten seconds more; but a
+/// group corroborated from two sub-second fragments that merely agree has said
 /// nothing yet, and numbering it — or saving it as a participant — would invent
 /// one (LUM-0154).
-const MIN_ATTRIBUTOR_SPEECH_MS: i64 = 2_000;
+const MIN_ATTRIBUTOR_SPEECH_MS: i64 =
+    (crate::speaker_engine::row_attribution::MIN_VOICED_SAMPLES_TO_FOUND * 1_000
+        / crate::speaker_engine::row_attribution::SAMPLE_RATE) as i64;
 /// A local owner can still be rewritten by the next two rolling contexts.
 /// Only older spans contribute to live numbering; stop-time drain removes the
 /// delay after all queued correction evidence has completed.

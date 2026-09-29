@@ -761,10 +761,12 @@ heard so far is re-grouped about once a second. What an operator should see:
   provisional (LUM-0299). Someone who has only said something short ("yeah",
   "right") waits until they reach 2 s, and speakers the older grid engine named
   before the attributor took over keep the older, slower rule. Measured in the
-  real binary (driven lane, synthetic five-voice fixture, the speaker list read
-  by a temporary diagnostic at every pass rather than on screen): a median of
-  4.4 s from a speaker's first line to their label (2.6–8.7 s, four speakers,
-  one run), against a median of 8.8 s (up to 10.1 s) without the change; the
+  real binary before the 2 s floor was added (driven lane, synthetic five-voice
+  fixture, whose turns are all longer than 2 s; the speaker list read by a
+  temporary diagnostic at every pass rather than on screen): a median of 4.4 s
+  from a speaker's first line to their label (2.6–8.7 s, four speakers, one
+  run), against a median of 8.8 s (up to 10.1 s) without the change, read
+  whenever the app computed the list — so the comparison is indicative. The
   screen adds the recording window's 0.4 s poll. A speaker with 2 s or more of
   speech still reading `Unknown speaker` well past the two-pass wait below is
   LUM-0299 returning. Record the time to the first name in the evidence.
