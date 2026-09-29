@@ -1,6 +1,6 @@
 # LUM-0299 — A new voice gets its own speaker label within seconds
 
-**Status:** Todo
+**Status:** In Progress
 **Issue:** #437
 **Created:** 2026-09-30
 **Updated:** 2026-09-30
@@ -90,3 +90,20 @@ run with per-line timing (temporary logging, never committed); independent revie
 2026-09-30 — Opened from the independent review of LUM-0295 (its first-name criterion was not met in
 run 7) and the 2026-09-29 real-meeting report. Capabilities: none selected yet; this will need the
 offline evaluator, an implementer and an independent reviewer, as LUM-0296 used.
+
+2026-09-30 — In Progress. Cause located in code (live_transcript_buffer.rs, the speaker roster):
+the live row attributor creates its speakers through the engine and records their voice
+(`set_live_row_evidence`), so the roster treated each of them as a "local hypothesis" of the older
+grid engine and held it provisional — shown as "Unknown speaker" — until it had more than 5 s across
+three finals, two substantial finals, 8 s at once, or (as the only voice) 5 s; and it counted none of
+a speaker's lines from the last two grid contexts (about 8 s, the settle watermark). The attributor
+had already founded that speaker from 2 s of voiced audio or two agreeing rows, and the live view had
+waited two agreeing passes, so these grid gates only added the ~10 s between "the engine named the
+line" (about 2 s in native run 7) and "the line shows a speaker" (about 14 s). Fix: a speaker every
+one of whose lines the attributor wrote is exempt from the placeholder budget, and the watermark no
+longer holds back attributor lines (grid-written lines keep both). Tests: an attributor speaker with
+one 2.4 s line is numbered at once, also inside the watermark; a grid hypothesis with the same line
+stays provisional; with the roster full, a new speaker's recent lines count. Each fails when its
+exemption is undone. Not yet measured natively (the offline evaluator does not include the roster):
+the next native run records the time from a new voice's first line to its own label.
+Capabilities: no skill loaded; an independent reviewer before merge.
