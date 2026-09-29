@@ -1,10 +1,10 @@
 # LUM-0295 — Name the first speakers within seconds, not half a minute
 
-**Status:** In Progress
+**Status:** In Review
 **Issue:** #430
 **Created:** 2026-09-26
 **Updated:** 2026-09-30
-**Landed:**
+**Landed:** commit ce89f0e117971a53674ec3c6aa6bdf95d4029f8b (PR #434)
 **Owner:** Numan Ibn Mazid
 **Track:** desktop-quality
 **Priority:** P1
@@ -118,3 +118,8 @@ meeting, the saved-cursor test asserts the exact cursor, and the hidden-window t
 is absent before the window is shown; the redundant second cursor was removed and the comments name
 the real race; this ticket and the runbook now describe what shipped. Each rewritten test was shown
 to fail against the change it guards. First-name criterion carried to LUM-0299.
+
+2026-09-29 — Landed on main as commit ce89f0e1 (PR #434) under the recorded local-verification
+protocol: clean-commit `pnpm ci:parity` passed at the verified head, whose tree the squash commit
+matches, after the independent review and its delta check (approve with nits, both addressed). In
+Review; the first-name criterion continues in LUM-0299.
