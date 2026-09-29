@@ -186,14 +186,17 @@ export function useLiveTailScrollSignals(
       // for a moment after the view reaches the bottom — is not counted.
       if (event.deltaY < 0) noteInput();
     };
-    // A press is the reader scrolling when it lands on the list itself — its
-    // scrollbar — or once it drags (a text selection carries the view along).
-    // A plain click on a caption is not: counting it let a caption committed
-    // during the click stop the follow (native run 9).
+    // A press is the reader scrolling when it lands on the list's scrollbar —
+    // right of its content box, where WebKit targets the list itself — or once
+    // it drags (a text selection carries the view along). A plain click on a
+    // caption or on the list's empty padding is not: counting it let a caption
+    // committed during the click stop the follow (native run 9).
     let press: { x: number; y: number } | null = null;
     const pointerDown = (event: PointerEvent) => {
       press = { x: event.clientX, y: event.clientY };
       if (event.target !== element) return;
+      const x = event.clientX - element.getBoundingClientRect().left;
+      if (x < element.clientLeft + element.clientWidth) return;
       pointerHeldRef.current = true;
       noteInput();
     };
@@ -223,6 +226,13 @@ export function useLiveTailScrollSignals(
       press = null;
       pointerHeldRef.current = false;
     };
+    // Focus moving into the list can scroll it, so it counts — unless a plain
+    // press in progress moved it there (a click on a caption in a list the
+    // focus rescue made focusable is still just a click).
+    const focusIn = () => {
+      if (press && !pointerHeldRef.current) return;
+      noteInput();
+    };
     const scrollKey = (event: KeyboardEvent) => {
       if (isUpwardScrollKeyFor(element, event)) noteInput();
     };
@@ -238,7 +248,7 @@ export function useLiveTailScrollSignals(
       if (touchY !== null && y > touchY) noteInput();
       touchY = y;
     };
-    element.addEventListener('focusin', noteInput, { passive: true });
+    element.addEventListener('focusin', focusIn, { passive: true });
     element.addEventListener('touchstart', touchStart, { passive: true });
     element.addEventListener('touchmove', touchMove, { passive: true });
     element.addEventListener('wheel', wheel, { passive: true });
@@ -260,7 +270,7 @@ export function useLiveTailScrollSignals(
       attributes: true,
     });
     return () => {
-      element.removeEventListener('focusin', noteInput);
+      element.removeEventListener('focusin', focusIn);
       element.removeEventListener('touchstart', touchStart);
       element.removeEventListener('touchmove', touchMove);
       element.removeEventListener('wheel', wheel);

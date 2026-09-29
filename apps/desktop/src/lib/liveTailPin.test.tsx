@@ -254,10 +254,55 @@ describe('useLiveTailScrollSignals', () => {
     pointer(window, 'pointerup');
     now += READER_SCROLL_INTENT_MS + 1;
 
-    // A press on the list itself — its scrollbar — counts at once.
+    // A press on the list's scrollbar — right of its 280 px content box —
+    // counts at once; a press on its empty padding does not.
+    Object.defineProperty(element, 'clientWidth', { configurable: true, value: 280 });
+    pointer(element, 'pointerdown', 100, 200);
+    expect(take().readerActive).toBe(false);
+    pointer(window, 'pointerup');
     pointer(element, 'pointerdown', 290, 200);
     expect(take().readerActive).toBe(true);
     pointer(window, 'pointerup');
+  });
+
+  it('forgets a click once it is released or the window loses it', () => {
+    let now = 5_000;
+    vi.spyOn(performance, 'now').mockImplementation(() => now);
+    const { element, take } = mountSignals();
+    const caption = document.createElement('p');
+    element.appendChild(caption);
+    const pointer = (target: EventTarget, type: string, clientX = 0, clientY = 0) =>
+      target.dispatchEvent(new MouseEvent(type, { bubbles: true, clientX, clientY }));
+    // The mouse moving on after a released click is not a drag.
+    pointer(caption, 'pointerdown', 50, 50);
+    pointer(window, 'pointerup');
+    pointer(window, 'pointermove', 50, 90);
+    expect(take().readerActive).toBe(false);
+    // Nor after the window lost the press.
+    pointer(caption, 'pointerdown', 50, 50);
+    window.dispatchEvent(new Event('blur'));
+    pointer(window, 'pointermove', 50, 90);
+    expect(take().readerActive).toBe(false);
+    now += 1;
+  });
+
+  it('does not count focus a plain click moved into the list', () => {
+    let now = 5_000;
+    vi.spyOn(performance, 'now').mockImplementation(() => now);
+    const { element, take } = mountSignals();
+    const caption = document.createElement('p');
+    element.appendChild(caption);
+    // A click on a caption in a list the focus rescue made focusable.
+    caption.dispatchEvent(
+      new MouseEvent('pointerdown', { bubbles: true, clientX: 50, clientY: 50 })
+    );
+    element.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+    expect(take().readerActive).toBe(false);
+    window.dispatchEvent(new MouseEvent('pointerup', { bubbles: true }));
+    // Focus arriving any other way (the keyboard) still counts.
+    element.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+    expect(take().readerActive).toBe(true);
+    now += 1;
   });
 
   it('lets go of a press the window never saw released', () => {
