@@ -1190,15 +1190,15 @@ fn safe_empty_evidence_statement(value: &str) -> bool {
     )
 }
 
-fn markdown_units_have_evidence(content: &str, source_max_s: Option<u64>) -> bool {
-    fn is_list_line(line: &str) -> bool {
-        if line.starts_with("- ") || line.starts_with("* ") || line.starts_with("+ ") {
-            return true;
-        }
-        let digits = line.chars().take_while(|c| c.is_ascii_digit()).count();
-        digits > 0 && matches!(line[digits..].chars().next(), Some('.' | ')'))
+fn is_recap_list_line(line: &str) -> bool {
+    if line.starts_with("- ") || line.starts_with("* ") || line.starts_with("+ ") {
+        return true;
     }
+    let digits = line.chars().take_while(|c| c.is_ascii_digit()).count();
+    digits > 0 && matches!(line[digits..].chars().next(), Some('.' | ')'))
+}
 
+fn markdown_units_have_evidence(content: &str, source_max_s: Option<u64>) -> bool {
     let mut units: Vec<String> = Vec::new();
     let mut current = String::new();
     let mut current_is_list = false;
@@ -1215,7 +1215,7 @@ fn markdown_units_have_evidence(content: &str, source_max_s: Option<u64>) -> boo
             current_is_list = false;
             continue;
         }
-        let next_is_list = is_list_line(line);
+        let next_is_list = is_recap_list_line(line);
         if next_is_list || (!current.is_empty() && current_is_list != next_is_list) {
             flush(&mut current, &mut units);
         }
@@ -1230,6 +1230,82 @@ fn markdown_units_have_evidence(content: &str, source_max_s: Option<u64>) -> boo
     units.iter().all(|unit| {
         safe_empty_evidence_statement(unit) || unit_ends_with_recap_citation(unit, source_max_s)
     })
+}
+
+/// A section's length the way its reader and its writer count it: the words of its prose.
+/// List markers, heading marks and `[mm:ss]` citations are not words — counting them made a
+/// 110-word "At a glance" of cited bullets read as 130 against its 120-word maximum, and one such
+/// section discarded the whole recap (LUM-0298).
+fn prose_word_count(content: &str) -> usize {
+    content
+        .split_whitespace()
+        .filter(|token| is_prose_word(token))
+        .count()
+}
+
+fn is_prose_word(token: &str) -> bool {
+    let marker = token
+        .chars()
+        .all(|c| matches!(c, '-' | '*' | '+' | '#' | '>'));
+    let numbered = token.ends_with(['.', ')'])
+        && token.len() > 1
+        && token[..token.len() - 1].chars().all(|c| c.is_ascii_digit());
+    let citation = token.contains(':')
+        && token.chars().any(|c| c.is_ascii_digit())
+        && token.chars().all(|c| {
+            c.is_ascii_digit() || matches!(c, '[' | ']' | ':' | '-' | '–' | ',' | '.' | '(' | ')')
+        });
+    !(marker || numbered || citation)
+}
+
+/// Keeps a section inside its word maximum by dropping whole trailing units — the same units
+/// the evidence check reads: a list item, or a run of paragraph lines — so every kept unit keeps
+/// the citation it ends with, and a heading left with nothing under it goes too. A recap whose
+/// "At a glance" runs a few words long is still worth keeping; rejecting it discarded the whole
+/// recap (LUM-0298). The first unit is never dropped, so an unbroken unit that alone exceeds the
+/// maximum still fails validation.
+fn fit_section_to_word_limit(title: &str, content: &str, max_words: usize) -> String {
+    let before = prose_word_count(content);
+    if before <= max_words {
+        return content.to_string();
+    }
+    let lines: Vec<&str> = content.lines().collect();
+    let mut unit_starts: Vec<usize> = Vec::new();
+    let mut previous_is_list: Option<bool> = None;
+    for (index, raw) in lines.iter().enumerate() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            previous_is_list = None;
+            continue;
+        }
+        let is_list = is_recap_list_line(line);
+        if is_list || previous_is_list != Some(false) {
+            unit_starts.push(index);
+        }
+        previous_is_list = Some(is_list);
+    }
+    let mut kept_units = unit_starts.len();
+    let mut kept_lines = lines.len();
+    while kept_units > 1 && prose_word_count(&lines[..kept_lines].join("\n")) > max_words {
+        kept_units -= 1;
+        kept_lines = unit_starts[kept_units];
+    }
+    while kept_lines > 0 {
+        let line = lines[kept_lines - 1].trim();
+        if line.is_empty() || line.starts_with('#') {
+            kept_lines -= 1;
+        } else {
+            break;
+        }
+    }
+    let trimmed = lines[..kept_lines].join("\n");
+    let after = prose_word_count(&trimmed);
+    if after < before {
+        log::warn!(
+            "Recap auto-repair: section {title:?} trimmed from {before} to {after} words to fit its {max_words}-word maximum"
+        );
+    }
+    trimmed
 }
 
 fn validate_builtin_recap_output(
@@ -1259,7 +1335,7 @@ fn validate_builtin_recap_output(
                 index + 1
             ));
         }
-        let words = section.content.split_whitespace().count();
+        let words = prose_word_count(&section.content);
         if words > expected.max_words {
             return Err(format!(
                 "Recap invalid response: section {:?} exceeds its {}-word maximum (received {}).",
@@ -1622,6 +1698,10 @@ fn parse_recap_json_response_with_contract_and_source(
         );
     }
     if let Some(contract) = contract {
+        for (section, expected) in out.sections.iter_mut().zip(contract) {
+            section.content =
+                fit_section_to_word_limit(&section.title, &section.content, expected.max_words);
+        }
         validate_builtin_recap_output(&out, contract, source_max_s)?;
     }
     Ok(out)
@@ -1700,12 +1780,12 @@ fn chunk_transcript_for_recap(
 mod tests {
     use super::{
         add_transcript_coverage_instruction, build_recap_user_prompt, chunk_transcript_for_recap,
-        default_reasoning_effort, direct_recap_request, parse_recap_json_response,
-        parse_recap_json_response_with_contract,
+        default_reasoning_effort, direct_recap_request, fit_section_to_word_limit,
+        parse_recap_json_response, parse_recap_json_response_with_contract,
         parse_recap_json_response_with_contract_and_source, parse_recap_json_with_single_repair,
-        recap_from_raw, recap_repair_instruction, recap_source_context, recap_validation_class,
-        RecapRaw, RecapSectionContract, RecapSourceContext, RecapValidationClass,
-        SpeakerTokenPolicy, TranscriptLineJson, RECAP_TRUNCATED_MSG,
+        prose_word_count, recap_from_raw, recap_repair_instruction, recap_source_context,
+        recap_validation_class, RecapRaw, RecapSectionContract, RecapSourceContext,
+        RecapValidationClass, SpeakerTokenPolicy, TranscriptLineJson, RECAP_TRUNCATED_MSG,
     };
 
     #[test]
@@ -2722,5 +2802,90 @@ Quote two"
             assert_eq!(out.action_items[0], "Priya to send the deck by Q3. [00:10]");
             assert!(out.degradation_notice.is_none());
         }
+    }
+
+    #[test]
+    fn prose_word_count_ignores_list_markers_headings_and_citations() {
+        let content = "### Outcome\n- Ship the remote on Tuesday. [01:24-01:57]\n\
+                       - Budget 12.50 per unit. [09:23-10:06, 10:14-10:23]\n1. Follow up [00:12]";
+        // "Outcome" + 5 + 4 + 2: the heading's word is prose; its marks, the bullets and the
+        // citations are not, and a price like 12.50 still counts.
+        assert_eq!(prose_word_count(content), 12);
+        assert_eq!(content.split_whitespace().count(), 20);
+    }
+
+    fn one_section_contract(max_words: usize) -> Vec<RecapSectionContract> {
+        vec![RecapSectionContract {
+            title: "At a glance".to_string(),
+            required: true,
+            max_words,
+            empty_behavior: "empty-string".to_string(),
+            evidence_policy: "all-factual-claims".to_string(),
+        }]
+    }
+
+    fn recap_with(content: &str) -> String {
+        serde_json::json!({
+            "title": "Review",
+            "sections": [{"title": "At a glance", "content": content}],
+            "action_items": [],
+            "key_timestamps": []
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn a_section_within_its_prose_limit_is_kept_whole() {
+        // 12 prose words, 20 tokens: the old token count rejected this and, with it, the
+        // whole recap (LUM-0298).
+        let content = "### Outcome\n- Ship the remote on Tuesday. [01:24-01:57]\n\
+                       - Budget 12.50 per unit. [09:23-10:06, 10:14-10:23]\n- Follow up [00:12]";
+        let out = parse_recap_json_response_with_contract(
+            &recap_with(content),
+            Some(&one_section_contract(12)),
+            Some(700),
+        )
+        .expect("within its maximum by prose words");
+        assert_eq!(out.sections[0].content, content);
+    }
+
+    #[test]
+    fn an_overlong_section_loses_whole_trailing_bullets_not_the_recap() {
+        let content = "### Outcome\n- Alpha beta gamma delta. [00:01]\n\
+                       - Epsilon zeta eta theta. [00:02]\n- Iota kappa lambda mu. [00:03]\n\
+                       - Nu xi omicron pi. [00:04]";
+        assert_eq!(prose_word_count(content), 17);
+        let out = parse_recap_json_response_with_contract(
+            &recap_with(content),
+            Some(&one_section_contract(12)),
+            Some(60),
+        )
+        .expect("an over-long section is trimmed, not rejected");
+        assert_eq!(
+            out.sections[0].content,
+            "### Outcome\n- Alpha beta gamma delta. [00:01]\n- Epsilon zeta eta theta. [00:02]"
+        );
+        // A heading left with nothing under it goes with its units.
+        assert_eq!(
+            fit_section_to_word_limit(
+                "S",
+                "- One two three four five. [00:01]\n### Later\n- Six seven eight nine ten. [00:02]",
+                6
+            ),
+            "- One two three four five. [00:01]"
+        );
+    }
+
+    #[test]
+    fn a_single_overlong_unit_is_still_refused() {
+        let paragraph =
+            "One two three four five six seven eight nine ten eleven twelve thirteen. [00:05]";
+        let err = parse_recap_json_response_with_contract(
+            &recap_with(paragraph),
+            Some(&one_section_contract(12)),
+            Some(60),
+        )
+        .expect_err("an unbroken unit over the maximum cannot be trimmed safely");
+        assert!(err.contains("exceeds its 12-word maximum"), "{err}");
     }
 }
