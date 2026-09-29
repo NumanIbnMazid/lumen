@@ -322,6 +322,13 @@ export function LiveTranscript({
     ]
   );
   const [atBottom, setAtBottomState] = useState(isLiveTailFollowMode);
+  /**
+   * Whether the reader has been at the end of this list. A saved transcript
+   * opens at its first line; offering "Jump to bottom" before the reader has
+   * ever been at the end covered the opening lines with a control nobody asked
+   * for (LUM-0302). Live, the list starts at its end.
+   */
+  const [reachedEnd, setReachedEnd] = useState(isLiveTailFollowMode);
   const scrollRef = useRef<HTMLDivElement>(null);
   const transcriptShellRef = useRef<HTMLDivElement>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
@@ -341,6 +348,7 @@ export function LiveTranscript({
   const setAtBottom = useCallback((next: boolean) => {
     atBottomRef.current = next;
     setAtBottomState(next);
+    if (next) setReachedEnd(true);
   }, []);
 
   /**
@@ -1568,7 +1576,7 @@ export function LiveTranscript({
             onClose={closeSpeakerCorrection}
           />
         ) : null}
-        {!atBottom && (
+        {!atBottom && reachedEnd && (
           <button
             type="button"
             onClick={scrollToBottom}

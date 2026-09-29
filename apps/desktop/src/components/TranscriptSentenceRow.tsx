@@ -239,7 +239,7 @@ function TranscriptSentenceRowInner({
         speakerCorrection.onOpen(sentence, event.currentTarget.getBoundingClientRect());
       }}
       className="lumen-transcript-continuation-speaker-action lumen-interactive-hover"
-      style={{ color: accentColor, opacity: 1 }}
+      style={{ color: accentColor }}
     >
       <svg
         width="12"
@@ -326,9 +326,7 @@ function TranscriptSentenceRowInner({
           </>
         )}
       </header>
-      <p className={`lumen-transcript-turn-text ${bodyClass} ${textClass}`} style={color.lineStyle}>
-        {textContent}
-      </p>
+      <p className={`lumen-transcript-turn-text ${bodyClass} ${textClass}`}>{textContent}</p>
     </article>
   );
 }
@@ -574,7 +572,7 @@ export function TranscriptParagraphLineFragment({
           speakerCorrection.onOpen(sentence, event.currentTarget.getBoundingClientRect());
         }}
         className="lumen-transcript-continuation-speaker-action lumen-interactive-hover"
-        style={{ color: accentColor, opacity: 1 }}
+        style={{ color: accentColor }}
       >
         <svg
           width="12"
@@ -633,7 +631,7 @@ export function TranscriptParagraphLineFragment({
           );
         }}
         className="lumen-transcript-continuation-speaker-action lumen-interactive-hover"
-        style={{ color: accentColor, opacity: 1 }}
+        style={{ color: accentColor }}
       >
         <svg
           width="12"
@@ -678,52 +676,54 @@ export function TranscriptParagraphLineFragment({
           {formattedTime}
         </span>
       )}
-      {onExportClip && sentence.isComplete ? (
-        <button
-          type="button"
-          className="lumen-transcript-paragraph-clip-action lumen-interactive-hover rounded px-1"
-          style={{ color: 'var(--lumen-text-muted)', lineHeight: 1 }}
-          title="Export an audio clip of this moment (±2s)"
-          aria-label={`Export audio clip for transcript line ${displayLine.sourceIndex + 1}`}
-          onClick={() => onExportClip(sentence)}
-        >
-          <svg
-            width="11"
-            height="11"
-            viewBox="0 0 16 16"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="1.6"
-            strokeLinecap="round"
-            strokeLinejoin="round"
-            aria-hidden="true"
+      <span className="lumen-transcript-line-actions">
+        {onExportClip && sentence.isComplete ? (
+          <button
+            type="button"
+            className="lumen-transcript-paragraph-clip-action lumen-interactive-hover rounded px-1"
+            style={{ color: 'var(--lumen-text-muted)', lineHeight: 1 }}
+            title="Export an audio clip of this moment (±2s)"
+            aria-label={`Export audio clip for transcript line ${displayLine.sourceIndex + 1}`}
+            onClick={() => onExportClip(sentence)}
           >
-            <path d="M8 2v8m0 0 3-3m-3 3L5 7M3 13h10" />
-          </svg>
-        </button>
-      ) : null}
-      {editable && !editing ? (
-        <button
-          type="button"
-          className="lumen-transcript-paragraph-clip-action lumen-interactive-hover rounded px-1"
-          style={{ color: 'var(--lumen-text-muted)', lineHeight: 1 }}
-          title="Edit this line's text"
-          aria-label={`Edit text for transcript line ${displayLine.sourceIndex + 1}`}
-          onClick={() => startEdit()}
-        >
-          <svg width="11" height="11" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-            <path
-              d="M11.013 1.427a1.75 1.75 0 012.474 0l.086.086a1.75 1.75 0 010 2.474l-8.61 8.61a.75.75 0 01-.38.21l-3 .75a.75.75 0 01-.916-.915l.75-3a.75.75 0 01.21-.38l8.61-8.61z"
+            <svg
+              width="11"
+              height="11"
+              viewBox="0 0 16 16"
+              fill="none"
               stroke="currentColor"
-              strokeWidth="1.2"
+              strokeWidth="1.6"
               strokeLinecap="round"
               strokeLinejoin="round"
-            />
-          </svg>
-        </button>
-      ) : null}
-      {singleLineCorrectionControl}
-      {mergedLineCorrectionControl}
+              aria-hidden="true"
+            >
+              <path d="M8 2v8m0 0 3-3m-3 3L5 7M3 13h10" />
+            </svg>
+          </button>
+        ) : null}
+        {editable && !editing ? (
+          <button
+            type="button"
+            className="lumen-transcript-paragraph-clip-action lumen-interactive-hover rounded px-1"
+            style={{ color: 'var(--lumen-text-muted)', lineHeight: 1 }}
+            title="Edit this line's text"
+            aria-label={`Edit text for transcript line ${displayLine.sourceIndex + 1}`}
+            onClick={() => startEdit()}
+          >
+            <svg width="11" height="11" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path
+                d="M11.013 1.427a1.75 1.75 0 012.474 0l.086.086a1.75 1.75 0 010 2.474l-8.61 8.61a.75.75 0 01-.38.21l-3 .75a.75.75 0 01-.916-.915l.75-3a.75.75 0 01.21-.38l8.61-8.61z"
+                stroke="currentColor"
+                strokeWidth="1.2"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+            </svg>
+          </button>
+        ) : null}
+        {singleLineCorrectionControl}
+        {mergedLineCorrectionControl}
+      </span>
       <span
         className="lumen-transcript-corrected-slot"
         data-visible={wasAutoHealed}
@@ -763,7 +763,6 @@ export function TranscriptParagraphLineFragment({
       data-transcript-line-key={displayLine.key}
       data-start-ms={sentence.startMs}
       data-end-ms={lastSentence.endMs}
-      style={color.lineStyle}
     >
       {meta}
       <span className="sr-only lumen-sr-separator">, </span>
@@ -817,7 +816,7 @@ export function TranscriptParagraphLineFragment({
           </span>
         </span>
       ) : (
-        <span>
+        <span className="lumen-transcript-paragraph-line-body">
           {!hasUniformSpeaker(correctionSentence) ? (
             <TranscriptOwnershipControls
               sentence={correctionSentence}
