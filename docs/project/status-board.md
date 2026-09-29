@@ -247,9 +247,6 @@ this queue true at once.
 
 | Ticket | Title | Track | Priority | Issue |
 | --- | --- | --- | --- | --- |
-| [LUM-0298](./tickets/desktop-quality/LUM-0298-managed-recaps-stop-at-the-output-limit.md) | Recaps of managed meetings stop at the model's output limit (measured: the default recap model spends its whole budget on hidden reasoning and takes 80–130 s; a reported real meeting timed out) | desktop-quality | P0 | #436 |
-| [LUM-0295](./tickets/desktop-quality/LUM-0295-name-the-first-speakers-in-seconds.md) | Name the first speakers within seconds, not half a minute (cause measured: the engine names a line in ~1 s but live captions only see it after an unrelated relabel) | desktop-quality | P1 | #430 |
-| [LUM-0294](./tickets/desktop-quality/LUM-0294-live-captions-keep-up-with-the-newest-line.md) | Live captions keep up with the newest line, and waiting lines stop repeating their label (found in LUM-0287's native acceptance: the recording window stops following about 8 s in) | desktop-quality | P1 | #429 |
 | [LUM-0285](./tickets/desktop-quality/LUM-0285-a-host-led-call-absorbs-a-participant.md) | Two brief speakers merge on a degraded host-led call (located: the dominant speaker is not the attractor — two low-observation clusters collapse into each other) | desktop-quality | P1 | #403 |
 | [LUM-0264](./tickets/cloud/LUM-0264-folders-and-tags-never-leave-this-device.md) | Folders and tags never leave this device (2026-09-14: PR #347 convergence repairs independently accepted; integrating onto current main; exact parity and real two-device QA pending) | cloud-platform | P1 | #334 |
 | [LUM-0269](./tickets/cloud-platform/LUM-0269-a-reinstall-loses-every-transcript.md) | A reinstall loses every transcript, and the voice library forgets everyone (root cause measured: transcript bodies have never synced since the LUM-0160 containment) | cloud-platform | P0 | #344 |
@@ -357,6 +354,9 @@ this queue true at once.
 
 | Ticket | Title | Track | Priority | Issue |
 | --- | --- | --- | --- | --- |
+| [LUM-0298](./tickets/desktop-quality/LUM-0298-managed-recaps-stop-at-the-output-limit.md) | Recaps of managed meetings stop at the model's output limit (measured: the default recap model spends its whole budget on hidden reasoning and takes 80–130 s; a reported real meeting timed out) | desktop-quality | P0 | #436 |
+| [LUM-0295](./tickets/desktop-quality/LUM-0295-name-the-first-speakers-in-seconds.md) | Name the first speakers within seconds, not half a minute (landed: names show a median 1.8 s after a line appears, was ~25 s; the roster's first-name delay continues in LUM-0299) | desktop-quality | P1 | #430 |
+| [LUM-0294](./tickets/desktop-quality/LUM-0294-live-captions-keep-up-with-the-newest-line.md) | Live captions keep up with the newest line, and waiting lines stop repeating their label (found in LUM-0287's native acceptance: the recording window stops following about 8 s in) | desktop-quality | P1 | #429 |
 | [LUM-0221](./tickets/desktop-quality/LUM-0221-elevenlabs-rows-with-no-speaker-render-as-somebody.md) | ElevenLabs rows with no speaker are rendered as somebody | desktop-quality | P1 | #283 |
 | [LUM-0265](./tickets/desktop-quality/LUM-0265-absence-of-evidence-is-spent-as-evidence.md) | Absence of acoustic evidence is spent as evidence | desktop-quality | P0 | #336 |
 | [LUM-0197](./tickets/desktop-quality/LUM-0197-the-main-window-cannot-show-a-meeting-being-transcribed.md) | The main window cannot show a meeting being transcribed | desktop-quality | P1 | #258 |

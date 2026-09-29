@@ -246,3 +246,24 @@ it('forgets a wheel from just before "Jump to bottom" is pressed', async () => {
   expect(jumpPillVisible()).toBe(false);
   expect(scroller.scrollTop).toBe(scrollHeight - CLIENT_HEIGHT);
 });
+
+it('keeps following when a caption is clicked as the next one commits (native run 9)', async () => {
+  const scroller = await renderPanel();
+  await listChanges(scroller);
+  const caption = scroller.querySelector('p');
+  if (!caption) throw new Error('caption missing');
+  caption.dispatchEvent(
+    new MouseEvent('pointerdown', { bubbles: true, clientX: 100, clientY: 200 })
+  );
+  // While the button is down, the committed caption's layout move lands.
+  scrollHeight = 1_024;
+  clockMs += 200;
+  scroller.scrollTop = 1_024 - CLIENT_HEIGHT - 59;
+  act(() => {
+    scroller.dispatchEvent(new Event('scroll'));
+  });
+  window.dispatchEvent(new MouseEvent('pointerup', { bubbles: true }));
+
+  expect(jumpPillVisible()).toBe(false);
+  expect(scroller.scrollTop).toBe(scrollHeight - CLIENT_HEIGHT);
+});

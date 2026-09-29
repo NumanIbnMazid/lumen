@@ -994,7 +994,10 @@ the same signal twice and contaminate both the mic and system paths.
    reader scrolling up). Press `Space` on another control that leaves capture
    running, such as **Keep on top of other windows** (press it again after),
    while captions arrive: the captions must keep following. (Not **Pause
-   recording**: once capture pauses, no caption arrives to test anything.) Then
+   recording**: once capture pauses, no caption arrives to test anything.) Click
+   a caption — for example to change its speaker — while captions arrive: they
+   must keep following, because a click is not a scroll (a press on the
+   scrollbar, or dragging a text selection, does count). Then
    scroll up with the trackpad, the keyboard (after clicking the captions) or
    the scrollbar, even a short distance: **Jump to bottom** appears, and new
    captions must not pull the view back down. Scrolling back to the bottom —
