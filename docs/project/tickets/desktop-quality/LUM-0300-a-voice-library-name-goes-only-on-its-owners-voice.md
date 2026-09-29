@@ -99,6 +99,13 @@ in the same meeting does — a comparison inside one recording, so its scale doe
 - Groups of 1–3 rows need 0.4. Their fit rests on too little audio: the enrolled person's own short
   fragments reached as little as 0.43 and other people's as much as 0.61, so nothing separates them,
   and a strict bar strips the enrolled person's own short lines (−15.6 points on one leg at 0.5).
+- The best fit is taken per enrolled *person*: every enrolment of one voice (profiles at 0.80 cosine
+  or more, `duplicate_profile_groups`) shares one, and only groups that fit that person better than
+  anyone else count toward it. A group refused by this rule carries the refusal on its rows, so a
+  later saved-meeting pass cannot hand the same stored speaker back to it.
+- Caveat: the three numbers (0.6, 0.4, 4 rows) were chosen on the same two-minute AMI window the
+  results below are reported on; the synthetic legs and the held-out fixture are the only
+  out-of-sample checks.
 
 ## Result (offline benchmark, 2026-09-30)
 
@@ -114,18 +121,36 @@ With one of four people enrolled (12 AMI legs, 8 held-out legs), rule off → on
 | Held-out clean, only A | 72.7% → 99.2% | 58.5% → 82.4% | 98 → 98 |
 | Held-out clean, only C | 76.3% → 99.2% | 81.2% → 70.2% | 59 → 155 |
 | Held-out adverse, only D | 42.7% → 67.3% | 49.7% → 63.1% | 83 → 93 |
+| Held-out adverse, only C | 67.3% → 70.6% | 64.8% → 44.7% | 77 → 64 |
 
-(Legs not listed are unchanged.) Across the AMI legs, the time an unenrolled voice spends under an
-enrolled name falls 88% (13,137 → 1,524 row-passes; a row-pass is one line shown one way for one
-pass, about a second), and the lowest final accuracy with one person enrolled rises from 51.8% to
-73.5%. With everyone or nobody enrolled, and on the six synthetic meeting shapes, nothing changes.
+Across the AMI legs, the time an unenrolled voice spends under an enrolled name falls 88% (13,137 →
+1,524 row-passes; a row-pass is one line shown one way for one pass, about a second), and the lowest
+final accuracy with one person enrolled rises from 51.8% to 73.5%. With everyone or nobody enrolled,
+and on the six synthetic meeting shapes, nothing changes beyond the replay's own run-to-run noise of
+a few tenths of a point. Across the eight held-out legs wrong names are flat (636 → 626 row-passes):
+the D legs improve, and on the clean only-C leg the unenrolled voice A shows C's name for more
+passes (56 → 152) — the harm this ticket targets, on the look-alike pair described below.
+
+**Not fixed: the enrolled person absent from the meeting (independent review, 2026-09-30).** When
+the enrolled person is not in the meeting — or not yet in the live window, early in a meeting or
+after they go quiet — a similar stranger's group is its own best fit, so this rule cannot refuse it
+and only the 0.25 raw floor stands in the way. Measured by the reviewer with the committed evaluator
+on the LibriSpeech meeting shapes, enrolling one reader who is not in the meeting: in 5 of 11 legs
+an unenrolled reader carried the absent person's name (92–664 row-passes); in the worst (balanced,
+reader 1320) one speaker kept that name in the saved result too (final accuracy 66.6%). Rule on or
+off made no difference there. Most enrolled people are absent from any given meeting, so this case
+matters as much as the one fixed here. A direction for the fix: calibrate each profile against its
+own enrolment (how well held-out pieces of the enrolment audio fit it) and require a group to reach
+a share of that, which works whether or not the person is present.
 
 Against the criteria:
 
-1. Met on AMI (−88%). Not met on the held-out fixture: two of its synthetic voices (A and C) are as
-   alike to the embedding model as one real person's split groups (group-to-group z 9.5, against
-   7.4–9.6 for real splits), so while groups are still short no naming rule can tell them apart; the
-   saved result is right (99.2%) but live accuracy on the only-C leg falls 81.2% → 70.2%.
+1. Met on AMI (−88%) when the enrolled person is in the meeting. Not met on the held-out fixture:
+   two of its synthetic voices (A and C) are as alike to the embedding model as one real person's
+   split groups (group-to-group z 9.5, against 7.4–9.6 for real splits), so while groups are still
+   short no naming rule can tell them apart; the saved result on clean audio is right (99.2%) but live
+   accuracy on the only-C legs falls 81.2% → 70.2% (clean) and 64.8% → 44.7% (degraded). Not met
+   when the enrolled person is absent (above).
 2. Not met on one leg: with only B enrolled on Speechmatics' word-sized lines, B's own-name share
    falls 8 points (every other leg within 2), because some of B's lines sit in groups that are mostly
    another person, and those groups rightly lose B's name. That leg's overall accuracy still rises
@@ -149,3 +174,11 @@ now also scores each voice (first own label, borrowed, unknown and wrong-name ro
 commit 559b4821). Capabilities: no skill loaded (engine code inside the established speaker-engine
 patterns); the offline evaluator; an independent reviewer before merge. Temporary engine logging used
 to read scores during measurement was never committed.
+
+2026-09-30 — PR #446 review: changes required. Fixed: the best fit was kept per library entry, so a
+person enrolled twice let a similar stranger take the second enrolment's name (now per person, with
+a test); a group refused by the rule now carries the refusal so the saved-meeting pass cannot
+reinstate the name (test); the split test now builds a real split (two groups at 0.41 to each other,
+0.64 to the profile) and a new test pins the 0.6 bar for well-heard groups; the result above now
+lists every changed leg and the look-alike regressions. Recorded, not fixed: the absent-person case
+(above) — this ticket stays open after this change lands.
