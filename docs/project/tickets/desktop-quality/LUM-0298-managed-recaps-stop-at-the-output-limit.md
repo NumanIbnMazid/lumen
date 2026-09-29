@@ -1,10 +1,10 @@
 # LUM-0298 — Recaps of managed meetings stop at the model's output limit
 
-**Status:** In Progress
+**Status:** In Review
 **Issue:** #436
 **Created:** 2026-09-27
 **Updated:** 2026-09-30
-**Landed:**
+**Landed:** commit 505677368462fa051b78b7e52165b34e548ba40a (PR #439)
 **Owner:** Numan Ibn Mazid
 **Track:** desktop-quality
 **Priority:** P0
@@ -135,3 +135,8 @@ private meeting text). Capabilities: no skill loaded — the change is a request
 provider code, and the claude-api skill does not apply (the recap models here are OpenAI and Gemini
 models behind the AssemblyAI gateway). The AssemblyAI gateway documentation confirmed
 `reasoning_effort` is supported for GPT-5 models. An independent reviewer agent before merge.
+
+2026-09-29 — Landed on main as commit 50567736 (PR #439) under the recorded local-verification
+protocol: clean-commit `pnpm ci:parity` passed at the verified head, whose tree the squash commit
+matches, after an independent review (approve with nits, all addressed). In Review until a native run
+shows a fixture meeting getting a complete recap on the managed route (criterion 1).
