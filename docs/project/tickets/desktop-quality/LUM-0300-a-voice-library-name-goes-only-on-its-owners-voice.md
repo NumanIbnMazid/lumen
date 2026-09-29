@@ -137,17 +137,76 @@ a few tenths of a point. Across the eight held-out legs wrong names are flat (63
 the D legs improve, and on the clean only-C leg the unenrolled voice A shows C's name for more
 passes (56 → 152) — the harm this ticket targets, on the look-alike pair described below.
 
-**Not fixed: the enrolled person absent from the meeting (independent review, 2026-09-30).** When
-the enrolled person is not in the meeting — or not yet in the live window, early in a meeting or
+**The enrolled person absent from the meeting (independent review, 2026-09-30).** When the
+enrolled person is not in the meeting — or not yet in the live window, early in a meeting or
 after they go quiet — a similar stranger's group is its own best fit, so this rule cannot refuse it
 and only the 0.25 raw floor stands in the way. Measured by the reviewer with the committed evaluator
 on the LibriSpeech meeting shapes, enrolling one reader who is not in the meeting: in 5 of 11 legs
 an unenrolled reader carried the absent person's name (92–664 row-passes); in the worst (balanced,
 reader 1320) one speaker kept that name in the saved result too (final accuracy 66.6%). Rule on or
 off made no difference there. Most enrolled people are absent from any given meeting, so this case
-matters as much as the one fixed here. A direction for the fix: calibrate each profile against its
-own enrolment (how well held-out pieces of the enrolment audio fit it) and require a group to reach
-a share of that, which works whether or not the person is present.
+matters as much as the one fixed here; it is fixed by the cohort check in the next section. (The
+direction first suggested — calibrating each profile against its own enrolment audio — needs audio
+the library does not keep: each profile stores one averaged voiceprint. The matcher's existing
+cohort check works without it.)
+
+## The enrolled person absent (cause and fix, 2026-09-30)
+
+**Cause.** The older voice-library matcher (`library_match.rs`, `gates::cohort_normalised_match`)
+names a voice only when the match stands out from people it is not: its cosine to the best profile,
+in standard deviations above its cosines to every other enrolled person — padded with the reference
+voices that ship with the app when fewer than five others are enrolled — must reach z 3.5 (3.3 for a
+well-heard group). That bar was measured against real recordings when it was set (every supported
+name at 3.44 or more, every refuted one at 3.12 or less). The live row attributor, which now names
+every live and saved group, never applied it: its naming step (stage 4) and its rescue of a lone line
+the library vouches for (stage 3d) used only the 0.25 raw floor and the margin over a rival profile.
+With the enrolled person absent there is no rival and no better group, so a stranger who resembles
+them took their name.
+
+The cause section above says cohort-normalised scores do not separate right from wrong; that was
+the symmetric score the grouping uses (`asnorm`, the ten nearest references on both sides), asked
+to tell a present look-alike from the person. The matcher's one-sided score against all impostors
+separates the absent case cleanly (below), and does not separate the present look-alike, which the
+share rule above handles.
+
+**Measured** before choosing (temporary logging in a scratch copy, never committed), over every
+naming candidate in 135 offline legs — the AMI meeting on three vendors, the held-out fixture clean
+and degraded, the six LibriSpeech meeting shapes; everyone enrolled, one person, or one reader who is
+not in the meeting:
+
+- every group the current rules named correctly scored z 3.60 or more (AMI groups of 1–3 lines: 3.60;
+  of 4+ lines: 5.31 or more; the other fixtures 4.40 or more);
+- every group named after an absent person scored 2.90 or less;
+- lone lines the library vouched for: 535 correct at z 4.40 or more, 230 absent-person at 1.99 or less.
+
+The LibriSpeech readers of the six shapes are themselves in the reference set, which pulls a
+stranger's score down; recomputed with each voice's own reference left out, 185 of the 11,635
+absent-person row-passes (two legs, groups of one or two lines) would still clear 3.5. AMI and the
+held-out fixture are not in the reference set, so their result needs no such correction.
+
+**Decision.** Stage 4 and stage 3d apply the matcher's own rule and cohort (`library_match_z`):
+z 3.5, or 3.3 for a group of ten rows or more (`gates::MIN_COHORT_Z_FOR_MATCH`,
+`MIN_COHORT_Z_FOR_WELL_EVIDENCED_MATCH`, `MIN_OBSERVATIONS_FOR_RELAXED_COHORT_Z`). A group refused
+this way carries the refusal like a share refusal. Without a cohort (a reference set from another
+embedding model and fewer than five other people) the check stands aside, as the matcher's does.
+
+**Result** (committed evaluator, check off → on, all 135 legs), by library condition (mean over
+legs):
+
+| Library | Legs | Wrong-name row-passes | Final correct | Live correct |
+|---|---|---|---|---|
+| One enrolled person who is not in the meeting | 77 | 18,655 → 0 | 85.1% → 94.9% | 82.7% → 93.0% |
+| One enrolled person who is in the meeting | 47 | 3,227 → 2,410 | 91.9% → 91.9% | 87.2% → 89.3% |
+| Everyone enrolled | 11 | 32 → 14 | 93.8% → 94.5% | 92.9% → 93.2% |
+
+The real-meeting legs with an absent person enrolled: AMI Speechmatics 43.5% → 73.5% final (6,073
+wrong-name row-passes → 0) and 64.0% → 73.5%; AMI ElevenLabs 51.9% → 81.5% (847 → 0) and 71.6% →
+81.5%; AMI Soniox 52 → 0 wrong-name row-passes, accuracy unchanged. No correct name was lost on any
+leg; every one-enrolled AMI leg is unchanged. One leg is worse on one measure: held-out degraded
+with only C enrolled, where the look-alike voices A and C sit in one group (LUM-0303). That group
+is now named C more often, so C's own lines show C's name far more (13 → 122 row-passes) and A's
+lines show it more too (60 → 189); the leg's live accuracy still rises (44.7% → 59.4%).
+
 
 Against the criteria:
 
@@ -155,8 +214,9 @@ Against the criteria:
    two of its synthetic voices (A and C) are as alike to the embedding model as one real person's
    split groups (group-to-group z 9.5, against 7.4–9.6 for real splits), so while groups are still
    short no naming rule can tell them apart; the saved result on clean audio is right (99.2%) but live
-   accuracy on the only-C legs falls 81.2% → 70.2% (clean) and 64.8% → 44.7% (degraded). Not met
-   when the enrolled person is absent (above).
+   accuracy on the only-C legs falls 81.2% → 70.2% (clean) and 64.8% → 44.7% (degraded). With the
+   enrolled person absent, met: 18,655 → 0 wrong-name row-passes over 77 legs (the cohort check
+   below).
 2. Not met on one leg: with only B enrolled on Speechmatics' word-sized lines, B's own-name share
    falls 8 points (every other leg within 2), because some of B's lines sit in groups that are mostly
    another person, and those groups rightly lose B's name. That leg's overall accuracy still rises
@@ -198,3 +258,12 @@ voice centroid is built only from the rows that founded it, so a group can count
 while its centroid rests on one or two rows. Choosing the brief or settled share by the centroid's
 own rows (or voiced audio) would match the reason for the split; it changes which share applies,
 so every leg would need re-measuring. It can only ever drop a name, never add a wrong one.
+
+2026-09-30 — Part 2, the enrolled person absent: found that the older library matcher's cohort
+check (z 3.5 against every other enrolled person and the bundled reference voices) was never
+applied by the live row attributor; measured it over every naming candidate in 135 offline legs
+with temporary logging in a scratch copy (never committed) before choosing it; implemented it in
+the naming step and the lone-line rescue (`library_match_z`), with four tests that each fail when
+the check is removed from the step they cover, and two that fail when the bar is set far too high.
+Results above. Capabilities: no skill loaded (engine code inside the established speaker-engine
+patterns); the offline evaluator; an independent reviewer before merge.
