@@ -23,8 +23,9 @@
 //! Every [`LiveRowAttributor::pass`] re-clusters ALL units heard so far, so a
 //! late, clearer row can correct an early guess, and [`stable_ids`] keeps the
 //! displayed speaker steady across passes: cluster indices are matched to the
-//! session ids already on screen, and a row that already shows a speaker only
-//! changes after two passes agree.
+//! session ids already on screen (or that waiting rows are counting toward),
+//! a row shows its first speaker once several passes agree, and a shown
+//! speaker changes only after several more agree ([`stable_ids::DisplayRules`]).
 
 pub(crate) mod engine_ops;
 pub(crate) mod runtime;
@@ -142,6 +143,10 @@ pub(crate) struct LiveRowAttributor {
     /// The library could not be admitted at all, so passes ran without it.
     library_refused: bool,
     opts: Opts,
+    display_rules: stable_ids::DisplayRules,
+    /// Per row, the reason and score the last pass placed its first unit by.
+    #[cfg(test)]
+    pub(crate) debug_verdicts: HashMap<String, (&'static str, f32)>,
 }
 
 /// Passes that must agree before a shown name becomes a different name.
@@ -390,6 +395,14 @@ impl LiveRowAttributor {
         self.run(i64::MAX / 4, true, library, separations, cancelled, mint)
     }
 
+    /// When rows first show a speaker and when a shown speaker may change. The
+    /// shipped rules are [`stable_ids::DisplayRules::default`]; tests and the
+    /// offline evaluator set others to isolate or measure them.
+    #[cfg(test)]
+    pub(crate) fn set_display_rules(&mut self, rules: stable_ids::DisplayRules) {
+        self.display_rules = rules;
+    }
+
     /// Re-cluster at most `units` per live pass (at least one). The final
     /// pass at Stop still takes the full window.
     pub(crate) fn set_window_cap(&mut self, units: usize) {
@@ -568,6 +581,10 @@ impl LiveRowAttributor {
                     *cluster
                 },
                 displayed: row.display.displayed.clone(),
+                pending: match &row.display.pending {
+                    Some((Some(id), _)) => Some(id.clone()),
+                    _ => None,
+                },
                 locked: row.locked.is_some(),
             })
             .collect();
@@ -611,7 +628,23 @@ impl LiveRowAttributor {
             absorbed: mapping.absorbed.clone(),
             ..PassOutcome::default()
         };
+        #[cfg(test)]
+        {
+            let seen: Vec<(String, &'static str, f32)> = self
+                .rows
+                .iter()
+                .filter_map(|row| {
+                    let &(u, _) = row.units.first()?;
+                    let v = verdicts.get(u)?;
+                    Some((row.id.clone(), v.reason.as_str(), v.score))
+                })
+                .collect();
+            for (id, reason, score) in seen {
+                self.debug_verdicts.insert(id, (reason, score));
+            }
+        }
         let units = &self.units;
+        let rules = self.display_rules;
         for ((row, cluster), inside) in self.rows.iter_mut().zip(&row_cluster).zip(&in_window) {
             if !inside {
                 continue;
@@ -639,6 +672,7 @@ impl LiveRowAttributor {
                 age_ms: now_ms.saturating_sub(row.committed_ms),
                 final_pass,
                 heard,
+                rules,
             };
             if settle_row(&mut row.display, settle) {
                 outcome
@@ -952,8 +986,24 @@ mod tests {
         }
     }
 
+    /// The display rules most tests here were written against: a first
+    /// answer shows at once and a change needs two passes. They exercise
+    /// identity mapping, merges, corrections and names; when a line may show
+    /// a speaker is tested with the shipped rules in `stable_ids` and in the
+    /// tests below that say so.
+    pub(super) fn immediate_rules() -> stable_ids::DisplayRules {
+        stable_ids::DisplayRules {
+            first_passes: 1,
+            change_passes: 2,
+            settled_change_passes: 4,
+            return_passes: 2,
+            ..stable_ids::DisplayRules::default()
+        }
+    }
+
     fn attributor(rows: &[(i64, i64)]) -> LiveRowAttributor {
         let mut a = LiveRowAttributor::new(Opts::default());
+        a.set_display_rules(immediate_rules());
         for (i, &(s, e)) in rows.iter().enumerate() {
             let u = a.push_unit(s, e);
             a.commit_row(&format!("r{i}"), s, e, vec![(u, e - s)], e, None);
@@ -1003,34 +1053,123 @@ mod tests {
     }
 
     #[test]
-    fn a_row_moves_to_another_speaker_only_after_two_passes() {
-        let mut a = attributor(&[(0, 3000), (3000, 6000), (6000, 7000)]);
+    fn a_waiting_voice_shows_after_agreeing_passes_even_when_clusters_renumber() {
+        // Under the shipped rules nothing shows until two passes agree. A pass
+        // that only numbers the same groups the other way round must not make
+        // every waiting row start counting again (LUM-0296 review, F1).
+        let mut a = attributor(&[(0, 3000), (3000, 6000), (6000, 9000)]);
+        a.set_display_rules(stable_ids::DisplayRules::default());
         let mut mint = minter();
-        a.settle(
-            12_000,
-            false,
-            0,
-            &[
-                verdict(Some(0), None),
-                verdict(Some(1), None),
-                verdict(Some(0), None),
-            ],
-            &mut mint,
+        let even = [
+            verdict(Some(0), None),
+            verdict(Some(1), None),
+            verdict(Some(0), None),
+        ];
+        let odd = [
+            verdict(Some(1), None),
+            verdict(Some(0), None),
+            verdict(Some(1), None),
+        ];
+        a.settle(12_000, false, 0, &even, &mut mint);
+        assert_eq!(shown(&a), vec![None, None, None]);
+        let second = a.settle(12_000, false, 0, &odd, &mut mint);
+        let rows = shown(&a);
+        assert!(rows[0].is_some() && rows[1].is_some());
+        assert_eq!(rows[0], rows[2]);
+        assert_ne!(rows[0], rows[1]);
+        assert!(second.minted.is_empty());
+    }
+
+    #[test]
+    fn a_one_pass_split_of_a_shown_speaker_does_not_restart_a_waiting_voice() {
+        // A shown speaker's rows split apart for one pass while a new voice
+        // waits. The split-off group must not take the waiting voice's id and
+        // send its rows back to the start of their count (LUM-0296 review, F1).
+        let mut a = attributor(&[(0, 3000), (3000, 6000)]);
+        a.set_display_rules(stable_ids::DisplayRules::default());
+        let mut mint = minter();
+        let together = [verdict(Some(0), None), verdict(Some(0), None)];
+        for _ in 0..3 {
+            a.settle(12_000, false, 0, &together, &mut mint);
+        }
+        let host = shown(&a)[0].clone();
+        assert!(host.is_some());
+        let unit = a.push_unit(6000, 9000);
+        a.commit_row("r2", 6000, 9000, vec![(unit, 3000)], 9000, None);
+        let with_new = [
+            verdict(Some(0), None),
+            verdict(Some(0), None),
+            verdict(Some(1), None),
+        ];
+        a.settle(12_000, false, 0, &with_new, &mut mint);
+        let split = [
+            verdict(Some(0), None),
+            verdict(Some(1), None),
+            verdict(Some(2), None),
+        ];
+        a.settle(12_000, false, 0, &split, &mut mint);
+        a.settle(12_000, false, 0, &with_new, &mut mint);
+        let rows = shown(&a);
+        assert_eq!(rows[0], host);
+        assert_eq!(rows[1], host);
+        assert!(rows[2].is_some());
+        assert_ne!(rows[2], host);
+    }
+
+    #[test]
+    fn a_row_moves_to_another_speaker_only_after_agreeing_passes() {
+        let mut a = attributor(&[(0, 3000), (3000, 6000), (6000, 7000)]);
+        a.set_display_rules(stable_ids::DisplayRules::default());
+        let mut mint = minter();
+        let start = [
+            verdict(Some(0), None),
+            verdict(Some(1), None),
+            verdict(Some(0), None),
+        ];
+        for _ in 1..stable_ids::PASSES_TO_FIRST_SHOW {
+            assert!(a
+                .settle(12_000, false, 0, &start, &mut mint)
+                .changed_rows
+                .is_empty());
+        }
+        assert_eq!(
+            a.settle(12_000, false, 0, &start, &mut mint)
+                .changed_rows
+                .len(),
+            3
         );
         let flip = [
             verdict(Some(0), None),
             verdict(Some(1), None),
             verdict(Some(1), None),
         ];
-        assert!(a
-            .settle(12_000, false, 0, &flip, &mut mint)
-            .changed_rows
-            .is_empty());
+        for _ in 1..stable_ids::PASSES_TO_CHANGE {
+            assert!(a
+                .settle(12_000, false, 0, &flip, &mut mint)
+                .changed_rows
+                .is_empty());
+        }
         let applied = a.settle(12_000, false, 0, &flip, &mut mint);
         assert_eq!(
             applied.changed_rows,
             vec![("r2".to_string(), Some("S2".to_string()))]
         );
+    }
+
+    #[test]
+    fn a_new_line_waits_for_agreeing_passes_and_stop_names_it_at_once() {
+        let mut a = attributor(&[(0, 3000), (3000, 6000)]);
+        a.set_display_rules(stable_ids::DisplayRules::default());
+        let mut mint = minter();
+        let pass = [verdict(Some(0), None), verdict(Some(1), None)];
+        assert!(a
+            .settle(12_000, false, 0, &pass, &mut mint)
+            .changed_rows
+            .is_empty());
+        assert_eq!(shown(&a), vec![None, None]);
+        let at_stop = a.settle(i64::MAX / 4, true, 0, &pass, &mut mint);
+        assert_eq!(at_stop.changed_rows.len(), 2);
+        assert!(shown(&a).iter().all(Option::is_some));
     }
 
     #[test]
@@ -1330,6 +1469,7 @@ mod tests {
     fn only_a_speaker_somebody_can_see_is_named() {
         // The row's unit is too young to show, so its speaker is not named yet.
         let mut a = LiveRowAttributor::new(Opts::default());
+        a.set_display_rules(immediate_rules());
         let u = a.push_unit(0, 500);
         a.commit_row("r0", 0, 500, vec![(u, 500)], 500, None);
         let hidden = a.settle(600, false, 0, &[verdict(Some(0), Some("prof-a"))], minter());

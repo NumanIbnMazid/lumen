@@ -745,20 +745,32 @@ heard so far is re-grouped about once a second. What an operator should see:
   group; that is expected. The grouping is live only; the no-repeated-chip rule
   applies to saved transcripts too. Known limit: the turn tracker can start a
   new turn inside one person's speech (LUM-0292).
-- A speaker the engine gives a line shows on screen within about half a second.
-  Check this in the recording window, not only the main window: the recording
-  window is built hidden, and its live poll (every 400 ms) must start once it is
-  shown. The poll reads from 2 s below its newest cursor, so a name stamped just
-  before a newer line is not skipped. Names that appear in bursts, many lines at
-  once long after they were spoken, are the LUM-0295 defect returning (names used
-  to wait for an unrelated relabel to force a full refresh — 25 s at the start of
-  a meeting). A new speaker can still read `Unknown speaker` for several seconds
-  after its lines are assigned while the speaker roster treats its group as
-  provisional (LUM-0299). Record the time to the first name in the evidence.
-- A name, once shown, changes only when two passes in a row agree (four once
-  the line is 15 s old), and is taken away only after five passes in a row find
-  no speaker for it with its audio in hand. Names should not flip or blink. A
-  name the engine corrects carries the small auto-corrected mark.
+- A speaker the engine gives a line shows on screen within about half a second
+  of the engine deciding it — measured in the real app with nobody enrolled,
+  under the earlier three-pass rule, a median of 4 s after the line appears and
+  8 s for the slowest tenth, most of it
+  the deliberate wait described below. Check this in the recording window, not
+  only the main window: the recording window is built hidden, and its live poll
+  (every 400 ms) must start once it is shown. The poll reads from 2 s below its
+  newest cursor, so a name stamped just before a newer line is not skipped. Names
+  that appear in bursts, many lines at once long after they were spoken, are the
+  LUM-0295 defect returning (names used to wait for an unrelated relabel to force
+  a full refresh — 25 s at the start of a meeting). A new speaker can still read
+  `Unknown speaker` for several seconds after its lines are assigned while the
+  speaker roster treats its group as provisional (LUM-0299). Record the time to
+  the first name in the evidence.
+- A line shows its first speaker only after two passes in a row agree on it
+  (about a second; at Stop, at once), so a new person's opening words wait
+  as `Unknown speaker` rather than appear under the voice they sound most like
+  (LUM-0296). A shown speaker changes only when three passes in a row agree (six
+  once the line is 15 s old), going back to a speaker the line already showed
+  takes six, and a speaker is taken away only after five passes in a row find
+  nobody with the line's audio in hand; a line that lost its speaker gets one
+  back like a first show. A line whose proposed speaker keeps changing stays
+  `Unknown speaker` until two passes agree, or until Stop — that is the rule
+  working, not LUM-0295 or LUM-0299. Names should not flip or blink; a line
+  that swings between two speakers is LUM-0296 returning. A name the engine
+  corrects carries the small auto-corrected mark.
 - One enrolled person appears once in the speaker list, even when their voice
   sounds different at times (for example over a poor connection).
 - Somebody who stays quiet for a long stretch (beyond the roughly 700 turns
