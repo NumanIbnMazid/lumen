@@ -530,8 +530,10 @@ textarea:focus-visible,
   contain: layout paint style;
 }
 
-/* Live-caption scrollport: browser scroll-anchoring pins the tail without
-   per-word `scrollTop` writes (major flicker source in Pulse / session detail). */
+/* Live-caption scrollport. Scroll anchoring would pin the tail where an engine
+   supports it, but macOS WebKit does not (LUM-0294, measured), so the live
+   panes follow the newest line in code — at most one `scrollTop` write per
+   frame (`useCommittedTailFollow`). */
 .lumen-live-transcript-scroll {
   overflow-anchor: auto;
 }
@@ -570,7 +572,8 @@ textarea:focus-visible,
   transition: none;
 }
 
-/* Pulse caption scrollport — overflow-anchor pins the tail; no paint containment. */
+/* Pulse caption scrollport — no paint containment. The tail is followed in code
+   (`overflow-anchor` does nothing on macOS WebKit, LUM-0294). */
 .pulse-live-captions {
   contain: style;
   overflow-anchor: auto;

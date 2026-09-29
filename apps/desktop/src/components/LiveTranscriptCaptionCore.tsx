@@ -48,12 +48,6 @@ export interface LiveTranscriptCaptionCoreProps {
    * changes; transcript-only hypotheses remain `Identifying…`.
    */
   stableSpeakerChrome?: boolean;
-  /**
-   * Pulse: skip per-word `scrollTop` during partial streaming (overflow-anchor
-   * handles in-flight growth). Structural stick-to-bottom still runs when
-   * {@link isLiveTailFollowMode} is true.
-   */
-  anchorOnlyScroll?: boolean;
   /** Skip empty check — caller already gated (Pulse captions mount). */
   assumeHasContent?: boolean;
 }
@@ -74,7 +68,6 @@ export const LiveTranscriptCaptionCore = memo(function LiveTranscriptCaptionCore
   rowSize = 'md',
   speakerCorrection,
   stableSpeakerChrome = false,
-  anchorOnlyScroll = false,
   assumeHasContent = false,
 }: LiveTranscriptCaptionCoreProps) {
   const finalSegments = useTranscriptFinals(meetingId, { isActive });
@@ -99,11 +92,11 @@ export const LiveTranscriptCaptionCore = memo(function LiveTranscriptCaptionCore
     if (!element) return;
     const publishScroll = () => {
       scrollFrameRef.current = null;
-      const distance = Math.max(0, element.scrollHeight - element.scrollTop - element.clientHeight);
+      // The surface that owns the scroll container decides whether captions
+      // follow (`judgeLiveTailScroll`); a second distance rule here disagreed
+      // with it after every layout-caused scroll (LUM-0294).
+      const nextAtBottom = atBottomRef.current === true;
       setScrollWindow((previous) => {
-        let nextAtBottom = previous.atBottom;
-        if (distance <= 8) nextAtBottom = true;
-        else if (distance >= 96) nextAtBottom = false;
         if (previous.topPx === element.scrollTop && previous.atBottom === nextAtBottom) {
           return previous;
         }
@@ -130,7 +123,7 @@ export const LiveTranscriptCaptionCore = memo(function LiveTranscriptCaptionCore
       if (scrollFrameRef.current !== null) cancelAnimationFrame(scrollFrameRef.current);
       scrollFrameRef.current = null;
     };
-  }, [scrollRef]);
+  }, [scrollRef, atBottomRef]);
 
   // Only the authoritative backend projection may reserve a Speaker N slot.
   // Transcript-only acoustic hypotheses remain `Identifying…` until they have
@@ -246,7 +239,6 @@ export const LiveTranscriptCaptionCore = memo(function LiveTranscriptCaptionCore
       scrollRef={scrollRef}
       atBottomRef={atBottomRef}
       isLiveTailFollowMode={isLiveTailFollowMode}
-      anchorOnlyScroll={anchorOnlyScroll}
       tailSpeakerRevision={stableSpeakerChrome ? speakerLabelsRevision : undefined}
       suppressScrollHandlerUntilRef={suppressScrollHandlerUntilRef}
       speakerContinuationMap={liveSpeakers.speakerContinuationMap}

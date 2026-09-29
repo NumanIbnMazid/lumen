@@ -284,7 +284,11 @@ Run the main workflow once without a pointer:
 6. With VoiceOver enabled, listen to one caption row, one meeting row, capture
    status transitions, a speaker-correction success, a recap error, and an
    Assistant abstention. Fields must not run together and dynamic status must
-   not announce every partial word.
+   not announce every partial word. Known limit (LUM-0294, follow-up LUM-0297):
+   while somebody is speaking, a VoiceOver scroll through the live captions is
+   put back on the newest line, because it arrives with no input event the
+   pane can tell from a layout move. Scroll with the keyboard or trackpad while
+   VoiceOver is on, or read the saved transcript.
 7. Check 200% browser zoom and a narrow window. Test daybreak plus one dark
    theme. Include hover, focus, disabled, loading, empty, success, warning, and
    error states.
@@ -726,8 +730,23 @@ heard so far is re-grouped about once a second. What an operator should see:
   that continue the turn on screen join that turn and show its speaker. A
   caption the turn tracker treats as a new turn has no name until its line is
   committed and the attributor has heard about 1.5 s of it (at most 4 s) — so a
-  new person's first line may read `Unknown speaker` briefly. Check that a
-  person who simply keeps talking never flashes `Unknown speaker`.
+  new person's first line may read `Unknown speaker` briefly.
+- Lines still waiting for a speaker sit together under **one** `Unknown
+  speaker` heading with one time range, in all three live panes (LUM-0294).
+  No chip row (`Unknown speaker · 00:04`) repeats a heading: chips appear only
+  on a line that holds more than one speaker. A line with a speaker, a line the
+  engine withdrew, and a line a reader marked as nobody each keep their own
+  heading. The heading of such a group is a plain label, with no "change
+  speaker for all N lines": nothing says one person spoke them, so each line is
+  corrected on its own — lines joined into one printed row through **Correct a
+  part**, which lists each of them. When the names arrive the waiting lines
+  move under their speakers. If nobody is named at all (for example with the
+  speaker engine off), the whole live session reads as one `Unknown speaker`
+  group; that is expected. The grouping is live only; the no-repeated-chip rule
+  applies to saved transcripts too. Known limit: the turn
+  tracker can start a new turn inside one person's speech (LUM-0292), and with
+  nobody enrolled the first names of a meeting have been measured arriving up
+  to 25 s late (LUM-0295) — record the time-to-first-name in the evidence.
 - A name, once shown, changes only when two passes in a row agree (four once
   the line is 15 s old), and is taken away only after five passes in a row find
   no speaker for it with its audio in hand. Names should not flip or blink. A
@@ -958,8 +977,23 @@ the same signal twice and contaminate both the mic and system paths.
    do not restore the original mixed row. If the engine withdraws an unsupported
    name, that source text must appear without a speaker name even when adjacent
    text shares its backend turn. A later source-supported correction names only
-   the affected text; continuing partials must not rename or duplicate it. Scroll up; verify a “return to live” affordance
-   appears if applicable, and live updates do not steal the reader's position.
+   the affected text; continuing partials must not rename or duplicate it.
+   Leave the window alone for the whole recording: the captions must stay on
+   the newest line throughout, with no **Jump to bottom** pill, and a growing
+   line must stay in view as its words arrive. A pill that appears while nobody
+   touched the window is the LUM-0294 defect returning (the list shrinks and
+   regrows at every committed caption; that change of size was once read as the
+   reader scrolling up). Press `Space` on another control that leaves capture
+   running, such as **Keep on top of other windows** (press it again after),
+   while captions arrive: the captions must keep following. (Not **Pause
+   recording**: once capture pauses, no caption arrives to test anything.) Then
+   scroll up with the trackpad, the keyboard (after clicking the captions) or
+   the scrollbar, even a short distance: **Jump to bottom** appears, and new
+   captions must not pull the view back down. Scrolling back to the bottom —
+   including a trackpad flick whose momentum carries on once it gets there —
+   or pressing the pill, follows the newest line again, and the pill must not
+   come back at the next caption. These reader checks need real input, so run
+   them in the watched lane; the background lane sends none.
    Collapse **Captions** and confirm the window shrinks to the compact HUD, then
    stop and start a new recording: the rebound shell must come back **expanded**,
    because the Pulse webview is built once and only hidden, so a disclosure left
@@ -1027,8 +1061,11 @@ Verify in both states:
 1. Collapsed while recording: the header is present, reads **Live captions ·
    Show**, exposes `aria-expanded="false"`, and no caption row exists in the
    document.
-2. Expanded: rows appear for the active meeting, follow the live tail, and
-   scroll inside the pane rather than growing the page.
+2. Expanded: rows appear for the active meeting, follow the live tail for the
+   whole recording, and scroll inside the pane rather than growing the page.
+   Only scrolling up — trackpad or wheel, keys, dragging the scrollbar, touch —
+   stops the follow and shows **New captions below**; returning to the bottom
+   or pressing it follows again (LUM-0294).
 3. Against Pulse, with both open: row text, speaker labels, and terminal state
    must agree. They read the same transcript store, so a divergence is a real
    defect, not two views of different data.

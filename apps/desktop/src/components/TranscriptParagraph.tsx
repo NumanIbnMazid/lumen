@@ -1,9 +1,10 @@
 import { Fragment, useLayoutEffect, useRef } from 'react';
 import { reflowParagraphDisplayLines } from '../lib/transcriptParagraphReflow.js';
 import type { TranscriptParagraphDisplayLine } from '../lib/transcriptParagraphReflow.js';
-import type {
-  TranscriptParagraphLineViewModel,
-  TranscriptParagraphViewModel,
+import {
+  AWAITING_SPEAKER_OWNER_KEY,
+  type TranscriptParagraphLineViewModel,
+  type TranscriptParagraphViewModel,
 } from '../lib/transcriptParagraphs.js';
 import {
   TranscriptParagraphLineFragment,
@@ -164,6 +165,11 @@ export function TranscriptParagraph({ paragraph, getLineProps }: TranscriptParag
   // fallback in the first place — see the `sr-only` span below — so nothing
   // is lost by not showing it.
   const isContinuation = paragraph.isContinuation;
+  // Lines still waiting for a speaker share a heading only for reading
+  // (LUM-0294). Nothing says one person spoke them, so the heading of such a
+  // group offers no "change speaker for all N lines"; each line keeps its own.
+  const waitingGroup =
+    paragraph.canonicalOwnerKey === AWAITING_SPEAKER_OWNER_KEY && paragraph.lines.length > 1;
   const continuationTime = isContinuation
     ? `${isEstimatedTime ? 'estimated position ' : ''}${timeSpan ?? first.formatTime(first.displayMs)}`
     : null;
@@ -216,7 +222,9 @@ export function TranscriptParagraph({ paragraph, getLineProps }: TranscriptParag
               {...(first.speakerMetaTitle ? { speakerMetaTitle: first.speakerMetaTitle } : {})}
               blockEndMs={blockEndMs}
               blockLineCount={paragraph.lines.length}
-              {...(first.speakerCorrection ? { speakerCorrection: first.speakerCorrection } : {})}
+              {...(first.speakerCorrection && !waitingGroup
+                ? { speakerCorrection: first.speakerCorrection }
+                : {})}
             />
             {timeSpan ? (
               <span className="lumen-transcript-paragraph-time-span lumen-transcript-time">

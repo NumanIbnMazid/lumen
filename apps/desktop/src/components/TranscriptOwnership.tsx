@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import type { Sentence } from '../lib/transcript.js';
-import { hasUniformKnownSpeaker } from '../lib/transcriptReading.js';
+import { hasUniformSpeaker } from '../lib/transcriptReading.js';
 import type { TranscriptSpeakerCorrectionUi } from './TranscriptSpeakerAssignMenu.js';
 
 export function mixedOwnership(sentence: Sentence): boolean {
@@ -48,7 +48,10 @@ export function TranscriptOwnershipControls({
 }) {
   const [expanded, setExpanded] = useState(false);
   if (!sentence.ownershipSpans) return null;
-  const compact = compactUniform && hasUniformKnownSpeaker(sentence);
+  // One owner for every slice — named or not — means the heading already says
+  // what a chip row would repeat ("Unknown speaker · 00:04" under
+  // "Unknown speaker 00:04", LUM-0294). Slices stay reachable for correction.
+  const compact = compactUniform && hasUniformSpeaker(sentence);
   if (compact && !correction) return null;
   const toggle = compact ? (
     <button

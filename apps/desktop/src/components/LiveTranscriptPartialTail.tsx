@@ -17,7 +17,7 @@ export interface LiveTranscriptPartialTailControllerProps {
   scrollRef?: RefObject<HTMLDivElement | null>;
   atBottomRef?: RefObject<boolean>;
   suppressScrollHandlerUntilRef?: RefObject<number>;
-  /** Pulse: rAF-coalesced pin while words stream (no per-event scrollTop). */
+  /** Keep the growing line in view: at most one `scrollTop` write per frame, only while following. */
   pinPartialGrowth?: boolean;
 }
 

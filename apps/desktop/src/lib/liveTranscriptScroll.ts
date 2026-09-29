@@ -10,14 +10,21 @@ export const LIVE_TAIL_SCROLL_SUPPRESS_MS = 180;
 /** Smooth `scrollIntoView` can take 500ms+; keep handler suppressed for the full animation. */
 export const SMOOTH_JUMP_SUPPRESS_MS = 950;
 
+/**
+ * Both follows write two frames after they are asked for, and the reader can
+ * scroll away in between. `stillFollowing` is asked at the moment of the write,
+ * so a reader who left in those frames is not pulled back.
+ */
 export function scheduleInstantScrollToBottom(
   scrollEl: HTMLElement | null,
-  suppressUntilMsRef: { current: number }
+  suppressUntilMsRef: { current: number },
+  stillFollowing: () => boolean
 ): void {
   if (!scrollEl) return;
   suppressUntilMsRef.current = Date.now() + LIVE_TAIL_SCROLL_SUPPRESS_MS;
   requestAnimationFrame(() => {
     requestAnimationFrame(() => {
+      if (!stillFollowing()) return;
       scrollEl.scrollTop = Math.max(0, scrollEl.scrollHeight - scrollEl.clientHeight);
     });
   });
@@ -48,7 +55,9 @@ export function liveTailContentFingerprint(
 export function followLiveTail(
   scrollEl: HTMLElement | null,
   suppressUntilMsRef: { current: number },
-  scheduledRef: { current: boolean }
+  scheduledRef: { current: boolean },
+  /** Checked when the write happens: a reader who scrolled away since is left alone. */
+  stillFollowing: () => boolean
 ): void {
   if (!scrollEl) return;
   if (scheduledRef.current) return;
@@ -57,6 +66,7 @@ export function followLiveTail(
     requestAnimationFrame(() => {
       scheduledRef.current = false;
       if (!scrollEl.isConnected) return;
+      if (!stillFollowing()) return;
       const target = Math.max(0, scrollEl.scrollHeight - scrollEl.clientHeight);
       if (Math.abs(scrollEl.scrollTop - target) < 1) return;
       suppressUntilMsRef.current = Date.now() + LIVE_TAIL_SCROLL_SUPPRESS_MS;
