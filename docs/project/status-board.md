@@ -247,7 +247,7 @@ this queue true at once.
 
 | Ticket | Title | Track | Priority | Issue |
 | --- | --- | --- | --- | --- |
-| [LUM-0298](./tickets/desktop-quality/LUM-0298-managed-recaps-stop-at-the-output-limit.md) | Recaps of managed meetings stop at the model's output limit (measured: the default recap model spends its whole budget on hidden reasoning and takes 80–130 s; the owner's real meeting timed out) | desktop-quality | P0 | #436 |
+| [LUM-0298](./tickets/desktop-quality/LUM-0298-managed-recaps-stop-at-the-output-limit.md) | Recaps of managed meetings stop at the model's output limit (measured: the default recap model spends its whole budget on hidden reasoning and takes 80–130 s; a reported real meeting timed out) | desktop-quality | P0 | #436 |
 | [LUM-0295](./tickets/desktop-quality/LUM-0295-name-the-first-speakers-in-seconds.md) | Name the first speakers within seconds, not half a minute (cause measured: the engine names a line in ~1 s but live captions only see it after an unrelated relabel) | desktop-quality | P1 | #430 |
 | [LUM-0294](./tickets/desktop-quality/LUM-0294-live-captions-keep-up-with-the-newest-line.md) | Live captions keep up with the newest line, and waiting lines stop repeating their label (found in LUM-0287's native acceptance: the recording window stops following about 8 s in) | desktop-quality | P1 | #429 |
 | [LUM-0285](./tickets/desktop-quality/LUM-0285-a-host-led-call-absorbs-a-participant.md) | Two brief speakers merge on a degraded host-led call (located: the dominant speaker is not the attractor — two low-observation clusters collapse into each other) | desktop-quality | P1 | #403 |
