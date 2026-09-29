@@ -1143,7 +1143,15 @@ Open **Meetings**, select the saved meeting, then **Transcript**.
 2. Compare expected, visible, and persisted speaker count. Record unknown,
    provisional, auto-corrected, and durable states separately.
 3. Select a speaker name on one transcript line. Its accessible name is
-   “`<current label>. Change speaker`”.
+   “`<current label>. Change speaker`”. A line's own actions — export a clip,
+   edit the text, change its speaker — appear at the right end of the line
+   when the pointer is on it or keyboard focus reaches them (Tab from the
+   line's time); a touch screen shows them beside the time. They must never
+   cover the line's words, every one must show a focus ring, and none may be
+   missing from the tab order when hidden (LUM-0302). The text itself is in the
+   normal text colour; only the speaker's name and avatar carry their colour.
+   A saved transcript opens at its first line with no **Jump to bottom** pill;
+   the pill appears only after you have been at the end and scrolled away.
 4. In the quick picker:
    - assign only that line to another meeting speaker;
    - assign it to an unlinked voice-library profile;
