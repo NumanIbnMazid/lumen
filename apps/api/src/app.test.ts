@@ -2789,6 +2789,38 @@ describe('/chat + /recap proxy', () => {
     expect(await quietRes.json()).toMatchObject({ finishReason: 'stop' });
   });
 
+  it('asks the default recap model for low reasoning and leaves the chat model alone (LUM-0298)', async () => {
+    // The default recap model reasons before it writes; unasked, it spent a
+    // short meeting's whole output budget, or ran past the gateway deadline.
+    const deps = makeDeps();
+    const seen: LlmChatRequest[] = [];
+    deps.llm = {
+      chat: async (req: LlmChatRequest) => {
+        seen.push(req);
+        return { content: '{}', inTokens: 10, outTokens: 20, finishReason: 'stop' };
+      },
+    };
+    const app = createApp(deps);
+    const recap = await app.request(
+      '/recap',
+      json({ meetingId: 'm1', messages: [{ role: 'user', content: 'recap this' }] }, 'tok-pro')
+    );
+    const chat = await app.request(
+      '/chat',
+      json({ meetingId: 'm1', messages: [{ role: 'user', content: 'hi' }] }, 'tok-pro')
+    );
+
+    expect(recap.status).toBe(200);
+    expect(chat.status).toBe(200);
+    expect(seen[0]).toMatchObject({
+      model: 'gpt-5-nano',
+      reasoningEffort: 'low',
+      responseFormat: { type: 'json_object' },
+    });
+    expect(seen[1]?.model).toBe('gemini-2.5-flash-lite');
+    expect(seen[1]).not.toHaveProperty('reasoningEffort');
+  });
+
   it('blocks an unpriced effective model before calling the LLM gateway', async () => {
     const deps = makeDeps();
     await deps.store.setGlobalConfigDefaults({ chatModel: 'unpriced-model' });

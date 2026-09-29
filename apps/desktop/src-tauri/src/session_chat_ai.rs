@@ -197,6 +197,8 @@ struct ChatRequest {
     messages: Vec<ChatMessageBody>,
     max_tokens: u32,
     temperature: f32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_effort: Option<&'static str>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -262,6 +264,16 @@ impl AssistantSecondPass {
     }
 }
 
+fn local_chat_request(model: &str, messages: &[ChatMessageBody]) -> ChatRequest {
+    ChatRequest {
+        model: model.to_string(),
+        messages: messages.to_vec(),
+        max_tokens: CHAT_MAX_TOKENS,
+        temperature: 0.3,
+        reasoning_effort: crate::assemblyai_gateway_recap::default_reasoning_effort(model),
+    }
+}
+
 fn request_local_chat_detailed(
     api_key: &str,
     region: &str,
@@ -272,12 +284,7 @@ fn request_local_chat_detailed(
         "eu" => "https://llm-gateway.eu.assemblyai.com/v1/chat/completions",
         _ => "https://llm-gateway.assemblyai.com/v1/chat/completions",
     };
-    let body = ChatRequest {
-        model: model.to_string(),
-        messages: messages.to_vec(),
-        max_tokens: CHAT_MAX_TOKENS,
-        temperature: 0.3,
-    };
+    let body = local_chat_request(model, messages);
     let client = reqwest::blocking::Client::builder()
         .timeout(std::time::Duration::from_secs(60))
         .build()
@@ -2166,13 +2173,23 @@ mod tests {
         every_factual_unit_has_evidence, filter_units_to_evidence, finish_byok_ordinary_reply,
         finish_decision_audit, finish_managed_ordinary_reply, finish_ordinary_reply,
         fit_transcript_lines, guard_assistant_reply, guard_assistant_reply_with_stop,
-        guard_decision_reply, ordinary_second_pass, recent_history, transcript_max_timestamp_s,
-        with_capture_notice, AssistantSecondPass, ChatTurn, DecisionAuditRejection, RawCompletion,
-        ABSTENTION_AUDIT_INSTRUCTION, ASSISTANT_SERVICE_ERROR, DECISION_AUDIT_INSTRUCTION,
-        IDENTITY_REPLY_HEAD, IDENTITY_REPLY_TAIL, INCOMPLETE_CAPTURE_NOTICE, MAX_HISTORY_TURNS,
-        PARTIAL_EVIDENCE_NOTICE, REDIRECT_REPLY, TRANSCRIPT_CLOSE, TRUNCATED_ANSWER_NOTICE,
-        UNVERIFIED_ASSISTANT_REPLY,
+        guard_decision_reply, local_chat_request, ordinary_second_pass, recent_history,
+        transcript_max_timestamp_s, with_capture_notice, AssistantSecondPass, ChatTurn,
+        DecisionAuditRejection, RawCompletion, ABSTENTION_AUDIT_INSTRUCTION,
+        ASSISTANT_SERVICE_ERROR, DECISION_AUDIT_INSTRUCTION, IDENTITY_REPLY_HEAD,
+        IDENTITY_REPLY_TAIL, INCOMPLETE_CAPTURE_NOTICE, MAX_HISTORY_TURNS, PARTIAL_EVIDENCE_NOTICE,
+        REDIRECT_REPLY, TRANSCRIPT_CLOSE, TRUNCATED_ANSWER_NOTICE, UNVERIFIED_ASSISTANT_REPLY,
     };
+
+    #[test]
+    fn a_direct_chat_asks_a_default_reasoning_model_for_low_effort() {
+        // LUM-0298: the chat budget is 2,048 tokens, which a GPT-5 model at its
+        // default reasoning effort can spend before writing a word.
+        let body = serde_json::to_value(local_chat_request("gpt-5-nano", &[])).unwrap();
+        assert_eq!(body["reasoning_effort"], "low");
+        let body = serde_json::to_value(local_chat_request("gemini-2.5-flash-lite", &[])).unwrap();
+        assert!(body.get("reasoning_effort").is_none());
+    }
     use crate::transcript_reliability::TranscriptCoverage;
     use std::cell::{Cell, RefCell};
     use std::collections::VecDeque;
