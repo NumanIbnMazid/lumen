@@ -1,10 +1,10 @@
 # LUM-0296 — Live speaker names stop changing on lines people have already read
 
-**Status:** In Progress
+**Status:** In Review
 **Issue:** #432
 **Created:** 2026-09-27
 **Updated:** 2026-09-30
-**Landed:**
+**Landed:** commit da3237ed6e79a64b64345c1d3f627cefee91aa50 (PR #435)
 **Owner:** Numan Ibn Mazid
 **Track:** desktop-quality
 **Priority:** P1
@@ -159,3 +159,9 @@ by audio, not counted by rows (each fails when its rule is undone); criterion 1 
 two-pass decision. Still owed: a native run of the shipped rules with display timing — the
 background-lane windows were covered by other windows in native runs 10a and 10b, so they did not
 paint and no timing was captured; the watched run LUM-0294 needs will measure both.
+
+2026-09-29 — Landed on main as commit da3237ed (PR #435) under the recorded local-verification
+protocol, with the owner's written authorization (2026-09-29) and the two-pass first show the owner
+chose: `pnpm ci:parity` passed at the verified head, whose tree the squash commit matches, after an
+independent review and a delta check of its fixes. In Review until a watched native run records the
+time to a first name under the shipped rules.
