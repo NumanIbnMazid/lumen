@@ -141,14 +141,6 @@ interface TranscriptStore {
   lastLabelledSpeakerId: string | null;
   /** Highest `created_at` / `speaker_updated_at` cursor seen so far. */
   cursorMs: number;
-  /**
-   * Highest row cursor a completed read (snapshot or delta) returned. Pushed
-   * events never advance it — they are why `cursorMs` cannot be the live
-   * poll's cursor: a newer final lifts `cursorMs` past a row whose speaker the
-   * engine set a moment earlier, and a read from `cursorMs` then skips that
-   * change for good (LUM-0295).
-   */
-  readCursorMs: number;
   /** Stable ids we've observed to dedupe events vs poll. */
   seenIds: Set<string>;
   subscribers: Set<() => void>;
@@ -407,18 +399,14 @@ function setPartial(store: TranscriptStore, payload: TranscriptSegment | null): 
 }
 
 /**
- * How far below {@link TranscriptStore.readCursorMs} the live poll reads. The
- * backend stamps a speaker change from the same wall clock as a new row, just
- * before taking the write lock, so a change can land a moment after a read
- * that already returned newer rows. Two seconds covers that with room to spare
- * and costs only the rows of those seconds, which merge as no-ops.
+ * How far below {@link TranscriptStore.cursorMs} the live poll reads. The
+ * backend stamps a speaker change just before it takes the transcript's write
+ * lock, while a new row is stamped inside it, so a poll can return a newer row
+ * before a name stamped earlier has landed; a read from `cursorMs` would then
+ * skip that name for good (LUM-0295). Two seconds covers the gap with room to
+ * spare and costs only the rows of those seconds, which merge as no-ops.
  */
 const LIVE_READ_OVERLAP_MS = 2_000;
-
-function noteCompletedRead(store: TranscriptStore, rows: TranscriptSegment[]): void {
-  const highest = highestCursorMs(rows);
-  if (highest > store.readCursorMs) store.readCursorMs = highest;
-}
 
 function applySnapshot(store: TranscriptStore, rows: TranscriptSegment[]): void {
   // Empty-result protection: any non-initial refetch that lands with `rows.length === 0`
@@ -442,7 +430,6 @@ function applySnapshot(store: TranscriptStore, rows: TranscriptSegment[]): void 
     return;
   }
   const normalized = rows.map(normalizeSegment);
-  noteCompletedRead(store, normalized);
   const snapshotIds = new Set(normalized.map((row) => row.id));
   const existingById = new Map(store.finalSegments.map((row) => [row.id, row]));
   const reconciled = normalized.map((snapshotRow) => {
@@ -490,7 +477,6 @@ function applySnapshot(store: TranscriptStore, rows: TranscriptSegment[]): void 
 function applyDelta(store: TranscriptStore, rows: TranscriptSegment[]): void {
   if (rows.length === 0) return;
   const normalized = rows.map(normalizeSegment);
-  noteCompletedRead(store, normalized);
   let nextCursor = store.cursorMs;
   for (const row of normalized) {
     const c = rowCursorMs(row);
@@ -540,14 +526,11 @@ function ensureInitialSnapshot(store: TranscriptStore): Promise<void> {
 function pollDelta(store: TranscriptStore): void {
   if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
   const meetingId = store.meetingId;
-  // Live, the engine names rows that are already on screen, usually after
-  // newer finals have arrived. Reading from just below the last completed
-  // read picks those changes up on this poll instead of on the next full
-  // refresh (LUM-0295: first names had waited 25 s for one).
+  // Live, the engine names rows that are already on screen. `cursorMs` moves
+  // only when a read completes (pushed finals carry no cursor), so reading
+  // from just below it picks up a name stamped a moment before the last read.
   const cursor =
-    store.activeRefcount > 0
-      ? Math.max(0, store.readCursorMs - LIVE_READ_OVERLAP_MS)
-      : store.cursorMs;
+    store.activeRefcount > 0 ? Math.max(0, store.cursorMs - LIVE_READ_OVERLAP_MS) : store.cursorMs;
   invoke<TranscriptSegment[]>('get_transcript_segments_since', {
     meeting_id: meetingId,
     meetingId,
@@ -699,8 +682,7 @@ async function subscribeEvents(store: TranscriptStore): Promise<boolean> {
     // main source of caption lag/flicker after speaker events. Manual speaker
     // reassignment calls `refreshTranscriptDelta` explicitly after the IPC
     // succeeds. A speaker the engine puts on a row already on screen arrives
-    // through the live poll, which reads from just below the last completed
-    // read (`readCursorMs`, LUM-0295).
+    // through the live poll (see `LIVE_READ_OVERLAP_MS`, LUM-0295).
     if (store.activeRefcount > 0) return;
     pollDelta(store);
   });
@@ -852,7 +834,6 @@ function getOrCreateStore(meetingId: string): TranscriptStore {
     combinedSnapshot: EMPTY_COMBINED,
     lastLabelledSpeakerId: null,
     cursorMs: 0,
-    readCursorMs: 0,
     seenIds: new Set(),
     subscribers: new Set(),
     partialSubscribers: new Set(),
@@ -1019,7 +1000,6 @@ export function useTranscript(
     store.combinedSnapshot = EMPTY_COMBINED;
     store.lastLabelledSpeakerId = null;
     store.cursorMs = 0;
-    store.readCursorMs = 0;
     store.seenIds = new Set();
     // Imperative listeners need to clear their DOM too.
     for (const cb of store.partialTextListeners) cb('', null);
