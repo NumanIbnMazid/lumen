@@ -1,6 +1,6 @@
 # LUM-0298 — Recaps of managed meetings stop at the model's output limit
 
-**Status:** In Review
+**Status:** In Progress
 **Issue:** #436
 **Created:** 2026-09-27
 **Updated:** 2026-09-30
@@ -140,3 +140,16 @@ models behind the AssemblyAI gateway). The AssemblyAI gateway documentation conf
 protocol: clean-commit `pnpm ci:parity` passed at the verified head, whose tree the squash commit
 matches, after an independent review (approve with nits, all addressed). In Review until a native run
 shows a fixture meeting getting a complete recap on the managed route (criterion 1).
+
+2026-09-30 — Reopened by native verification. Two native runs on the managed route (Soniox, the
+registered five-voice fixture, the integration build with the fix): in the driven run the recap came
+back in 21.6 s and was saved; in the button-driven run it came back in 23.6 s but the desktop
+rejected it twice — "Recap remained invalid after one bounded repair attempt" (class
+`template_content`) — and saved nothing. Measured on the same request, 8 recaps at `low` effort: 5
+broke the "At a glance" 120-word maximum as the desktop counts it (128–146), because the count
+includes list markers, `###` headings and `[mm:ss]` citations; counting prose words only, 3 of the 5
+are within it (110–117) and 2 are just over (124). Medium effort (the old default) stayed inside
+the limits but is the 80–130 s that timed out. So one long section now discards the whole recap.
+Fix in progress on `fix/lum-0298-recap-word-limits`: count prose words, and trim a section that is
+still over its maximum at whole-bullet or whole-sentence boundaries (logged, like the existing
+timestamp repairs) instead of rejecting the recap.
