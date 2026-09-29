@@ -176,3 +176,11 @@ speaker) counted as the reader holding the list, so a caption committed during t
 view and stopped the follow. A press now counts as reader scrolling only on the list itself (its
 scrollbar) or once it drags 4 px (a text selection carries the view along). Two tests fail on the
 code before the fix. Branch `fix/lum-0294-caption-click-follow`.
+
+2026-09-30 — Independent review of that follow-up: approve with nits. Also fixed: a click on the
+list's empty padding (for example the strip under the newest line) no longer counts as a scrollbar
+press — only a press right of the list's content box does, which a WebKit probe confirmed is where
+the scrollbar's presses land; a click that moves focus into a list the focus rescue made focusable
+no longer counts; and tests pin that a released or lost press is forgotten. Still open: a keyboard
+speaker change hands focus back into the list when its picker closes, which counts as reader input
+for one second.
