@@ -32,9 +32,10 @@ export interface LlmChatRequest {
  * grounding on the public AMI meeting; `minimal` was faster but invented action
  * items and wrote timestamps past the end of the meeting.
  *
- * Every other model is left alone: GPT-5.1 and later default to no reasoning
- * (and reject a non-default temperature once it is switched on), and the
- * gateway's other vendors do not reason unless asked.
+ * Every other model is sent exactly as before. GPT-5.1 and later default to no
+ * reasoning (and reject a non-default temperature once it is switched on).
+ * Some others also reason by default — Gemini 2.5 Flash and Pro, gpt-oss — and
+ * need their own measurement before they are added here.
  */
 const REASONS_BY_DEFAULT = /^gpt-5(?:-mini|-nano)?(?:-\d{4}-\d{2}-\d{2})?$/i;
 

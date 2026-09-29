@@ -213,6 +213,23 @@ describe('reasoning effort (LUM-0298)', () => {
     expect(last).not.toHaveProperty('response_format');
     expect(last).not.toHaveProperty('reasoning_effort');
     expect(out.content).toBe('plain');
+
+    // With both hints gone, a further rejection is the model's answer: no
+    // fourth request.
+    const stubborn = vi
+      .fn()
+      .mockResolvedValueOnce(errResponse(400, 'model x does not support response_format'))
+      .mockResolvedValueOnce(errResponse(400, "Unsupported parameter: 'reasoning_effort'"))
+      .mockResolvedValue(errResponse(400, "Unsupported parameter: 'reasoning_effort'"));
+    vi.stubGlobal('fetch', stubborn);
+    await expect(
+      new HttpLlmGateway('key').chat({
+        ...REQ,
+        responseFormat: { type: 'json_object' },
+        reasoningEffort: 'low',
+      })
+    ).rejects.toThrow(/400/);
+    expect(stubborn).toHaveBeenCalledTimes(3);
   });
 
   it('does not retry an unrelated 400 because the request carried reasoning_effort', async () => {

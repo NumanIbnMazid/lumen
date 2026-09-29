@@ -102,8 +102,11 @@ fn escape_control_chars_in_json_strings(s: &str) -> String {
 /// reasoning counts against `max_tokens`: measured on the recap request, a short
 /// meeting spent the whole 16,384-token budget and returned nothing, and every
 /// recap took 80–130 s (LUM-0298). At `low` it took 16–21 s with the same
-/// grounding. Every other model is left alone — GPT-5.1 and later default to no
-/// reasoning, and the gateway's other vendors do not reason unless asked.
+/// grounding. Every other model is sent exactly as before: GPT-5.1 and later
+/// default to no reasoning, and others that reason by default (Gemini 2.5 Flash
+/// and Pro, gpt-oss) need their own measurement before they are added. Unlike
+/// the API, this path does not retry without the setting if a gateway rejects
+/// it; all three models were measured to accept it on the US gateway.
 pub(crate) fn default_reasoning_effort(model: &str) -> Option<&'static str> {
     let model = model.trim().to_ascii_lowercase();
     let is_dated = |suffix: &str| {
