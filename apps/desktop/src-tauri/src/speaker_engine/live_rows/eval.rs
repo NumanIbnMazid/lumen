@@ -24,6 +24,11 @@
 //! LUMEN_LRA_SEPARATIONS=1 feed local boundary evidence (the runtime does not)
 //! LUMEN_LRA_LIBRARY_SEPARATES=0|1  override Opts::library_separates
 //! LUMEN_LRA_DUMP=…        write the final rows, speakers and per-row history
+//! LUMEN_LRA_FIRST_PASSES=… agreeing passes before a row first shows a speaker
+//! LUMEN_LRA_CHANGE_PASSES=… agreeing passes before a shown speaker changes
+//! LUMEN_LRA_SETTLED_PASSES=… the same, for a row on screen LUMEN_LRA_SETTLED_MS
+//! LUMEN_LRA_SETTLED_MS=…  how long a row is on screen before it counts as read
+//! LUMEN_LRA_RETURN_PASSES=… agreeing passes before going back to a speaker
 //! ```
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -162,21 +167,21 @@ fn env(key: &str) -> Option<String> {
 /// `…_SETTLED_MS`, `…_RETURN_PASSES` override the live display rules.
 fn display_rules_from_env() -> super::stable_ids::DisplayRules {
     let mut rules = super::stable_ids::DisplayRules::default();
-    let num = |key: &str| env(key).map(|v| v.parse::<i64>().expect(key));
-    if let Some(v) = num("LUMEN_LRA_FIRST_PASSES") {
-        rules.first_passes = v as u8;
+    let passes = |key: &str| env(key).map(|v| v.parse::<u8>().expect(key));
+    if let Some(v) = passes("LUMEN_LRA_FIRST_PASSES") {
+        rules.first_passes = v;
     }
-    if let Some(v) = num("LUMEN_LRA_CHANGE_PASSES") {
-        rules.change_passes = v as u8;
+    if let Some(v) = passes("LUMEN_LRA_CHANGE_PASSES") {
+        rules.change_passes = v;
     }
-    if let Some(v) = num("LUMEN_LRA_SETTLED_PASSES") {
-        rules.settled_change_passes = v as u8;
+    if let Some(v) = passes("LUMEN_LRA_SETTLED_PASSES") {
+        rules.settled_change_passes = v;
     }
-    if let Some(v) = num("LUMEN_LRA_SETTLED_MS") {
-        rules.settled_after_ms = v;
+    if let Some(v) = env("LUMEN_LRA_SETTLED_MS") {
+        rules.settled_after_ms = v.parse().expect("LUMEN_LRA_SETTLED_MS");
     }
-    if let Some(v) = num("LUMEN_LRA_RETURN_PASSES") {
-        rules.return_passes = v as u8;
+    if let Some(v) = passes("LUMEN_LRA_RETURN_PASSES") {
+        rules.return_passes = v;
     }
     rules
 }
@@ -473,6 +478,12 @@ pub(super) struct Score {
     /// shown speaker was right.
     pub first_shown_correct_pct: f64,
     pub flips: u32,
+    /// Changes of a shown speaker back to one the row showed earlier —
+    /// including a name coming back after it was taken away.
+    pub returns: u32,
+    /// Rows whose first shown speaker holds less than half of the row's
+    /// reference speech.
+    pub wrong_first_rows: usize,
     pub median_name_latency_ms: Option<i64>,
     pub p90_name_latency_ms: Option<i64>,
     pub never_named_rows: usize,
@@ -583,6 +594,27 @@ pub(super) fn score(
     let (fs_right, fs_total) = first_shown
         .values()
         .fold((0.0, 0.0), |(a, b), (r, t)| (a + r, b + t));
+    let wrong_first_rows = first_shown
+        .values()
+        .filter(|(right, total)| *right < 0.5 * *total)
+        .count();
+    let mut returns = 0u32;
+    let mut history: HashMap<usize, (Option<String>, Vec<String>)> = HashMap::new();
+    for (_, snap) in &replay.snapshots {
+        for (&row, shown) in snap {
+            let (last, seen) = history.entry(row).or_default();
+            if shown != last {
+                if let Some(id) = shown {
+                    if seen.contains(id) {
+                        returns += 1;
+                    } else {
+                        seen.push(id.clone());
+                    }
+                }
+                last.clone_from(shown);
+            }
+        }
+    }
     let mut lat: Vec<i64> = latency.values().copied().collect();
     lat.sort_unstable();
     let pct = |x: f64, d: f64| if d > 0.0 { 100.0 * x / d } else { 0.0 };
@@ -604,12 +636,68 @@ pub(super) fn score(
         live_unnamed_pct: pct(lu, lt),
         first_shown_correct_pct: pct(fs_right, fs_total),
         flips: replay.flips,
+        returns,
+        wrong_first_rows,
         median_name_latency_ms: lat.get(lat.len() / 2).copied(),
         p90_name_latency_ms: lat.get(lat.len() * 9 / 10).copied(),
         never_named_rows: rows.len() - first_shown.len(),
         passes: replay.passes,
         refused_passes: replay.refused,
     }
+}
+
+#[test]
+fn score_counts_returns_and_wrong_first_names() {
+    let rows = [
+        ReplayRow {
+            start_ms: 0,
+            end_ms: 1_000,
+            arrival_ms: 1_000,
+            turn: None,
+        },
+        ReplayRow {
+            start_ms: 1_000,
+            end_ms: 2_000,
+            arrival_ms: 2_000,
+            turn: None,
+        },
+    ];
+    let truth = [
+        TruthSegment {
+            start: 0.0,
+            end: 1.0,
+            speaker: "A".into(),
+        },
+        TruthSegment {
+            start: 1.0,
+            end: 2.0,
+            speaker: "B".into(),
+        },
+    ];
+    let shown =
+        |a: &str, b: &str| HashMap::from([(0, Some(a.to_owned())), (1, Some(b.to_owned()))]);
+    let replay = Replay {
+        // Row 0 goes id1 -> id2 -> back to id1; row 1 first shows id1, which
+        // turns out to be the other person.
+        snapshots: vec![
+            (2_000, shown("id1", "id1")),
+            (3_000, shown("id2", "id2")),
+            (4_000, shown("id1", "id2")),
+        ],
+        verdicts: Vec::new(),
+        names: vec![HashMap::new(); 3],
+        arrival: vec![1_000, 2_000],
+        final_display: vec![Some("id1".into()), Some("id2".into())],
+        final_names: HashMap::new(),
+        flips: 3,
+        passes: 3,
+        refused: 0,
+        absorbed: Vec::new(),
+    };
+    let s = score(&rows, &truth, &replay, false);
+    assert_eq!(s.returns, 1);
+    assert_eq!(s.wrong_first_rows, 1);
+    assert!((s.final_correct_pct - 100.0).abs() < 1e-9);
 }
 
 #[test]
@@ -671,7 +759,7 @@ fn live_row_attribution_replay() {
         elapsed.as_secs_f64()
     );
     println!(
-        "LRA {label} final: correct={:.1}% wrong={:.1}% unnamed={:.1}% clusters={}/{} | live: correct={:.1}% wrong={:.1}% unnamed={:.1}% | first-shown correct={:.1}% | flips={} | name latency median={:?}ms p90={:?}ms never={} | rows={} passes={} refused={}",
+        "LRA {label} final: correct={:.1}% wrong={:.1}% unnamed={:.1}% clusters={}/{} | live: correct={:.1}% wrong={:.1}% unnamed={:.1}% | first-shown correct={:.1}% wrong-first rows={} | flips={} returns={} | name latency median={:?}ms p90={:?}ms never={} | rows={} passes={} refused={}",
         s.final_correct_pct,
         s.final_wrong_pct,
         s.final_unnamed_pct,
@@ -681,7 +769,9 @@ fn live_row_attribution_replay() {
         s.live_wrong_pct,
         s.live_unnamed_pct,
         s.first_shown_correct_pct,
+        s.wrong_first_rows,
         s.flips,
+        s.returns,
         s.median_name_latency_ms,
         s.p90_name_latency_ms,
         s.never_named_rows,
