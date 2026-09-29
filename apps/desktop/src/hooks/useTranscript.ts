@@ -164,6 +164,7 @@ interface TranscriptStore {
   /** `isActive=true` (live) wins; the store keeps the fastest cadence across consumers. */
   activeRefcount: number;
   pollTimer: ReturnType<typeof setInterval> | null;
+  /** The interval `pollTimer` runs at; `null` while no timer runs (idle or hidden). */
   pollIntervalMs: number | null;
   unlistens: Array<() => void>;
   /** Latched timestamp of the last cloud sync we already reconciled against. */
@@ -397,6 +398,16 @@ function setPartial(store: TranscriptStore, payload: TranscriptSegment | null): 
   }
 }
 
+/**
+ * How far below {@link TranscriptStore.cursorMs} the live poll reads. The
+ * backend stamps a speaker change just before it takes the transcript's write
+ * lock, while a new row is stamped inside it, so a poll can return a newer row
+ * before a name stamped earlier has landed; a read from `cursorMs` would then
+ * skip that name for good (LUM-0295). Two seconds covers the gap with room to
+ * spare and costs only the rows of those seconds, which merge as no-ops.
+ */
+const LIVE_READ_OVERLAP_MS = 2_000;
+
 function applySnapshot(store: TranscriptStore, rows: TranscriptSegment[]): void {
   // Empty-result protection: any non-initial refetch that lands with `rows.length === 0`
   // is treated as a transient race (backend in mid-sync, SQLite materialiser hasn't
@@ -515,11 +526,16 @@ function ensureInitialSnapshot(store: TranscriptStore): Promise<void> {
 function pollDelta(store: TranscriptStore): void {
   if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
   const meetingId = store.meetingId;
+  // Live, the engine names rows that are already on screen. `cursorMs` moves
+  // only when a read completes (pushed finals carry no cursor), so reading
+  // from just below it picks up a name stamped a moment before the last read.
+  const cursor =
+    store.activeRefcount > 0 ? Math.max(0, store.cursorMs - LIVE_READ_OVERLAP_MS) : store.cursorMs;
   invoke<TranscriptSegment[]>('get_transcript_segments_since', {
     meeting_id: meetingId,
     meetingId,
-    cursor_ms: store.cursorMs,
-    cursorMs: store.cursorMs,
+    cursor_ms: cursor,
+    cursorMs: cursor,
   })
     .then((rows) => {
       if (stores.get(meetingId) !== store) return;
@@ -582,15 +598,23 @@ function applyPartial(store: TranscriptStore, payload: TranscriptSegment): void 
 }
 
 function setPollInterval(store: TranscriptStore, ms: number | null): void {
-  if (store.pollIntervalMs === ms) return;
-  store.pollIntervalMs = ms;
+  // Record only an interval that is actually running. The recording window is
+  // built hidden at launch, so its store asks for the live poll before the
+  // window is shown; remembering that request as "already polling" made the
+  // call on becoming visible a no-op, and that window never polled at all —
+  // a name the engine gave a line on screen then waited for an unrelated full
+  // refresh (LUM-0295).
+  const armed =
+    ms != null && typeof document !== 'undefined' && document.visibilityState === 'visible'
+      ? ms
+      : null;
+  if (store.pollIntervalMs === armed) return;
+  store.pollIntervalMs = armed;
   if (store.pollTimer) {
     clearInterval(store.pollTimer);
     store.pollTimer = null;
   }
-  if (ms != null && typeof document !== 'undefined' && document.visibilityState === 'visible') {
-    store.pollTimer = setInterval(() => pollDelta(store), ms);
-  }
+  if (armed != null) store.pollTimer = setInterval(() => pollDelta(store), armed);
 }
 
 function recomputePollInterval(store: TranscriptStore): void {
@@ -657,7 +681,8 @@ async function subscribeEvents(store: TranscriptStore): Promise<boolean> {
     // that re-merged the transcript and re-rendered the whole list — the
     // main source of caption lag/flicker after speaker events. Manual speaker
     // reassignment calls `refreshTranscriptDelta` explicitly after the IPC
-    // succeeds.
+    // succeeds. A speaker the engine puts on a row already on screen arrives
+    // through the live poll (see `LIVE_READ_OVERLAP_MS`, LUM-0295).
     if (store.activeRefcount > 0) return;
     pollDelta(store);
   });
