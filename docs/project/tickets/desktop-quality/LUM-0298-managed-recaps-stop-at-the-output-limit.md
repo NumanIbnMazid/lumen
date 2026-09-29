@@ -113,9 +113,16 @@ rejects `reasoning_effort` together with the recap's temperature 0.25. Chat uses
 
 Ask the models that reason by default (`gpt-5`, `gpt-5-mini`, `gpt-5-nano`) for `low` effort, in the
 API's managed recap and chat requests and in the desktop's direct (own-key) gateway path. Leave every
-other model's request unchanged, and if the gateway rejects the setting, retry once without it. The
-output budget, the timeouts and the desktop's recap validation stay as they are: a recap that really
-runs out still fails closed with the existing message.
+other model's request unchanged. In the API, if the gateway rejects the setting, the request is
+retried once without it; the desktop's own-key path has no such fallback, which is acceptable
+because all three models were measured to accept `low` on the US gateway (gpt-5 took 41 s at `low` on
+the short fixture — slower, but complete). The output budget, the timeouts and the desktop's recap
+validation stay as they are: a recap that really runs out still fails closed with the existing
+message.
+
+Found along the way, not changed here: the EU gateway answers "model … is not supported" for
+`gpt-5-nano` and `gpt-5-mini`, with or without the setting, so an own-key user on the EU region with
+the default model cannot get a recap at all. Tracked in LUM-0301 (#441).
 
 ## Notes
 
