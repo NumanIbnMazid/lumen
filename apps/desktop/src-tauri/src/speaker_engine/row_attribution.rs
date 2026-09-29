@@ -1360,10 +1360,15 @@ fn attribute_observed_rows_cancellable(
     // 8.6% unnamed, where allowing reuse reaches 100%.
     let mut cluster_name_conflicts: BTreeMap<usize, std::collections::BTreeSet<String>> =
         BTreeMap::new();
+    // Groups the library naming step refused for fitting a person far worse than that person's
+    // own group does (LUM-0300). Recorded as a rejection on their rows so a later saved-meeting
+    // pass cannot hand the same stored speaker back to them.
+    let mut refused_by_share: BTreeMap<usize, String> = BTreeMap::new();
     if !library.is_empty() && cluster_count > 0 {
-        // How well the best group in this meeting fits each enrolled voice, among the groups
-        // that fit that voice better than any other profile: a group that is somebody else
-        // enrolled must not raise the bar for the person it merely resembles.
+        // How well the best group in this meeting fits each enrolled PERSON (every enrolment
+        // of one voice counts as one, see `duplicate_profile_groups`), among the groups that fit
+        // that person better than anyone else: a group that is somebody else enrolled must not
+        // raise the bar for the person it merely resembles.
         let mut best_fit = vec![f32::NEG_INFINITY; library.len()];
         for centroid in centroids.iter().filter(|centroid| !centroid.is_empty()) {
             if let Some((p, score)) = library
@@ -1372,7 +1377,7 @@ fn attribute_observed_rows_cancellable(
                 .map(|(p, (_, profile))| (p, cosine(centroid, profile)))
                 .max_by(|a, b| a.1.total_cmp(&b.1))
             {
-                best_fit[p] = best_fit[p].max(score);
+                best_fit[person[p]] = best_fit[person[p]].max(score);
             }
         }
         let mut cluster_named: BTreeMap<usize, (String, f32)> = BTreeMap::new();
@@ -1425,7 +1430,8 @@ fn attribute_observed_rows_cancellable(
             } else {
                 opts.library_share_of_best_brief
             };
-            if score < share * best_fit[winner] {
+            if score < share * best_fit[person[winner]] {
+                refused_by_share.insert(c, library[winner].0.clone());
                 continue;
             }
             cluster_named.insert(c, (library[winner].0.clone(), score));
@@ -1623,6 +1629,9 @@ fn attribute_observed_rows_cancellable(
             .extend(refused_profiles[index].iter().cloned());
         if let Some(conflicts) = v.cluster.and_then(|c| cluster_name_conflicts.get(&c)) {
             v.rejected_profile_ids.extend(conflicts.iter().cloned());
+        }
+        if let Some(profile) = v.cluster.and_then(|c| refused_by_share.get(&c)) {
+            v.rejected_profile_ids.push(profile.clone());
         }
         v.rejected_profile_ids.sort();
         v.rejected_profile_ids.dedup();

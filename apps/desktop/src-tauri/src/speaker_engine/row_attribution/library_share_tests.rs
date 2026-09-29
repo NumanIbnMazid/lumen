@@ -13,6 +13,25 @@ fn voice(degrees: f32) -> Vec<f32> {
     v
 }
 
+/// A unit vector from components along the first three dimensions.
+fn voice3(x: f32, y: f32, z: f32) -> Vec<f32> {
+    let mut v = vec![0.0; 256];
+    v[0] = x;
+    v[1] = y;
+    v[2] = z;
+    normalise(&mut v);
+    v
+}
+
+fn clusters_of(verdicts: &[RowVerdict], voices: &[Vec<f32>], of: &[f32]) -> Vec<Option<usize>> {
+    verdicts
+        .iter()
+        .zip(voices)
+        .filter(|(_, v)| cosine(v, of) > 0.999)
+        .map(|(verdict, _)| verdict.cluster)
+        .collect()
+}
+
 fn rows(count: usize) -> Vec<AttributionRow> {
     (0..count)
         .map(|index| AttributionRow {
@@ -109,14 +128,91 @@ fn a_similar_voice_does_not_take_the_only_enrolled_name() {
 
 #[test]
 fn one_person_split_in_two_keeps_one_name() {
-    // The enrolled person's second group fits the profile at 0.87 of the best: a split of one
-    // voice, which the naming step exists to keep whole.
-    let voices = meeting(5, 5, 30.0);
-    let profiles = vec![("profile-a".to_string(), voice(0.0))];
+    // Two groups the founding bar keeps apart (they fit each other at 0.41) that both fit the
+    // profile at 0.64: one voice split in two, which the naming step exists to keep whole.
+    let first = voice3(1.0, 1.2, 0.0);
+    let second = voice3(1.0, 0.0, 1.2);
+    let mut voices = Vec::new();
+    for _ in 0..5 {
+        voices.push(first.clone());
+        voices.push(second.clone());
+    }
+    let profiles = vec![("profile-a".to_string(), voice3(1.0, 0.0, 0.0))];
     let verdicts = decide(&voices, &profiles, Opts::default());
+    let a = clusters_of(&verdicts, &voices, &first);
+    let b = clusters_of(&verdicts, &voices, &second);
+    assert!(
+        a[0].is_some() && b[0].is_some() && a[0] != b[0],
+        "two groups: {a:?} {b:?}"
+    );
     assert!(verdicts
         .iter()
         .all(|verdict| verdict.speaker.as_deref() == Some("profile-a")));
+}
+
+#[test]
+fn a_well_heard_group_is_held_to_the_settled_share() {
+    // Five rows fitting the profile at 0.43 of the enrolled person's own group (below the 0.45
+    // raw floor at which two groups may merge): well heard, so the settled share (0.6) applies,
+    // not the brief one (0.4).
+    let own = voice3(1.0, 0.0, 0.0);
+    let other = voice3(1.0, 0.0, 2.1);
+    let mut voices = Vec::new();
+    for _ in 0..5 {
+        voices.push(own.clone());
+        voices.push(other.clone());
+    }
+    let profiles = vec![("profile-a".to_string(), own.clone())];
+    let verdicts = decide(&voices, &profiles, Opts::default());
+    let other_clusters = clusters_of(&verdicts, &voices, &other);
+    let own_clusters = clusters_of(&verdicts, &voices, &own);
+    assert!(
+        other_clusters.iter().all(Option::is_some) && other_clusters[0] != own_clusters[0],
+        "the other voice has its own group: {other_clusters:?} vs {own_clusters:?}"
+    );
+    assert!(verdicts
+        .iter()
+        .zip(&voices)
+        .filter(|(_, v)| cosine(v, &other) > 0.999)
+        .all(|(verdict, _)| verdict.speaker.is_none()));
+    // Its rows carry the refusal, so a later saved-meeting pass cannot hand the name back.
+    assert!(verdicts
+        .iter()
+        .zip(&voices)
+        .filter(|(_, v)| cosine(v, &other) > 0.999)
+        .all(|(verdict, _)| verdict
+            .rejected_profile_ids
+            .contains(&"profile-a".to_string())));
+}
+
+#[test]
+fn every_enrolment_of_one_person_shares_one_best_fit() {
+    // Alice enrolled twice (the two enrolments agree at 0.97, so they are one person): a
+    // similar voice must not take the second enrolment's name because its own best fit was
+    // counted per enrolment.
+    let alice = voice3(1.0, 0.0, 0.0);
+    let alice_again = voice3(1.0, 0.25, 0.0);
+    let stranger = voice3(0.34, 0.94, 0.0);
+    let mut voices = Vec::new();
+    for _ in 0..5 {
+        voices.push(alice.clone());
+        voices.push(stranger.clone());
+    }
+    let profiles = vec![
+        ("alice-1".to_string(), alice.clone()),
+        ("alice-2".to_string(), alice_again),
+    ];
+    let verdicts = decide(&voices, &profiles, Opts::default());
+    assert!(verdicts
+        .iter()
+        .zip(&voices)
+        .filter(|(_, v)| cosine(v, &stranger) > 0.999)
+        .all(|(verdict, _)| verdict.speaker.is_none()));
+    assert!(verdicts
+        .iter()
+        .zip(&voices)
+        .filter(|(_, v)| cosine(v, &alice) > 0.999)
+        .all(|(verdict, _)| verdict.speaker.is_some()));
 }
 
 #[test]
