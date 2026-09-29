@@ -393,6 +393,8 @@ this queue true at once.
 
 | Ticket | Title | Track | Priority | Issue |
 | --- | --- | --- | --- | --- |
+| [LUM-0299](./tickets/desktop-quality/LUM-0299-a-new-voice-gets-its-own-speaker-label-within-seconds.md) | A new voice gets its own speaker label within seconds (native run 7: a new speaker read "Unknown speaker" ~14 s while the roster kept its group provisional; a reported 4+-person meeting struggled with every new voice) | desktop-quality | P0 | #437 |
+| [LUM-0300](./tickets/desktop-quality/LUM-0300-a-voice-library-name-goes-only-on-its-owners-voice.md) | A voice-library name goes only on its owner's voice (a reported real meeting named library people on other voices; held-out runs show an unenrolled voice under an enrolled name for seconds) | desktop-quality | P0 | #438 |
 | [LUM-0230](./tickets/desktop-quality/LUM-0230-live-meeting-findings-2026-08-19.md) | The eight live-meeting findings, and where each one lives (index only — no scope of its own) | desktop-quality | P1 | #292 |
 | [LUM-0103](./tickets/desktop-quality/LUM-0103-sparse-observation-speaker-overdetection.md) | Sparse-observation speaker over-detection | desktop-quality | P0 | #138 |
 | [LUM-0090](./tickets/desktop-quality/LUM-0090-soniox-live-latency.md) | Soniox live transcription latency must remain realtime | desktop-quality | P0 | #129 |

@@ -1,0 +1,92 @@
+# LUM-0299 — A new voice gets its own speaker label within seconds
+
+**Status:** Todo
+**Issue:** #437
+**Created:** 2026-09-30
+**Updated:** 2026-09-30
+**Landed:**
+**Owner:** Numan Ibn Mazid
+**Track:** desktop-quality
+**Priority:** P0
+**Type:** bug
+**Related:** LUM-0287, LUM-0295, LUM-0296, LUM-0292
+
+## Problem
+
+When someone Lumen has never heard starts talking, the live captions handle it badly:
+
+- **Their lines wait as "Unknown speaker".** In native run 7 (2026-09-26, the registered five-voice
+  fixture, nobody enrolled) the speaker engine gave lines a speaker about 2 s after they appeared,
+  but the first speaker still read "Unknown speaker" for about 14 s. The transcript's speaker roster
+  keeps a new group "provisional" — shown as unknown — until it passes evidence bars (repeated or
+  long lines, sustained speech, being the only voice, or sounding unlike every other group). Those
+  bars were written for the older grid engine, before the live row attributor (LUM-0287); whether
+  they still fit what that attributor knows is not measured.
+- **Their first lines borrow someone else's name.** Before a new voice has a group of its own, its
+  first lines are shown under the most similar voice the engine already knows. Its own group forms
+  2–3 s later and the lines move. On the LUM-0296 benchmark one line in five was first shown with
+  the wrong speaker; about a third of those stayed wrong for more than 8 s.
+- **A real meeting reported on 2026-09-29** (four or more people, few of them enrolled) "struggles a
+  lot when a totally new speaker is talking", with many unknown speakers and slow identification.
+  That meeting ran an older build (commit 3b1a3f0f, before the live redesign), so it shows the
+  symptom but not yet how the current code behaves; a read-only replay of it through the current
+  engine is planned (owner-approved, counts and timings only).
+
+**User impact:** in the meetings people actually have — several participants, few of them enrolled —
+new people appear as "Unknown speaker" or under a colleague's name for the first seconds they speak,
+which reads as the product not working.
+
+## Goals
+
+- A new voice's lines show a speaker label of their own (for example "Speaker 3") within a few
+  seconds of that person saying enough to recognise.
+- A new voice's lines are not shown under a known speaker's label while its own group forms; if the
+  engine is unsure, the line waits rather than borrowing a name.
+- The saved transcript is unchanged or better.
+
+## Scope
+
+### In scope
+
+- The roster's provisional rule in `apps/desktop/src-tauri/src/live_transcript_buffer.rs` (the
+  speaker roster and `cluster_is_acoustically_distinct`) as it applies to live-attributor groups.
+- How the live attributor treats a turn that is far from every existing group
+  (`apps/desktop/src-tauri/src/speaker_engine/live_rows.rs`, `live_rows/stable_ids.rs`).
+- Measurement on the offline benchmark (`live_rows::eval`: native fixture runs and the AMI meeting,
+  with and without an enrolled library), on the reported 2026-09-29 meeting (read-only; counts and
+  timings only; nothing published), and in the real app.
+
+### Out of scope
+
+- A voice-library name shown on a voice that is not that person's (an unenrolled voice named as
+  an enrolled person, or one enrolled person named as another): LUM-0300.
+- Where turns begin and end: LUM-0292.
+- The wording "Unknown speaker" (the owner's choice, LUM-0294).
+
+## Plan
+
+1. Measure, per new voice: time from its first line to its own label on screen, how long its lines
+   show another speaker's label, and how long they show "Unknown speaker" — split by cause
+   (attributor waiting, attributor wrong, roster provisional).
+2. Fix the largest measured cause, with regression tests that fail before the fix.
+3. Confirm on the benchmark (final accuracy must not fall on any leg) and in a native run.
+
+## Acceptance criteria
+
+1. On the registered fixture with nobody enrolled, in the real app, every speaker shows a label of
+   their own within 5 s (median) of their first line appearing, and the first speaker of the meeting
+   within 10 s of the start (the LUM-0295 criterion this ticket carries forward).
+2. On the benchmark, time a new voice's lines spend under another speaker's label falls by at least
+   half, with final accuracy unchanged or better on every leg.
+3. The read-only replay of the reported meeting shows the same direction (reported as counts only).
+
+## Verification
+
+`live_rows::eval` benchmark legs; focused Rust suites; the speaker-harness legs; a native interactive
+run with per-line timing (temporary logging, never committed); independent review.
+
+## Notes
+
+2026-09-30 — Opened from the independent review of LUM-0295 (its first-name criterion was not met in
+run 7) and the 2026-09-29 real-meeting report. Capabilities: none selected yet; this will need the
+offline evaluator, an implementer and an independent reviewer, as LUM-0296 used.
