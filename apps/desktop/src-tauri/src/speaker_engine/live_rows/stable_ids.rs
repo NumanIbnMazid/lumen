@@ -1098,6 +1098,34 @@ mod tests {
     }
 
     #[test]
+    fn a_row_changing_speaker_keeps_the_spare_it_counts_toward() {
+        // A shown row whose group split away counts toward the new group's id;
+        // that id must not move to another spare between passes either.
+        let changing = PassRow {
+            pending: Some("S3".to_owned()),
+            ..row(1000.0, Some(1), Some("S1"))
+        };
+        let rows = vec![row(3000.0, Some(0), Some("S1")), changing];
+        let spare = ["S2".to_string(), "S3".to_string()];
+        let map = map_clusters(&rows, &[None, None], &HashMap::new(), &[], &spare, minter());
+        assert_eq!(map.ids, vec!["S1".to_string(), "S3".to_string()]);
+        assert!(map.absorbed.is_empty());
+    }
+
+    #[test]
+    fn pending_votes_are_weighed_by_audio_not_counted_by_rows() {
+        // Two short rows count toward S2, one long row toward S3: the audio decides.
+        let rows = vec![
+            waiting(1000.0, 0, "S2"),
+            waiting(1000.0, 0, "S2"),
+            waiting(5000.0, 0, "S3"),
+        ];
+        let spare = ["S2".to_string(), "S3".to_string()];
+        let map = map_clusters(&rows, &[None], &HashMap::new(), &[], &spare, minter());
+        assert_eq!(map.ids, vec!["S3".to_string()]);
+    }
+
+    #[test]
     fn a_pending_vote_never_takes_a_shown_id_or_one_outside_the_spares() {
         let rows = vec![
             row(3000.0, Some(0), Some("S1")),

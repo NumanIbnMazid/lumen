@@ -3,7 +3,7 @@
 **Status:** In Progress
 **Issue:** #432
 **Created:** 2026-09-27
-**Updated:** 2026-09-27
+**Updated:** 2026-09-30
 **Landed:**
 **Owner:** Numan Ibn Mazid
 **Track:** desktop-quality
@@ -61,7 +61,11 @@ place and never heard keeps what it showed live, which under these rules is more
 On the benchmark, against the previous rules:
 
 1. Speaker changes after first display fall by at least 40%, and returns to a speaker a line
-   already showed by at least half.
+   already showed by at least half. (Met with three passes on the original benchmark: −46% and
+   −60%. Revised on 2026-09-30 by the owner's choice of two passes after seeing the AMI trade-off:
+   on the AMI legs that can still be re-run, changes fall 28 → 22 and 28 → 23 on Speechmatics, about
+   −20%, and are unchanged on Soniox and ElevenLabs, where there were few to begin with; the
+   original native-run legs no longer exist to re-measure.)
 2. Wrong first names fall. (First written as "by at least half"; the measurement below shows the
    display rules cannot get there without a wait no reader would accept — the remaining wrong first
    names are the engine being confidently wrong for longer than eight seconds, which needs work on
@@ -140,7 +144,7 @@ waiting row's count; a waiting or changing row's pending id now chooses among th
 group (two tests reproduce the reviewer's probes and fail without the fix). The measured counts are
 now asserted as numbers (three undo experiments that survived before now fail). The evaluator
 counts returns and wrong first names. A row that lost its speaker gets one back like a first show
-(3 passes, not the 6 of a return between two names), now documented. On the AMI legs the fix changes
+(now 2 passes, not the 6 of a return between two names), now documented. On the AMI legs the fix changes
 nothing measurable.
 
 2026-09-27 — Native run 8 (real app, optimized build of this branch with LUM-0294 and LUM-0295,
@@ -148,3 +152,10 @@ registered fixture, nobody enrolled): relabels 17 on 8 lines (run 7 with the pre
 15), captions never stopped following, saved result 5 speakers for 5 voices. Time from a line
 appearing to its first speaker: median 4.0 s, 90th percentile 7.7 s (run 7: 1.8 s and 3.1 s). The
 longer tail is lines whose proposed speaker kept changing, which by design wait.
+
+2026-09-30 — Delta check of the fixes (the same reviewer): approve with nits. Addressed: tests now
+also cover a shown row counting toward a change (its pending id keeps its spare) and votes weighed
+by audio, not counted by rows (each fails when its rule is undone); criterion 1 records the owner's
+two-pass decision. Still owed: a native run of the shipped rules with display timing — the
+background-lane windows were covered by other windows in native runs 10a and 10b, so they did not
+paint and no timing was captured; the watched run LUM-0294 needs will measure both.
