@@ -85,7 +85,7 @@ on Soniox, Speechmatics and ElevenLabs lines, each with and without an enrolled 
 | Median time to a first name (per leg) | ~0.85 s | ~2.6 s |
 | Live time with no name shown (mean) | 1.7% | 5.3% |
 
-Shipped rules: a first speaker after 3 agreeing passes (Stop shows it at once); a change after 3
+Rules chosen then: a first speaker after 3 agreeing passes (Stop shows it at once); a change after 3
 agreeing passes, 6 once the line is 15 s old; a return to a speaker the line already showed after 6.
 Rejected: waiting 4 passes (changes −56% but median time 3.6 s); stickier changes alone (changes
 only −8%). Of wrong first names under the previous rules, about 40% were corrected within 2 s,
@@ -112,8 +112,9 @@ Speechmatics' word-sized lines; on Soniox and ElevenLabs it is two seconds of `U
 fewer wrong or changing names, and live accuracy falls by the time lines wait. A first show after 2
 agreeing passes (changes still sticky) keeps most of the Speechmatics gain (wrong first names 15 and
 23, changes 22 and 23) at a median of 1.0–1.7 s. The six synthetic meeting shapes do not separate the
-rules at all. The owner decides the trade-off before merge; a first show that depends on how much
-audio a line has, rather than a fixed count, is the next step (LUM-0299).
+rules at all. Owner decision, 2026-09-29: ship a first show after **2** agreeing passes (changes 3,
+6 once read, returns 6). A first show that depends on how much audio a line has, rather than a fixed
+count, is the next step (LUM-0299).
 
 ## Verification
 

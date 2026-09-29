@@ -746,8 +746,9 @@ heard so far is re-grouped about once a second. What an operator should see:
   applies to saved transcripts too. Known limit: the turn tracker can start a
   new turn inside one person's speech (LUM-0292).
 - A speaker the engine gives a line shows on screen within about half a second
-  of the engine deciding it — measured in the real app with nobody enrolled, a
-  median of 4 s after the line appears and 8 s for the slowest tenth, most of it
+  of the engine deciding it — measured in the real app with nobody enrolled,
+  under the earlier three-pass rule, a median of 4 s after the line appears and
+  8 s for the slowest tenth, most of it
   the deliberate wait described below. Check this in the recording window, not
   only the main window: the recording window is built hidden, and its live poll
   (every 400 ms) must start once it is shown. The poll reads from 2 s below its
@@ -758,15 +759,15 @@ heard so far is re-grouped about once a second. What an operator should see:
   `Unknown speaker` for several seconds after its lines are assigned while the
   speaker roster treats its group as provisional (LUM-0299). Record the time to
   the first name in the evidence.
-- A line shows its first speaker only after three passes in a row agree on it
-  (about two seconds; at Stop, at once), so a new person's opening words wait
+- A line shows its first speaker only after two passes in a row agree on it
+  (about a second; at Stop, at once), so a new person's opening words wait
   as `Unknown speaker` rather than appear under the voice they sound most like
   (LUM-0296). A shown speaker changes only when three passes in a row agree (six
   once the line is 15 s old), going back to a speaker the line already showed
   takes six, and a speaker is taken away only after five passes in a row find
   nobody with the line's audio in hand; a line that lost its speaker gets one
   back like a first show. A line whose proposed speaker keeps changing stays
-  `Unknown speaker` until three passes agree, or until Stop — that is the rule
+  `Unknown speaker` until two passes agree, or until Stop — that is the rule
   working, not LUM-0295 or LUM-0299. Names should not flip or blink; a line
   that swings between two speakers is LUM-0296 returning. A name the engine
   corrects carries the small auto-corrected mark.

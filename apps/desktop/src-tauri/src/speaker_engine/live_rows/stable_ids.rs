@@ -45,16 +45,18 @@ use std::collections::HashMap;
 pub(crate) const PASSES_TO_CHANGE: u8 = 3;
 
 /// Consecutive passes that must propose the same speaker before a row that
-/// shows nobody shows it — about two seconds at one pass a second.
+/// shows nobody shows it — about a second at one pass a second.
 ///
-/// Measured (LUM-0296, same benchmark): of the lines first shown with the wrong
-/// speaker, about 40% were corrected within two seconds. Waiting for three
-/// agreeing passes instead of one cut all later speaker changes by 46% and
-/// wrong first names by 27%, left final accuracy unchanged on every leg, and
-/// moved the median time to a first name from about 0.85 s to 2.6 s. The
-/// wrong first names that remain are the pass being confidently wrong for
-/// longer than any wait a reader would accept; they are corrected later.
-pub(crate) const PASSES_TO_FIRST_SHOW: u8 = 3;
+/// Measured (LUM-0296): of the lines first shown with the wrong speaker, about
+/// 40% were corrected within two seconds. On the benchmark with native runs,
+/// waiting for three agreeing passes instead of one cut later speaker changes
+/// by 46% and wrong first names by 27%, at a median of 2.6 s to a first name.
+/// Re-measured on the real AMI meeting, the wait helps only on word-sized
+/// lines (Speechmatics) and costs every vendor time; two passes keep most of
+/// that gain (wrong first names 19 → 15 and 25 → 23, changes 28 → 22) at a
+/// median of 1.0–1.7 s, and the owner chose two on 2026-09-29. Final accuracy
+/// is unchanged either way.
+pub(crate) const PASSES_TO_FIRST_SHOW: u8 = 2;
 
 /// Passes needed to put a row back on a speaker it already showed. A line that
 /// went A → B and is now proposed A again is the pass oscillating, not new
@@ -855,8 +857,9 @@ mod tests {
         // then as its own once its group forms (LUM-0296): only the second
         // answer, once it holds, may reach the screen.
         let mut r = RowDisplay::default();
-        assert!(!settle(&mut r, Some("A"), None, false));
-        assert!(!settle(&mut r, Some("A"), None, false));
+        for _ in 1..PASSES_TO_FIRST_SHOW {
+            assert!(!settle(&mut r, Some("A"), None, false));
+        }
         for _ in 1..PASSES_TO_FIRST_SHOW {
             assert!(!settle(&mut r, Some("B"), None, false));
         }
@@ -1132,7 +1135,7 @@ mod tests {
                 r.settled_after_ms,
                 r.return_passes
             ),
-            (3, 3, 6, 15_000, 6)
+            (2, 3, 6, 15_000, 6)
         );
     }
 

@@ -1054,7 +1054,7 @@ mod tests {
 
     #[test]
     fn a_waiting_voice_shows_after_agreeing_passes_even_when_clusters_renumber() {
-        // Under the shipped rules nothing shows until three passes agree. A pass
+        // Under the shipped rules nothing shows until two passes agree. A pass
         // that only numbers the same groups the other way round must not make
         // every waiting row start counting again (LUM-0296 review, F1).
         let mut a = attributor(&[(0, 3000), (3000, 6000), (6000, 9000)]);
@@ -1071,14 +1071,13 @@ mod tests {
             verdict(Some(1), None),
         ];
         a.settle(12_000, false, 0, &even, &mut mint);
-        a.settle(12_000, false, 0, &odd, &mut mint);
         assert_eq!(shown(&a), vec![None, None, None]);
-        let third = a.settle(12_000, false, 0, &even, &mut mint);
+        let second = a.settle(12_000, false, 0, &odd, &mut mint);
         let rows = shown(&a);
         assert!(rows[0].is_some() && rows[1].is_some());
         assert_eq!(rows[0], rows[2]);
         assert_ne!(rows[0], rows[1]);
-        assert!(third.minted.is_empty());
+        assert!(second.minted.is_empty());
     }
 
     #[test]
