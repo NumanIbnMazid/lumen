@@ -61,6 +61,7 @@ export function VoicesLibraryPage() {
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
   const [showMergeConfirm, setShowMergeConfirm] = useState(false);
   const [showWipeConfirm, setShowWipeConfirm] = useState(false);
+  const [showMerge, setShowMerge] = useState(false);
   const [unlikingSpeakerId, setUnlinkingSpeakerId] = useState<string | null>(null);
   const [mergeTargetId, setMergeTargetId] = useState<string>('');
   const [mergeQuery, setMergeQuery] = useState('');
@@ -74,6 +75,12 @@ export function VoicesLibraryPage() {
   const [speakersPageSize, setSpeakersPageSize] = useState(DETAIL_PAGE_SIZE_DEFAULT);
   const [actionMessage, setActionMessage] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+
+  // Each profile opens with the merge question closed.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: collapse on every change of selection
+  useEffect(() => {
+    setShowMerge(false);
+  }, [selectedId]);
 
   const selected = useMemo(
     () => profiles.find((p) => p.id === selectedId) ?? null,
@@ -393,18 +400,7 @@ export function VoicesLibraryPage() {
         <div className="glass rounded-2xl p-4">
           <PageHeader
             title="Speaker Studio"
-            subtitle="Your voice library across every meeting — name, merge, and repair who said what."
-            actions={
-              <button
-                type="button"
-                onClick={() => setShowWipeConfirm(true)}
-                disabled={wiping}
-                className="lumen-btn-danger rounded-lg px-3 py-2 text-xs disabled:opacity-50"
-                title="Delete every voice profile and disconnect all speakers — local and cloud."
-              >
-                {wiping ? 'Wiping…' : 'Reset all voice data'}
-              </button>
-            }
+            subtitle="Your voice library across every meeting. Name a speaker in any meeting and their voice is kept here, so Lumen can recognise them next time."
           />
           <div className="mt-3 grid grid-cols-2 gap-2 md:grid-cols-4">
             <Stat label="Profiles" value={String(overallStats.profiles)} />
@@ -422,44 +418,6 @@ export function VoicesLibraryPage() {
             <p className="mt-2 text-xs" style={{ color: 'rgb(251 113 133)' }}>
               {actionError}
             </p>
-          )}
-          {showWipeConfirm && (
-            <div
-              className="mt-3 rounded-xl border p-3 text-xs"
-              style={{
-                borderColor: 'rgba(251, 113, 133, 0.4)',
-                color: 'var(--lumen-text-secondary)',
-              }}
-            >
-              <p className="mb-2" style={{ color: 'var(--lumen-text-primary)' }}>
-                Reset all voice data?
-              </p>
-              <p className="mb-3">
-                This deletes every voice profile, embedding, and vendor identifier, and disconnects
-                every speaker in every session from the global library — locally
-                <em> and</em> in the cloud. Transcripts are not affected; you can re-enroll later.
-                This cannot be undone.
-              </p>
-              <div className="flex flex-wrap gap-2">
-                <button
-                  type="button"
-                  onClick={() => void wipeAllVoiceData()}
-                  disabled={wiping}
-                  className="lumen-btn-danger rounded-lg px-3 py-2 text-xs disabled:opacity-50"
-                >
-                  {wiping ? 'Wiping…' : 'Yes, wipe everything'}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setShowWipeConfirm(false)}
-                  disabled={wiping}
-                  className="rounded-lg px-3 py-2 text-xs lumen-interactive-hover disabled:opacity-50"
-                  style={{ color: 'var(--lumen-text-tertiary)' }}
-                >
-                  Cancel
-                </button>
-              </div>
-            </div>
           )}
         </div>
 
@@ -597,9 +555,10 @@ export function VoicesLibraryPage() {
                       type="button"
                       onClick={() => setShowDeleteConfirm(true)}
                       disabled={deleting}
-                      className="lumen-btn-danger rounded-lg px-3 py-2 text-xs disabled:opacity-50"
+                      className="rounded-lg px-3 py-2 text-xs lumen-interactive-hover disabled:opacity-50"
+                      style={{ color: 'var(--lumen-error)' }}
                     >
-                      {deleting ? 'Deleting…' : 'Delete'}
+                      {deleting ? 'Deleting…' : 'Delete…'}
                     </button>
                   </div>
 
@@ -613,58 +572,68 @@ export function VoicesLibraryPage() {
                     />
                   </div>
 
+                  {/* Merging is rare and cannot be undone, so it waits behind its question
+                      instead of filling every profile (LUM-0302). */}
                   <div className="rounded-xl border border-[var(--lumen-glass-border)] p-3">
-                    <p
-                      className="mb-2 text-xs font-medium"
-                      style={{ color: 'var(--lumen-text-tertiary)' }}
+                    <button
+                      type="button"
+                      aria-expanded={showMerge}
+                      aria-controls="voice-profile-merge"
+                      onClick={() => setShowMerge((open) => !open)}
+                      disabled={profiles.length < 2}
+                      className="flex w-full items-center justify-between rounded px-1 py-1 text-left text-xs font-medium lumen-interactive-hover disabled:opacity-50"
+                      style={{ color: 'var(--lumen-text-secondary)' }}
                     >
-                      Cleanup duplicates
-                    </p>
-                    <div className="space-y-2">
-                      <input
-                        value={mergeQuery}
-                        onChange={(e) => setMergeQuery(e.target.value)}
-                        placeholder="Search target speaker..."
-                        className="w-full rounded-md border border-[var(--lumen-glass-border-strong)] bg-transparent px-2 py-2 text-xs outline-none"
-                        style={{ color: 'var(--lumen-text-primary)' }}
-                        disabled={merging || profiles.length < 2}
-                      />
-                      <div className="max-h-28 space-y-1 overflow-y-auto pr-1">
-                        {mergeCandidates.map((p) => (
-                          <button
-                            key={p.id}
-                            type="button"
-                            onClick={() => setMergeTargetId(p.id)}
-                            className="flex w-full items-center justify-between rounded px-2 py-1 text-left text-xs lumen-interactive-hover"
-                            style={{
-                              color: 'var(--lumen-text-secondary)',
-                              background:
-                                mergeTargetId === p.id
-                                  ? 'var(--lumen-glass-fill-strong)'
-                                  : 'transparent',
-                            }}
-                          >
-                            <span className="truncate">{p.name}</span>
-                            {mergeTargetId === p.id && <span>Selected</span>}
-                          </button>
-                        ))}
-                        {mergeCandidates.length === 0 && (
-                          <p className="text-[11px]" style={{ color: 'var(--lumen-text-muted)' }}>
-                            No matching target profiles.
-                          </p>
-                        )}
+                      <span>Same person as another profile? Merge them</span>
+                      <span aria-hidden="true">{showMerge ? '−' : '+'}</span>
+                    </button>
+                    <div id="voice-profile-merge" hidden={!showMerge} className="mt-2">
+                      <div className="space-y-2">
+                        <input
+                          value={mergeQuery}
+                          onChange={(e) => setMergeQuery(e.target.value)}
+                          placeholder="Search target speaker..."
+                          className="w-full rounded-md border border-[var(--lumen-glass-border-strong)] bg-transparent px-2 py-2 text-xs outline-none"
+                          style={{ color: 'var(--lumen-text-primary)' }}
+                          disabled={merging || profiles.length < 2}
+                        />
+                        <div className="max-h-28 space-y-1 overflow-y-auto pr-1">
+                          {mergeCandidates.map((p) => (
+                            <button
+                              key={p.id}
+                              type="button"
+                              onClick={() => setMergeTargetId(p.id)}
+                              className="flex w-full items-center justify-between rounded px-2 py-1 text-left text-xs lumen-interactive-hover"
+                              style={{
+                                color: 'var(--lumen-text-secondary)',
+                                background:
+                                  mergeTargetId === p.id
+                                    ? 'var(--lumen-glass-fill-strong)'
+                                    : 'transparent',
+                              }}
+                            >
+                              <span className="truncate">{p.name}</span>
+                              {mergeTargetId === p.id && <span>Selected</span>}
+                            </button>
+                          ))}
+                          {mergeCandidates.length === 0 && (
+                            <p className="text-[11px]" style={{ color: 'var(--lumen-text-muted)' }}>
+                              No matching target profiles.
+                            </p>
+                          )}
+                        </div>
                       </div>
-                    </div>
-                    <div className="mt-2 flex items-center justify-end gap-2">
-                      <button
-                        type="button"
-                        onClick={() => setShowMergeConfirm(true)}
-                        disabled={merging || !mergeTargetId || profiles.length < 2}
-                        className="rounded-md px-3 py-2 text-xs lumen-interactive-hover disabled:opacity-50"
-                        style={{ color: 'var(--lumen-text-tertiary)' }}
-                      >
-                        {merging ? 'Merging…' : 'Merge'}
-                      </button>
+                      <div className="mt-2 flex items-center justify-end gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setShowMergeConfirm(true)}
+                          disabled={merging || !mergeTargetId || profiles.length < 2}
+                          className="rounded-md px-3 py-2 text-xs lumen-interactive-hover disabled:opacity-50"
+                          style={{ color: 'var(--lumen-text-tertiary)' }}
+                        >
+                          {merging ? 'Merging…' : 'Merge'}
+                        </button>
+                      </div>
                     </div>
                   </div>
 
@@ -802,6 +771,70 @@ export function VoicesLibraryPage() {
             </div>
           </div>
         )}
+
+        {/* The one action that erases the whole library lives at the end of the page, named
+            for what it does, not as the loudest control at the top (LUM-0302). */}
+        <section className="glass rounded-2xl p-4" aria-labelledby="voice-data-reset-heading">
+          <h2
+            id="voice-data-reset-heading"
+            className="text-sm font-medium"
+            style={{ color: 'var(--lumen-text-primary)' }}
+          >
+            Reset all voice data
+          </h2>
+          <p className="mt-1 text-xs" style={{ color: 'var(--lumen-text-secondary)' }}>
+            Deletes every voice profile here and disconnects every speaker from the library, on this
+            device and in the cloud. Transcripts stay as they are.
+          </p>
+          {!showWipeConfirm && (
+            <button
+              type="button"
+              onClick={() => setShowWipeConfirm(true)}
+              disabled={wiping}
+              className="lumen-btn-danger mt-3 rounded-lg px-3 py-2 text-xs disabled:opacity-50"
+            >
+              {wiping ? 'Wiping…' : 'Reset all voice data…'}
+            </button>
+          )}
+          {showWipeConfirm && (
+            <div
+              className="mt-3 rounded-xl border p-3 text-xs"
+              style={{
+                borderColor: 'rgba(251, 113, 133, 0.4)',
+                color: 'var(--lumen-text-secondary)',
+              }}
+            >
+              <p className="mb-2" style={{ color: 'var(--lumen-text-primary)' }}>
+                Reset all voice data?
+              </p>
+              <p className="mb-3">
+                This deletes every voice profile, embedding, and vendor identifier, and disconnects
+                every speaker in every session from the global library — locally
+                <em> and</em> in the cloud. Transcripts are not affected; you can re-enroll later.
+                This cannot be undone.
+              </p>
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={() => void wipeAllVoiceData()}
+                  disabled={wiping}
+                  className="lumen-btn-danger rounded-lg px-3 py-2 text-xs disabled:opacity-50"
+                >
+                  {wiping ? 'Wiping…' : 'Yes, wipe everything'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowWipeConfirm(false)}
+                  disabled={wiping}
+                  className="rounded-lg px-3 py-2 text-xs lumen-interactive-hover disabled:opacity-50"
+                  style={{ color: 'var(--lumen-text-tertiary)' }}
+                >
+                  Cancel
+                </button>
+              </div>
+            </div>
+          )}
+        </section>
       </div>
       {showDeleteConfirm && selected && (
         <dialog
