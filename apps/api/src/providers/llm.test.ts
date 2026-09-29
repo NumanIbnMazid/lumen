@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { HttpLlmGateway, type LlmChatRequest } from './llm.js';
+import { HttpLlmGateway, type LlmChatRequest, defaultReasoningEffort } from './llm.js';
 
 const REQ: LlmChatRequest = {
   model: 'gemini-2.5-flash-lite',
@@ -129,5 +129,99 @@ describe('HttpLlmGateway resilience', () => {
     await expect(new HttpLlmGateway('key').chat(REQ)).rejects.toThrow(/timed out after \d+s/);
     // Retried once (timeout is transient), then gave up with the clean message.
     expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe('reasoning effort (LUM-0298)', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  const sentBody = (fetchMock: ReturnType<typeof vi.fn>, call: number) =>
+    JSON.parse(String(fetchMock.mock.calls[call]?.[1]?.body));
+
+  it('asks only the models that reason by default for low effort', () => {
+    for (const model of [
+      'gpt-5',
+      'gpt-5-mini',
+      'gpt-5-nano',
+      'GPT-5-Nano',
+      'gpt-5-nano-2025-08-07',
+    ]) {
+      expect(defaultReasoningEffort(model)).toBe('low');
+    }
+    for (const model of [
+      'gpt-5.1',
+      'gpt-5.2',
+      'gpt-5-chat-latest',
+      'gpt-4.1',
+      'gpt-oss-120b',
+      'gemini-2.5-flash-lite',
+      'claude-haiku-4-5',
+    ]) {
+      expect(defaultReasoningEffort(model)).toBeUndefined();
+    }
+  });
+
+  it('sends reasoning_effort only when the request carries one', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(okResponse('ok'));
+    vi.stubGlobal('fetch', fetchMock);
+
+    await new HttpLlmGateway('key').chat({ ...REQ, model: 'gpt-5-nano', reasoningEffort: 'low' });
+    await new HttpLlmGateway('key').chat(REQ);
+
+    expect(sentBody(fetchMock, 0).reasoning_effort).toBe('low');
+    expect(sentBody(fetchMock, 1)).not.toHaveProperty('reasoning_effort');
+  });
+
+  it('retries once without reasoning_effort when the model rejects it', async () => {
+    for (const rejection of [
+      '{"error":{"message":"Unsupported parameter: \'reasoning_effort\' is not supported with this model."}}',
+      '{"error":{"message":"Unsupported value: \'temperature\' does not support 0.25 with this model."}}',
+    ]) {
+      const fetchMock = vi
+        .fn()
+        .mockResolvedValueOnce(errResponse(400, rejection))
+        .mockResolvedValueOnce(okResponse('recap'));
+      vi.stubGlobal('fetch', fetchMock);
+
+      const out = await new HttpLlmGateway('key').chat({ ...REQ, reasoningEffort: 'low' });
+
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(sentBody(fetchMock, 0).reasoning_effort).toBe('low');
+      expect(sentBody(fetchMock, 1)).not.toHaveProperty('reasoning_effort');
+      expect(out.content).toBe('recap');
+    }
+  });
+
+  it('drops each rejected hint once, then stops', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(errResponse(400, 'model x does not support response_format'))
+      .mockResolvedValueOnce(errResponse(400, "Unsupported parameter: 'reasoning_effort'"))
+      .mockResolvedValueOnce(okResponse('plain'));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const out = await new HttpLlmGateway('key').chat({
+      ...REQ,
+      responseFormat: { type: 'json_object' },
+      reasoningEffort: 'low',
+    });
+
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    const last = sentBody(fetchMock, 2);
+    expect(last).not.toHaveProperty('response_format');
+    expect(last).not.toHaveProperty('reasoning_effort');
+    expect(out.content).toBe('plain');
+  });
+
+  it('does not retry an unrelated 400 because the request carried reasoning_effort', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(errResponse(400, 'invalid model'));
+    vi.stubGlobal('fetch', fetchMock);
+
+    await expect(
+      new HttpLlmGateway('key').chat({ ...REQ, reasoningEffort: 'low' })
+    ).rejects.toThrow(/400/);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 });

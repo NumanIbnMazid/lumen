@@ -9,6 +9,8 @@ export interface LlmMessage {
   content: string;
 }
 
+export type ReasoningEffort = 'minimal' | 'low' | 'medium' | 'high';
+
 export interface LlmChatRequest {
   model: string;
   messages: LlmMessage[];
@@ -16,6 +18,28 @@ export interface LlmChatRequest {
   temperature: number;
   region?: 'us' | 'eu';
   responseFormat?: { type: 'json_object' };
+  /** Sent as `reasoning_effort`; see {@link defaultReasoningEffort}. */
+  reasoningEffort?: ReasoningEffort;
+}
+
+/**
+ * GPT-5, GPT-5 mini and GPT-5 nano reason before they answer — at medium
+ * effort unless told otherwise — and the hidden reasoning counts against
+ * `max_tokens`. Measured on the managed recap request (LUM-0298): gpt-5-nano
+ * spent 9–16k hidden tokens and 80–130 s per recap, so a short meeting could
+ * spend the whole budget and return nothing, and a long one passed the
+ * gateway deadline. At `low` the same recap took 16–21 s with the same
+ * grounding on the public AMI meeting; `minimal` was faster but invented action
+ * items and wrote timestamps past the end of the meeting.
+ *
+ * Every other model is left alone: GPT-5.1 and later default to no reasoning
+ * (and reject a non-default temperature once it is switched on), and the
+ * gateway's other vendors do not reason unless asked.
+ */
+const REASONS_BY_DEFAULT = /^gpt-5(?:-mini|-nano)?(?:-\d{4}-\d{2}-\d{2})?$/i;
+
+export function defaultReasoningEffort(model: string): ReasoningEffort | undefined {
+  return REASONS_BY_DEFAULT.test(model.trim()) ? 'low' : undefined;
 }
 
 export interface LlmChatResult {
@@ -92,12 +116,27 @@ class LlmGatewayHttpError extends Error {
   }
 }
 
-function isUnsupportedResponseFormat(err: unknown): boolean {
-  return (
-    err instanceof LlmGatewayHttpError &&
-    err.status === 400 &&
-    err.detail.toLocaleLowerCase().includes('does not support response_format')
-  );
+/**
+ * The request without the optional hint the model explicitly rejected, or
+ * `null` when the error is not such a rejection. Some gateway models accept
+ * recap JSON but reject the legacy `json_object` hint, and a model can refuse
+ * `reasoning_effort` (directly, or through the temperature it then forbids).
+ * Only these explicit compatibility errors are retried. The desktop still
+ * parses and validates the complete recap contract before storing anything,
+ * so dropping a hint does not relax the product safety gate.
+ */
+function withoutRejectedHint(req: LlmChatRequest, err: unknown): LlmChatRequest | null {
+  if (!(err instanceof LlmGatewayHttpError) || err.status !== 400) return null;
+  const detail = err.detail.toLocaleLowerCase();
+  if (req.responseFormat && detail.includes('does not support response_format')) {
+    const { responseFormat: _, ...rest } = req;
+    return rest;
+  }
+  if (req.reasoningEffort && (detail.includes('reasoning') || detail.includes('temperature'))) {
+    const { reasoningEffort: _, ...rest } = req;
+    return rest;
+  }
+  return null;
 }
 
 /** Real implementation over the AssemblyAI LLM Gateway (OpenAI-compatible). */
@@ -105,24 +144,20 @@ export class HttpLlmGateway implements LlmGateway {
   constructor(private readonly apiKey: string) {}
 
   async chat(req: LlmChatRequest): Promise<LlmChatResult> {
-    try {
-      return await this.chatWithResponseFormat(req, req.responseFormat);
-    } catch (err) {
-      // Some gateway models accept recap JSON but reject the legacy
-      // `json_object` hint. Retry only that explicit compatibility error. The
-      // desktop still parses and validates the complete recap contract before
-      // storing anything, so this does not relax the product safety gate.
-      if (req.responseFormat && isUnsupportedResponseFormat(err)) {
-        return this.chatWithResponseFormat(req, undefined);
+    let attempt = req;
+    for (;;) {
+      try {
+        return await this.send(attempt);
+      } catch (err) {
+        // Each retry removes one hint, so this ends after at most two.
+        const next = withoutRejectedHint(attempt, err);
+        if (!next) throw err;
+        attempt = next;
       }
-      throw err;
     }
   }
 
-  private async chatWithResponseFormat(
-    req: LlmChatRequest,
-    responseFormat: LlmChatRequest['responseFormat']
-  ): Promise<LlmChatResult> {
+  private async send(req: LlmChatRequest): Promise<LlmChatResult> {
     const host =
       req.region === 'eu'
         ? 'https://llm-gateway.eu.assemblyai.com'
@@ -132,7 +167,8 @@ export class HttpLlmGateway implements LlmGateway {
       messages: req.messages,
       max_tokens: req.maxTokens,
       temperature: req.temperature,
-      ...(responseFormat ? { response_format: responseFormat } : {}),
+      ...(req.responseFormat ? { response_format: req.responseFormat } : {}),
+      ...(req.reasoningEffort ? { reasoning_effort: req.reasoningEffort } : {}),
     });
 
     let lastErr: unknown;

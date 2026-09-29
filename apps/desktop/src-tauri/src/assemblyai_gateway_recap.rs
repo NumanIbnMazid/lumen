@@ -96,6 +96,36 @@ fn escape_control_chars_in_json_strings(s: &str) -> String {
     out
 }
 
+/// `reasoning_effort` for a direct gateway request, mirroring the API's
+/// `defaultReasoningEffort` (`apps/api/src/providers/llm.ts`). GPT-5, GPT-5 mini
+/// and GPT-5 nano reason at medium effort unless told otherwise, and the hidden
+/// reasoning counts against `max_tokens`: measured on the recap request, a short
+/// meeting spent the whole 16,384-token budget and returned nothing, and every
+/// recap took 80–130 s (LUM-0298). At `low` it took 16–21 s with the same
+/// grounding. Every other model is left alone — GPT-5.1 and later default to no
+/// reasoning, and the gateway's other vendors do not reason unless asked.
+pub(crate) fn default_reasoning_effort(model: &str) -> Option<&'static str> {
+    let model = model.trim().to_ascii_lowercase();
+    let is_dated = |suffix: &str| {
+        let bytes = suffix.as_bytes();
+        bytes.len() == 11
+            && bytes[0] == b'-'
+            && bytes[5] == b'-'
+            && bytes[8] == b'-'
+            && bytes
+                .iter()
+                .enumerate()
+                .all(|(i, b)| matches!(i, 0 | 5 | 8) || b.is_ascii_digit())
+    };
+    let base = match model.len().checked_sub(11) {
+        Some(split) if model.is_char_boundary(split) && is_dated(&model[split..]) => {
+            &model[..split]
+        }
+        _ => model.as_str(),
+    };
+    matches!(base, "gpt-5" | "gpt-5-mini" | "gpt-5-nano").then_some("low")
+}
+
 fn gateway_base_url(region: &str) -> &'static str {
     match region.trim().to_ascii_lowercase().as_str() {
         "eu" => "https://llm-gateway.eu.assemblyai.com/v1/chat/completions",
@@ -112,6 +142,8 @@ struct ChatReq<'a> {
     max_tokens: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     response_format: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_effort: Option<&'static str>,
 }
 
 #[derive(Debug, Serialize)]
@@ -941,6 +973,28 @@ fn build_recap_user_prompt(transcript: &str) -> String {
     )
 }
 
+fn direct_recap_request<'a>(model: &'a str, system: &'a str, user: &'a str) -> ChatReq<'a> {
+    ChatReq {
+        model,
+        messages: vec![
+            Msg {
+                role: "system",
+                content: system,
+            },
+            Msg {
+                role: "user",
+                content: user,
+            },
+        ],
+        temperature: Some(0.25),
+        // Long structured recaps + strict section contracts need headroom; truncation mid-string
+        // surfaces as JSON parse errors ("EOF while parsing a string").
+        max_tokens: 16_384,
+        response_format: Some(json!({"type": "json_object"})),
+        reasoning_effort: default_reasoning_effort(model),
+    }
+}
+
 fn finish_chat_direct(
     key: &str,
     settings: &Settings,
@@ -957,24 +1011,7 @@ fn finish_chat_direct(
         model
     };
 
-    let req = ChatReq {
-        model: model_use,
-        messages: vec![
-            Msg {
-                role: "system",
-                content: system,
-            },
-            Msg {
-                role: "user",
-                content: user,
-            },
-        ],
-        temperature: Some(0.25),
-        // Long structured recaps + strict section contracts need headroom; truncation mid-string
-        // surfaces as JSON parse errors ("EOF while parsing a string").
-        max_tokens: 16_384,
-        response_format: Some(json!({"type": "json_object"})),
-    };
+    let req = direct_recap_request(model_use, system, user);
 
     let mut hdr = HeaderMap::new();
     hdr.insert(
@@ -1660,12 +1697,52 @@ fn chunk_transcript_for_recap(
 mod tests {
     use super::{
         add_transcript_coverage_instruction, build_recap_user_prompt, chunk_transcript_for_recap,
-        parse_recap_json_response, parse_recap_json_response_with_contract,
+        default_reasoning_effort, direct_recap_request, parse_recap_json_response,
+        parse_recap_json_response_with_contract,
         parse_recap_json_response_with_contract_and_source, parse_recap_json_with_single_repair,
         recap_from_raw, recap_repair_instruction, recap_source_context, recap_validation_class,
         RecapRaw, RecapSectionContract, RecapSourceContext, RecapValidationClass,
         SpeakerTokenPolicy, TranscriptLineJson, RECAP_TRUNCATED_MSG,
     };
+
+    #[test]
+    fn asks_only_the_models_that_reason_by_default_for_low_effort() {
+        for model in [
+            "gpt-5",
+            "gpt-5-mini",
+            "gpt-5-nano",
+            " GPT-5-Nano ",
+            "gpt-5-nano-2025-08-07",
+        ] {
+            assert_eq!(default_reasoning_effort(model), Some("low"), "{model}");
+        }
+        for model in [
+            "gpt-5.1",
+            "gpt-5.2",
+            "gpt-5-chat-latest",
+            "gpt-5-nano-2025-08",
+            "gpt-4.1",
+            "gpt-oss-120b",
+            "gemini-2.5-flash-lite",
+            "claude-haiku-4-5",
+            "",
+        ] {
+            assert_eq!(default_reasoning_effort(model), None, "{model}");
+        }
+    }
+
+    #[test]
+    fn a_direct_recap_asks_the_default_model_for_low_reasoning() {
+        // LUM-0298: unasked, gpt-5-nano spent a short recap's whole budget on
+        // hidden reasoning and returned nothing.
+        let body = serde_json::to_value(direct_recap_request("gpt-5-nano", "sys", "user")).unwrap();
+        assert_eq!(body["reasoning_effort"], "low");
+        assert_eq!(body["max_tokens"], 16_384);
+        assert_eq!(body["response_format"]["type"], "json_object");
+
+        let body = serde_json::to_value(direct_recap_request("gpt-5.2", "sys", "user")).unwrap();
+        assert!(body.get("reasoning_effort").is_none());
+    }
     use crate::transcript_reliability::TranscriptCoverage;
 
     /// What a model actually returns when it hits `max_tokens` partway through a
