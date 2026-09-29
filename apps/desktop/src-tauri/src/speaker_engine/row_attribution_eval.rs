@@ -396,6 +396,11 @@ fn row_anchored_attribution_replay() {
         min_voiced_to_found: env_usize("LUMEN_ROW_MIN_VOICED_FOUND", d.min_voiced_to_found),
         library_margin: env_f32("LUMEN_ROW_LIBRARY_MARGIN", d.library_margin),
         library_similarity: env_f32("LUMEN_ROW_LIBRARY_SIM", d.library_similarity),
+        library_share_of_best: env_f32("LUMEN_ROW_LIBRARY_SHARE", d.library_share_of_best),
+        library_share_of_best_brief: env_f32(
+            "LUMEN_ROW_LIBRARY_SHARE_BRIEF",
+            d.library_share_of_best_brief,
+        ),
         neighbour_fill_gap_ms: std::env::var("LUMEN_ROW_FILL_GAP_MS")
             .ok()
             .and_then(|v| v.parse().ok())

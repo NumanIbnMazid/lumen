@@ -217,6 +217,36 @@ pub const MIN_LIBRARY_MARGIN: f32 = 0.12;
 /// Floor on a library match's own similarity.
 pub const MIN_LIBRARY_SIMILARITY: f32 = 0.25;
 
+/// Share of the best fit in the meeting a well-heard group needs before an
+/// enrolled profile may name it (LUM-0300).
+///
+/// A profile may name more than one group, so that one person split in two is
+/// still one name — but then nothing stopped it from naming a *different*
+/// person who merely sounds alike. The runner-up margin cannot catch that when
+/// only one person is enrolled, because there is no runner-up: measured on the
+/// AMI four-person meeting with one voice enrolled, the similar-sounding
+/// unenrolled voice's group took the enrolled name at a cosine of 0.26–0.30
+/// while the enrolled person's own group fit at 0.80–0.90, on all three
+/// vendors, and the live view then merged the two into one speaker.
+///
+/// Relative, because the scale moves with the recording (see [`asnorm`]) but a
+/// comparison inside one meeting does not. Measured on groups of at least
+/// [`LIBRARY_SHARE_SETTLED_ROWS`] rows, over every live pass of the AMI legs: a
+/// different person reached at most 0.50 of the best fit, the enrolled person's
+/// own groups at least 0.75.
+pub const MIN_LIBRARY_SHARE_OF_BEST: f32 = 0.6;
+
+/// The same share for a group heard only briefly. Its centroid rests on one to
+/// three rows and fits noisily, so the enrolled person's own fragments reached
+/// as little as 0.43 of the best fit and other people's as much as 0.61:
+/// nothing separates them, and a strict bar here strips the name from the
+/// enrolled person's own short lines. This bar only drops the clearly
+/// different ones.
+pub const MIN_LIBRARY_SHARE_OF_BEST_BRIEF: f32 = 0.4;
+
+/// Rows a group needs before [`MIN_LIBRARY_SHARE_OF_BEST`] applies to it.
+pub const LIBRARY_SHARE_SETTLED_ROWS: usize = 4;
+
 /// How far either side of an unowned row this pass will look for a neighbour
 /// that can answer for it.
 ///
@@ -324,6 +354,8 @@ pub struct Opts {
     pub min_voiced_to_found: usize,
     pub library_margin: f32,
     pub library_similarity: f32,
+    pub library_share_of_best: f32,
+    pub library_share_of_best_brief: f32,
     pub neighbour_fill_gap_ms: i64,
     /// Let a decisive library match keep two voices apart. See
     /// [`decisive_profile`].
@@ -343,6 +375,8 @@ impl Default for Opts {
             min_voiced_to_found: MIN_VOICED_SAMPLES_TO_FOUND,
             library_margin: MIN_LIBRARY_MARGIN,
             library_similarity: MIN_LIBRARY_SIMILARITY,
+            library_share_of_best: MIN_LIBRARY_SHARE_OF_BEST,
+            library_share_of_best_brief: MIN_LIBRARY_SHARE_OF_BEST_BRIEF,
             neighbour_fill_gap_ms: NEIGHBOUR_FILL_GAP_MS,
             library_separates: true,
         }
@@ -1327,6 +1361,20 @@ fn attribute_observed_rows_cancellable(
     let mut cluster_name_conflicts: BTreeMap<usize, std::collections::BTreeSet<String>> =
         BTreeMap::new();
     if !library.is_empty() && cluster_count > 0 {
+        // How well the best group in this meeting fits each enrolled voice, among the groups
+        // that fit that voice better than any other profile: a group that is somebody else
+        // enrolled must not raise the bar for the person it merely resembles.
+        let mut best_fit = vec![f32::NEG_INFINITY; library.len()];
+        for centroid in centroids.iter().filter(|centroid| !centroid.is_empty()) {
+            if let Some((p, score)) = library
+                .iter()
+                .enumerate()
+                .map(|(p, (_, profile))| (p, cosine(centroid, profile)))
+                .max_by(|a, b| a.1.total_cmp(&b.1))
+            {
+                best_fit[p] = best_fit[p].max(score);
+            }
+        }
         let mut cluster_named: BTreeMap<usize, (String, f32)> = BTreeMap::new();
         for (c, centroid) in centroids.iter().enumerate() {
             work.spend(0)?;
@@ -1366,6 +1414,18 @@ fn attribute_observed_rows_cancellable(
                 })
                 .map_or(-1.0, |&(s, _)| s);
             if score - rival < opts.library_margin {
+                continue;
+            }
+            // Another group in this meeting is this person far more clearly: this
+            // one only sounds like them (LUM-0300). See [`MIN_LIBRARY_SHARE_OF_BEST`].
+            work.spend(verdicts.len())?;
+            let heard = verdicts.iter().filter(|v| v.cluster == Some(c)).count();
+            let share = if heard >= LIBRARY_SHARE_SETTLED_ROWS {
+                opts.library_share_of_best
+            } else {
+                opts.library_share_of_best_brief
+            };
+            if score < share * best_fit[winner] {
                 continue;
             }
             cluster_named.insert(c, (library[winner].0.clone(), score));
@@ -1835,6 +1895,10 @@ mod saved_safety_tests;
 #[cfg(test)]
 #[path = "row_attribution/integration_review_tests.rs"]
 mod integration_review_tests;
+
+#[cfg(test)]
+#[path = "row_attribution/library_share_tests.rs"]
+mod library_share_tests;
 
 #[cfg(test)]
 #[path = "row_attribution/linkage_tests.rs"]

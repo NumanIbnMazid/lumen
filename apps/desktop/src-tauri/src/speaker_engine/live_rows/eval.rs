@@ -23,6 +23,9 @@
 //! LUMEN_LRA_TURN_CAP_MS=… longest turn-key unit (default: the runtime's cap)
 //! LUMEN_LRA_SEPARATIONS=1 feed local boundary evidence (the runtime does not)
 //! LUMEN_LRA_LIBRARY_SEPARATES=0|1  override Opts::library_separates
+//! LUMEN_LRA_LIBRARY_SIM=…   override Opts::library_similarity (raw cosine floor)
+//! LUMEN_LRA_LIBRARY_SHARE=… override Opts::library_share_of_best (0 disables it)
+//! LUMEN_LRA_LIBRARY_SHARE_BRIEF=… override Opts::library_share_of_best_brief
 //! LUMEN_LRA_DUMP=…        write the final rows, speakers and per-row history
 //! LUMEN_LRA_FIRST_PASSES=… agreeing passes before a row first shows a speaker
 //! LUMEN_LRA_CHANGE_PASSES=… agreeing passes before a shown speaker changes
@@ -473,6 +476,8 @@ pub(super) struct VoiceOnset {
     /// From that arrival until one of the speaker's rows first shows their own
     /// label: their library name, or the anonymous id that stands for them.
     pub own_label_after_ms: Option<i64>,
+    /// Row-passes the speaker's rows showed their own label.
+    pub own_row_passes: u32,
     /// Row-passes the speaker's rows showed another speaker's label.
     pub borrowed_row_passes: u32,
     /// Row-passes the speaker's rows showed nobody.
@@ -645,6 +650,7 @@ pub(super) fn score(
                 enrolled: enrolled.contains(s),
                 first_row_ms,
                 own_label_after_ms: None,
+                own_row_passes: 0,
                 borrowed_row_passes: 0,
                 unknown_row_passes: 0,
                 false_name_row_passes: 0,
@@ -663,6 +669,7 @@ pub(super) fn score(
                 continue;
             };
             if speaker_of(id, names).as_deref() == Some(voice.speaker.as_str()) {
+                voice.own_row_passes += 1;
                 if voice.own_label_after_ms.is_none() {
                     voice.own_label_after_ms = Some((t - voice.first_row_ms).max(0));
                 }
@@ -795,6 +802,7 @@ fn score_counts_returns_and_wrong_first_names() {
     assert_eq!(b.first_row_ms, 2_000);
     assert_eq!(b.own_label_after_ms, Some(1_000));
     assert_eq!(b.borrowed_row_passes, 1);
+    assert_eq!(b.own_row_passes, 2);
     assert_eq!(s.false_name_row_passes, 0);
     assert!((s.final_correct_pct - 100.0).abs() < 1e-9);
 }
@@ -834,6 +842,18 @@ fn live_row_attribution_replay() {
     let opts = Opts {
         library_separates: env("LUMEN_LRA_LIBRARY_SEPARATES")
             .map_or(Opts::default().library_separates, |v| v == "1"),
+        library_similarity: env("LUMEN_LRA_LIBRARY_SIM")
+            .map_or(Opts::default().library_similarity, |v| {
+                v.parse().expect("LUMEN_LRA_LIBRARY_SIM")
+            }),
+        library_share_of_best: env("LUMEN_LRA_LIBRARY_SHARE")
+            .map_or(Opts::default().library_share_of_best, |v| {
+                v.parse().expect("LUMEN_LRA_LIBRARY_SHARE")
+            }),
+        library_share_of_best_brief: env("LUMEN_LRA_LIBRARY_SHARE_BRIEF")
+            .map_or(Opts::default().library_share_of_best_brief, |v| {
+                v.parse().expect("LUMEN_LRA_LIBRARY_SHARE_BRIEF")
+            }),
         ..Opts::default()
     };
     let started = std::time::Instant::now();
@@ -884,10 +904,11 @@ fn live_row_attribution_replay() {
         .iter()
         .map(|v| {
             format!(
-                "{}{} own-label-after={:?}ms borrowed={} unknown={} false-name={}",
+                "{}{} own-label-after={:?}ms own={} borrowed={} unknown={} false-name={}",
                 v.speaker,
                 if v.enrolled { "(enrolled)" } else { "" },
                 v.own_label_after_ms,
+                v.own_row_passes,
                 v.borrowed_row_passes,
                 v.unknown_row_passes,
                 v.false_name_row_passes
