@@ -8495,13 +8495,27 @@ impl LiveTranscriptBuffer {
             None
         };
         let mut intervals: HashMap<String, Vec<(i64, i64)>> = HashMap::new();
+        // Speakers every one of whose lines the live row attributor wrote (LUM-0299). The
+        // attributor founds a speaker only from two seconds of voiced audio or two rows that
+        // agree, and the live view shows it only after two agreeing passes, so neither gate
+        // below — built for the grid's weak hypotheses — has anything left to add; each only
+        // kept a person the attributor had already found under "Unknown speaker".
+        let mut written_by_attributor: HashMap<String, bool> = HashMap::new();
         {
             let g = self.segments.read().unwrap_or_else(|e| e.into_inner());
             for seg in g.iter() {
                 let Some(sid) = seg.speaker_id.as_ref() else {
                     continue;
                 };
-                if settled_before_ms.is_some_and(|watermark| seg.end_ms > watermark) {
+                let by_attributor = row_attribution::is_row_attribution_reason(
+                    seg.speaker_update_reason.as_deref(),
+                );
+                *written_by_attributor.entry(sid.clone()).or_insert(true) &= by_attributor;
+                // The watermark waits out the grid's next two contexts, which may still
+                // rewrite a line's owner. No grid writer touches an attributor line.
+                if !by_attributor
+                    && settled_before_ms.is_some_and(|watermark| seg.end_ms > watermark)
+                {
                     continue;
                 }
                 intervals
@@ -8639,11 +8653,15 @@ impl LiveTranscriptBuffer {
             let thin_library_match = row.match_source == "voice_library"
                 && self.engine.acoustic_match_is_below_authority(&row.id)
                 && !self.engine.acoustic_match_was_cohort_normalised(&row.id);
+            let founded_by_attributor =
+                written_by_attributor.get(&row.id).copied().unwrap_or(false);
             let local_hypothesis = (unattributed || thin_library_match)
                 // Only local acoustic hypotheses get this treatment. A vendor
                 // row with no embedding evidence must not disappear merely
                 // because its first final was short.
-                && embedding_count > 0;
+                && embedding_count > 0
+                // The attributor's own bars already decided this speaker exists (LUM-0299).
+                && !founded_by_attributor;
             let confirmed_by_repeated_finals = stat.duration_ms > MIN_CONFIRMED_LOCAL_SPEECH_MS
                 && stat.count >= MIN_CONFIRMED_LOCAL_FINALS;
             // Vendor final fragmentation must not decide whether the same local

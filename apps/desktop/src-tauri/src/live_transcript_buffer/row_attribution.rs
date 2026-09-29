@@ -468,6 +468,93 @@ mod tests {
         (b, ids)
     }
 
+    /// A speaker the attributor created and gave its voice, shown on `rows`.
+    fn attributor_speaker_on(b: &LiveTranscriptBuffer, rows: &[String]) -> String {
+        let sid = b
+            .create_row_attribution_speaker()
+            .expect("attributor speaker");
+        b.record_row_attribution_evidence(&sid, &[1.0, 0.0, 0.0, 0.0], 2);
+        let changes: Vec<_> = rows
+            .iter()
+            .map(|id| (id.clone(), Some(sid.clone())))
+            .collect();
+        assert_eq!(b.apply_row_attribution(&changes).changed, rows.len());
+        sid
+    }
+
+    fn roster_source(b: &LiveTranscriptBuffer, sid: &str) -> String {
+        b.snapshot_speakers_for_ui()
+            .into_iter()
+            .find(|speaker| speaker.id == sid)
+            .map(|speaker| speaker.match_source)
+            .expect("speaker on the roster")
+    }
+
+    #[test]
+    fn a_speaker_the_attributor_founded_is_numbered_at_once() {
+        // LUM-0299: the attributor founds a speaker from two seconds of voiced audio or two
+        // agreeing rows, and the live view waits for two agreeing passes. The roster's grid
+        // budget (5 s across three finals, or 8 s at once) then held that person under
+        // "Unknown speaker" for about ten more seconds.
+        let b = LiveTranscriptBuffer::new("m".into());
+        b.set_local_first(true);
+        b.enable_row_attribution();
+        let (row, _) = b.push_final_segment(0, 2_400, "hello there".into(), None, None, None);
+        let sid = attributor_speaker_on(&b, &[row.id]);
+        assert_eq!(roster_source(&b, &sid), "unknown");
+    }
+
+    #[test]
+    fn the_settle_watermark_does_not_hold_back_attributor_lines() {
+        // The watermark waits out the grid's next two contexts, which may still rewrite a
+        // grid line's owner; no grid writer touches a line the attributor wrote.
+        let b = LiveTranscriptBuffer::new("m".into());
+        b.set_local_first(true);
+        b.activate_audio_clock_contexts();
+        assert!(b.claim_local_context_end(8_000));
+        b.enable_row_attribution();
+        let (row, _) = b.push_final_segment(4_000, 8_000, "just now".into(), None, None, None);
+        let sid = attributor_speaker_on(&b, &[row.id]);
+        assert_eq!(roster_source(&b, &sid), "unknown");
+    }
+
+    #[test]
+    fn a_new_speakers_recent_lines_count_when_the_roster_is_full() {
+        // With more anonymous speakers than the roster shows, speakers compete on the speech
+        // counted for them. A new speaker whose lines all sit inside the grid's settle window
+        // must not count as having said nothing and drop off the roster.
+        let b = LiveTranscriptBuffer::new("m".into());
+        b.set_local_first(true);
+        b.activate_audio_clock_contexts();
+        assert!(b.claim_local_context_end(16_000));
+        b.enable_row_attribution();
+        let (old, _) = b.push_final_segment(0, 1_000, "earlier".into(), None, None, None);
+        let (a, _) = b.push_final_segment(9_000, 12_000, "new voice".into(), None, None, None);
+        let (c, _) = b.push_final_segment(12_000, 15_000, "still new".into(), None, None, None);
+        let earlier = attributor_speaker_on(&b, &[old.id]);
+        let newer = attributor_speaker_on(&b, &[a.id, c.id]);
+        let shown: Vec<String> = b
+            .snapshot_speakers_for_ui_limited(1)
+            .into_iter()
+            .map(|speaker| speaker.id)
+            .collect();
+        assert_eq!(shown, vec![newer], "not {earlier}");
+    }
+
+    #[test]
+    fn a_grid_hypothesis_still_earns_its_number() {
+        // Only the attributor's own speakers skip the budget: the same short line owned by a
+        // grid hypothesis stays provisional, as before.
+        let b = LiveTranscriptBuffer::new("m".into());
+        b.set_local_first(true);
+        let (row, _) = b.push_final_segment(0, 2_400, "hello there".into(), None, None, None);
+        let sid = b
+            .assign_turn_acoustically(&[1.0, 0.0, 0.0, 0.0])
+            .expect("grid hypothesis");
+        assert!(b.assign_segment_speaker(&row.id, &sid, "local_first"));
+        assert_eq!(roster_source(&b, &sid), "provisional");
+    }
+
     #[test]
     fn committed_rows_reach_the_attributor_without_a_grid_speaker() {
         let (b, ids) = buffer_with_rows();
