@@ -99,3 +99,7 @@ hear the change (offline, held-out degraded: 74.8% → 97.5% final, groups 4 →
 the other ten legs, and cannot fix this pair. Criterion 1 is not met by it. What could: a stronger
 speaker-embedding model (a separate decision: download size, CPU, re-enrolment of every profile), or
 accepting that two voices both models confuse stay one speaker until the reader splits them.
+Cost, measured natively with a temporary timer (never committed; optimized build, 82 s fixture, 75
+passes, 2 runs): finding the separations took 6.4–6.9 ms per pass on average and 33–39 ms at most
+(a pass that reads a new window), about half a second over the whole recording — under 1% of one
+core.
