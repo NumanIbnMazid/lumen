@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { resolve } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -15,6 +16,7 @@ import {
   failureLines,
   outputTail,
   parseRequiredJobs,
+  redactHome,
   runCommand,
   stripAnsi,
   summaryLine,
@@ -302,6 +304,108 @@ test('a failed nextest run names its failing test and keeps an indented summary 
     'Summary [  28.001s] 2071 tests run: 2070 passed, 1 failed, 72 skipped'
   );
   assert.equal(outputTail(output, 2).at(-1), 'error: test run failed');
+});
+
+// The nextest lines below are the shapes cargo-nextest 0.9.143 printed for a throwaway crate,
+// with the crate and test names replaced.
+test('a retried nextest failure is named once, and a test that passed on retry is not', () => {
+  const output = [
+    '        PASS [   0.007s] (1/6) lumen tests::reports_FAIL_state',
+    '  TRY 1 FAIL [   0.007s] (───) lumen timeline_tests::panics',
+    '  TRY 1 FAIL [   0.008s] (───) lumen timeline_tests::fails_once_then_passes',
+    '  TRY 1 ABRT [   0.007s] (───) lumen timeline_tests::aborts',
+    '  TRY 2 FAIL [   0.006s] (───) lumen timeline_tests::panics',
+    '  TRY 2 PASS [   0.005s] (2/6) lumen timeline_tests::fails_once_then_passes',
+    '  TRY 2 ABRT [   0.006s] (───) lumen timeline_tests::aborts',
+    '  TRY 3 FAIL [   0.006s] (3/6) lumen timeline_tests::panics',
+    '  TRY 3 ABRT [   0.005s] (4/6) lumen timeline_tests::aborts',
+    '  TRY 3 SLOW [>  1.000s] (───) lumen timeline_tests::sleeps',
+    'TRY 3 TRMNTG [>  2.000s] (───) lumen timeline_tests::sleeps',
+    '   TRY 3 TMT [   2.007s] (5/6) lumen timeline_tests::sleeps',
+    'TRY 3 LKFAIL [   0.224s] (6/6) lumen timeline_tests::leaks',
+    '────────────',
+    '     Summary [   6.022s] 6 tests run: 2 passed (1 flaky), 3 failed (1 due to being leaky), 1 timed out, 0 skipped',
+    '   FLAKY 2/3 [   0.005s] (2/6) lumen timeline_tests::fails_once_then_passes',
+    '  TRY 3 FAIL [   0.006s] (3/6) lumen timeline_tests::panics',
+    '  TRY 3 ABRT [   0.005s] (4/6) lumen timeline_tests::aborts',
+    '   TRY 3 TMT [   2.007s] (5/6) lumen timeline_tests::sleeps',
+    'TRY 3 LKFAIL [   0.224s] (6/6) lumen timeline_tests::leaks',
+    'error: test run failed',
+  ].join('\n');
+  assert.deepEqual(failureLines(output), [
+    'TRY 3 FAIL [   0.006s] (3/6) lumen timeline_tests::panics',
+    'TRY 3 ABRT [   0.005s] (4/6) lumen timeline_tests::aborts',
+    'TRY 3 TMT [   2.007s] (5/6) lumen timeline_tests::sleeps',
+    'TRY 3 LKFAIL [   0.224s] (6/6) lumen timeline_tests::leaks',
+  ]);
+});
+
+test('every way nextest reports a failed test is named, with or without a retry', () => {
+  const statuses = [
+    'FAIL',
+    'FAIL + LEAK',
+    'LEAK-FAIL',
+    'TIMEOUT',
+    'SIGABRT',
+    'SIGKILL',
+    'SIGSEGV',
+    'ABORT SIG 10',
+    'TRY 1 FAIL',
+    'TRY 1 FL+LK',
+    'TRY 1 LKFAIL',
+    'TRY 1 TMT',
+    'TRY 1 ABRT',
+    'TRY 1 KILL',
+    'TRY 1 SEGV',
+    'TRY 1 SIG 10',
+  ];
+  for (const status of statuses) {
+    const line = `${status} [   0.010s] (1/1) lumen a::b`;
+    assert.deepEqual(failureLines(`   ${line}\n`), [line], status);
+  }
+});
+
+test('a run cut off before its summary still names the tries that failed', () => {
+  const output = '  TRY 1 FAIL [   0.007s] (───) lumen timeline_tests::panics\nKilled: 9\n';
+  assert.deepEqual(failureLines(output), [
+    'TRY 1 FAIL [   0.007s] (───) lumen timeline_tests::panics',
+  ]);
+});
+
+test('passing lines that mention a failure status are not failures', () => {
+  // No `Summary [` line, so every line is read, as for a vitest or node step.
+  const passing = [
+    '        PASS [   0.017s] (1/9) lumen tests::reports_FAIL_state',
+    '  TRY 2 PASS [   0.005s] (2/9) lumen timeline_tests::fails_once_then_passes',
+    '        LEAK [   0.208s] (3/9) lumen tests::leaks_but_passes',
+    '        SLOW [>  1.000s] (───) lumen tests::sleeps',
+    ' TERMINATING [>  2.000s] (───) lumen tests::sleeps',
+    'TRY 1 TRMNTG [>  2.000s] (───) lumen timeline_tests::sleeps',
+    'test tests::reports_FAIL_state ... ok',
+    '   ✓ src/a.test.ts > shows a TIMEOUT [ row in red 3ms',
+    'ok 12 - names a TRY 3 FAIL [ line from nextest',
+  ].join('\n');
+  assert.deepEqual(failureLines(passing), []);
+  const flaky = [
+    '     Summary [   2.006s] 9 tests run: 9 passed (1 flaky, 1 leaky), 0 skipped',
+    '   FLAKY 2/3 [   0.005s] (2/9) lumen timeline_tests::fails_once_then_passes',
+  ].join('\n');
+  assert.deepEqual(failureLines(`${passing}\n${flaky}`), []);
+});
+
+test('failure lines, the tail and the summary show the home directory as ~', () => {
+  const path = `${homedir()}/lumen-worktrees/x/src/a.rs`;
+  const output = `test a::c ... FAILED\n × a > b ${path}:3:1\n${path}:3:1\n`;
+  assert.deepEqual(failureLines(output), [
+    'test a::c ... FAILED',
+    '× a > b ~/lumen-worktrees/x/src/a.rs:3:1',
+  ]);
+  assert.equal(outputTail(output).at(-1), '~/lumen-worktrees/x/src/a.rs:3:1');
+  assert.equal(summaryLine(output), '~/lumen-worktrees/x/src/a.rs:3:1');
+  assert.equal(
+    redactHome('/home/someone/a /home/someone2/b', '/home/someone'),
+    '~/a /home/someone2/b'
+  );
 });
 
 test('failure lines cover cargo test, vitest and node --test', () => {

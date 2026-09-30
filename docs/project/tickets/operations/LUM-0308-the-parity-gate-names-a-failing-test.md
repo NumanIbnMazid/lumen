@@ -30,9 +30,10 @@ happens.
 
 ### In scope
 
-- `scripts/ci-parity.mjs`: on a failed step, keep the failing test names (nextest `FAIL [...]`
-  lines, `cargo test` `... FAILED` lines, vitest `FAIL`/`×` lines, `node --test` `not ok` lines) and a
-  bounded tail of the output in the report.
+- `scripts/ci-parity.mjs`: on a failed step, keep the failing test names (nextest failure lines,
+  retried tries included; `cargo test` `... FAILED` lines, vitest `FAIL`/`×` lines, `node --test`
+  `not ok` lines) and a bounded tail of the output in the report, with the home directory shown as
+  `~`.
 - `scripts/ci-parity.test.mjs`: tests for each runner's failure shape and the bound.
 
 ### Out of scope
@@ -72,3 +73,17 @@ report kept only "error: test run failed". Tests: each runner's failure shape, t
 real failing child process through `runCommand`; undo checks (the old summary pattern; no failure
 recording) each fail a test. Capabilities: no skill loaded (a small change in an existing script
 with its own tests); an independent reviewer before merge.
+
+2026-09-30 — Review fixes. The independent review found that nextest spells a retried test's
+failure differently (`TRY 3 FAIL`, `TRY 3 ABRT`), so the first version named nothing for exactly the
+timing-sensitive tests this repository retries. Measured with cargo-nextest 0.9.143 on a throwaway
+crate: one try prints `FAIL`, `FAIL + LEAK`, `LEAK-FAIL`, `TIMEOUT`, `SIGABRT`/`SIGKILL`/`SIGSEGV` or
+`ABORT SIG 10`; a retried test prints `TRY n` with `FL+LK`, `LKFAIL`, `TMT`, `ABRT`, `KILL`, `SEGV` or
+`SIG 10`; and a test that passes on a retry still prints its earlier `TRY 1 FAIL`. The parser now
+accepts every one of those, reads nextest's final list after `Summary [` when the run printed one
+(each failed test once, a test that passed on a retry not at all), and shows the home directory as
+`~` in the failure lines, the tail and the summary, so a failing report can be pasted into a PR. On
+the real captured output every failed test is named once and the flaky and leaky-but-passing tests
+are not. New tests pin each spelling, the retry and flaky cases, a run cut off before its summary,
+passing lines that mention a status, and the redaction; undo checks (no `TRY` prefix, no final-list
+read, no start-of-line anchor, no leak statuses, no redaction) each fail at least one test.

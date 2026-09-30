@@ -20,7 +20,7 @@
 
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -257,36 +257,65 @@ export function summaryLine(output) {
   ];
   for (const pattern of patterns) {
     const hit = pattern.exec(clean);
-    if (hit) return hit[0].trim();
+    if (hit) return redactHome(hit[0].trim());
   }
   const lines = clean
     .split('\n')
     .map((line) => line.trim())
     .filter(Boolean);
-  return lines.length > 0 ? lines[lines.length - 1].slice(0, 300) : '';
+  return lines.length > 0 ? redactHome(lines[lines.length - 1]).slice(0, 300) : '';
+}
+
+/**
+ * The report is meant to be pasted into a PR (`.rules/blocked-verification.mdc`), and a failed
+ * step's output carries absolute paths that name the person running it, so those read `~/…`.
+ */
+export function redactHome(line, home = homedir()) {
+  return home.length > 1 ? line.split(`${home}/`).join('~/') : line;
+}
+
+/**
+ * A test's failing status line, as cargo-nextest 0.9.143 prints it. A single try uses the long
+ * names (`FAIL`, `FAIL + LEAK`, `LEAK-FAIL`, `TIMEOUT`, `SIGABRT`, `ABORT SIG 10`); a retried
+ * test — `.config/nextest.toml` retries the timing-sensitive ones — gets a `TRY n` prefix and the
+ * short names (`FL+LK`, `LKFAIL`, `TMT`, `ABRT`, `KILL`, `SEGV`, `SIG 10`). `PASS`, `LEAK`,
+ * `FLAKY`, `SLOW` and `TERMINATING`/`TRMNTG` are not failures and are left out on purpose.
+ */
+const NEXTEST_FAILED =
+  /^\s*(?:TRY \d+ )?(?:FAIL(?: \+ LEAK)?|FL\+LK|LEAK-FAIL|LKFAIL|TIMEOUT|TMT|SIG[A-Z]+|ABRT|KILL|SEGV|(?:ABORT )?SIG \d+) \[.*$/gm;
+
+/**
+ * After its `Summary [` line nextest lists each test that finally failed, once, with its last
+ * try. The lines above also carry the failed tries of tests that then passed on a retry, so only
+ * that list is read when the run got far enough to print it.
+ */
+function nextestFinalList(clean) {
+  let end = -1;
+  for (const hit of clean.matchAll(/^\s*Summary \[.*$/gm)) end = hit.index + hit[0].length;
+  return end < 0 ? clean : clean.slice(end);
 }
 
 /**
  * The tests a failed step names, for the report (LUM-0308). A summary line says a run failed;
  * without the failing test's name a flaky failure cannot be quarantined or fixed, and on
  * 2026-09-30 a Rust failure at a merge head was recorded only as "error: test run failed".
- * Covers nextest (`FAIL [`, `TIMEOUT [`, `SIGSEGV [`, `SIGABRT [`), `cargo test` (`… FAILED`),
- * vitest (`FAIL` and `×` lines) and `node --test` (`not ok`). Capped, so a run that fails
- * everything still writes a small report.
+ * Covers nextest (see `NEXTEST_FAILED`), `cargo test` (`… FAILED`), vitest (`FAIL` and `×`
+ * lines) and `node --test` (`not ok`). Capped, so a run that fails everything still writes a
+ * small report.
  */
 export function failureLines(output, cap = 40) {
   const clean = stripAnsi(output);
-  const patterns = [
-    /^\s*(?:FAIL|TIMEOUT|SIGSEGV|SIGABRT|SIGKILL) \[.*$/gm,
-    /^test \S+ \.\.\. FAILED$/gm,
-    /^\s*(?:FAIL\s+\S.*|×\s+\S.*)$/gm,
-    /^\s*not ok \d+ .*$/gm,
+  const scans = [
+    [nextestFinalList(clean), NEXTEST_FAILED],
+    [clean, /^test \S+ \.\.\. FAILED$/gm],
+    [clean, /^\s*(?:FAIL\s+\S.*|×\s+\S.*)$/gm],
+    [clean, /^\s*not ok \d+ .*$/gm],
   ];
   const seen = new Set();
   const lines = [];
-  for (const pattern of patterns) {
-    for (const hit of clean.matchAll(pattern)) {
-      const line = hit[0].trim().slice(0, 300);
+  for (const [text, pattern] of scans) {
+    for (const hit of text.matchAll(pattern)) {
+      const line = redactHome(hit[0].trim()).slice(0, 300);
       if (!seen.has(line)) {
         seen.add(line);
         lines.push(line);
@@ -300,7 +329,7 @@ export function failureLines(output, cap = 40) {
 export function outputTail(output, count = 40) {
   return stripAnsi(output)
     .split('\n')
-    .map((line) => line.trimEnd().slice(0, 300))
+    .map((line) => redactHome(line.trimEnd()).slice(0, 300))
     .filter(Boolean)
     .slice(-count);
 }
