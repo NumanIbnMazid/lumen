@@ -20,7 +20,7 @@
 
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -249,7 +249,7 @@ export function summaryLine(output) {
     /^test result:.*$/m,
     /^\s*Tests\s+\d+.*$/m,
     /^\s*Test Files\s+\d+.*$/m,
-    /^Summary \[.*$/m,
+    /^\s*Summary \[.*$/m,
     /^# (pass|fail) \d+$/m,
     /^OK — .*$/m,
     /^Checked \d+ files? in .*$/m,
@@ -257,13 +257,84 @@ export function summaryLine(output) {
   ];
   for (const pattern of patterns) {
     const hit = pattern.exec(clean);
-    if (hit) return hit[0].trim();
+    if (hit) return redactHome(hit[0].trim());
   }
   const lines = clean
     .split('\n')
     .map((line) => line.trim())
     .filter(Boolean);
-  return lines.length > 0 ? lines[lines.length - 1].slice(0, 300) : '';
+  return lines.length > 0 ? redactHome(lines[lines.length - 1]).slice(0, 300) : '';
+}
+
+/**
+ * The report is meant to be pasted into a PR (`.rules/blocked-verification.mdc`), and a failed
+ * step's output carries absolute paths that name the person running it, so those read `~/…`.
+ */
+export function redactHome(line, home = homedir()) {
+  return home.length > 1 ? line.split(`${home}/`).join('~/') : line;
+}
+
+/**
+ * A test's failing status line, as cargo-nextest 0.9.143 prints it. A single try uses the long
+ * names (`FAIL`, `FAIL + LEAK`, `LEAK-FAIL`, `TIMEOUT`, `SIGABRT`, `ABORT SIG 10`); a retried
+ * test — `.config/nextest.toml` retries the timing-sensitive ones — gets a `TRY n` prefix and the
+ * short names (`FL+LK`, `LKFAIL`, `TMT`, `ABRT`, `KILL`, `SEGV`, `SIG 10`). `PASS`, `LEAK`,
+ * `FLAKY`, `SLOW` and `TERMINATING`/`TRMNTG` are not failures and are left out on purpose.
+ */
+const NEXTEST_FAILED =
+  /^\s*(?:TRY \d+ )?(?:FAIL(?: \+ LEAK)?|FL\+LK|LEAK-FAIL|LKFAIL|TIMEOUT|TMT|SIG[A-Z]+|ABRT|KILL|SEGV|(?:ABORT )?SIG \d+) \[.*$/gm;
+
+/**
+ * After its `Summary [` line nextest lists each test that finally failed, once, with its last
+ * try. The lines above also carry the failed tries of tests that then passed on a retry, so only
+ * that list is read when the run printed one. An interrupted run (or `final-status-level =
+ * "none"`) prints its summary with no list after it, and then the lines above are all there is.
+ */
+function nextestFinalList(clean) {
+  let end = -1;
+  for (const hit of clean.matchAll(/^\s*Summary \[.*$/gm)) end = hit.index + hit[0].length;
+  if (end < 0) return clean;
+  const list = clean.slice(end);
+  return [...list.matchAll(NEXTEST_FAILED)].length > 0 ? list : clean;
+}
+
+/**
+ * The tests a failed step names, for the report (LUM-0308). A summary line says a run failed;
+ * without the failing test's name a flaky failure cannot be quarantined or fixed, and on
+ * 2026-09-30 a Rust failure at a merge head was recorded only as "error: test run failed".
+ * Covers nextest (see `NEXTEST_FAILED`), `cargo test` (`… FAILED`), vitest (`FAIL` and `×`
+ * lines) and `node --test` (`not ok`). Capped, so a run that fails everything still writes a
+ * small report.
+ */
+export function failureLines(output, cap = 40) {
+  const clean = stripAnsi(output);
+  const scans = [
+    [nextestFinalList(clean), NEXTEST_FAILED],
+    [clean, /^test \S+ \.\.\. FAILED$/gm],
+    [clean, /^\s*(?:FAIL\s+\S.*|×\s+\S.*)$/gm],
+    [clean, /^\s*not ok \d+ .*$/gm],
+  ];
+  const seen = new Set();
+  const lines = [];
+  for (const [text, pattern] of scans) {
+    for (const hit of text.matchAll(pattern)) {
+      const line = redactHome(hit[0].trim()).slice(0, 300);
+      if (!seen.has(line)) {
+        seen.add(line);
+        lines.push(line);
+      }
+    }
+  }
+  return lines.slice(0, cap);
+}
+
+/** The last lines of a failed step's output, capped in count and width (LUM-0308). */
+export function outputTail(output, count = 40) {
+  return stripAnsi(output)
+    .split('\n')
+    .map((line) => redactHome(line.trimEnd()).slice(0, 300))
+    .filter(Boolean)
+    .slice(-count);
 }
 
 /** What a run on this machine provably did not cover. Recorded as data, never as prose. */
@@ -321,7 +392,7 @@ export const GATE_ENV = {
   TURBO_TELEMETRY_DISABLED: '1',
 };
 
-function runCommand(command, cwd) {
+export function runCommand(command, cwd) {
   const started = Date.now();
   const result = spawnSync(command[0], command.slice(1), {
     cwd,
@@ -331,13 +402,19 @@ function runCommand(command, cwd) {
     maxBuffer: 64 * 1024 * 1024,
   });
   const output = `${result.stdout ?? ''}${result.stderr ?? ''}`;
-  return {
+  const exitCode = result.error ? null : result.status;
+  const step = {
     command,
-    exitCode: result.error ? null : result.status,
+    exitCode,
     error: result.error ? `${result.error.code ?? 'spawn failed'}: ${result.error.message}` : null,
     durationMs: Date.now() - started,
     summary: summaryLine(output),
   };
+  if (exitCode !== 0) {
+    step.failures = failureLines(output);
+    step.outputTail = outputTail(output);
+  }
+  return step;
 }
 
 function runJob(id, job, worktree) {
@@ -480,6 +557,7 @@ function main(argv) {
   for (const job of failed) {
     const step = job.steps.at(-1);
     console.log(`  failed: ${job.name} — ${step.command.join(' ')} → ${step.summary}`);
+    for (const line of step.failures ?? []) console.log(`    ${line}`);
   }
   console.log(`ci-parity: report ${reportPath}`);
   console.log('ci-parity: this is not hosted CI — see coverageGaps in the report.');
