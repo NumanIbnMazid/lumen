@@ -1,0 +1,76 @@
+# LUM-0307 — A short unnamed reply sits compactly in the transcript
+
+**Status:** In Progress
+**Issue:** #462
+**Created:** 2026-09-30
+**Updated:** 2026-09-30
+**Landed:**
+**Owner:** Numan Ibn Mazid
+**Track:** desktop-quality
+**Priority:** P2
+**Type:** feature
+**Related:** LUM-0305, LUM-0302, LUM-0294
+
+## Problem
+
+A one- or two-word reply that no speaker was found for ("Yes.", "Thank you.") takes a whole
+paragraph of its own: an "Unknown speaker" heading row over a one-word line. Real meetings are full
+of these (LUM-0305 measured 4.7–5.9% of the AMI meeting's lines never named, mostly short rows), so
+a transcript can read as a column of "Unknown speaker" headings. The owner decided on 2026-09-30
+that, until LUM-0305 names such replies, an unnamed short reply should show compactly inside the
+flow with a quiet unknown marker, instead of as its own "Unknown speaker" block.
+
+## Goals
+
+- An unnamed reply of one or two words takes one quiet row, not a heading and a line.
+- It stays honestly unnamed: never shown under a neighbour's name, never merged into a neighbour's
+  paragraph, and still correctable by hand.
+
+## Scope
+
+### In scope
+
+- The transcript paragraph (`apps/desktop/src/components/TranscriptParagraph.tsx`) and its styles
+  (`index.css`): a one-line paragraph with no speaker whose words number at most two renders its
+  heading for screen readers only, and its line in a muted style with a small unknown marker.
+- Every surface that renders transcript paragraphs (saved meeting, Audio tab, live panes), so they
+  read the same.
+- Tests and the runbook's transcript section.
+
+### Out of scope
+
+- Naming the replies (LUM-0305).
+- Lines still waiting for a speaker in a live pane (LUM-0294 groups those under one heading).
+- Longer unnamed lines, which keep their heading.
+
+## Plan
+
+1. Decide "short and unnamed" from the paragraph model: one line, no owner, not waiting, at most two
+   words.
+2. Render: heading `sr-only` (the article keeps its accessible name), the line muted with a marker,
+   the line's own change-speaker action unchanged.
+3. Tests for the rule's edges (two words vs three, named vs unnamed, waiting vs settled, a
+   continuation after the reply); CSS pins; browser QA in Daybreak and Midnight at 960×640 and in
+   the 380 px recording window.
+
+## Acceptance criteria
+
+1. On a transcript with unnamed one- and two-word replies between named paragraphs, each reply
+   takes one row with a visible unknown marker, and no "Unknown speaker" heading row is shown for it.
+2. A screen reader still hears "Unknown speaker" for the reply, and its change-speaker action still
+   opens the picker.
+3. Three-word or longer unnamed lines, named lines, and waiting live lines look as before.
+4. Daybreak and one dark theme checked (marker, muted text, hover and focus of the line's actions).
+
+## Verification
+
+Focused component tests; the desktop suite; the browser design-QA lane; `pnpm ci:parity`; an
+independent review.
+
+## Notes
+
+2026-09-30 — Opened from the owner's decision of 2026-09-30 ("Yes, show compactly": less clutter;
+the reply stays honestly unnamed and can still be fixed by hand), LUM-0305's presentation option,
+which that ticket left out of its own scope. Capabilities: no skill loaded (a presentation change in
+the established transcript components, under `.rules/lumen-theming.mdc`); an independent reviewer
+before merge.
