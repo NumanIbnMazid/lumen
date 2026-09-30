@@ -1,6 +1,6 @@
 # LUM-0304 — A recording-start test no longer depends on state other tests leave behind
 
-**Status:** Todo
+**Status:** In Progress
 **Issue:** #449
 **Created:** 2026-09-30
 **Updated:** 2026-09-30
@@ -56,3 +56,12 @@ The 20-run loop; the undo check in criterion 2; `pnpm ci:parity`.
 
 2026-09-30 — Opened from PR #447's independent review (the reviewer's 10-run comparison of saved
 test binaries). Capabilities: none selected yet.
+
+2026-09-30 — In Progress, fixed on its branch. Cause: the test asserts that no sign-in session
+exists (`cloud_session_active()` is false) but read that process-wide session without the lock
+the crate gives tests that touch it (`supabase_auth::test_session_guard`), so a concurrent test's
+seeded session made it fail. Fix: the test takes the session lock after the env lock (the crate's
+documented order) and clears the session (`test_reset_session_and_disk`). Measured: before, 8 of 10
+threaded `cargo test --bin lumen ipc::` runs failed; after, 0 of 20 (criterion 1). Undo check:
+changing the "start_recording failed" wording of the error log still fails the test (criterion 2).
+Capabilities: none selected (a one-test change).
