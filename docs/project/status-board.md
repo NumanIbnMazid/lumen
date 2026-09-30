@@ -247,6 +247,7 @@ this queue true at once.
 
 | Ticket | Title | Track | Priority | Issue |
 | --- | --- | --- | --- | --- |
+| [LUM-0305](./tickets/desktop-quality/LUM-0305-a-short-reply-keeps-its-speaker.md) | A short reply like "Yes." is given to the person who said it (native run: all 5 unnamed lines were one- or two-word replies stamped 60–180 ms; offline 4.7–5.9% of AMI lines never named, mostly rows too short to embed) | desktop-quality | P1 | #457 |
 | [LUM-0304](./tickets/desktop-quality/LUM-0304-a-recording-start-test-no-longer-depends-on-other-tests.md) | A recording-start test no longer depends on state other tests leave behind (fails 6 of 10 threaded `ipc::` runs on main; passes alone and under nextest) | desktop-quality | P2 | #449 |
 | [LUM-0299](./tickets/desktop-quality/LUM-0299-a-new-voice-gets-its-own-speaker-label-within-seconds.md) | A new voice gets its own speaker label within seconds (native run 7: a new speaker read "Unknown speaker" ~14 s while the roster kept its group provisional; a reported 4+-person meeting struggled with every new voice) | desktop-quality | P0 | #437 |
 | [LUM-0300](./tickets/desktop-quality/LUM-0300-a-voice-library-name-goes-only-on-its-owners-voice.md) | A voice-library name goes only on its owner's voice (measured 2026-09-30: with one of four AMI speakers enrolled, a similar unenrolled voice takes the enrolled name for most of the meeting; fix in progress) | desktop-quality | P0 | #438 |
