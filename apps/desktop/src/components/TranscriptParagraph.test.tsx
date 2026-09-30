@@ -549,3 +549,63 @@ describe('TranscriptParagraph re-flow — LUM-0233', () => {
     expect(lines[0]?.querySelector('[data-transcript-line-correction]')).toBeNull();
   });
 });
+
+describe('a short unnamed reply (LUM-0307)', () => {
+  const correction: TranscriptSpeakerCorrectionUi = {
+    openSentenceId: null,
+    openBlockSentenceId: null,
+    onOpen: vi.fn(),
+    onOpenBlock: vi.fn(),
+  };
+  const unnamed = (id: string, text: string, startMs: number): Sentence => ({
+    ...sentence(id, 'unused', text, startMs),
+    speakerId: null,
+  });
+
+  it('takes one quiet row: its heading is for screen readers only, its line keeps its action', () => {
+    renderParagraphs(
+      [
+        sentence('a', 'cluster-a', 'Let us move the release to Friday.', 0),
+        unnamed('r', 'Yes.', 3_000),
+        sentence('b', 'cluster-b', 'I will update the plan.', 4_000),
+      ],
+      undefined,
+      correction
+    );
+    const articles = Array.from(container.querySelectorAll('article'));
+    expect(articles).toHaveLength(3);
+    const reply = articles[1];
+    expect(reply?.classList.contains('lumen-transcript-paragraph-row--brief-reply')).toBe(true);
+    const header = reply?.querySelector('header');
+    expect(header?.className).toBe('sr-only');
+    expect(reply?.getAttribute('aria-labelledby')).toBe(header?.id);
+    // Nothing focusable hides in the visually hidden heading.
+    expect(header?.querySelector('button, [tabindex]')).toBeNull();
+    // The line's own change-speaker action still fixes it.
+    expect(reply?.querySelector('[data-transcript-line-correction]')).not.toBeNull();
+    expect(articles[0]?.classList.contains('lumen-transcript-paragraph-row--brief-reply')).toBe(
+      false
+    );
+    expect(articles[2]?.classList.contains('lumen-transcript-paragraph-row--brief-reply')).toBe(
+      false
+    );
+  });
+
+  it('keeps the heading for an unnamed line of three words or more', () => {
+    renderParagraphs([unnamed('r', 'Yes, go ahead.', 3_000)], undefined, correction);
+    const article = container.querySelector('article');
+    expect(article?.classList.contains('lumen-transcript-paragraph-row--brief-reply')).toBe(false);
+    expect(article?.querySelector('header')?.className).toContain(
+      'lumen-transcript-paragraph-owner'
+    );
+  });
+
+  it('styles the reply quietly, with a marker that is not read out', () => {
+    expect(INDEX_CSS).toMatch(
+      /\.lumen-transcript-paragraph-row--brief-reply \.lumen-transcript-paragraph-line-text::before \{[^}]*content: "\?" \/ "";/
+    );
+    expect(INDEX_CSS).toMatch(
+      /\.lumen-transcript-paragraph-row--brief-reply \.lumen-transcript-paragraph-line-text \{[^}]*color: var\(--lumen-text-secondary\)/
+    );
+  });
+});

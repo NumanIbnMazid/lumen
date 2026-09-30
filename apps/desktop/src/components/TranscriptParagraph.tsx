@@ -5,6 +5,7 @@ import {
   AWAITING_SPEAKER_OWNER_KEY,
   type TranscriptParagraphLineViewModel,
   type TranscriptParagraphViewModel,
+  isBriefUnnamedReply,
 } from '../lib/transcriptParagraphs.js';
 import {
   TranscriptParagraphLineFragment,
@@ -170,6 +171,11 @@ export function TranscriptParagraph({ paragraph, getLineProps }: TranscriptParag
   // group offers no "change speaker for all N lines"; each line keeps its own.
   const waitingGroup =
     paragraph.canonicalOwnerKey === AWAITING_SPEAKER_OWNER_KEY && paragraph.lines.length > 1;
+  // An unnamed reply of one or two words takes one quiet row (LUM-0307): its
+  // heading stays for screen readers only, and its line keeps its own
+  // change-speaker action. The streaming tail is left alone so it never
+  // changes shape while the words arrive.
+  const briefReply = isBriefUnnamedReply(paragraph) && first.liveTextRef === undefined;
   const continuationTime = isContinuation
     ? `${isEstimatedTime ? 'estimated position ' : ''}${timeSpan ?? first.formatTime(first.displayMs)}`
     : null;
@@ -192,9 +198,20 @@ export function TranscriptParagraph({ paragraph, getLineProps }: TranscriptParag
       CONTENT instead, the same mechanism the ordinary branch already relies
       on, not an attribute a spec-following UA is allowed to drop.
     */
-    <article ref={articleRef} className={rowClass} aria-labelledby={ownerId}>
-      <header id={ownerId} className="lumen-transcript-turn-meta lumen-transcript-paragraph-owner">
-        {isContinuation ? (
+    <article
+      ref={articleRef}
+      className={briefReply ? `${rowClass} lumen-transcript-paragraph-row--brief-reply` : rowClass}
+      aria-labelledby={ownerId}
+    >
+      <header
+        id={ownerId}
+        className={
+          briefReply ? 'sr-only' : 'lumen-transcript-turn-meta lumen-transcript-paragraph-owner'
+        }
+      >
+        {briefReply ? (
+          first.speakerName
+        ) : isContinuation ? (
           <>
             <span className="sr-only">{`${first.speakerName}, continued at ${continuationTime}`}</span>
             {timeSpan ? (

@@ -157,3 +157,28 @@ export function projectTranscriptParagraphs(
 ): TranscriptParagraphViewModel[] {
   return projectTranscriptParagraphsWithWork(sentences, identities, options).paragraphs;
 }
+
+/** At most this many words, and this many characters, make a reply "brief". */
+const BRIEF_REPLY_MAX_WORDS = 2;
+const BRIEF_REPLY_MAX_CHARS = 24;
+
+/**
+ * A reply of one or two words that nobody was found for ("Yes.", "Thank you.")
+ * sits in one quiet row instead of under its own "Unknown speaker" heading
+ * (LUM-0307, the owner's decision until LUM-0305 names such replies). Only a
+ * paragraph of that one line with no owner at all qualifies: a line with any
+ * named slice, a group of lines still waiting for a speaker, and a longer line
+ * keep their heading. The character cap keeps a sentence in a script written
+ * without spaces from counting as one word.
+ */
+export function isBriefUnnamedReply(paragraph: TranscriptParagraphViewModel): boolean {
+  const only = paragraph.lines.length === 1 ? paragraph.lines[0]?.sentence : undefined;
+  if (!only || paragraph.canonicalOwnerKey !== null || only.speakerId !== null) return false;
+  if (only.ownershipSpans?.some((span) => span.speakerId !== null)) return false;
+  const text = only.text.trim();
+  return (
+    text.length > 0 &&
+    text.length <= BRIEF_REPLY_MAX_CHARS &&
+    text.split(/\s+/).length <= BRIEF_REPLY_MAX_WORDS
+  );
+}

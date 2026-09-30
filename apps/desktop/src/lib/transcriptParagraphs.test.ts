@@ -3,6 +3,7 @@ import { type Sentence, markSpeakerContinuations } from './transcript.js';
 import * as transcriptParagraphModule from './transcriptParagraphs.js';
 import {
   AWAITING_SPEAKER_OWNER_KEY,
+  isBriefUnnamedReply,
   projectTranscriptParagraphs,
   transcriptParagraphLineDomId,
   transcriptParagraphLineKey,
@@ -342,5 +343,81 @@ describe('lines still waiting for a speaker in live captions (LUM-0294)', () => 
     const paragraphs = projectTranscriptParagraphs(rows);
     expect(paragraphs).toHaveLength(2);
     expect(paragraphs.every((paragraph) => paragraph.canonicalOwnerKey === null)).toBe(true);
+  });
+});
+
+describe('a short unnamed reply (LUM-0307)', () => {
+  const alone = (sentence: Sentence) => projectTranscriptParagraphs([sentence])[0];
+  const reply = (text: string, overrides: Partial<Sentence> = {}) =>
+    line('r', null, 1, { text, ...overrides });
+
+  it('is one or two words that nobody was found for', () => {
+    for (const text of ['Yes.', ' Thank you. ', 'Go ahead.', 'Mm-hmm.']) {
+      const paragraph = alone(reply(text));
+      expect(paragraph && isBriefUnnamedReply(paragraph), text).toBe(true);
+    }
+  });
+
+  it('is not three words, a long run of characters, or empty', () => {
+    for (const text of [
+      'Yes, go ahead.',
+      'はい、承知しました。明日の会議で詳しく説明します。',
+      '   ',
+    ]) {
+      const paragraph = alone(reply(text));
+      expect(paragraph && isBriefUnnamedReply(paragraph), text).toBe(false);
+    }
+  });
+
+  it('is not a named line, or one with any named slice', () => {
+    const named = alone(line('n', 'cluster-a', 1, { text: 'Yes.' }));
+    expect(named && isBriefUnnamedReply(named)).toBe(false);
+    const sliced = alone(
+      reply('Yes. Sure.', {
+        ownershipSpans: [
+          {
+            id: 's1',
+            segmentIds: ['r'],
+            turnKey: 'r',
+            speakerId: null,
+            startMs: 1_000,
+            endMs: 1_400,
+            text: 'Yes.',
+          },
+          {
+            id: 's2',
+            segmentIds: ['r'],
+            turnKey: 'r',
+            speakerId: 'cluster-b',
+            startMs: 1_400,
+            endMs: 1_900,
+            text: ' Sure.',
+          },
+        ],
+      })
+    );
+    expect(sliced && isBriefUnnamedReply(sliced)).toBe(false);
+  });
+
+  it('is not a live group of lines still waiting for a speaker', () => {
+    const [group] = projectTranscriptParagraphs([reply('Yes.', { isComplete: false })], undefined, {
+      groupAwaitingSpeaker: true,
+    });
+    expect(group?.canonicalOwnerKey).toBe(AWAITING_SPEAKER_OWNER_KEY);
+    expect(group && isBriefUnnamedReply(group)).toBe(false);
+  });
+
+  it('stays its own paragraph between two named ones', () => {
+    const paragraphs = projectTranscriptParagraphs([
+      line('a', 'cluster-a', 1),
+      reply('Yes.'),
+      line('b', 'cluster-a', 3),
+    ]);
+    expect(paragraphs.map((paragraph) => paragraph.lines.length)).toEqual([1, 1, 1]);
+    expect(paragraphs.map((paragraph) => isBriefUnnamedReply(paragraph))).toEqual([
+      false,
+      true,
+      false,
+    ]);
   });
 });
