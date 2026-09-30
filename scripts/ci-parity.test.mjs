@@ -12,7 +12,10 @@ import {
   VERDICT_PASS,
   coverageGaps,
   evaluateDrift,
+  failureLines,
+  outputTail,
   parseRequiredJobs,
+  runCommand,
   stripAnsi,
   summaryLine,
 } from './ci-parity.mjs';
@@ -277,4 +280,59 @@ test('the verdict vocabulary cannot be mistaken for a hosted CI result', () => {
     );
   }
   assert.notEqual(VERDICT_PASS, VERDICT_FAIL);
+});
+
+test('a failed nextest run names its failing test and keeps an indented summary (LUM-0308)', () => {
+  const output = [
+    '   Compiling lumen v1.0.0',
+    '        PASS [   0.004s] lumen speaker_engine::a',
+    '        FAIL [   0.123s] lumen speaker_engine::live_rows::runtime::tests::a_flaky_one',
+    '──── STDOUT: lumen speaker_engine::live_rows::runtime::tests::a_flaky_one',
+    "thread 'x' panicked at src/a.rs:1:1:",
+    '------------',
+    '     Summary [  28.001s] 2071 tests run: 2070 passed, 1 failed, 72 skipped',
+    '        FAIL [   0.123s] lumen speaker_engine::live_rows::runtime::tests::a_flaky_one',
+    'error: test run failed',
+  ].join('\n');
+  assert.deepEqual(failureLines(output), [
+    'FAIL [   0.123s] lumen speaker_engine::live_rows::runtime::tests::a_flaky_one',
+  ]);
+  assert.equal(
+    summaryLine(output),
+    'Summary [  28.001s] 2071 tests run: 2070 passed, 1 failed, 72 skipped'
+  );
+  assert.equal(outputTail(output, 2).at(-1), 'error: test run failed');
+});
+
+test('failure lines cover cargo test, vitest and node --test', () => {
+  assert.deepEqual(failureLines('test a::b ... ok\ntest a::c ... FAILED\n'), [
+    'test a::c ... FAILED',
+  ]);
+  assert.deepEqual(
+    failureLines(' FAIL  src/a.test.ts > suite > breaks\n   × suite > breaks 5ms\n'),
+    ['FAIL  src/a.test.ts > suite > breaks', '× suite > breaks 5ms']
+  );
+  assert.deepEqual(failureLines('ok 1 - fine\nnot ok 2 - broken\n'), ['not ok 2 - broken']);
+  assert.deepEqual(failureLines('test result: ok. 10 passed; 0 failed\n'), []);
+});
+
+test('failure lines and the tail stay bounded', () => {
+  const many = Array.from({ length: 500 }, (_, i) => `test t${i} ... FAILED`).join('\n');
+  assert.equal(failureLines(many).length, 40);
+  assert.equal(outputTail(many).length, 40);
+  assert.ok(outputTail(`${'x'.repeat(5000)}\n`)[0].length <= 300);
+});
+
+test('a failed step records its failing tests and output tail; a passing one does not', () => {
+  const failed = runCommand(
+    ['node', '-e', "console.log('test a::b ... ok\\ntest a::c ... FAILED'); process.exit(101)"],
+    ROOT
+  );
+  assert.equal(failed.exitCode, 101);
+  assert.deepEqual(failed.failures, ['test a::c ... FAILED']);
+  assert.equal(failed.outputTail.at(-1), 'test a::c ... FAILED');
+  const passed = runCommand(['node', '-e', "console.log('test result: ok. 1 passed')"], ROOT);
+  assert.equal(passed.exitCode, 0);
+  assert.equal(passed.failures, undefined);
+  assert.equal(passed.outputTail, undefined);
 });

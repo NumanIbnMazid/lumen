@@ -1,6 +1,6 @@
 # LUM-0308 — The local CI gate names the test that failed
 
-**Status:** Todo
+**Status:** In Progress
 **Issue:** #464
 **Created:** 2026-09-30
 **Updated:** 2026-09-30
@@ -62,3 +62,13 @@ before merge; an independent review.
 
 2026-09-30 — Opened after PR #455's first parity run failed in the Rust tests with no test named
 (recorded on the PR). Capabilities: none selected yet.
+
+2026-09-30 — Implemented. A failed step now records `failures` (nextest `FAIL`/`TIMEOUT`/`SIG…`
+lines, `cargo test` `… FAILED`, vitest `FAIL`/`×`, `node --test` `not ok`; at most 40) and
+`outputTail` (the last 40 lines, each at most 300 characters); a passing step's record is unchanged.
+The console summary prints the failing lines. The summary line also tolerates nextest's indented
+`Summary [` line, which a failed run prints after its failure list — the likely reason the 2026-09-30
+report kept only "error: test run failed". Tests: each runner's failure shape, the bounds, and a
+real failing child process through `runCommand`; undo checks (the old summary pattern; no failure
+recording) each fail a test. Capabilities: no skill loaded (a small change in an existing script
+with its own tests); an independent reviewer before merge.

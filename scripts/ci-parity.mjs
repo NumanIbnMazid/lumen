@@ -249,7 +249,7 @@ export function summaryLine(output) {
     /^test result:.*$/m,
     /^\s*Tests\s+\d+.*$/m,
     /^\s*Test Files\s+\d+.*$/m,
-    /^Summary \[.*$/m,
+    /^\s*Summary \[.*$/m,
     /^# (pass|fail) \d+$/m,
     /^OK — .*$/m,
     /^Checked \d+ files? in .*$/m,
@@ -264,6 +264,45 @@ export function summaryLine(output) {
     .map((line) => line.trim())
     .filter(Boolean);
   return lines.length > 0 ? lines[lines.length - 1].slice(0, 300) : '';
+}
+
+/**
+ * The tests a failed step names, for the report (LUM-0308). A summary line says a run failed;
+ * without the failing test's name a flaky failure cannot be quarantined or fixed, and on
+ * 2026-09-30 a Rust failure at a merge head was recorded only as "error: test run failed".
+ * Covers nextest (`FAIL [`, `TIMEOUT [`, `SIGSEGV [`, `SIGABRT [`), `cargo test` (`… FAILED`),
+ * vitest (`FAIL` and `×` lines) and `node --test` (`not ok`). Capped, so a run that fails
+ * everything still writes a small report.
+ */
+export function failureLines(output, cap = 40) {
+  const clean = stripAnsi(output);
+  const patterns = [
+    /^\s*(?:FAIL|TIMEOUT|SIGSEGV|SIGABRT|SIGKILL) \[.*$/gm,
+    /^test \S+ \.\.\. FAILED$/gm,
+    /^\s*(?:FAIL\s+\S.*|×\s+\S.*)$/gm,
+    /^\s*not ok \d+ .*$/gm,
+  ];
+  const seen = new Set();
+  const lines = [];
+  for (const pattern of patterns) {
+    for (const hit of clean.matchAll(pattern)) {
+      const line = hit[0].trim().slice(0, 300);
+      if (!seen.has(line)) {
+        seen.add(line);
+        lines.push(line);
+      }
+    }
+  }
+  return lines.slice(0, cap);
+}
+
+/** The last lines of a failed step's output, capped in count and width (LUM-0308). */
+export function outputTail(output, count = 40) {
+  return stripAnsi(output)
+    .split('\n')
+    .map((line) => line.trimEnd().slice(0, 300))
+    .filter(Boolean)
+    .slice(-count);
 }
 
 /** What a run on this machine provably did not cover. Recorded as data, never as prose. */
@@ -321,7 +360,7 @@ export const GATE_ENV = {
   TURBO_TELEMETRY_DISABLED: '1',
 };
 
-function runCommand(command, cwd) {
+export function runCommand(command, cwd) {
   const started = Date.now();
   const result = spawnSync(command[0], command.slice(1), {
     cwd,
@@ -331,13 +370,19 @@ function runCommand(command, cwd) {
     maxBuffer: 64 * 1024 * 1024,
   });
   const output = `${result.stdout ?? ''}${result.stderr ?? ''}`;
-  return {
+  const exitCode = result.error ? null : result.status;
+  const step = {
     command,
-    exitCode: result.error ? null : result.status,
+    exitCode,
     error: result.error ? `${result.error.code ?? 'spawn failed'}: ${result.error.message}` : null,
     durationMs: Date.now() - started,
     summary: summaryLine(output),
   };
+  if (exitCode !== 0) {
+    step.failures = failureLines(output);
+    step.outputTail = outputTail(output);
+  }
+  return step;
 }
 
 function runJob(id, job, worktree) {
@@ -480,6 +525,7 @@ function main(argv) {
   for (const job of failed) {
     const step = job.steps.at(-1);
     console.log(`  failed: ${job.name} — ${step.command.join(' ')} → ${step.summary}`);
+    for (const line of step.failures ?? []) console.log(`    ${line}`);
   }
   console.log(`ci-parity: report ${reportPath}`);
   console.log('ci-parity: this is not hosted CI — see coverageGaps in the report.');
