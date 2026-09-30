@@ -187,3 +187,35 @@ button (ticked), its paragraph header and a slice chip (both unticked).
 Confirmation round follow-up: Enter in a chip's rename field no longer also presses the chip it
 hands focus back to (an emptied field reopened), and the blur a browser fires when a save disables
 the field no longer closes it early, so focus returns to the chip after a slow save.
+
+2026-09-30 — Phase 4 (voice library), stacked on phase 1 beside phases 2 and 3. Speaker Studio no
+longer opens with "Reset all voice data" as its loudest control: the reset is a named section at
+the end of the page with the same confirmation; a profile's Delete is a quiet text control that
+opens the same confirmation dialog; and merging waits behind "Same person as another profile? Merge
+them" instead of filling every profile. The page subtitle now says how a voice gets in (naming a
+speaker in any meeting enrols it — `speaker_rename` creates or updates the profile and enrols the
+speaker's stashed prints — so no separate "add a voice" command was needed). Each profile already
+shows its speaking time and session count. Checked in the browser design-QA lane at 1440×900 in
+Daybreak and Midnight, collapsed and expanded. Left for later: listing, on this page, the voices
+from recent meetings that still need a name.
+2026-09-30 — Phase 4, after a check in the real macOS window: the empty library's second step said
+"Tap an unnamed Speaker N", phone wording that did not say where. It now says to click one in a
+meeting's transcript.
+Also from the native check: at 960×640, the "How Lumen identifies voices" explanation pushed every
+profile below the fold. It is now a one-line toggle once the library has voices, and open while the
+library is empty (where it explains what will appear); the first profile moves from below the fold
+to about 370px down. The page's action-error text used a fixed rose colour that is too faint on
+Daybreak; it now uses the `--lumen-error` token (the same colour on dark themes). Checked in the
+browser design-QA lane in Daybreak and Midnight, with the toggle's focus ring.
+2026-09-30 — Phase 4 after independent review (findings/reviewer-pr454-20260930.md in the run
+directory: approve with nits). Fixed: pressing "Reset all voice data…" no longer drops keyboard
+focus onto the page — focus goes to Cancel in the confirmation and back to the button when it
+closes (also after a finished wipe); "Delete…" uses the danger hover, so on Daybreak its hover reads
+about 6.3:1 instead of 4.08:1; the confirmation's border uses the `--lumen-error` token; the legend's
+stale "no hooks" comment is corrected; and the two behaviours with no test now have one each (the
+merge question closes when another profile is picked, and is disabled with one profile). Older and
+not changed here: the Delete and merge dialogs neither take focus nor close on Escape — worth a
+follow-up (a modal dialog with focus trapped).
+2026-09-30 — Phase 4 delta review (approve with nits) follow-up: the reset focus returns to the
+button only when focus went down with the confirmation, so a failed wipe leaves focus in the error
+dialog it opened (tested).

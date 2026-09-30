@@ -1,3 +1,4 @@
+import { useId, useState } from 'react';
 import type { SpeakerMatchStatus } from '../lib/speakerDisplay.js';
 import { matchStatusColorVar, matchStatusLabel } from '../lib/speakerDisplay.js';
 
@@ -13,8 +14,8 @@ import { matchStatusColorVar, matchStatusLabel } from '../lib/speakerDisplay.js'
  * is what turns "why is this person unnamed?" into an understood, actionable
  * state rather than a bug.
  *
- * Pure presentational — no hooks, no Tauri — so it renders in tests and can
- * be reused above any speaker list.
+ * Presentational — no Tauri, only its own open/closed state — so it renders in
+ * tests and can be reused above any speaker list.
  */
 
 interface IdentityState {
@@ -49,31 +50,49 @@ function StatusDot({ status }: { status: SpeakerMatchStatus }) {
   );
 }
 
-export function SpeakerIdentityLegend() {
+/**
+ * `defaultOpen={false}` starts it as a one-line question: once a library has
+ * voices, the explanation above the list pushed every profile below the fold
+ * of a 960×640 window (LUM-0302).
+ */
+export function SpeakerIdentityLegend({ defaultOpen = true }: { defaultOpen?: boolean }) {
+  const [open, setOpen] = useState(defaultOpen);
+  const bodyId = useId();
   return (
     <section className="glass rounded-2xl p-4" aria-label="How Lumen identifies speakers">
       <h2 className="text-sm font-semibold" style={{ color: 'var(--lumen-text-primary)' }}>
-        How Lumen identifies voices
+        <button
+          type="button"
+          aria-expanded={open}
+          aria-controls={bodyId}
+          onClick={() => setOpen((value) => !value)}
+          className="-mx-1 flex w-[calc(100%+0.5rem)] items-center justify-between rounded px-1 py-0.5 text-left lumen-interactive-hover"
+        >
+          <span>How Lumen identifies voices</span>
+          <span aria-hidden="true">{open ? '−' : '+'}</span>
+        </button>
       </h2>
-      <p className="mt-1 text-xs" style={{ color: 'var(--lumen-text-secondary)' }}>
-        Every voice is matched by its acoustic fingerprint, on this device. When Lumen is not sure,
-        it leaves the speaker unnamed instead of guessing — and every correction you make trains it
-        for next time.
-      </p>
-      <ul className="mt-3 space-y-2">
-        {IDENTITY_STATES.map((state) => (
-          <li key={state.status} className="flex items-start gap-2.5">
-            <StatusDot status={state.status} />
-            <p className="text-xs" style={{ color: 'var(--lumen-text-secondary)' }}>
-              <span className="font-medium" style={{ color: 'var(--lumen-text-primary)' }}>
-                {matchStatusLabel(state.status)}
-              </span>
-              {' — '}
-              {state.meaning}
-            </p>
-          </li>
-        ))}
-      </ul>
+      <div id={bodyId} hidden={!open}>
+        <p className="mt-1 text-xs" style={{ color: 'var(--lumen-text-secondary)' }}>
+          Every voice is matched by its acoustic fingerprint, on this device. When Lumen is not
+          sure, it leaves the speaker unnamed instead of guessing — and every correction you make
+          trains it for next time.
+        </p>
+        <ul className="mt-3 space-y-2">
+          {IDENTITY_STATES.map((state) => (
+            <li key={state.status} className="flex items-start gap-2.5">
+              <StatusDot status={state.status} />
+              <p className="text-xs" style={{ color: 'var(--lumen-text-secondary)' }}>
+                <span className="font-medium" style={{ color: 'var(--lumen-text-primary)' }}>
+                  {matchStatusLabel(state.status)}
+                </span>
+                {' — '}
+                {state.meaning}
+              </p>
+            </li>
+          ))}
+        </ul>
+      </div>
     </section>
   );
 }

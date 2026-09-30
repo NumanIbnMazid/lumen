@@ -57,7 +57,7 @@ export function SpeakerStudioEmptyState({ onGoToLive }: { onGoToLive?: () => voi
         <Step
           index={2}
           title="Name a speaker"
-          body="Tap an unnamed “Speaker N” and give them a name. That confirms the voice and saves it here."
+          body="In a meeting’s transcript, click an unnamed “Speaker N” and give them a name. That confirms the voice and saves it here."
         />
         <Step
           index={3}
