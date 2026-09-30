@@ -789,6 +789,19 @@ const MIN_CONFIRMED_LOCAL_FINALS: usize = 3;
 /// A clean sustained turn can establish a participant without waiting for a
 /// provider to split it. This preserves the 15-reader × 8 s acceptance gate.
 const MIN_SUSTAINED_LOCAL_SPEECH_MS: i64 = 8_000;
+/// Speech a speaker the live row attributor founded needs before it is numbered
+/// (LUM-0299): the attributor's own founding amount, two seconds
+/// ([`crate::speaker_engine::row_attribution::MIN_VOICED_SAMPLES_TO_FOUND`]).
+/// That bar counts voiced audio in one row; this counts line time across all of
+/// the speaker's lines, a looser measure of the same amount. The attributor's
+/// bars have already decided the speaker exists, so the grid's budget above only
+/// kept a person it had found under "Unknown speaker" for ten seconds more; but a
+/// group corroborated from two sub-second fragments that merely agree has said
+/// nothing yet, and numbering it — or saving it as a participant — would invent
+/// one (LUM-0154).
+const MIN_ATTRIBUTOR_SPEECH_MS: i64 =
+    (crate::speaker_engine::row_attribution::MIN_VOICED_SAMPLES_TO_FOUND * 1_000
+        / crate::speaker_engine::row_attribution::SAMPLE_RATE) as i64;
 /// A local owner can still be rewritten by the next two rolling contexts.
 /// Only older spans contribute to live numbering; stop-time drain removes the
 /// delay after all queued correction evidence has completed.
@@ -8495,13 +8508,27 @@ impl LiveTranscriptBuffer {
             None
         };
         let mut intervals: HashMap<String, Vec<(i64, i64)>> = HashMap::new();
+        // Speakers every one of whose lines the live row attributor wrote (LUM-0299). The
+        // attributor founds a speaker only from two seconds of voiced audio or two rows that
+        // agree, and the live view shows it only after two agreeing passes; the grid's budget
+        // and settle window below, built for the grid's weak hypotheses, kept such a person
+        // under "Unknown speaker" for about ten seconds more. See [`MIN_ATTRIBUTOR_SPEECH_MS`].
+        let mut written_by_attributor: HashMap<String, bool> = HashMap::new();
         {
             let g = self.segments.read().unwrap_or_else(|e| e.into_inner());
             for seg in g.iter() {
                 let Some(sid) = seg.speaker_id.as_ref() else {
                     continue;
                 };
-                if settled_before_ms.is_some_and(|watermark| seg.end_ms > watermark) {
+                let by_attributor = row_attribution::is_row_attribution_reason(
+                    seg.speaker_update_reason.as_deref(),
+                );
+                *written_by_attributor.entry(sid.clone()).or_insert(true) &= by_attributor;
+                // The watermark waits out the grid's next two contexts, which may still
+                // rewrite a line's owner. No grid writer touches an attributor line.
+                if !by_attributor
+                    && settled_before_ms.is_some_and(|watermark| seg.end_ms > watermark)
+                {
                     continue;
                 }
                 intervals
@@ -8639,6 +8666,8 @@ impl LiveTranscriptBuffer {
             let thin_library_match = row.match_source == "voice_library"
                 && self.engine.acoustic_match_is_below_authority(&row.id)
                 && !self.engine.acoustic_match_was_cohort_normalised(&row.id);
+            let written_only_by_attributor =
+                written_by_attributor.get(&row.id).copied().unwrap_or(false);
             let local_hypothesis = (unattributed || thin_library_match)
                 // Only local acoustic hypotheses get this treatment. A vendor
                 // row with no embedding evidence must not disappear merely
@@ -8672,10 +8701,17 @@ impl LiveTranscriptBuffer {
                 && stats.len() == 1
                 && stat.duration_ms >= MIN_CONFIRMED_LOCAL_SPEECH_MS
                 && embedding_count > 0;
+            // The attributor's own bars decided this speaker exists; it needs only
+            // the attributor's founding amount of speech (LUM-0299). Numbered this
+            // way, it is remembered as promoted below like any other, so a line
+            // another writer moves onto it later cannot take its number away.
+            let confirmed_by_attributor =
+                written_only_by_attributor && stat.duration_ms >= MIN_ATTRIBUTOR_SPEECH_MS;
             let insufficient_evidence = !confirmed_by_repeated_finals
                 && !confirmed_by_repeated_substantial_finals
                 && !confirmed_by_sustained_speech
-                && !confirmed_as_sole_voice;
+                && !confirmed_as_sole_voice
+                && !confirmed_by_attributor;
             // Duration is a proxy for "is this a real person", and it is the
             // wrong proxy for somebody who only ever says short things
             // (LUM-0193). Acoustic distinctness answers the question directly:
