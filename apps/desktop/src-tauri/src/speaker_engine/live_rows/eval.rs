@@ -38,6 +38,7 @@
 //! LUMEN_LRA_CHANGE_PASSES=… agreeing passes before a shown speaker changes
 //! LUMEN_LRA_SETTLED_PASSES=… the same, for a row on screen LUMEN_LRA_SETTLED_MS
 //! LUMEN_LRA_SETTLED_MS=…  how long a row is on screen before it counts as read
+//! LUMEN_LRA_FILL_ONLY_UNHEARD=0|1 override Opts::fill_only_unheard (0: fill heard-but-undecided rows too)
 //! LUMEN_LRA_RETURN_PASSES=… agreeing passes before going back to a speaker
 //! ```
 
@@ -1047,6 +1048,8 @@ fn live_row_attribution_replay() {
             .map_or(Opts::default().library_cohort_floor, |v| {
                 v.parse().expect("LUMEN_LRA_LIBRARY_Z_FLOOR")
             }),
+        fill_only_unheard: env("LUMEN_LRA_FILL_ONLY_UNHEARD")
+            .map_or(Opts::default().fill_only_unheard, |v| v == "1"),
         ..Opts::default()
     };
     let started = std::time::Instant::now();

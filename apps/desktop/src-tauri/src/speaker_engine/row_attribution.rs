@@ -374,6 +374,10 @@ pub struct Opts {
     /// Raw cosine a match needs before its cohort z counts. See [`library_match_z`].
     pub library_cohort_floor: f32,
     pub neighbour_fill_gap_ms: i64,
+    /// Fill only rows that carried no voice to judge (LUM-0310). A row the voice check heard
+    /// but could not decide keeps no name rather than taking its neighbours'. See the
+    /// neighbour-fill step in [`attribute_observed_rows_cancellable`] for the measurement.
+    pub fill_only_unheard: bool,
     /// Let a decisive library match keep two voices apart. See
     /// [`decisive_profile`].
     pub library_separates: bool,
@@ -398,6 +402,7 @@ impl Default for Opts {
             library_cohort_z_settled: super::gates::MIN_COHORT_Z_FOR_WELL_EVIDENCED_MATCH,
             library_cohort_floor: super::gates::MAX_ACOUSTIC_COSINE_FOR_DISTINCT,
             neighbour_fill_gap_ms: NEIGHBOUR_FILL_GAP_MS,
+            fill_only_unheard: true,
             library_separates: true,
         }
     }
@@ -1620,6 +1625,17 @@ fn attribute_observed_rows_cancellable(
     // seconds of silence the neighbours stop describing this row's moment.
     // A row at the very start or end of a meeting has only one side, and one
     // side is not agreement, so it keeps no name.
+    //
+    // Only a row that carried no voice to judge is filled ([`Opts::fill_only_unheard`],
+    // LUM-0310). Context is all there is for those, and on the replay legs (AMI on three
+    // services, the LibriSpeech shapes, the held-out look-alikes) all 20 such fills were
+    // right. A row the voice check HEARD but could not decide is different: its audio is
+    // evidence, often that it is nobody known yet — a new person's first words between two
+    // of the current speaker's lines, scoring near zero against that speaker. Filling those
+    // was wrong 8 times in 9, and put the current speaker's name on a newcomer's opening
+    // line until the newcomer existed. Keeping them unnamed cut the shapes' wrong first
+    // names from 7 to 3 and their changes from 7 to 1, with AMI and the held-out legs
+    // unchanged apart from one AMI leg's final accuracy (72.0% → 71.5%).
     {
         let mut order: Vec<usize> = (0..rows.len()).collect();
         order.sort_by_key(|i| (rows[*i].start_ms, rows[*i].end_ms));
@@ -1634,6 +1650,9 @@ fn attribute_observed_rows_cancellable(
         for (position, &index) in order.iter().enumerate() {
             work.spend(0)?;
             if verdicts[index].reason == Reason::Locked || settled[index].is_some() {
+                continue;
+            }
+            if opts.fill_only_unheard && verdicts[index].reason != Reason::NoVoicedAudio {
                 continue;
             }
             let before = order[..position].iter().rev().find_map(|&i| {

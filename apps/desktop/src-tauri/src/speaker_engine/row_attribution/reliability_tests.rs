@@ -709,8 +709,11 @@ fn manual_rows_overlapping_a_founder_cannot_vouch_for_a_fill() {
             voiced: 6400,
         },
     ];
+    // The candidate is heard, so this pins the fill's cannot-link guard on the path that
+    // fills heard rows, which is off by default (LUM-0310).
     let opts = Opts {
         assign_z: f32::INFINITY,
+        fill_only_unheard: false,
         ..Opts::default()
     };
     let refused = attribute_observed_rows(&rows, &[], opts, &observed);
@@ -787,6 +790,89 @@ fn neighbor_fill_checks_nonadjacent_members_of_the_agreed_clusters() {
             assert_eq!(verdicts[3].cluster, verdicts[0].cluster);
         }
     }
+}
+
+#[test]
+fn a_heard_line_between_one_speakers_lines_keeps_no_name_when_its_voice_is_someone_else() {
+    // LUM-0310: a newcomer's first words between two of the current speaker's lines. Its
+    // voice is heard and matches nobody known, so its neighbours may not name it.
+    let row = |id: &str, start_ms: i64, end_ms: i64| AttributionRow {
+        id: id.into(),
+        start_ms,
+        end_ms,
+        locked_speaker: None,
+    };
+    let rows = vec![
+        row("speaker-a", 0, 3_000),
+        row("newcomer", 3_200, 3_900),
+        row("speaker-a-again", 4_100, 7_000),
+    ];
+    let observed = vec![
+        Observed {
+            index: 0,
+            embedding: voice(1.0),
+            voiced: 48_000,
+        },
+        Observed {
+            index: 1,
+            embedding: voice(0.0),
+            voiced: 8_000,
+        },
+        Observed {
+            index: 2,
+            embedding: voice(1.0),
+            voiced: 46_000,
+        },
+    ];
+    let verdicts = attribute_observed_rows(&rows, &[], Opts::default(), &observed);
+    assert!(verdicts[0].cluster.is_some());
+    assert_eq!(verdicts[2].cluster, verdicts[0].cluster);
+    assert_eq!(
+        verdicts[1].cluster, None,
+        "the newcomer's line keeps no name"
+    );
+    assert_eq!(verdicts[1].reason, Reason::Ambiguous);
+
+    // Filling heard rows as well gives the newcomer the surrounding speaker's name.
+    let old_rule = Opts {
+        fill_only_unheard: false,
+        ..Opts::default()
+    };
+    let filled = attribute_observed_rows(&rows, &[], old_rule, &observed);
+    assert_eq!(filled[1].reason, Reason::Enclosed);
+    assert_eq!(filled[1].cluster, filled[0].cluster);
+}
+
+#[test]
+fn an_unheard_line_between_one_speakers_lines_still_takes_their_name() {
+    // A line with no voice to judge has only context, and agreeing neighbours with no
+    // hand-off between them are that context (LUM-0310 keeps this fill).
+    let row = |id: &str, start_ms: i64, end_ms: i64| AttributionRow {
+        id: id.into(),
+        start_ms,
+        end_ms,
+        locked_speaker: None,
+    };
+    let rows = vec![
+        row("speaker-a", 0, 3_000),
+        row("too-short-to-hear", 3_200, 3_260),
+        row("speaker-a-again", 3_400, 6_300),
+    ];
+    let observed = vec![
+        Observed {
+            index: 0,
+            embedding: voice(1.0),
+            voiced: 48_000,
+        },
+        Observed {
+            index: 2,
+            embedding: voice(1.0),
+            voiced: 46_000,
+        },
+    ];
+    let verdicts = attribute_observed_rows(&rows, &[], Opts::default(), &observed);
+    assert_eq!(verdicts[1].reason, Reason::Enclosed);
+    assert_eq!(verdicts[1].cluster, verdicts[0].cluster);
 }
 
 #[test]
