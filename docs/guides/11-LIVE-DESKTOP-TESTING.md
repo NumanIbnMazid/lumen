@@ -748,7 +748,9 @@ heard so far is re-grouped about once a second. What an operator should see:
   marker, instead of under its own `Unknown speaker` heading (LUM-0307). It
   keeps its own row, set apart only by the **?** and the muted text, so check
   it does not read as the line above it; a speaker who talks again right after
-  it has their name printed again. Screen readers still hear `Unknown speaker`,
+  it has their name printed again, on the newest live line too. While the reply
+  is still waiting for a speaker it is not yet a quiet row, so that name appears
+  as the reply settles. Screen readers still hear `Unknown speaker`,
   and the line's own change-speaker button still fixes it. A longer unnamed
   line keeps its heading. In live captions a reply first joins the waiting
   `Unknown speaker` block and collapses to its quiet row, moving the lines

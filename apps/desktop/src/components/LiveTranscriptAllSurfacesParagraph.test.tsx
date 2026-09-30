@@ -2958,6 +2958,78 @@ describe('lines still waiting for a speaker (LUM-0294)', () => {
   });
 });
 
+describe("a brief unnamed reply between one speaker's lines (LUM-0307)", () => {
+  let container: HTMLDivElement;
+  let root: Root;
+
+  const asks: Sentence = {
+    id: turnKey(41, 1),
+    turnKey: turnKey(41, 1),
+    speakerId: 'cluster-a',
+    startMs: 1_000,
+    endMs: 4_000,
+    text: 'Can we ship the smaller order first?',
+    speakerUpdatedAt: 100,
+    speakerUpdateReason: 'local_row_attribution',
+    isComplete: true,
+  };
+  // The engine looked at the reply and gave it nobody: settled, not waiting.
+  const reply: Sentence = {
+    id: turnKey(41, 2),
+    turnKey: turnKey(41, 2),
+    speakerId: null,
+    startMs: 4_100,
+    endMs: 4_300,
+    text: 'Yes.',
+    speakerUpdatedAt: 110,
+    speakerUpdateReason: 'local_row_relabel',
+    isComplete: true,
+  };
+  const resumes: Sentence = {
+    id: turnKey(41, 3),
+    turnKey: turnKey(41, 3),
+    speakerId: 'cluster-a',
+    startMs: 4_500,
+    endMs: 7_000,
+    text: 'Then the rest can follow next week.',
+    speakerUpdatedAt: 120,
+    speakerUpdateReason: 'local_row_attribution',
+    isComplete: true,
+    continuesSpeaker: true,
+  };
+
+  beforeEach(() => {
+    state.sentences = [asks, reply, resumes];
+    state.partial = null;
+    state.partialSubscribers.length = 0;
+    state.speakerRevision = 0;
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+  });
+
+  afterEach(() => {
+    act(() => root.unmount());
+    container.remove();
+  });
+
+  for (const surface of ['home', 'overlay', 'pulse', 'saved'] as const) {
+    it(`${surface} shows the reply as a quiet row and names the newest line at once`, () => {
+      act(() => root.render(surfaceElement(surface)));
+      const articles = Array.from(container.querySelectorAll('article'));
+      expect(articles).toHaveLength(3);
+      expect(articles[1]?.classList.contains('lumen-transcript-paragraph-row--brief-reply')).toBe(
+        true
+      );
+      // The speaker who talks again is named on the newest line itself, not only
+      // once another line arrives (a heading that pops in later moves the page).
+      const resumedHeader = articles[2]?.querySelector('header');
+      expect(resumedHeader?.textContent ?? '').not.toContain('continued');
+      expect(resumedHeader?.classList.contains('sr-only')).toBe(false);
+    });
+  }
+});
+
 describe('live panes keep a growing line in view (LUM-0294)', () => {
   const CLIENT_HEIGHT = 320;
   let container: HTMLDivElement;

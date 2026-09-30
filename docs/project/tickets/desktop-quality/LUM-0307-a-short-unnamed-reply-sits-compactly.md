@@ -102,3 +102,9 @@ one word. The streaming-tail guard is tested. Runbook wording matches the screen
 collapse about 3 s after a reply appears. Undo checks: the continuation rule and the tail guard each
 fail a test when removed. Desktop suite 2035 passed, 76 skipped. Browser lane (QA-only mock patch,
 not committed): the reprinted name and the stronger marker in both themes.
+
+2026-09-30 — Delta check (changes required, small): the reprint rule did not reach the newest live
+line, which the live panes project on its own, so its name popped in only when the next line
+arrived. `appendTailParagraph` now applies the same rule; a live test on Home, the overlay, Pulse and
+the saved view pins it (undo: the three live surfaces fail). Runbook: while a reply is still waiting,
+the name appears as it settles. Desktop suite passes.

@@ -18,6 +18,7 @@ import type { Sentence } from '../lib/transcript.js';
 import {
   type TranscriptParagraphProjectionOptions,
   type TranscriptParagraphViewModel,
+  isBriefUnnamedReply,
   projectTranscriptParagraphs,
   transcriptParagraphLineKey,
 } from '../lib/transcriptParagraphs.js';
@@ -115,7 +116,13 @@ function appendTailParagraph(
   ) {
     return [...prefix.slice(0, -1), { ...previous, lines: [...previous.lines, indexedLine] }];
   }
-  return [...prefix, { ...projected, lines: [indexedLine] }];
+  // Projected alone, the newest line cannot see the paragraph before it, so it
+  // applies here the rule the full projection applies: after a brief unnamed
+  // reply the speaker's name is printed again (LUM-0307), from the first moment
+  // instead of only once another line arrives.
+  const isContinuation =
+    projected.isContinuation && !(previous !== undefined && isBriefUnnamedReply(previous));
+  return [...prefix, { ...projected, isContinuation, lines: [indexedLine] }];
 }
 
 /**
