@@ -7,7 +7,8 @@
 //! Protocol (verified against elevenlabs.io/docs, 2026): connect to
 //! `wss://api.elevenlabs.io/v1/speech-to-text/realtime` with query params
 //! (`model_id=scribe_v2_realtime`, `audio_format=pcm_16000`, `commit_strategy=vad`
-//! for hands-off endpointing, language/timestamp flags) and an `xi-api-key`
+//! for hands-off endpointing with a 0.8 s pause — [`ELEVENLABS_VAD_SILENCE_SECS`] —,
+//! language/timestamp flags) and an `xi-api-key`
 //! header. Unlike Soniox/Speechmatics, audio is **base64 inside a JSON**
 //! `input_audio_chunk` message (not binary frames). The server streams
 //! `partial_transcript` (provisional) then `committed_transcript[_with_timestamps]`
@@ -179,10 +180,35 @@ impl ElevenLabsStreamer {
     }
 }
 
+/// Seconds of silence after which the service's own pause detector finishes a line
+/// (`vad_silence_threshold_secs`; the service allows 0.3–3.0 and defaults to 1.5).
+///
+/// A line gets its speaker only once it is finished, so this is most of how long a name
+/// takes on ElevenLabs. Measured on the public AMI meeting through the live harness
+/// (LUM-0309): at the default 1.5 s a name appeared a median 16 s after the words (p90
+/// 31 s); at 0.8 s, 8–9 s (p90 25 s) with the same final speaker accuracy (84%) and no more
+/// word errors, though the first name shown was right slightly less often (84.0% against
+/// 85.9%); at 0.5 s, barely faster and one extra speaker group. The managed session's URL
+/// is built by the API with the same value (`apps/api/src/providers/live-provisioning.ts`).
+const ELEVENLABS_VAD_SILENCE_SECS: f64 = 0.8;
+
+/// Test-only (LUM-0309): a different pause length for the live harness to measure.
+#[cfg(test)]
+pub(crate) static VAD_SILENCE_SECS_FOR_TEST: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+
+fn vad_silence_secs() -> f64 {
+    #[cfg(test)]
+    if let Some(secs) = VAD_SILENCE_SECS_FOR_TEST.get() {
+        return *secs;
+    }
+    ELEVENLABS_VAD_SILENCE_SECS
+}
+
 fn build_url(managed_wss_url: Option<&str>, language: Option<&str>) -> String {
     let mut url = managed_wss_url.map(ToString::to_string).unwrap_or_else(|| {
         format!(
-            "{ELEVENLABS_WS_BASE}?model_id={ELEVENLABS_MODEL}&audio_format=pcm_16000&commit_strategy=vad&include_language_detection=true&include_timestamps=true"
+            "{ELEVENLABS_WS_BASE}?model_id={ELEVENLABS_MODEL}&audio_format=pcm_16000&commit_strategy=vad&vad_silence_threshold_secs={}&include_language_detection=true&include_timestamps=true",
+            vad_silence_secs()
         )
     });
     if let Some(lang) = language.filter(|l| !l.is_empty() && *l != "auto") {
@@ -2373,15 +2399,18 @@ mod tests {
         let u = build_url(None, None);
         assert!(u.contains("model_id=scribe_v2_realtime"));
         assert!(u.contains("commit_strategy=vad"));
+        assert!(u.contains("vad_silence_threshold_secs=0.8"));
         assert!(u.contains("audio_format=pcm_16000"));
         assert!(!u.contains("language_code="));
         assert!(build_url(None, Some("bn")).contains("language_code=bn"));
         assert!(!build_url(None, Some("auto")).contains("language_code="));
-        assert!(build_url(
+        let managed = build_url(
             Some("wss://api.elevenlabs.io/v1/speech-to-text/realtime?include_timestamps=true"),
-            Some("en")
-        )
-        .contains("include_timestamps=true&language_code=en"));
+            Some("en"),
+        );
+        assert!(managed.contains("include_timestamps=true&language_code=en"));
+        // A managed URL arrives complete from the API, which sets the pause itself.
+        assert!(!managed.contains("vad_silence_threshold_secs"));
     }
 
     #[test]
