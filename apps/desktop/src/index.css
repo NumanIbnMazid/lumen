@@ -955,12 +955,104 @@ textarea:focus-visible,
 .lumen-transcript-paragraph-line-text {
   min-width: 0;
   padding-top: 0.05rem;
+  /* The text's side padding (room for the speaking-now and in-flight
+   * highlights) sits on an inline span. Without cloning it onto every row, only
+   * the first row of a wrapped line was indented, so each wrapped line read as
+   * ragged (LUM-0302). */
+  -webkit-box-decoration-break: clone;
+  box-decoration-break: clone;
+}
+
+/*
+ * LUM-0302 — a line's actions (export a clip, edit the text, change its
+ * speaker) belong to the line the reader points at or tabs into, not to every
+ * line at once: three icons on every line made a transcript read as a table of
+ * controls. With a mouse they leave the time column for a small margin kept at
+ * the end of the line, so the text starts right after the time and is never
+ * covered; they fade in on hover and on keyboard focus (`:focus-within`), and
+ * while their menu is open. A line with no actions (Pulse, the overlay, Home
+ * captions, the Audio tab) or one being edited has no toolbar and keeps no
+ * margin. They stay in the accessibility tree and in the tab order throughout.
+ * A touch screen has no hover, so there they keep their place beside the time.
+ */
+.lumen-transcript-line-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.2rem;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .lumen-transcript-paragraph-line {
+    position: relative;
+    grid-template-columns: minmax(3.25rem, auto) minmax(0, 1fr);
+  }
+
+  /* Room for the toolbar at the end of the first text row, so it never covers
+   * words — on every row of a paragraph that has a toolbar, so a turn split into
+   * several rows keeps one right edge. */
+  .lumen-transcript-semantic-paragraph:has(.lumen-transcript-line-actions)
+    .lumen-transcript-paragraph-line-body {
+    padding-right: 5.5rem;
+  }
+
+  .lumen-transcript-paragraph-line .lumen-transcript-line-actions {
+    position: absolute;
+    z-index: 1;
+    top: -0.1rem;
+    right: 0;
+    padding: 0.1rem;
+    border-radius: 0.5rem;
+    background: var(--lumen-popover-fill);
+    border: 1px solid var(--lumen-popover-border);
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 120ms ease;
+  }
+
+  /* Later lines start below a hairline and its padding. */
+  .lumen-transcript-paragraph-line
+    ~ .lumen-transcript-paragraph-line
+    .lumen-transcript-line-actions {
+    top: 0.25rem;
+  }
+
+  .lumen-transcript-paragraph-line:hover .lumen-transcript-line-actions,
+  .lumen-transcript-paragraph-line:focus-within .lumen-transcript-line-actions,
+  .lumen-transcript-line-actions:has([aria-expanded="true"]) {
+    opacity: 1;
+    pointer-events: auto;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .lumen-transcript-paragraph-line .lumen-transcript-line-actions {
+    transition: none;
+  }
 }
 
 @media (max-width: 30rem) {
   .lumen-transcript-paragraph-line {
     grid-template-columns: minmax(0, 1fr);
     row-gap: 0.125rem;
+  }
+
+  /* One column puts the time on its own row, and the toolbar floats on that
+   * row, not on the words, so the text needs no margin for it. */
+  .lumen-transcript-semantic-paragraph:has(.lumen-transcript-line-actions)
+    .lumen-transcript-paragraph-line-body {
+    padding-right: 0;
+  }
+}
+
+/* With a mouse, a line with no actions — every caption in the 380px recording
+ * window — has nothing to stack: its time column is narrow and nothing floats
+ * over its text. Keeping time and text on one row saves a row per caption,
+ * a third of the window's captions (LUM-0302). */
+@media (max-width: 30rem) and (hover: hover) and (pointer: fine) {
+  .lumen-transcript-semantic-paragraph:not(:has(.lumen-transcript-line-actions))
+    .lumen-transcript-paragraph-line {
+    grid-template-columns: minmax(3.25rem, auto) minmax(0, 1fr);
+    row-gap: 0;
   }
 }
 

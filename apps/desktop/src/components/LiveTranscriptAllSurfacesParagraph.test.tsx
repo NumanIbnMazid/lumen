@@ -2501,6 +2501,46 @@ describe('the main window keeps following the newest line (LUM-0294)', () => {
     expect(container.textContent).toContain('Jump to bottom');
   });
 
+  it('offers no "Jump to bottom" in a saved transcript before the reader has been at its end', () => {
+    // LUM-0302: a saved transcript opens at its first line, where the pill only covered text.
+    state.sentences = liveLines(30);
+    act(() => root.render(surfaceElement('saved')));
+    const scroller = container.querySelector<HTMLDivElement>('[class*="overflow-y-auto"]');
+    if (!scroller) throw new Error('saved scroller missing');
+    Object.defineProperties(scroller, {
+      clientHeight: { configurable: true, get: () => CLIENT_HEIGHT },
+      scrollHeight: { configurable: true, get: () => scrollHeight },
+    });
+    expect(container.textContent).not.toContain('Jump to bottom');
+    scrollTo(scroller, 400);
+    expect(container.textContent).not.toContain('Jump to bottom');
+    // Once the reader has been at the end, scrolling away offers the way back.
+    scrollTo(scroller, scrollHeight - CLIENT_HEIGHT);
+    scrollTo(scroller, scrollHeight - CLIENT_HEIGHT - 120);
+    expect(container.textContent).toContain('Jump to bottom');
+  });
+
+  it('offers "New captions below" in a live transcript opened at a citation', () => {
+    // LUM-0302 review: a live list opened from a deep link (an AI Assistant
+    // citation) starts away from its end while captions keep arriving below.
+    const lines = liveLines(30);
+    state.sentences = lines;
+    act(() =>
+      root.render(
+        <LiveTranscript
+          meetingId="surface-meeting"
+          isActive
+          isFollowingLiveRecording
+          activeMs={lines[3]?.startMs ?? 0}
+          layout="column-fill"
+          compactChrome
+          enableLineSpeakerCorrection
+        />
+      )
+    );
+    expect(container.textContent).toContain('New captions below');
+  });
+
   it('brings the newest line back after a list change no caption announces', async () => {
     const scroller = renderHome(30);
     Object.defineProperties(scroller, {
