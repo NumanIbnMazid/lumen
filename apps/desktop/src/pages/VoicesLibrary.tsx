@@ -394,6 +394,8 @@ export function VoicesLibraryPage() {
     setUnlinkingSpeakerId(null);
   };
 
+  const libraryEmpty = !loading && !loadFailed && profiles.length === 0;
+
   return (
     <div className="h-full overflow-y-auto px-6 py-5">
       <div className="mx-auto max-w-6xl space-y-4">
@@ -415,13 +417,19 @@ export function VoicesLibraryPage() {
             </p>
           )}
           {actionError && (
-            <p className="mt-2 text-xs" style={{ color: 'rgb(251 113 133)' }}>
+            <p className="mt-2 text-xs" style={{ color: 'var(--lumen-error)' }}>
               {actionError}
             </p>
           )}
         </div>
 
-        <SpeakerIdentityLegend />
+        {/* Open while the library is empty, where it explains what will appear;
+            a one-line question once there are voices to show. The key starts it
+            afresh when that changes. */}
+        <SpeakerIdentityLegend
+          key={libraryEmpty ? 'empty' : 'library'}
+          defaultOpen={libraryEmpty}
+        />
 
         {loadFailed ? (
           <div className="glass rounded-2xl p-6 text-center">

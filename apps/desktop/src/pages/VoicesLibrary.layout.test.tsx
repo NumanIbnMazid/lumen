@@ -32,9 +32,11 @@ const PROFILES = [
   },
 ];
 
+let profilesShown = PROFILES;
+
 vi.mock('../lib/invokeWithFeedback.js', () => ({
   invokeWithFeedback: vi.fn(async (cmd: string) => {
-    if (cmd === 'list_voice_library_profiles') return { ok: true, data: PROFILES };
+    if (cmd === 'list_voice_library_profiles') return { ok: true, data: profilesShown };
     if (cmd === 'get_voice_profile_sessions' || cmd === 'get_voice_profile_speakers') {
       return { ok: true, data: [] };
     }
@@ -62,6 +64,7 @@ beforeEach(() => {
 afterEach(() => {
   act(() => root.unmount());
   host.remove();
+  profilesShown = PROFILES;
 });
 
 async function renderPage() {
@@ -116,6 +119,20 @@ describe('Speaker Studio layout (LUM-0302)', () => {
     await act(async () => toggle?.click());
     expect(toggle?.getAttribute('aria-expanded')).toBe('true');
     expect(panel?.hidden).toBe(false);
+  });
+
+  it('keeps the voice explanation to one line once the library has voices', async () => {
+    await renderPage();
+    const toggle = buttonNamed(/How Lumen identifies voices/);
+    expect(toggle?.getAttribute('aria-expanded')).toBe('false');
+    await act(async () => toggle?.click());
+    expect(toggle?.getAttribute('aria-expanded')).toBe('true');
+  });
+
+  it('opens the voice explanation while the library is empty', async () => {
+    profilesShown = [];
+    await renderPage();
+    expect(buttonNamed(/How Lumen identifies voices/)?.getAttribute('aria-expanded')).toBe('true');
   });
 
   it('offers Delete as a quiet control that opens a confirmation', async () => {

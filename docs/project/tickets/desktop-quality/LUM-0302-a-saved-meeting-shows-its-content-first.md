@@ -201,3 +201,9 @@ from recent meetings that still need a name.
 2026-09-30 — Phase 4, after a check in the real macOS window: the empty library's second step said
 "Tap an unnamed Speaker N", phone wording that did not say where. It now says to click one in a
 meeting's transcript.
+Also from the native check: at 960×640, the "How Lumen identifies voices" explanation pushed every
+profile below the fold. It is now a one-line toggle once the library has voices, and open while the
+library is empty (where it explains what will appear); the first profile moves from below the fold
+to about 370px down. The page's action-error text used a fixed rose colour that is too faint on
+Daybreak; it now uses the `--lumen-error` token (the same colour on dark themes). Checked in the
+browser design-QA lane in Daybreak and Midnight, with the toggle's focus ring.

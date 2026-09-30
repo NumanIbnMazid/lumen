@@ -45,4 +45,18 @@ describe('SpeakerIdentityLegend (LUM-0034 phase E)', () => {
     expect(region).not.toBeNull();
     expect(container?.querySelectorAll('li').length).toBe(3);
   });
+
+  it('can start as a one-line question that opens on request', () => {
+    act(() => root?.render(<SpeakerIdentityLegend defaultOpen={false} />));
+    const toggle = container?.querySelector('button');
+    const body = container?.querySelector<HTMLElement>(
+      `#${CSS.escape(toggle?.getAttribute('aria-controls') ?? '')}`
+    );
+    expect(toggle?.textContent).toContain('How Lumen identifies voices');
+    expect(toggle?.getAttribute('aria-expanded')).toBe('false');
+    expect(body?.hidden).toBe(true);
+    act(() => toggle?.click());
+    expect(toggle?.getAttribute('aria-expanded')).toBe('true');
+    expect(body?.hidden).toBe(false);
+  });
 });
