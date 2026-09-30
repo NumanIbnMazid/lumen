@@ -77,3 +77,30 @@ desktop suite if the display changes; browser and native lanes; an independent r
 2026-09-30 — Opened after the owner chose "New speakers sooner" as the next step. Capabilities: the
 session catalog lists no skills; the offline evaluator and this session's own analysis for the
 measurement; an independent reviewer (a separate agent) before any merge.
+
+2026-09-30 — Step 1 measured on the offline replay (14 legs: AMI on three services plus a managed
+Soniox capture, six LibriSpeech shapes, four held-out look-alike legs).
+
+- **"Matches none of the speakers so far" is not yet a usable mark.** Only 32 lines across the 14
+  legs were heard but unassigned when first judged: 19 from a voice with no group yet, 13 from a
+  known voice. Marking lines that score under z 0.25 against every group would catch 15 of the 19
+  new-voice lines but also mark 5 of the 13 known-voice lines — about 75% precise, on too few cases
+  to build on. More synthetic meetings are needed before deciding (the owner's choice: keep
+  measuring).
+- **A defect found on the way, now fixed:** the neighbour fill ("the lines on both sides agree")
+  also filled lines whose voice was heard but undecided. Filling lines too short to hear was right
+  20 times in 20; filling heard lines was wrong 8 times in 9 — typically a new person's first short
+  line between two of the current speaker's lines, scoring near zero against that speaker, shown
+  under that speaker's name until the newcomer existed (12 s in the balanced shape). The fill now
+  takes only lines that carried no voice to judge (`Opts::fill_only_unheard`, on by default;
+  `LUMEN_LRA_FILL_ONLY_UNHEARD=0` restores the old behaviour for measurement). Replay (bench
+  fill-a in the run directory, the same cuts as before): shapes' lines first shown with a wrong
+  name 7 → 3 and names changed after showing 7 → 1; AMI and held-out unchanged on every measure
+  except one AMI leg's final accuracy (72.0% → 71.5%) and one shape's extra wrong first name. It
+  makes such lines honest (no name) rather than faster; a newcomer's own label still waits for
+  enough of their voice.
+- Tests: a heard newcomer's line between one speaker's lines keeps no name (and takes that
+  speaker's with the old rule); an unheard line there still takes it; the two guards of the old
+  path (overlap, a rejected name) keep their tests with the old rule switched on. Undo checks: the
+  old default, or the rule removed, fails the new test. Speaker-engine, live-buffer and
+  re-derivation tests: 810 passed.
