@@ -198,3 +198,6 @@ speaker's stashed prints — so no separate "add a voice" command was needed). E
 shows its speaking time and session count. Checked in the browser design-QA lane at 1440×900 in
 Daybreak and Midnight, collapsed and expanded. Left for later: listing, on this page, the voices
 from recent meetings that still need a name.
+2026-09-30 — Phase 4, after a check in the real macOS window: the empty library's second step said
+"Tap an unnamed Speaker N", phone wording that did not say where. It now says to click one in a
+meeting's transcript.
