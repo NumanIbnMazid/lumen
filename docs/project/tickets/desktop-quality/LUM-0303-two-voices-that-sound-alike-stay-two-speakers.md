@@ -139,16 +139,18 @@ changed, and three corrections to the notes above:
   service's own row shapes as units (Soniox: 43 rows, mostly under 2 s, median 1.4 s, from the
   2026-09-26 headless captures), A and C merge with or without separations (75.6%, 4 of 5 groups;
   one group holds 12 of A's rows and 9 of C's), and the native logs show no separated pair near the
-  stretches where A and C meet. A short row rarely owns 1.2 s of a shared window, so no A–C
-  separation forms. But the pair also sits at the edge of what the current voice model can tell
-  apart: the reviewer moved the sentence units' edges by up to 250 ms and A and C merged in 10 of 16
+  stretches where A and C meet. In the one clean-audio window where the model separates A from C
+  (65–75 s), none of A's Soniox rows has 1.2 s inside it, so no A–C separation forms there; around
+  20–35 s the rows are long enough, but the model hears no change. The pair also sits at the edge of
+  what the current voice model can tell apart: the reviewer moved the sentence units' edges (12
+  variants jittered by up to 250 ms, 4 moved by 150 or 300 ms) and A and C merged in 10 of 16
   variants without separations (3 of 16 with them). Grouping a voice's consecutive rows, even with
-  perfect knowledge of who spoke, did not keep them apart (Soniox merged in 5 of 8 cut variants, 3 of
-  8 with separations; ElevenLabs got worse, 4 of 8 against 1–2 of 8 as plain rows), while grouping
-  short rows regardless of voice did best here (no A–C merge in 31 of 32 runs, but another pair
-  merged in some). No unit shape tried keeps the pair apart reliably on its own. A stronger voice
-  model stays an option; the unit-shape options are to be measured on all legs, with several row
-  cuts, before choosing.
+  perfect knowledge of who spoke, did not keep them apart (Soniox merged in 5 of 8 cut variants, 3
+  of 8 with separations; ElevenLabs got worse, 4 of 8 against 1–2 of 8 as plain rows), while
+  grouping short rows regardless of voice did best here (no A–C merge in 31 of 32 runs, but another
+  pair merged in some). No unit shape tried keeps the pair apart reliably on its own. A stronger
+  voice model stays an option; the unit-shape options are to be measured on all legs, with several
+  row cuts, before choosing.
 - **The other legs, corrected.** "The other ten legs are unchanged" came from another branch's tree.
   At this PR's head, with and without the evidence (11 legs):
   final accuracy and group counts are unchanged on the ten other legs, and live accuracy moves
