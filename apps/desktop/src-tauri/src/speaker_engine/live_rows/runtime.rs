@@ -30,8 +30,8 @@ pub(crate) const PASS_INTERVAL_MS: i64 = 1_000;
 /// A live pass observes a unit only once its audio is in the tap. The final
 /// pass observes whatever of it the tap still holds.
 const TAP_GRACE_MS: i64 = 50;
-/// A live pass slower than this makes the next pass re-cluster fewer units;
-/// one well under it lets the window grow back. Passes run about once a second,
+/// A live pass whose clustering is slower than this makes the next pass
+/// re-cluster fewer units; one well under it lets the window grow back. Passes run about once a second,
 /// so this keeps the attributor near a tenth of one core: a full 700-unit pass
 /// takes about 78 ms in a release build but seconds in a debug build.
 const PASS_BUDGET: Duration = Duration::from_millis(120);
@@ -220,13 +220,22 @@ impl Session {
             }
             None => Vec::new(),
         };
-        if final_pass {
+        // The window caps only the clustering, so only the clustering is timed
+        // against the pass budget: reading audio for the separations costs the
+        // same at any window size, and charging it would shrink the window for
+        // nothing.
+        let started = Instant::now();
+        let outcome = if final_pass {
             self.attributor
                 .finish(library, &separations, &|| false, mint)
         } else {
             self.attributor
                 .pass(now_ms, library, &separations, &|| false, mint)
+        };
+        if !final_pass {
+            self.adapt_window(started.elapsed());
         }
+        outcome
     }
 
     /// Put a committed final into its unit: rows sharing a turn key share a
@@ -690,7 +699,6 @@ fn tick(
             String::new()
         })
     };
-    let started = Instant::now();
     let mut segment = segmenter.map(|segmenter| {
         move |start: usize, end: usize| {
             window_audio_16k(tap, start, end)
@@ -705,9 +713,6 @@ fn tick(
         segment.as_mut().map(|segment| segment as &mut ReadWindow),
         mint,
     );
-    if !final_pass {
-        session.adapt_window(started.elapsed());
-    }
     session.mark_pass(now_ms);
     match outcome {
         Ok(outcome) => Tick::Pass(outcome),
@@ -995,6 +1000,27 @@ mod tests {
         )
         .unwrap();
         assert_eq!(reads.last(), Some(&(160_000, 238_400)));
+    }
+
+    #[test]
+    fn a_slow_window_reader_does_not_shrink_the_live_window() {
+        // Reading audio for the separations costs the same at any window size,
+        // so its time must not count against the clustering's budget.
+        let mut s = look_alike_lines();
+        let mut slow = |start: usize, end: usize| {
+            std::thread::sleep(PASS_BUDGET + Duration::from_millis(30));
+            voices_change_at(7_500)(start, end)
+        };
+        s.attribute(
+            20_000,
+            20_000,
+            false,
+            no_library(),
+            Some(&mut slow),
+            minter(),
+        )
+        .unwrap();
+        assert_eq!(s.window_cap, super::super::MAX_WINDOW_UNITS);
     }
 
     #[test]
