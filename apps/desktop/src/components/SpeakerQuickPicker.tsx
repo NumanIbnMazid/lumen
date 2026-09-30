@@ -396,6 +396,11 @@ export function SpeakerQuickPicker(props: SpeakerQuickPickerProps) {
     wholeSpeakerAvailable && applyToWholeSpeaker && props.scope === 'line'
       ? props.currentSpeakerId
       : null;
+  /** The speaker "every line" would rename has no name yet ("Speaker 3"). */
+  const everyLineSpeakerUnnamed = useMemo(() => {
+    const speaker = everyLine === null ? undefined : speakers.find((s) => s.id === everyLine);
+    return speaker !== undefined && speakerIsUnidentified(speaker);
+  }, [everyLine, speakers]);
 
   /**
    * Names from the calendar invite (LUM-0261).
@@ -664,16 +669,25 @@ export function SpeakerQuickPicker(props: SpeakerQuickPickerProps) {
     // opened. The same name typed on a LINE with "apply to every line" ticked
     // rewrites every row that speaker is on, from a control that looks like a
     // one-line correction — so it goes through the same confirmation the
-    // option-picking half already raises.
+    // option-picking half already raises. Except for a speaker nobody has named
+    // yet (LUM-0306, the owner's decision): giving "Speaker 3" a new name on
+    // every line is what the box, ticked for them by default, is for, and
+    // their chip does it in one step too. The change is still announced.
     if (everyLine !== null) {
+      if (everyLineSpeakerUnnamed) {
+        await applyTarget({ kind: 'new_name', displayName: trimmed });
+        return;
+      }
       requestTarget({ kind: 'new_name', displayName: trimmed }, trimmed);
       return;
     }
     await commitClusterRename(trimmed);
   }, [
+    applyTarget,
     commitClusterRename,
     draft,
     everyLine,
+    everyLineSpeakerUnnamed,
     finish,
     meetingId,
     ownerRestriction,

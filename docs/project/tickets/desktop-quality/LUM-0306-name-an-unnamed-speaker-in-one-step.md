@@ -71,3 +71,15 @@ independent review on 2026-08-13 that found a typed name renamed every line with
 the announcement that now follows every correction answers that concern, and the reader chose "every
 line" by leaving the box ticked. Capabilities: no skill loaded (a small change in an established
 component); an independent reviewer before merge.
+
+2026-09-30 — Implemented: `SpeakerQuickPicker` skips the every-line confirmation for a typed name
+that belongs to nobody else when the line's speaker has no name yet, and dispatches the same
+rename the confirmation would (`applyTarget` with a new name), announced as "Speaker corrected on
+every line from Speaker N." Tests: one step for an unnamed speaker by Enter and by Save; the
+confirmation kept for a named speaker (Enter and Save) and for a colliding name; the box unticked
+still names one line. Undo check: without the change both one-step tests fail. Desktop suite 2027
+passed, 76 skipped; typecheck clean. Browser design-QA lane (Vite + dev bridge, synthetic meeting,
+960x640, Daybreak and Midnight): line 6 of the unnamed Speaker 3 opened with every line ticked;
+a typed name and Enter closed the picker with no confirmation and the announcement above; a named
+speaker's line with the box ticked still showed "This changes every line from Rashid Khan … Move
+every line". Runbook Part III §6 item 4 updated.

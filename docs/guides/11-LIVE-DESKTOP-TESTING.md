@@ -1173,8 +1173,11 @@ Open **Meetings**, select the saved meeting, then **Transcript**.
    - cancel with `Escape` and verify no change.
    Opened from the speaker button of a line of a numbered speaker nobody has
    named yet (“Speaker 3”), **Apply to every line from Speaker 3** starts
-   ticked: a typed name (Save or Enter) or a picked person asks once, then
-   moves all of their lines. Opened on a named speaker's line, from a
+   ticked: a typed new name (Save or Enter) names them on every line at once,
+   with no confirmation, and is announced (LUM-0306); picking a person already
+   in the meeting or the library, or typing a name someone else has, still asks
+   once first. On a named speaker's line with the box ticked, a typed name asks
+   once too. Opened on a named speaker's line, from a
    paragraph header, or from a slice of a line (**Correct a part**) it starts
    unticked. Each
    person appears once — a voice-library profile named like someone already in
