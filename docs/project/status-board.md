@@ -247,6 +247,7 @@ this queue true at once.
 
 | Ticket | Title | Track | Priority | Issue |
 | --- | --- | --- | --- | --- |
+| [LUM-0310](./tickets/desktop-quality/LUM-0310-a-new-speaker-shows-as-someone-new-at-once.md) | A new speaker shows as someone new as soon as their first line arrives (owner's next step 2026-09-30; a new voice's first line waits 3.1-3.6 s on managed Soniox because a new speaker needs 2 s of voice) | desktop-quality | P1 | #471 |
 | [LUM-0309](./tickets/desktop-quality/LUM-0309-speaker-names-appear-within-seconds-of-speech.md) | A speaker's name appears within a few seconds of their words (owner's next focus 2026-09-30; measured: ElevenLabs 16 s after the words at its old 1.5 s pause and 8 s at 0.8 s; managed Soniox 2.7 s on conversation for lines that got a name; a monologue's first words wait about 8.6 s) | desktop-quality | P1 | #468 |
 | [LUM-0303](./tickets/desktop-quality/LUM-0303-two-voices-that-sound-alike-stay-two-speakers.md) | Two voices that sound alike stay two speakers (synthetic voices A and C saved as one speaker in 5 of 10 native runs with nobody enrolled) | desktop-quality | P1 | #448 |
 | [LUM-0305](./tickets/desktop-quality/LUM-0305-a-short-reply-keeps-its-speaker.md) | A short reply like "Yes." is given to the person who said it (native run: all 5 unnamed lines were one- or two-word replies stamped 60–180 ms; offline 4.7–5.9% of AMI lines never named, mostly rows too short to embed) | desktop-quality | P1 | #457 |
