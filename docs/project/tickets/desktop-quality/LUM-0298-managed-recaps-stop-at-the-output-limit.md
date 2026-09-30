@@ -4,7 +4,7 @@
 **Issue:** #436
 **Created:** 2026-09-27
 **Updated:** 2026-09-30
-**Landed:** commit 505677368462fa051b78b7e52165b34e548ba40a (PR #439)
+**Landed:** commit 505677368462fa051b78b7e52165b34e548ba40a (PR #439), commit ee9f39954d0abb1150ac6b7914bcc3731ef70a29 (PR #442)
 **Owner:** Numan Ibn Mazid
 **Track:** desktop-quality
 **Priority:** P0
@@ -189,3 +189,10 @@ section that is still over its maximum by whole units instead of rejecting the r
   "no assumptions added beyond what was stated"). On main that costs one repair call and fails the
   recap if the repair repeats it. Next step on this ticket: measure how often the repair clears it,
   then decide between a prompt change and leaving out an uncited sentence with a notice.
+
+2026-09-30 — PR #442 (keep a recap whose section runs long) landed on main as commit ee9f3995 under
+the recorded local-verification protocol (`pnpm ci:parity` passed at the verified head, whose tree
+the squash commit matches; the owner's written authorization is quoted on the PR). In the native
+check of every open fix (a local build including it, the synthetic five-voice fixture, managed
+Soniox) the recap was saved on its own about 41 s after Stop. Stays In Progress for the second cause
+above: 3 of 22 replayed recaps are refused for an uncited framing sentence.
