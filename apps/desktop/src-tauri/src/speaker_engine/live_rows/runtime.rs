@@ -31,9 +31,10 @@ pub(crate) const PASS_INTERVAL_MS: i64 = 1_000;
 /// pass observes whatever of it the tap still holds.
 const TAP_GRACE_MS: i64 = 50;
 /// A live pass whose clustering is slower than this makes the next pass
-/// re-cluster fewer units; one well under it lets the window grow back. Passes run about once a second,
-/// so this keeps the attributor near a tenth of one core: a full 700-unit pass
-/// takes about 78 ms in a release build but seconds in a debug build.
+/// re-cluster fewer units; one well under it lets the window grow back. Passes
+/// run about once a second, so this keeps the attributor near a tenth of one
+/// core: a full 700-unit pass takes about 78 ms in a release build but seconds
+/// in a debug build.
 const PASS_BUDGET: Duration = Duration::from_millis(120);
 /// The live window never shrinks below this many units.
 const MIN_WINDOW_UNITS: usize = 120;
@@ -1021,6 +1022,21 @@ mod tests {
         )
         .unwrap();
         assert_eq!(s.window_cap, super::super::MAX_WINDOW_UNITS);
+    }
+
+    #[test]
+    fn a_slow_clustering_pass_shrinks_the_live_window() {
+        // The other half of the budget: the clustering itself is timed. A live pass
+        // whose clustering (here, minting a speaker) runs over the budget makes the
+        // next pass re-cluster fewer units.
+        let mut s = look_alike_lines();
+        let slow_mint = || {
+            std::thread::sleep(PASS_BUDGET + Duration::from_millis(30));
+            "S1".to_string()
+        };
+        s.attribute(20_000, 20_000, false, no_library(), None, slow_mint)
+            .unwrap();
+        assert!(s.window_cap < super::super::MAX_WINDOW_UNITS);
     }
 
     #[test]
