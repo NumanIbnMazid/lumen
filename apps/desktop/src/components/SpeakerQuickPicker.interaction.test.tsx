@@ -287,13 +287,27 @@ describe('SpeakerQuickPicker dispatch', () => {
     ]);
   });
 
-  it('still asks before Save renames every line of the speaker', async () => {
-    renderLine();
+  it('still asks before Save renames every line of a named speaker', async () => {
+    renderLine({
+      currentSpeakerId: 's3',
+      speakers: [speaker('s1'), speaker('s2', { name: 'Rahim' }), speaker('s3', { name: 'Kamal' })],
+    });
     await toggleWholeSpeaker();
     await type('Brand New Person');
     await click(saveButton());
     expect(calls).toEqual([]);
     expect(alertBanner()?.textContent).toContain('Brand New Person');
+  });
+
+  it('Save names an unnamed speaker on every line in one step, as Enter does', async () => {
+    renderLine();
+    await toggleWholeSpeaker();
+    await type('Brand New Person');
+    await click(saveButton());
+    expect(alertBanner()).toBeNull();
+    expect(calls).toEqual([
+      { fn: 'saveSpeakerDisplayName', args: ['s1', 'Brand New Person', 'm1'] },
+    ]);
   });
 
   it('cluster rename without collision saves the display name', async () => {
@@ -515,20 +529,18 @@ describe('SpeakerQuickPicker accessibility (LUM-0164 / W28 F7)', () => {
 
   // `applyClusterAssignTarget` has no `new_name` case and returns false for
   // one, so routing a typed name through it would silently do nothing.
-  // Renaming the whole speaker is `speaker_rename`, not a line correction —
-  // `applyClusterAssignTarget` has no `new_name` case and would silently do
-  // nothing. It now confirms first; the dispatch below is what lands after.
-  it('renames the whole speaker when a new name is typed for every line', async () => {
+  // Renaming the whole speaker is `speaker_rename`, not a line correction.
+  // LUM-0306 (the owner's decision): a speaker nobody has named yet is named on
+  // every line at once, as from their chip, and the change is announced.
+  it('names an unnamed speaker on every line at once when a new name is typed', async () => {
     renderLine();
     await toggleWholeSpeaker();
     await typeAndEnter('Priya');
-    const confirm = Array.from(document.querySelectorAll('button')).find((b) =>
-      b.textContent?.includes('Move every line')
+    expect(alertBanner()).toBeNull();
+    expect(calls).toEqual([{ fn: 'saveSpeakerDisplayName', args: ['s1', 'Priya', 'm1'] }]);
+    expect(document.getElementById(SPEAKER_PICKER_ANNOUNCER_ID)?.textContent).toBe(
+      'Speaker corrected on every line from Speaker 1.'
     );
-    await click(confirm);
-    expect(calls).toHaveLength(1);
-    expect(calls[0]?.fn).toBe('saveSpeakerDisplayName');
-    expect(calls[0]?.args.slice(0, 2)).toEqual(['s1', 'Priya']);
   });
 
   // LUM-0101 SC2: `speaker_rename` resolves through `upsert_voice_profile_by_name`,
@@ -545,9 +557,17 @@ describe('SpeakerQuickPicker accessibility (LUM-0164 / W28 F7)', () => {
 
   // Independent review, 2026-08-13: the bulk confirmation covered only the
   // option-picking half. Typing a brand-new name with the box ticked renamed the
-  // whole speaker outright, with no confirmation of any kind.
-  it('asks before a typed name renames every line of the speaker', async () => {
-    renderLine();
+  // whole speaker outright, with no confirmation of any kind. A speaker who
+  // already has a name still gets that confirmation (LUM-0306 exempts only an
+  // unnamed one).
+  const named = () => [
+    speaker('s1'),
+    speaker('s2', { name: 'Rahim' }),
+    speaker('s3', { name: 'Kamal' }),
+  ];
+
+  it('asks before a typed name renames every line of a named speaker', async () => {
+    renderLine({ currentSpeakerId: 's3', speakers: named() });
     await toggleWholeSpeaker();
     await typeAndEnter('Brand New Person');
     expect(calls).toEqual([]);
@@ -556,8 +576,8 @@ describe('SpeakerQuickPicker accessibility (LUM-0164 / W28 F7)', () => {
     expect(banner?.textContent).toContain('Brand New Person');
   });
 
-  it('renames the whole speaker once that confirmation is accepted', async () => {
-    renderLine();
+  it('renames the named speaker once that confirmation is accepted', async () => {
+    renderLine({ currentSpeakerId: 's3', speakers: named() });
     await toggleWholeSpeaker();
     await typeAndEnter('Brand New Person');
     const confirm = Array.from(document.querySelectorAll('button')).find((b) =>
@@ -565,8 +585,31 @@ describe('SpeakerQuickPicker accessibility (LUM-0164 / W28 F7)', () => {
     );
     await click(confirm);
     expect(calls).toEqual([
-      { fn: 'saveSpeakerDisplayName', args: ['s1', 'Brand New Person', 'm1'] },
+      { fn: 'saveSpeakerDisplayName', args: ['s3', 'Brand New Person', 'm1'] },
     ]);
+  });
+
+  it('still asks before a typed name renames every line of a provisional voice', async () => {
+    renderLine({
+      currentSpeakerId: 's4',
+      speakers: [
+        speaker('s1'),
+        speaker('s2', { name: 'Rahim' }),
+        speaker('s4', { match_source: 'provisional' } as Partial<Speaker>),
+      ],
+    });
+    await toggleWholeSpeaker();
+    await typeAndEnter('Brand New Person');
+    expect(calls).toEqual([]);
+    expect(alertBanner()?.textContent).toContain('Brand New Person');
+  });
+
+  it('names an unnamed speaker on only this line when the box is unticked', async () => {
+    renderLine({ initialApplyToWholeSpeaker: true });
+    await toggleWholeSpeaker();
+    await typeAndEnter('Priya');
+    expect(alertBanner()).toBeNull();
+    expect(calls.map((c) => c.fn)).toEqual(['applyLineAssignTarget']);
   });
 
   it('does not offer the bulk action on a line nobody is named on', async () => {
