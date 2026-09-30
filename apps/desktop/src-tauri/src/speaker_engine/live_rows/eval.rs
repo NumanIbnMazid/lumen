@@ -834,6 +834,40 @@ fn the_shipped_cohort_regenerates_from_the_fixtures() {
 }
 
 #[test]
+#[ignore = "timing of the installed or a candidate embedding model; run optimized on an idle machine"]
+fn embedding_cost_per_turn() {
+    let model = env("LUMEN_LRA_EMBEDDER_MODEL").map_or_else(
+        || embedder::embedding_model_path().expect("model"),
+        std::path::PathBuf::from,
+    );
+    let emb = SpeakerEmbedder::load(&model).expect("load embedder");
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../fixtures/audio/librispeech");
+    let pcm = crate::speaker_engine::der_eval::load_16k(&dir.join("1089.wav")).expect("fixture");
+    for turn_ms in [1_500usize, 2_600, 6_000] {
+        let len = (turn_ms * 16).min(pcm.len());
+        let _ = emb.embed_turn_16k(&pcm[..len]);
+        let mut took: Vec<f64> = (0..30)
+            .map(|i| {
+                let at = (i * 1_600) % (pcm.len() - len).max(1);
+                let started = std::time::Instant::now();
+                let _ = emb.embed_turn_16k(&pcm[at..at + len]);
+                started.elapsed().as_secs_f64() * 1_000.0
+            })
+            .collect();
+        took.sort_by(f64::total_cmp);
+        println!(
+            "[embed-cost] {} {turn_ms} ms turn: median {:.1} ms, p90 {:.1} ms",
+            model
+                .file_name()
+                .map(|n| n.to_string_lossy())
+                .unwrap_or_default(),
+            took[took.len() / 2],
+            took[took.len() * 9 / 10]
+        );
+    }
+}
+
+#[test]
 fn jittered_rows_are_repeatable_and_bounded() {
     let rows = || {
         (0..50)
