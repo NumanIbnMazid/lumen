@@ -499,13 +499,20 @@ static EVALUATION_COHORT: std::sync::OnceLock<&'static [&'static [f32]]> =
 
 /// Use `vectors` as the reference cohort for the rest of this test process — for
 /// the replay of a candidate embedding model, whose voices live in another space.
+/// It replaces the cohort for every model tag in that process, so run the replay
+/// on its own (nextest gives each test its own process). Set once per process.
 #[cfg(test)]
 pub(crate) fn use_evaluation_cohort(vectors: Vec<Vec<f32>>) {
     let leaked: Vec<&'static [f32]> = vectors
         .into_iter()
         .map(|v| &*Box::leak(v.into_boxed_slice()))
         .collect();
-    let _ = EVALUATION_COHORT.set(Box::leak(leaked.into_boxed_slice()));
+    assert!(
+        EVALUATION_COHORT
+            .set(Box::leak(leaked.into_boxed_slice()))
+            .is_ok(),
+        "the evaluation cohort is set once per test process"
+    );
 }
 
 #[cfg(test)]

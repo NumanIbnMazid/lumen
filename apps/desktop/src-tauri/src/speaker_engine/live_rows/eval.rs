@@ -32,7 +32,7 @@
 //! LUMEN_LRA_EMBEDDER_MODEL=… a candidate embedding model (.onnx, 256 dims) to replay with
 //! LUMEN_LRA_COHORT_DIR=…  the LibriSpeech fixtures its reference cohort is rebuilt from
 //! LUMEN_LRA_JITTER_MS=…   move every row edge by up to ± this many ms (default 0)
-//! LUMEN_LRA_JITTER_SEED=… seed for that movement, so a cut is repeatable (default 1)
+//! LUMEN_LRA_JITTER_SEED=… seed for that movement, so a cut is repeatable (default 1; 0 acts as 1)
 //! LUMEN_LRA_DUMP=…        write the final rows, speakers and per-row history
 //! LUMEN_LRA_FIRST_PASSES=… agreeing passes before a row first shows a speaker
 //! LUMEN_LRA_CHANGE_PASSES=… agreeing passes before a shown speaker changes
@@ -248,7 +248,9 @@ fn cohort_from_fixtures(emb: &SpeakerEmbedder, dir: &Path) -> Vec<Vec<f32>> {
 /// repeatable: a stand-in for where a speech service happens to cut its lines
 /// from one run to the next, since whether two look-alike voices stay apart can
 /// hang on a few hundred ms of edge (LUM-0303). A row keeps at least 60 ms, and
-/// arrives no earlier than its new end.
+/// arrives no earlier than its new end. Each edge moves on its own, so neighbouring
+/// rows can overlap by up to `2 × max_ms`, which no service does; compare runs made
+/// under the same jitter. A seed of 0 acts as 1 (the generator needs a non-zero state).
 pub(super) fn jitter_rows(rows: Vec<ReplayRow>, max_ms: i64, seed: u64) -> Vec<ReplayRow> {
     if max_ms <= 0 {
         return rows;
