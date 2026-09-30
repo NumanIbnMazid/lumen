@@ -87,3 +87,8 @@ the real captured output every failed test is named once and the flaky and leaky
 are not. New tests pin each spelling, the retry and flaky cases, a run cut off before its summary,
 passing lines that mention a status, and the redaction; undo checks (no `TRY` prefix, no final-list
 read, no start-of-line anchor, no leak statuses, no redaction) each fail at least one test.
+
+2026-09-30 — Confirmation (APPROVE WITH NITS). One gap found by interrupting a real nextest run: it
+prints its summary with no list after it, so no failure was read. When the list after the summary
+holds no failing status, the parser now reads the whole output, as it already did without a
+summary; a new test pins the interrupted shape, and undoing the fallback fails it.

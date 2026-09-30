@@ -372,6 +372,23 @@ test('a run cut off before its summary still names the tries that failed', () =>
   ]);
 });
 
+test('an interrupted nextest run, with no list after its summary, still names its failures', () => {
+  const output = [
+    '     SIGABRT [   0.024s] (1/7) lumen tests::aborts',
+    '  TRY 3 FAIL [   0.006s] (2/7) lumen timeline_tests::panics',
+    '  Cancelling due to interrupt: 1 test still running',
+    '      SIGINT [   0.500s] (3/7) lumen tests::sleeps',
+    '────────────',
+    '     Summary [   0.600s] 7 tests run: 4 passed, 3 failed, 0 skipped',
+    'error: test run failed',
+  ].join('\n');
+  assert.deepEqual(failureLines(output), [
+    'SIGABRT [   0.024s] (1/7) lumen tests::aborts',
+    'TRY 3 FAIL [   0.006s] (2/7) lumen timeline_tests::panics',
+    'SIGINT [   0.500s] (3/7) lumen tests::sleeps',
+  ]);
+});
+
 test('passing lines that mention a failure status are not failures', () => {
   // No `Summary [` line, so every line is read, as for a vitest or node step.
   const passing = [

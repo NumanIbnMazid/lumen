@@ -287,12 +287,15 @@ const NEXTEST_FAILED =
 /**
  * After its `Summary [` line nextest lists each test that finally failed, once, with its last
  * try. The lines above also carry the failed tries of tests that then passed on a retry, so only
- * that list is read when the run got far enough to print it.
+ * that list is read when the run printed one. An interrupted run (or `final-status-level =
+ * "none"`) prints its summary with no list after it, and then the lines above are all there is.
  */
 function nextestFinalList(clean) {
   let end = -1;
   for (const hit of clean.matchAll(/^\s*Summary \[.*$/gm)) end = hit.index + hit[0].length;
-  return end < 0 ? clean : clean.slice(end);
+  if (end < 0) return clean;
+  const list = clean.slice(end);
+  return [...list.matchAll(NEXTEST_FAILED)].length > 0 ? list : clean;
 }
 
 /**
