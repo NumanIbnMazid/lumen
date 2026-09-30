@@ -120,13 +120,14 @@ describe('caption ownership in shared paragraph renderer', () => {
               formatTime={String}
               correction={{
                 openSentenceId: target?.sentenceId ?? null,
-                onOpen: (selected, anchorRect) =>
+                onOpen: (selected, anchorRect, origin = 'line') =>
                   setTarget({
                     sentenceId: selected.id,
                     startMs: selected.startMs,
                     endMs: selected.endMs,
                     currentSpeakerId: selected.speakerId,
                     scope: 'line',
+                    origin,
                     lineCount: 1,
                     anchorRect,
                   }),

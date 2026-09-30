@@ -49,6 +49,14 @@ export function SpeakerInlineChip({
   const [assignOpen, setAssignOpen] = useState(false);
   const [assignAnchor, setAssignAnchor] = useState<DOMRect | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+  const chipRef = useRef<HTMLButtonElement>(null);
+  /**
+   * Set only as the field closes, by what closed it: the keyboard or the
+   * field's own buttons ask for focus back on the chip; a click elsewhere does
+   * not. A flag set earlier (an Enter that hit a name clash) would otherwise
+   * outlive its reason.
+   */
+  const returnFocusRef = useRef(false);
 
   const openAssignPicker = useCallback((anchor: DOMRect) => {
     setAssignAnchor(anchor);
@@ -56,7 +64,15 @@ export function SpeakerInlineChip({
   }, []);
 
   useEffect(() => {
-    if (editing) inputRef.current?.focus();
+    if (editing) {
+      inputRef.current?.focus();
+    } else if (returnFocusRef.current) {
+      // The field and the chip are different elements, so closing the field
+      // dropped focus onto the page (LUM-0302). A blur-commit does not ask for
+      // this: the reader clicked somewhere else on purpose.
+      returnFocusRef.current = false;
+      chipRef.current?.focus();
+    }
   }, [editing]);
 
   useEffect(() => {
@@ -64,9 +80,10 @@ export function SpeakerInlineChip({
   }, [display, editing, unidentified]);
 
   const commit = useCallback(
-    async (force = false) => {
+    async (force = false, returnFocus = false) => {
       const trimmed = draft.trim();
       if (!trimmed || busy) {
+        returnFocusRef.current = returnFocus;
         setEditing(false);
         setMergeConfirm(null);
         setDraft(unidentified ? '' : display);
@@ -90,6 +107,7 @@ export function SpeakerInlineChip({
       const ok = await saveSpeakerDisplayName(speaker.id, trimmed, meetingId);
       setBusy(false);
       if (ok) {
+        returnFocusRef.current = returnFocus;
         setEditing(false);
         setMergeConfirm(null);
         onNamed?.();
@@ -129,8 +147,14 @@ export function SpeakerInlineChip({
             if (mergeConfirm) setMergeConfirm(null);
           }}
           onKeyDown={(e) => {
-            if (e.key === 'Enter') void commit();
+            if (e.key === 'Enter') {
+              // Once focus is back on the chip, the same key press must not
+              // activate it and reopen the field (LUM-0302 review).
+              e.preventDefault();
+              void commit(false, true);
+            }
             if (e.key === 'Escape') {
+              returnFocusRef.current = true;
               setDraft(unidentified ? '' : display);
               setMergeConfirm(null);
               setEditing(false);
@@ -138,8 +162,10 @@ export function SpeakerInlineChip({
           }}
           // While the merge confirm is showing, blur must NOT re-commit (the user
           // is reaching for the Merge/Cancel buttons — a blur-commit would loop).
+          // Nor while a save is in flight: disabling the field blurs it, and that
+          // blur would close the field before the save could return focus.
           onBlur={() => {
-            if (!mergeConfirm) void commit();
+            if (!mergeConfirm && !busy) void commit();
           }}
         />
         {mergeConfirm ? (
@@ -149,7 +175,7 @@ export function SpeakerInlineChip({
               type="button"
               disabled={busy}
               onMouseDown={(e) => e.preventDefault()}
-              onClick={() => void commit(true)}
+              onClick={() => void commit(true, true)}
               className="rounded px-1.5 py-0.5 font-semibold text-white disabled:opacity-50"
               style={{
                 background:
@@ -162,6 +188,7 @@ export function SpeakerInlineChip({
               type="button"
               onMouseDown={(e) => e.preventDefault()}
               onClick={() => {
+                returnFocusRef.current = true;
                 setDraft(unidentified ? '' : display);
                 setMergeConfirm(null);
                 setEditing(false);
@@ -186,11 +213,15 @@ export function SpeakerInlineChip({
         className={`lumen-speaker-inline-chip group${unidentified ? ' lumen-speaker-inline-chip--unnamed' : ''}`}
       >
         <button
+          ref={chipRef}
           type="button"
           className="lumen-speaker-inline-chip-main lumen-interactive-hover"
+          // An unnamed chip said nothing about being nameable (LUM-0302): it now
+          // carries a pencil and says what a click does.
+          {...(unidentified ? { 'aria-label': `Name ${label}` } : {})}
           title={
             unidentified
-              ? `Assign ${label} to someone in this meeting or voice library`
+              ? 'Pick someone in this meeting or the voice library, or type a name'
               : `Rename ${display}`
           }
           onClick={(e) => {
@@ -215,6 +246,24 @@ export function SpeakerInlineChip({
           >
             {label}
           </span>
+          {unidentified ? (
+            <svg
+              className="lumen-speaker-inline-name-cue"
+              width="11"
+              height="11"
+              viewBox="0 0 16 16"
+              fill="none"
+              aria-hidden="true"
+            >
+              <path
+                d="M11.013 1.427a1.75 1.75 0 012.474 0l.086.086a1.75 1.75 0 010 2.474l-8.61 8.61a.75.75 0 01-.38.21l-3 .75a.75.75 0 01-.916-.915l.75-3a.75.75 0 01.21-.38l8.61-8.61z"
+                stroke="currentColor"
+                strokeWidth="1.2"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+            </svg>
+          ) : null}
         </button>
         {!unidentified ? (
           <button

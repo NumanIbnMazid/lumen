@@ -100,6 +100,8 @@ function renderLine(
     speakers?: Speaker[];
     lineCount?: number;
     restrictToOwner?: boolean;
+    profiles?: Array<{ id: string; name: string }>;
+    initialApplyToWholeSpeaker?: boolean;
   } = {}
 ) {
   root = createRoot(host);
@@ -113,8 +115,11 @@ function renderLine(
         currentSpeakerId={'currentSpeakerId' in over ? (over.currentSpeakerId ?? null) : 's1'}
         anchorRect={RECT}
         speakers={over.speakers ?? [speaker('s1'), speaker('s2', { name: 'Rahim' })]}
-        voiceLibraryProfiles={[{ id: 'vp1', name: 'Mina' }]}
+        voiceLibraryProfiles={over.profiles ?? [{ id: 'vp1', name: 'Mina' }]}
         {...(over.lineCount !== undefined ? { lineCount: over.lineCount } : {})}
+        {...(over.initialApplyToWholeSpeaker !== undefined
+          ? { initialApplyToWholeSpeaker: over.initialApplyToWholeSpeaker }
+          : {})}
         {...(over.restrictToOwner !== undefined ? { restrictToOwner: over.restrictToOwner } : {})}
         onClose={() => {
           closed += 1;
@@ -152,6 +157,12 @@ async function toggleWholeSpeaker() {
     box.click();
     for (let i = 0; i < 8; i++) await Promise.resolve();
   });
+}
+
+function saveButton(): HTMLButtonElement | undefined {
+  return Array.from(document.querySelectorAll('button')).find(
+    (b) => b.getAttribute('aria-label') === 'Save name'
+  );
 }
 
 function alertBanner(): HTMLElement | null {
@@ -259,6 +270,30 @@ describe('SpeakerQuickPicker dispatch', () => {
         args: ['m1', 5_000, 9_000, { kind: 'new_name', displayName: 'Karim' }, undefined],
       },
     ]);
+  });
+
+  it('offers Save once a name is typed, and Save does what Enter does', async () => {
+    renderLine();
+    expect(saveButton()).toBeUndefined();
+    await type('   ');
+    expect(saveButton()).toBeUndefined();
+    await type('Karim');
+    await click(saveButton());
+    expect(calls).toEqual([
+      {
+        fn: 'applyLineAssignTarget',
+        args: ['m1', 5_000, 9_000, { kind: 'new_name', displayName: 'Karim' }, undefined],
+      },
+    ]);
+  });
+
+  it('still asks before Save renames every line of the speaker', async () => {
+    renderLine();
+    await toggleWholeSpeaker();
+    await type('Brand New Person');
+    await click(saveButton());
+    expect(calls).toEqual([]);
+    expect(alertBanner()?.textContent).toContain('Brand New Person');
   });
 
   it('cluster rename without collision saves the display name', async () => {
@@ -434,6 +469,37 @@ describe('SpeakerQuickPicker accessibility (LUM-0164 / W28 F7)', () => {
     expect(wholeSpeakerCheckbox()?.checked).toBe(false);
     await click(itemByLabel('Rahim'));
     expect(calls.map((c) => c.fn)).toEqual(['applyLineAssignTarget']);
+  });
+
+  // LUM-0302: naming a numbered voice nobody has named yet almost always means all of their
+  // lines, so the transcript opens the picker with that ticked; picking a person still asks.
+  it('can open with every line of the speaker selected, and still asks before moving them', async () => {
+    renderLine({ initialApplyToWholeSpeaker: true });
+    expect(wholeSpeakerCheckbox()?.checked).toBe(true);
+    await click(itemByLabel('Rahim'));
+    expect(calls).toEqual([]);
+    expect(alertBanner()?.textContent).toContain('every line from');
+  });
+
+  it('lists a library profile named like a speaker in this meeting only once', () => {
+    renderLine({
+      profiles: [
+        { id: 'vp1', name: 'Mina' },
+        { id: 'vp2', name: 'rahim ' },
+      ],
+    });
+    const labels = menuItems().map((item) => item.textContent?.trim().toLowerCase());
+    expect(labels.filter((label) => label === 'rahim')).toHaveLength(1);
+    expect(labels).toContain('mina');
+  });
+
+  it('scrolls the suggestions in a box that is not the fieldset', () => {
+    // A fieldset does not clip its own overflow, so the last names were drawn under
+    // "Mark unidentified". The scrolling box is a div around it.
+    renderLine();
+    const group = document.querySelector('fieldset[aria-label="Suggested speakers"]');
+    expect(group?.classList.contains('lumen-speaker-quick-options')).toBe(false);
+    expect(group?.parentElement?.classList.contains('lumen-speaker-quick-options')).toBe(true);
   });
 
   it('moves every line of the speaker when asked to, once confirmed', async () => {

@@ -66,6 +66,13 @@ type LineProps = {
    * single line can overlap another voice. See `LineAssignOwnerRestriction`.
    */
   restrictToOwner?: boolean;
+  /**
+   * Start with "Apply to every line" ticked. The transcript sets it when the
+   * line's speaker is a numbered voice with no name yet: naming "Speaker 3"
+   * almost always means all of their lines (LUM-0302). Picking an existing
+   * person still asks before it moves them all.
+   */
+  initialApplyToWholeSpeaker?: boolean;
 };
 
 export type SpeakerQuickPickerProps = ClusterProps | LineProps;
@@ -286,7 +293,15 @@ export function SpeakerQuickPicker(props: SpeakerQuickPickerProps) {
   useEffect(() => {
     return () => {
       const trigger = triggerRef.current;
+      // Only when focus went down with the panel. If it has already moved on —
+      // into the picker that replaces this one when another line is chosen, or
+      // to a control the reader tabbed to — pulling it back would strand it
+      // outside the open picker (LUM-0302 review).
+      const active = document.activeElement;
+      const focusWasLost =
+        active === null || active === document.body || active === document.documentElement;
       if (
+        focusWasLost &&
         trigger?.isConnected &&
         trigger !== document.body &&
         trigger !== document.documentElement
@@ -354,7 +369,9 @@ export function SpeakerQuickPicker(props: SpeakerQuickPickerProps) {
    * range-free `speaker_correct_lines`), and none exists — so the control stays
    * hidden there rather than being offered and failing.
    */
-  const [applyToWholeSpeaker, setApplyToWholeSpeaker] = useState(false);
+  const [applyToWholeSpeaker, setApplyToWholeSpeaker] = useState(
+    props.scope === 'line' && props.initialApplyToWholeSpeaker === true
+  );
   const wholeSpeakerAvailable = scope === 'line' && props.currentSpeakerId !== null;
   // How many visible rows this correction moves before the bulk box widens it.
   const lineCount = props.scope === 'line' ? Math.max(1, props.lineCount ?? 1) : 1;
@@ -435,8 +452,16 @@ export function SpeakerQuickPicker(props: SpeakerQuickPickerProps) {
           section: 'meeting' as const,
         };
       });
+    // A library profile named like a speaker already in this meeting is offered
+    // by that speaker above; listing it again made one person look like two
+    // choices (LUM-0302).
+    const meetingNames = new Set(
+      speakers
+        .map((s) => s.name?.trim().toLowerCase())
+        .filter((name): name is string => Boolean(name))
+    );
     const library: QuickOption[] = voiceLibraryProfiles
-      .filter((vp) => !linked.has(vp.id))
+      .filter((vp) => !linked.has(vp.id) && !meetingNames.has(vp.name.trim().toLowerCase()))
       .map((vp) => ({
         key: `vp-${vp.id}`,
         label: vp.name.trim() || 'Unnamed',
@@ -707,7 +732,7 @@ export function SpeakerQuickPicker(props: SpeakerQuickPickerProps) {
         }}
       >
         <p className="lumen-speaker-quick-picker-label">{menuLabel}</p>
-        <div className="px-2.5 pb-2">
+        <div className="flex items-center gap-1.5 px-2.5 pb-2">
           <input
             ref={inputRef}
             type="text"
@@ -715,7 +740,7 @@ export function SpeakerQuickPicker(props: SpeakerQuickPickerProps) {
             disabled={busy}
             placeholder={placeholder}
             aria-label={menuLabel}
-            className="glass-input glass-input-focus w-full rounded-md px-2.5 py-2 text-sm"
+            className="glass-input glass-input-focus min-w-0 flex-1 rounded-md px-2.5 py-2 text-sm"
             style={{
               color: 'var(--lumen-text-primary)',
               background: 'var(--lumen-input-fill)',
@@ -731,6 +756,24 @@ export function SpeakerQuickPicker(props: SpeakerQuickPickerProps) {
               if (e.key === 'Enter') void submitDraft();
             }}
           />
+          {/* Enter was the only way to keep a typed name, and nothing on screen
+              said so (LUM-0302). The button does exactly what Enter does. */}
+          {draft.trim() ? (
+            <button
+              type="button"
+              disabled={busy}
+              aria-label="Save name"
+              onClick={() => void submitDraft()}
+              className="shrink-0 rounded-md px-2.5 py-2 text-xs font-semibold disabled:opacity-50"
+              style={{
+                color: 'var(--lumen-on-accent-text)',
+                background:
+                  'linear-gradient(135deg, var(--lumen-accent-from), var(--lumen-accent-via) 52%, var(--lumen-accent-to))',
+              }}
+            >
+              Save
+            </button>
+          ) : null}
         </div>
 
         {wholeSpeakerAvailable ? (
@@ -804,32 +847,33 @@ export function SpeakerQuickPicker(props: SpeakerQuickPickerProps) {
         ) : null}
 
         {hasOptions ? (
-          <fieldset
-            className="lumen-speaker-quick-options m-0 min-w-0 border-0 p-0"
-            aria-label="Suggested speakers"
-          >
-            <OptionSection
-              // Cluster scope reassigns every line and folds the two speakers
-              // together (voice prints included) — say "merge" so the
-              // consequence is clear before the click.
-              title={scope === 'cluster' ? 'Merge into' : 'In this meeting'}
-              options={meetingOptions}
-              busy={busy}
-              onPick={requestTarget}
-            />
-            <OptionSection
-              title="Voice library"
-              options={libraryOptions}
-              busy={busy}
-              onPick={requestTarget}
-            />
-            <OptionSection
-              title="From the invite"
-              options={inviteOptions}
-              busy={busy}
-              onPick={requestTarget}
-            />
-          </fieldset>
+          // The list scrolls in a div: a fieldset does not clip its own overflow,
+          // so the last names were drawn under "Mark unidentified" (LUM-0302).
+          <div className="lumen-speaker-quick-options">
+            <fieldset className="m-0 min-w-0 border-0 p-0" aria-label="Suggested speakers">
+              <OptionSection
+                // Cluster scope reassigns every line and folds the two speakers
+                // together (voice prints included) — say "merge" so the
+                // consequence is clear before the click.
+                title={scope === 'cluster' ? 'Merge into' : 'In this meeting'}
+                options={meetingOptions}
+                busy={busy}
+                onPick={requestTarget}
+              />
+              <OptionSection
+                title="Voice library"
+                options={libraryOptions}
+                busy={busy}
+                onPick={requestTarget}
+              />
+              <OptionSection
+                title="From the invite"
+                options={inviteOptions}
+                busy={busy}
+                onPick={requestTarget}
+              />
+            </fieldset>
+          </div>
         ) : null}
 
         {scope === 'line' ? (
