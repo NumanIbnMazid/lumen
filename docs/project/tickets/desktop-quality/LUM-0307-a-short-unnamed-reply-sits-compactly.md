@@ -74,3 +74,19 @@ the reply stays honestly unnamed and can still be fixed by hand), LUM-0305's pre
 which that ticket left out of its own scope. Capabilities: no skill loaded (a presentation change in
 the established transcript components, under `.rules/lumen-theming.mdc`); an independent reviewer
 before merge.
+
+2026-09-30 — Implemented: `isBriefUnnamedReply` (`lib/transcriptParagraphs.ts`) marks a one-line
+paragraph with no owner at all whose text is at most two words and 24 characters; `TranscriptParagraph`
+then renders its heading for screen readers only (no control inside it) and adds
+`lumen-transcript-paragraph-row--brief-reply`, whose styles (`index.css`, theme tokens only) mute
+the line and draw a small dashed ? marker as decoration (empty alternative text). The streaming tail
+is left alone. Tests: the rule's edges (one and two words, three words, a long run of characters
+without spaces, empty, a named line, a named slice, a live waiting group, a reply between two named
+paragraphs), the component (quiet row, screen-reader heading, the line's own action kept, a
+three-word line keeps its heading) and CSS pins. Undo check: without the component change its test
+fails. Desktop suite 2033 passed, 76 skipped; typecheck and lint clean. Browser design-QA lane
+(Vite + dev bridge, the synthetic meeting with two QA-only unnamed replies given turn keys, as
+saved meetings have — a temporary mock patch, not committed; 960x640, Daybreak and Midnight): each
+reply took one 27 px row instead of a 59 px block, read "Unknown speaker" as its accessible name,
+showed the marker and muted text, and its change-speaker action appeared on hover and focus.
+Runbook Part III §1 (live speaker names) says how such a reply reads.
