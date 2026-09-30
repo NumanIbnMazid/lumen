@@ -406,6 +406,7 @@ fn row_anchored_attribution_replay() {
             "LUMEN_ROW_LIBRARY_Z_SETTLED",
             d.library_cohort_z_settled,
         ),
+        library_cohort_floor: env_f32("LUMEN_ROW_LIBRARY_Z_FLOOR", d.library_cohort_floor),
         neighbour_fill_gap_ms: std::env::var("LUMEN_ROW_FILL_GAP_MS")
             .ok()
             .and_then(|v| v.parse().ok())

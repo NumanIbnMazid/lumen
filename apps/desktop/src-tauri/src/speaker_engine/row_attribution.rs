@@ -247,6 +247,16 @@ pub const MIN_LIBRARY_SHARE_OF_BEST_BRIEF: f32 = 0.4;
 /// Rows a group needs before [`MIN_LIBRARY_SHARE_OF_BEST`] applies to it.
 pub const LIBRARY_SHARE_SETTLED_ROWS: usize = 4;
 
+/// Cohort z below which a library name the naming step refuses counts as refuted, and
+/// the refusal is kept on the group's rows as a veto the saved meeting's re-derivation
+/// respects (LUM-0300). Between it and the naming bar
+/// ([`super::gates::MIN_COHORT_Z_FOR_MATCH`]) a match is only unproven: correct
+/// one-line groups on the AMI meeting score 3.6–4.5, just above the bar, so a veto
+/// at the bar itself would cost real people the names of their short first lines.
+/// Every name of an absent person in the lab measurement scored 2.90 or less; the
+/// matcher's field replay put the names the audio refutes at 2.06 and 3.12.
+pub const LIBRARY_VETO_Z: f32 = 3.0;
+
 /// How far either side of an unowned row this pass will look for a neighbour
 /// that can answer for it.
 ///
@@ -361,6 +371,8 @@ pub struct Opts {
     /// The same for a group of [`super::gates::MIN_OBSERVATIONS_FOR_RELAXED_COHORT_Z`]
     /// rows or more.
     pub library_cohort_z_settled: f32,
+    /// Raw cosine a match needs before its cohort z counts. See [`library_match_z`].
+    pub library_cohort_floor: f32,
     pub neighbour_fill_gap_ms: i64,
     /// Let a decisive library match keep two voices apart. See
     /// [`decisive_profile`].
@@ -384,6 +396,7 @@ impl Default for Opts {
             library_share_of_best_brief: MIN_LIBRARY_SHARE_OF_BEST_BRIEF,
             library_cohort_z: super::gates::MIN_COHORT_Z_FOR_MATCH,
             library_cohort_z_settled: super::gates::MIN_COHORT_Z_FOR_WELL_EVIDENCED_MATCH,
+            library_cohort_floor: super::gates::MAX_ACOUSTIC_COSINE_FOR_DISTINCT,
             neighbour_fill_gap_ms: NEIGHBOUR_FILL_GAP_MS,
             library_separates: true,
         }
@@ -1323,8 +1336,9 @@ fn attribute_observed_rows_cancellable(
             // stranger's single line founds a group named after somebody who is not
             // in the meeting (LUM-0300). See [`library_match_z`].
             work.spend(library.len() + cohort.len())?;
-            if library_match_z(&o.embedding, score, winner, library, &person, cohort)
-                .is_some_and(|z| z < opts.library_cohort_z)
+            if score < opts.library_cohort_floor
+                || library_match_z(&o.embedding, score, winner, library, &person, cohort)
+                    .is_some_and(|z| z < opts.library_cohort_z)
             {
                 continue;
             }
@@ -1377,12 +1391,13 @@ fn attribute_observed_rows_cancellable(
     // 8.6% unnamed, where allowing reuse reaches 100%.
     let mut cluster_name_conflicts: BTreeMap<usize, std::collections::BTreeSet<String>> =
         BTreeMap::new();
-    // Groups the library naming step refused (LUM-0300) — for fitting a person far worse than
-    // that person's own group does, or no better than people they are not — with every
-    // enrolment of that person. Recorded as a rejection on their rows so a later saved-meeting
-    // pass cannot hand the same stored speaker back to them. A brief group refused by the brief
-    // share is recorded too, deliberately: the enrolled person's own short fragments measured at
-    // 0.43 or more of the best fit, so a group below 0.4 is somebody else.
+    // Groups the library naming step refused as somebody else (LUM-0300) — for fitting a person
+    // far worse than that person's own group does, or plainly less than people they are not (see
+    // [`LIBRARY_VETO_Z`]) — with every enrolment of that person. Recorded as a rejection on their
+    // rows so a later saved-meeting pass cannot hand the same stored speaker back to them. A
+    // brief group refused by the brief share is recorded too, deliberately: the enrolled person's
+    // own short fragments measured at 0.43 or more of the best fit, so a group below 0.4 is
+    // somebody else.
     let mut refused_names: BTreeMap<usize, Vec<String>> = BTreeMap::new();
     if !library.is_empty() && cluster_count > 0 {
         // How well the best group in this meeting fits each enrolled PERSON (every enrolment
@@ -1401,6 +1416,8 @@ fn attribute_observed_rows_cancellable(
             }
         }
         let mut cluster_named: BTreeMap<usize, (String, f32)> = BTreeMap::new();
+        // Groups refused only for not standing out, with the name they fit (see above).
+        let mut contested: BTreeMap<usize, String> = BTreeMap::new();
         for (c, centroid) in centroids.iter().enumerate() {
             work.spend(0)?;
             if centroid.is_empty() {
@@ -1459,16 +1476,33 @@ fn attribute_observed_rows_cancellable(
             } else {
                 opts.library_cohort_z
             };
-            let stands_out = library_match_z(centroid, score, winner, library, &person, cohort)
-                .is_none_or(|z| z >= bar);
-            if score < share * best_fit[person[winner]] || !stands_out {
-                let enrolments = library
-                    .iter()
-                    .enumerate()
-                    .filter(|&(q, _)| person[q] == person[winner])
-                    .map(|(_, (id, _))| id.clone())
-                    .collect();
-                refused_names.insert(c, enrolments);
+            let z = library_match_z(centroid, score, winner, library, &person, cohort);
+            let stands_out = score >= opts.library_cohort_floor && z.is_none_or(|z| z >= bar);
+            let fits_share = score >= share * best_fit[person[winner]];
+            if !fits_share || !stands_out {
+                // Kept on the rows as a refusal — a veto a later re-derivation of the saved
+                // meeting respects — only when the name is refuted: another group is this
+                // person, or this voice is plainly somebody else. A match that merely fell
+                // short of the bar is not evidence against the person. See [`LIBRARY_VETO_Z`].
+                let refuted = !fits_share
+                    || score < opts.library_cohort_floor
+                    || z.is_some_and(|z| z < LIBRARY_VETO_Z);
+                if refuted {
+                    let enrolments = library
+                        .iter()
+                        .enumerate()
+                        .filter(|&(q, _)| person[q] == person[winner])
+                        .map(|(_, (id, _))| id.clone())
+                        .collect();
+                    refused_names.insert(c, enrolments);
+                }
+                // Refused only for not standing out, the group still claims the name for
+                // the overlap rule below: two groups heard at the same moment that both fit
+                // this person lose the name together, and refusing the weaker one must not
+                // hand the name to the stronger (LUM-0300 review).
+                if fits_share {
+                    contested.insert(c, library[winner].0.clone());
+                }
                 continue;
             }
             cluster_named.insert(c, (library[winner].0.clone(), score));
@@ -1494,7 +1528,11 @@ fn attribute_observed_rows_cancellable(
             let Some(c) = a.cluster else {
                 continue;
             };
-            let Some((profile, _)) = cluster_named.get(&c) else {
+            let Some(profile) = cluster_named
+                .get(&c)
+                .map(|(profile, _)| profile)
+                .or_else(|| contested.get(&c))
+            else {
                 continue;
             };
             for (j, b) in verdicts.iter().enumerate().skip(i + 1) {
@@ -1506,7 +1544,9 @@ fn attribute_observed_rows_cancellable(
                 };
                 if cluster_named
                     .get(&other)
-                    .is_some_and(|(name, _)| name == profile)
+                    .map(|(name, _)| name)
+                    .or_else(|| contested.get(&other))
+                    .is_some_and(|name| name == profile)
                 {
                     cluster_name_conflicts
                         .entry(c)
@@ -1742,10 +1782,6 @@ fn decisive_profile(embedding: &[f32], library: &[LibraryProfile], opts: Opts) -
     (score - rival >= opts.library_margin).then_some(winner)
 }
 
-/// For each library profile, one index shared by every enrolment of the same
-/// voice: profiles at or above [`DUPLICATE_PROFILE_COSINE`] to each other,
-/// transitively. The naming step already treats such a runner-up as the same
-/// person; this lets the library's separations agree with it.
 /// How far a library match stands above what the same voice scores against
 /// people it is not, in standard deviations: the cohort z the voice-library
 /// matcher already names by ([`super::gates::cohort_normalised_match`]).
@@ -1755,7 +1791,7 @@ fn decisive_profile(embedding: &[f32], library: &[LibraryProfile], opts: Opts) -
 /// the rest of the library or the meeting. None of them can refuse a stranger
 /// when the enrolled person is not in the meeting and no other profile
 /// competes: the stranger's group is then the profile's best fit with no rival,
-/// and only 0.25 of raw cosine stands in the way (LUM-0300). Most enrolled
+/// and only 0.25 of raw cosine stood in the way (LUM-0300). Most enrolled
 /// people are absent from any given meeting.
 ///
 /// The impostors are every other enrolled person, padded with the reference
@@ -1765,9 +1801,14 @@ fn decisive_profile(embedding: &[f32], library: &[LibraryProfile], opts: Opts) -
 /// scores high against all of them, so a middling match to one profile does not
 /// stand out, while the enrolled person's own voice does.
 ///
-/// `None` when no cohort can be formed (a reference set from another model and
-/// fewer than [`super::gates::MIN_COHORT_FOR_NORMALISED_MATCH`] other people):
-/// the other checks then decide alone, as before.
+/// Like the matcher, a raw cosine under [`Opts::library_cohort_floor`] is refused
+/// whatever its z: a tight cohort can make a meaningless cosine look like a large z.
+///
+/// `None` when no cohort can be formed — fewer than
+/// [`super::gates::MIN_COHORT_FOR_NORMALISED_MATCH`] other people and no reference
+/// set for the embedding model in use. That does not happen in production, where
+/// the reference set is built for the shipped model; the other checks would then
+/// decide alone (the matcher itself falls back to a fixed cosine floor).
 fn library_match_z(
     embedding: &[f32],
     score: f32,
@@ -1796,6 +1837,10 @@ fn library_match_z(
     super::gates::cohort_z_score(score, &impostors)
 }
 
+/// For each library profile, one index shared by every enrolment of the same
+/// voice: profiles at or above [`DUPLICATE_PROFILE_COSINE`] to each other,
+/// transitively. The naming step already treats such a runner-up as the same
+/// person; this lets the library's separations agree with it.
 fn duplicate_profile_groups(library: &[LibraryProfile]) -> Vec<usize> {
     fn root(parent: &mut [usize], mut p: usize) -> usize {
         while parent[p] != p {

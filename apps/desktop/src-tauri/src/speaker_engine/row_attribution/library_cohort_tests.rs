@@ -195,3 +195,201 @@ fn a_strangers_single_line_is_not_vouched_for_by_an_absent_persons_profile() {
 }
 
 const MIN_COHORT_Z_FOR_TEST: f32 = crate::speaker_engine::gates::MIN_COHORT_Z_FOR_MATCH;
+
+/// A voice fitting `p` at `fit` and five other enrolled people at the fixed fits below:
+/// against those five, the match's cohort z is `(fit - 0.18) / 0.0927`.
+fn against_five(p: &[f32], others: &[Vec<f32>], fit: f32, spare: usize) -> Vec<f32> {
+    const FITS: [f32; 5] = [0.05, 0.10, 0.20, 0.25, 0.30];
+    let mut v: Vec<f32> = p.iter().map(|x| x * fit).collect();
+    for (other, f) in others.iter().zip(FITS) {
+        for (a, o) in v.iter_mut().zip(other) {
+            *a += f * o;
+        }
+    }
+    let used: f32 = fit * fit + FITS.iter().map(|f| f * f).sum::<f32>();
+    v[spare] = (1.0 - used).sqrt();
+    v
+}
+
+/// P plus five other enrolled people, so the comparison is the library itself.
+fn six_people() -> (Vec<LibraryProfile>, Vec<Vec<f32>>) {
+    let others: Vec<Vec<f32>> = (1..=5).map(axis).collect();
+    let mut library = vec![("profile-p".to_string(), axis(0))];
+    library.extend(
+        others
+            .iter()
+            .enumerate()
+            .map(|(i, v)| (format!("profile-{i}"), v.clone())),
+    );
+    (library, others)
+}
+
+fn z_of(voice: &[f32], library: &[LibraryProfile]) -> f32 {
+    let person: Vec<usize> = (0..library.len()).collect();
+    library_match_z(
+        voice,
+        cosine(voice, &library[0].1),
+        0,
+        library,
+        &person,
+        references(),
+    )
+    .unwrap()
+}
+
+/// `count` rows of `voice`, then `count` rows of an unrelated voice.
+fn rows_of(voice: &[f32], count: usize) -> (Vec<AttributionRow>, Vec<Observed>) {
+    let other = axis(40);
+    let voices: Vec<&[f32]> = (0..count * 2)
+        .map(|i| if i < count { voice } else { other.as_slice() })
+        .collect();
+    let rows = (0..voices.len())
+        .map(|i| row(i, i as i64 * 4_000, i as i64 * 4_000 + 3_000))
+        .collect();
+    let observed = voices
+        .iter()
+        .enumerate()
+        .map(|(i, v)| observation(i, v.to_vec(), 48_000))
+        .collect();
+    (rows, observed)
+}
+
+#[test]
+fn a_match_just_short_of_the_bar_is_refused_but_not_held_against_the_person() {
+    // z 3.25: under the bar, so no name — but not refuted, so no veto for the saved pass.
+    let (library, others) = six_people();
+    let voice = against_five(&axis(0), &others, 0.18 + 3.25 * 0.0927, 10);
+    let z = z_of(&voice, &library);
+    assert!(
+        z > LIBRARY_VETO_Z && z < MIN_COHORT_Z_FOR_TEST,
+        "premise: z {z:.2}"
+    );
+    let (rows, observed) = rows_of(&voice, 5);
+    let verdicts = attribute_observed_rows(&rows, &library, Opts::default(), &observed);
+    for verdict in verdicts.iter().take(5) {
+        assert_eq!(verdict.speaker, None);
+        assert!(!verdict
+            .rejected_profile_ids
+            .contains(&"profile-p".to_string()));
+    }
+}
+
+#[test]
+fn a_match_clearly_over_the_bar_is_named() {
+    let (library, others) = six_people();
+    let voice = against_five(&axis(0), &others, 0.18 + 4.0 * 0.0927, 10);
+    let z = z_of(&voice, &library);
+    assert!(z > MIN_COHORT_Z_FOR_TEST && z < 4.5, "premise: z {z:.2}");
+    let (rows, observed) = rows_of(&voice, 5);
+    let verdicts = attribute_observed_rows(&rows, &library, Opts::default(), &observed);
+    assert!(verdicts
+        .iter()
+        .take(5)
+        .all(|v| v.speaker.as_deref() == Some("profile-p")));
+}
+
+#[test]
+fn a_well_heard_group_is_held_to_the_relaxed_bar() {
+    // z 3.4: named once the group has ten rows (bar 3.3), not with nine (bar 3.5).
+    let (library, others) = six_people();
+    let voice = against_five(&axis(0), &others, 0.18 + 3.4 * 0.0927, 10);
+    let z = z_of(&voice, &library);
+    assert!(z > 3.3 && z < MIN_COHORT_Z_FOR_TEST, "premise: z {z:.2}");
+    for (count, named) in [(10, true), (9, false)] {
+        let (rows, observed) = rows_of(&voice, count);
+        let verdicts = attribute_observed_rows(&rows, &library, Opts::default(), &observed);
+        assert!(
+            verdicts
+                .iter()
+                .take(count)
+                .all(|v| v.speaker.is_some() == named),
+            "{count} rows"
+        );
+    }
+}
+
+#[test]
+fn an_enrolled_reference_voice_is_not_counted_among_the_people_it_is_not() {
+    // The bundled reference voices include LibriSpeech readers who may be enrolled. Their own
+    // reference must leave the comparison, or their own voice is judged against itself.
+    let refs = references();
+    let without = |v: &[f32]| {
+        let all: Vec<f32> = refs.iter().map(|r| cosine(v, r)).collect();
+        crate::speaker_engine::gates::cohort_z_score(1.0, &all).unwrap()
+    };
+    let profile: Vec<f32> = refs
+        .iter()
+        .map(|r| r.to_vec())
+        .min_by(|a, b| without(a).total_cmp(&without(b)))
+        .unwrap();
+    assert!(without(&profile) < MIN_COHORT_Z_FOR_TEST, "premise");
+    let library = vec![("profile-r".to_string(), profile.clone())];
+    let (rows, observed) = meeting(&profile, &axis(2));
+    let verdicts = attribute_observed_rows(&rows, &library, Opts::default(), &observed);
+    assert!(verdicts
+        .iter()
+        .step_by(2)
+        .all(|v| v.speaker.as_deref() == Some("profile-r")));
+}
+
+#[test]
+fn a_second_enrolment_of_the_same_person_is_not_an_impostor() {
+    let (mut library, _) = six_people();
+    library.push((
+        "profile-p-again".to_string(),
+        blend(&axis(0), 0.95, &axis(9)),
+    ));
+    let (rows, observed) = meeting(&axis(0), &axis(20));
+    let verdicts = attribute_observed_rows(&rows, &library, Opts::default(), &observed);
+    assert!(verdicts.iter().step_by(2).all(|v| v
+        .speaker
+        .as_deref()
+        .is_some_and(|name| name.starts_with("profile-p"))));
+}
+
+#[test]
+fn a_faint_match_is_refused_however_far_it_stands_out() {
+    // Cosine 0.28 to the only profile: over the old 0.25 floor, far above every reference
+    // voice, but under the matcher's 0.30 — a tight comparison can make any cosine look big.
+    let profile = axis(0);
+    let voice = blend(&profile, 0.28, &axis(50));
+    let library = vec![("profile-p".to_string(), profile)];
+    let (rows, observed) = meeting(&voice, &axis(2));
+    let verdicts = attribute_observed_rows(&rows, &library, Opts::default(), &observed);
+    assert!(verdicts.iter().step_by(2).all(|v| v.speaker.is_none()));
+    let unguarded = attribute_observed_rows(
+        &rows,
+        &library,
+        Opts {
+            library_cohort_floor: 0.0,
+            ..Opts::default()
+        },
+        &observed,
+    );
+    assert!(unguarded
+        .iter()
+        .step_by(2)
+        .all(|v| v.speaker.as_deref() == Some("profile-p")));
+}
+
+#[test]
+fn two_groups_heard_at_once_that_fit_one_person_both_lose_the_name() {
+    // X stands out (z 4.0), Y does not (z 3.25). Their lines overlap in time, so they are
+    // two people; both fit P, so neither may take P's name. Refusing Y alone would hand P's
+    // name to X.
+    let (library, others) = six_people();
+    let x = against_five(&axis(0), &others, 0.18 + 4.0 * 0.0927, 10);
+    let y = against_five(&axis(0), &others, 0.18 + 3.25 * 0.0927, 11);
+    let mut rows = Vec::new();
+    let mut observed = Vec::new();
+    for i in 0..5 {
+        let t = i as i64 * 6_000;
+        rows.push(row(2 * i, t, t + 3_000));
+        observed.push(observation(2 * i, x.clone(), 48_000));
+        rows.push(row(2 * i + 1, t + 1_500, t + 4_500));
+        observed.push(observation(2 * i + 1, y.clone(), 48_000));
+    }
+    let verdicts = attribute_observed_rows(&rows, &library, Opts::default(), &observed);
+    assert_ne!(verdicts[0].cluster, verdicts[1].cluster, "two groups");
+    assert!(verdicts.iter().all(|v| v.speaker.is_none()));
+}

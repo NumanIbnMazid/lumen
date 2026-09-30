@@ -28,6 +28,7 @@
 //! LUMEN_LRA_LIBRARY_SHARE_BRIEF=… override Opts::library_share_of_best_brief
 //! LUMEN_LRA_LIBRARY_Z=…    override Opts::library_cohort_z (-inf disables it)
 //! LUMEN_LRA_LIBRARY_Z_SETTLED=… override Opts::library_cohort_z_settled
+//! LUMEN_LRA_LIBRARY_Z_FLOOR=… override Opts::library_cohort_floor (0 disables it)
 //! LUMEN_LRA_DUMP=…        write the final rows, speakers and per-row history
 //! LUMEN_LRA_FIRST_PASSES=… agreeing passes before a row first shows a speaker
 //! LUMEN_LRA_CHANGE_PASSES=… agreeing passes before a shown speaker changes
@@ -863,6 +864,10 @@ fn live_row_attribution_replay() {
         library_cohort_z_settled: env("LUMEN_LRA_LIBRARY_Z_SETTLED")
             .map_or(Opts::default().library_cohort_z_settled, |v| {
                 v.parse().expect("LUMEN_LRA_LIBRARY_Z_SETTLED")
+            }),
+        library_cohort_floor: env("LUMEN_LRA_LIBRARY_Z_FLOOR")
+            .map_or(Opts::default().library_cohort_floor, |v| {
+                v.parse().expect("LUMEN_LRA_LIBRARY_Z_FLOOR")
             }),
         ..Opts::default()
     };
