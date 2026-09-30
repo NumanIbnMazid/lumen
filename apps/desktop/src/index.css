@@ -990,14 +990,18 @@ textarea:focus-visible,
 }
 
 .lumen-transcript-paragraph-row--brief-reply .lumen-transcript-paragraph-line-text::before {
+  /* The plain form first: a WebKit older than Safari 17.4 drops the whole
+   * declaration with alternative text, and the marker is the only visible sign
+   * the line has no speaker. There it may be read out as "question mark". */
+  content: "?";
   content: "?" / "";
   display: inline-block;
   min-width: 1.15em;
   margin-right: 0.35em;
   padding: 0 0.2em;
-  border: 1px dashed var(--lumen-glass-border-strong);
+  border: 1px dashed currentColor;
   border-radius: 9999px;
-  color: var(--lumen-text-muted);
+  color: var(--lumen-text-secondary);
   font-size: 0.72em;
   line-height: 1.35;
   text-align: center;

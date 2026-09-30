@@ -2,7 +2,7 @@
 import { readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { act } from 'react';
+import { act, createRef } from 'react';
 import { type Root, createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { type Sentence, speakerColor } from '../lib/transcript.js';
@@ -600,9 +600,41 @@ describe('a short unnamed reply (LUM-0307)', () => {
     );
   });
 
-  it('styles the reply quietly, with a marker that is not read out', () => {
+  it('leaves the streaming tail alone, so a line never changes shape while its words arrive', () => {
+    const [paragraph] = projectTranscriptParagraphs([unnamed('tail', 'Yes.', 3_000)]);
+    if (!paragraph) throw new Error('no paragraph');
+    act(() => {
+      root.render(
+        <TranscriptParagraph
+          paragraph={paragraph}
+          getLineProps={({ sentence: row }) => ({
+            sentence: row,
+            speakerName: 'Unknown speaker',
+            color: speakerColor(null, []),
+            order: [],
+            displayMs: row.startMs,
+            formatTime: () => '00:03',
+            isLatest: true,
+            isSpeakingNow: true,
+            isLiveTail: true,
+            liveTextRef: createRef<HTMLSpanElement>(),
+            speakerCorrection: correction,
+          })}
+        />
+      );
+    });
+    expect(
+      container
+        .querySelector('article')
+        ?.classList.contains('lumen-transcript-paragraph-row--brief-reply')
+    ).toBe(false);
+  });
+
+  it('styles the reply quietly, with a marker that is not read out but stays visible', () => {
+    // The plain form first, for WebKit before Safari 17.4, which drops the
+    // declaration with alternative text; the marker in the secondary text colour.
     expect(INDEX_CSS).toMatch(
-      /\.lumen-transcript-paragraph-row--brief-reply \.lumen-transcript-paragraph-line-text::before \{[^}]*content: "\?" \/ "";/
+      /\.lumen-transcript-paragraph-row--brief-reply \.lumen-transcript-paragraph-line-text::before \{[^}]*content: "\?";\s*content: "\?" \/ "";[^}]*border: 1px dashed currentColor;[^}]*color: var\(--lumen-text-secondary\)/
     );
     expect(INDEX_CSS).toMatch(
       /\.lumen-transcript-paragraph-row--brief-reply \.lumen-transcript-paragraph-line-text \{[^}]*color: var\(--lumen-text-secondary\)/

@@ -192,9 +192,11 @@ describe('paragraph continuation (LUM-0192 paragraph lane)', () => {
    * `stepSpeakerContinuation`/`markSpeakerContinuations` — never re-derive it.
    */
   it("marks only the paragraph whose first sentence's continuesSpeaker flag is set, without moving any paragraph boundary", () => {
+    // Three words, so the unattributed row keeps its own heading: after a brief
+    // reply (one or two words) the speaker's name is printed again (LUM-0307).
     const rows = [
       line('a', 'cluster-a', 1),
-      line('unknown', null, 2),
+      line('unknown', null, 2, { text: 'Some unattributed words.' }),
       line('c', 'cluster-a', 3, { continuesSpeaker: true }),
     ];
 
@@ -220,7 +222,11 @@ describe('paragraph continuation (LUM-0192 paragraph lane)', () => {
     // projection trusts whatever it is handed.
     const rows: Sentence[] = [
       line('a', 'cluster-a', 1, { startMs: 0, endMs: 2_000 }),
-      line('unknown', null, 2, { startMs: 2_200, endMs: 2_400 }),
+      line('unknown', null, 2, {
+        startMs: 2_200,
+        endMs: 2_400,
+        text: 'Some unattributed words.',
+      }),
       line('c', 'cluster-a', 3, { startMs: 2_600, endMs: 4_000 }),
     ];
 
@@ -230,6 +236,17 @@ describe('paragraph continuation (LUM-0192 paragraph lane)', () => {
     expect(paragraphs[0]?.isContinuation).toBe(false);
     expect(paragraphs[1]?.isContinuation).toBe(false);
     expect(paragraphs[2]?.isContinuation).toBe(true);
+  });
+
+  it('prints the speaker again after a brief unnamed reply, which sits in one quiet row (LUM-0307)', () => {
+    const rows: Sentence[] = [
+      line('a', 'cluster-a', 1, { startMs: 0, endMs: 2_000 }),
+      line('reply', null, 2, { startMs: 2_200, endMs: 2_400, text: 'Thank you.' }),
+      line('c', 'cluster-a', 3, { startMs: 2_600, endMs: 4_000 }),
+    ];
+    const paragraphs = projectTranscriptParagraphs(markSpeakerContinuations(rows));
+    expect(paragraphs.map((paragraph) => paragraph.isContinuation)).toEqual([false, false, false]);
+    expect(paragraphs[1] && isBriefUnnamedReply(paragraphs[1])).toBe(true);
   });
 
   it('never marks a continuation when a genuinely different speaker returns after the gap', () => {
@@ -352,16 +369,25 @@ describe('a short unnamed reply (LUM-0307)', () => {
     line('r', null, 1, { text, ...overrides });
 
   it('is one or two words that nobody was found for', () => {
-    for (const text of ['Yes.', ' Thank you. ', 'Go ahead.', 'Mm-hmm.']) {
+    for (const text of [
+      'Yes.',
+      ' Thank you. ',
+      'Go ahead.',
+      'Mm-hmm.',
+      'Absolutely.',
+      'ありがとう',
+    ]) {
       const paragraph = alone(reply(text));
       expect(paragraph && isBriefUnnamedReply(paragraph), text).toBe(true);
     }
   });
 
-  it('is not three words, a long run of characters, or empty', () => {
+  it('is not three words (counted as a reader would, in any script), long, or empty', () => {
     for (const text of [
       'Yes, go ahead.',
+      '明日の会議で詳しく説明します。',
       'はい、承知しました。明日の会議で詳しく説明します。',
+      '...',
       '   ',
     ]) {
       const paragraph = alone(reply(text));

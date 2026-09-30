@@ -90,3 +90,15 @@ saved meetings have — a temporary mock patch, not committed; 960x640, Daybreak
 reply took one 27 px row instead of a 59 px block, read "Unknown speaker" as its accessible name,
 showed the marker and muted text, and its change-speaker action appeared on hover and focus.
 Runbook Part III §1 (live speaker names) says how such a reply reads.
+
+2026-09-30 — Review (findings/reviewer-pr463-20260930.md): changes required, all taken. The ? marker
+was too faint (2.99:1 in Daybreak, its ring ~1.2:1) and would vanish on WebKit before Safari 17.4;
+it now uses the secondary text colour for the glyph and its dashed ring (measured by the reviewer
+at 5.0–9.8:1 across the four themes), with a plain `content: "?"` first for older WebKit. A speaker
+who talks again right after a brief reply has their name printed again (the paragraph after it is
+no longer a continuation), so the reply cannot read as their own line. Words are counted with the
+platform's word segmentation (`Intl.Segmenter`), so a sentence in a script without spaces is not
+one word. The streaming-tail guard is tested. Runbook wording matches the screen and notes the live
+collapse about 3 s after a reply appears. Undo checks: the continuation rule and the tail guard each
+fail a test when removed. Desktop suite 2035 passed, 76 skipped. Browser lane (QA-only mock patch,
+not committed): the reprinted name and the stronger marker in both themes.

@@ -138,7 +138,14 @@ export function projectTranscriptParagraphsWithWork(
     paragraphs.push({
       key: `transcript-paragraph-${line.key}`,
       canonicalOwnerKey: owner,
-      isContinuation: !awaiting && owner !== null && sentence.continuesSpeaker === true,
+      // A speaker who resumes after a brief unnamed reply prints their name again:
+      // the reply sits in one quiet row (LUM-0307), and without the name the reply
+      // would read as a line of their own block.
+      isContinuation:
+        !awaiting &&
+        owner !== null &&
+        sentence.continuesSpeaker === true &&
+        !(previous !== undefined && isBriefUnnamedReply(previous)),
       lines: [line],
     });
     appendedLines += 1;
@@ -162,23 +169,42 @@ export function projectTranscriptParagraphs(
 const BRIEF_REPLY_MAX_WORDS = 2;
 const BRIEF_REPLY_MAX_CHARS = 24;
 
+let wordSegmenter: Intl.Segmenter | null | undefined;
+
+/**
+ * Words as a reader counts them. Splitting on spaces would count a sentence in
+ * a script written without them (Japanese, Chinese, Thai) as one word, so the
+ * platform's word segmentation is used where it exists.
+ */
+function wordCount(text: string): number {
+  if (wordSegmenter === undefined) {
+    wordSegmenter =
+      typeof Intl !== 'undefined' && typeof Intl.Segmenter === 'function'
+        ? new Intl.Segmenter(undefined, { granularity: 'word' })
+        : null;
+  }
+  if (!wordSegmenter) return text.split(/\s+/).filter(Boolean).length;
+  let words = 0;
+  for (const segment of wordSegmenter.segment(text)) {
+    if (segment.isWordLike) words += 1;
+  }
+  return words;
+}
+
 /**
  * A reply of one or two words that nobody was found for ("Yes.", "Thank you.")
  * sits in one quiet row instead of under its own "Unknown speaker" heading
  * (LUM-0307, the owner's decision until LUM-0305 names such replies). Only a
  * paragraph of that one line with no owner at all qualifies: a line with any
  * named slice, a group of lines still waiting for a speaker, and a longer line
- * keep their heading. The character cap keeps a sentence in a script written
- * without spaces from counting as one word.
+ * keep their heading.
  */
 export function isBriefUnnamedReply(paragraph: TranscriptParagraphViewModel): boolean {
   const only = paragraph.lines.length === 1 ? paragraph.lines[0]?.sentence : undefined;
   if (!only || paragraph.canonicalOwnerKey !== null || only.speakerId !== null) return false;
   if (only.ownershipSpans?.some((span) => span.speakerId !== null)) return false;
   const text = only.text.trim();
-  return (
-    text.length > 0 &&
-    text.length <= BRIEF_REPLY_MAX_CHARS &&
-    text.split(/\s+/).length <= BRIEF_REPLY_MAX_WORDS
-  );
+  if (text.length === 0 || text.length > BRIEF_REPLY_MAX_CHARS) return false;
+  const words = wordCount(text);
+  return words > 0 && words <= BRIEF_REPLY_MAX_WORDS;
 }
