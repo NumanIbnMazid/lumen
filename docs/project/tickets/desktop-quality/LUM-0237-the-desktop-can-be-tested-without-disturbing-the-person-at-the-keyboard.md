@@ -109,3 +109,12 @@ z-order. The only remaining focus thief is the app itself.
   Pulse orders above other windows without focus and that the "Open Recording Window"
   affordance is misleading in this lane. Review verified clean: guard composition, release
   unreachability, and byte-equivalent behavior when the mode is off.
+
+2026-09-30 — Fronting the background instance by pid moved from System Events to Accessibility
+(`scripts/agents/native-lane/front-pid.swift`: `who` prints the frontmost pid, `front <pid>` fronts one
+through the target's own accessibility element). Measured on this host: `osascript … System Events …
+set frontmost` needs an Automation grant the terminal does not hold, so it waited two minutes, failed
+with -1712, and may have flashed a consent prompt. A fully covered window also stops painting in
+WKWebView (its fade-in never runs), so window-id screenshots came out blank while the accessibility
+tree showed every control; fronting the replay pid while the Mac was idle, then restoring the
+previous front pid, fixed that. Runbook Part III §1 and Part IV §3 updated.
