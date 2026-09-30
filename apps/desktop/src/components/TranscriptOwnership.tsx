@@ -52,7 +52,10 @@ export function TranscriptOwnershipControls({
   // what a chip row would repeat ("Unknown speaker · 00:04" under
   // "Unknown speaker 00:04", LUM-0294). Slices stay reachable for correction.
   const compact = compactUniform && hasUniformSpeaker(sentence);
-  if (compact && !correction) return null;
+  // A line of one slice has no part to correct apart from the whole line, and
+  // the line's own speaker control already changes that. Offering it anyway put
+  // "Correct a part" under every saved line (LUM-0302).
+  if (compact && (!correction || sentence.ownershipSpans.length < 2)) return null;
   const toggle = compact ? (
     <button
       type="button"

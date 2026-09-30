@@ -1643,8 +1643,10 @@ The simulator uses synthetic content and 12 synthetic speaker IDs. Use it for:
 
 Check a known speaker whose sentence arrives in several final chunks. The
 shared paragraph renderer must show continuous sentence text under one speaker
-heading, without repeated name/time chips. **Correct a part** reveals the
-original source slices for precise speaker correction. Selecting a slice must
+heading, without repeated name/time chips. On a line built from two or more
+source slices, **Correct a part** reveals those slices for precise speaker
+correction. A line of one slice does not offer it: its speaker control already
+changes the whole line (LUM-0302). Selecting a slice must
 target its own time interval and speaker, including after several sources have
 become one reading line. Different acoustic IDs, unknown words and mixed speech
 remain boundaries; a shared display name or profile does not prove one voice.

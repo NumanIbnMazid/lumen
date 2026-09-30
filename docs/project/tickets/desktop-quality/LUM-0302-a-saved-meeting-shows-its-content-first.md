@@ -127,3 +127,9 @@ read the same way. Considered and left for later: moving the first line's time o
 header row (it changes how multi-line paragraphs are built) and the colon after a speaker's name.
 Found, not changed: a wrapped line's second row starts 12px left of its first (the text begins
 with a separator space; present before this change).
+2026-09-30 — Phase 2, after a check in the real macOS window (native lane, background replay build,
+a synthetic five-voice meeting): every saved line had a "Correct a part" link under it, nearly
+doubling the transcript's height. Every line of that meeting is one slice, so the link offered
+nothing the line's own change-speaker button does not. It now appears only on a line built from two
+or more slices, where one part may belong to someone else. The browser lane never showed it because
+its synthetic transcript carries no slices.

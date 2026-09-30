@@ -104,6 +104,15 @@ describe('modern attributed speech reads as speaker turns', () => {
     );
   });
 
+  it('offers no part to correct on a line of one slice, only the line itself', () => {
+    render([source('one', 'We can review the proposal.', 0)]);
+    expect(host.querySelector('[aria-label="Correct part of this turn"]')).toBeNull();
+    expect(host.textContent).not.toContain('Correct a part');
+    expect(
+      host.querySelector('[aria-label^="Example speaker. Change speaker for transcript line 1"]')
+    ).not.toBeNull();
+  });
+
   it('keeps different identities separate even when they share a display name', () => {
     render([source('one', 'First voice', 0), source('two', 'another voice.', 1000, 'voice-b')]);
     expect(host.querySelectorAll('article')).toHaveLength(2);
