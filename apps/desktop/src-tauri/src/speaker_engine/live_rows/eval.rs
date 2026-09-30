@@ -29,6 +29,8 @@
 //! LUMEN_LRA_LIBRARY_Z=…    override Opts::library_cohort_z (-inf disables it)
 //! LUMEN_LRA_LIBRARY_Z_SETTLED=… override Opts::library_cohort_z_settled
 //! LUMEN_LRA_LIBRARY_Z_FLOOR=… override Opts::library_cohort_floor (0 disables it)
+//! LUMEN_LRA_EMBEDDER_MODEL=… a candidate embedding model (.onnx, 256 dims) to replay with
+//! LUMEN_LRA_COHORT_DIR=…  the LibriSpeech fixtures its reference cohort is rebuilt from
 //! LUMEN_LRA_JITTER_MS=…   move every row edge by up to ± this many ms (default 0)
 //! LUMEN_LRA_JITTER_SEED=… seed for that movement, so a cut is repeatable (default 1)
 //! LUMEN_LRA_DUMP=…        write the final rows, speakers and per-row history
@@ -211,6 +213,35 @@ pub(super) fn load_capture_rows(path: &Path) -> Vec<ReplayRow> {
         .collect();
     rows.sort_by_key(|r| (r.arrival_ms, r.start_ms));
     rows
+}
+
+/// A reference cohort in `emb`'s space, built by the shipped cohort's own recipe
+/// (`library_recognition::generate_reference_cohort`): the first sixteen
+/// committed LibriSpeech excerpts, each embedded from the first half of its
+/// audio, capped at the embedder's longest input.
+fn cohort_from_fixtures(emb: &SpeakerEmbedder, dir: &Path) -> Vec<Vec<f32>> {
+    use crate::speaker_engine::embedder::{MAX_EMBED_SAMPLES, MIN_EMBED_SAMPLES};
+    let mut wavs: Vec<_> = std::fs::read_dir(dir)
+        .expect("cohort fixtures")
+        .filter_map(|entry| entry.ok().map(|e| e.path()))
+        .filter(|path| path.extension().is_some_and(|ext| ext == "wav"))
+        .collect();
+    wavs.sort();
+    wavs.iter()
+        .take(16)
+        .filter_map(|wav| {
+            let pcm = crate::speaker_engine::der_eval::load_16k(wav).expect("fixture wav");
+            let half = &pcm[..pcm.len() / 2];
+            let take = half.len().min(MAX_EMBED_SAMPLES);
+            if take < MIN_EMBED_SAMPLES {
+                return None;
+            }
+            let mut v = emb.embed_turn_16k(&half[..take]).ok().flatten()?;
+            let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+            v.iter_mut().for_each(|x| *x /= norm);
+            Some(v)
+        })
+        .collect()
 }
 
 /// Moves every row edge by up to `±max_ms`, from a seeded generator so a run is
@@ -782,6 +813,27 @@ pub(super) fn score(
 }
 
 #[test]
+#[ignore = "needs the installed embedding model; validates the cohort recipe (LUM-0303)"]
+fn the_shipped_cohort_regenerates_from_the_fixtures() {
+    let emb = SpeakerEmbedder::load(&embedder::embedding_model_path().expect("model"))
+        .expect("load embedder");
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../fixtures/audio/librispeech");
+    let rebuilt = cohort_from_fixtures(&emb, &dir);
+    let shipped = super::super::reference_cohort::REFERENCE_COHORT;
+    assert_eq!(rebuilt.len(), shipped.len());
+    let worst = rebuilt
+        .iter()
+        .zip(shipped)
+        .map(|(a, b)| a.iter().zip(b.iter()).map(|(x, y)| x * y).sum::<f32>())
+        .fold(f32::INFINITY, f32::min);
+    println!(
+        "[cohort] {} voices, lowest cosine to the shipped vector {worst:.4}",
+        rebuilt.len()
+    );
+    assert!(worst > 0.99, "{worst}");
+}
+
+#[test]
 fn jittered_rows_are_repeatable_and_bounded() {
     let rows = || {
         (0..50)
@@ -903,8 +955,22 @@ fn live_row_attribution_replay() {
     .expect("truth segments");
     let policy = Policy::parse(&env("LUMEN_LRA_POLICY").unwrap_or_default());
     let cadence: i64 = env("LUMEN_LRA_CADENCE_MS").map_or(1_000, |v| v.parse().expect("cadence"));
-    let embedder_path = embedder::embedding_model_path().expect("embedding model");
-    let emb = SpeakerEmbedder::load(&embedder_path).expect("load embedder");
+    let emb = match env("LUMEN_LRA_EMBEDDER_MODEL") {
+        // A candidate embedding model (LUM-0303): its voices live in another space,
+        // so the reference cohort is rebuilt from the same fixtures in that space.
+        Some(path) => {
+            let emb = SpeakerEmbedder::load(Path::new(&path)).expect("load candidate embedder");
+            let dir =
+                env("LUMEN_LRA_COHORT_DIR").expect("LUMEN_LRA_COHORT_DIR with a candidate model");
+            super::super::reference_cohort::use_evaluation_cohort(cohort_from_fixtures(
+                &emb,
+                Path::new(&dir),
+            ));
+            emb
+        }
+        None => SpeakerEmbedder::load(&embedder::embedding_model_path().expect("embedding model"))
+            .expect("load embedder"),
+    };
     let library = match env("LUMEN_LRA_PROFILES") {
         Some(p) => {
             let map: BTreeMap<String, String> =
