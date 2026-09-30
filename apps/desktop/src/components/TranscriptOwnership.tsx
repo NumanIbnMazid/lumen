@@ -99,7 +99,8 @@ export function TranscriptOwnershipControls({
                     speakerUpdateReason: sentence.speakerUpdateReason,
                     isComplete: true,
                   },
-                  event.currentTarget.getBoundingClientRect()
+                  event.currentTarget.getBoundingClientRect(),
+                  'slice'
                 )
               }
             >
