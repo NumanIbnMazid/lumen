@@ -216,3 +216,6 @@ stale "no hooks" comment is corrected; and the two behaviours with no test now h
 merge question closes when another profile is picked, and is disabled with one profile). Older and
 not changed here: the Delete and merge dialogs neither take focus nor close on Escape — worth a
 follow-up (a modal dialog with focus trapped).
+2026-09-30 — Phase 4 delta review (approve with nits) follow-up: the reset focus returns to the
+button only when focus went down with the confirmation, so a failed wipe leaves focus in the error
+dialog it opened (tested).

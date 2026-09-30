@@ -33,10 +33,20 @@ const PROFILES = [
 ];
 
 let profilesShown = PROFILES;
+/** Stands in for the app's error dialog, which a failed command opens and focuses. */
+let failWipe = false;
 
 vi.mock('../lib/invokeWithFeedback.js', () => ({
   invokeWithFeedback: vi.fn(async (cmd: string) => {
     if (cmd === 'list_voice_library_profiles') return { ok: true, data: profilesShown };
+    if (cmd === 'wipe_all_voice_data' && failWipe) {
+      const dialog = document.createElement('div');
+      dialog.setAttribute('role', 'alertdialog');
+      dialog.tabIndex = -1;
+      document.body.appendChild(dialog);
+      dialog.focus();
+      return { ok: false, error: 'synthetic failure' };
+    }
     if (cmd === 'get_voice_profile_sessions' || cmd === 'get_voice_profile_speakers') {
       return { ok: true, data: [] };
     }
@@ -65,6 +75,8 @@ afterEach(() => {
   act(() => root.unmount());
   host.remove();
   profilesShown = PROFILES;
+  failWipe = false;
+  for (const dialog of document.querySelectorAll('[role="alertdialog"]')) dialog.remove();
 });
 
 async function renderPage() {
@@ -130,6 +142,19 @@ describe('Speaker Studio layout (LUM-0302)', () => {
     await act(async () => toggle?.click());
     expect(toggle?.getAttribute('aria-expanded')).toBe('true');
     expect(panel?.hidden).toBe(false);
+  });
+
+  it('leaves focus in the error dialog when a wipe fails', async () => {
+    failWipe = true;
+    await renderPage();
+    await act(async () => buttonNamed('Reset all voice data…')?.click());
+    await act(async () => buttonNamed('Yes, wipe everything')?.click());
+    for (let i = 0; i < 4; i++) {
+      await act(async () => {
+        await Promise.resolve();
+      });
+    }
+    expect(document.activeElement?.getAttribute('role')).toBe('alertdialog');
   });
 
   it('closes the merge question again when another profile is picked', async () => {

@@ -66,10 +66,18 @@ export function VoicesLibraryPage() {
   const wipeConfirmWasOpen = useRef(false);
   // The reset button is replaced by its confirmation, which dropped keyboard
   // focus onto the page. Focus goes to Cancel, the safe answer, and back to the
-  // button when the confirmation closes (LUM-0302 review).
+  // button when the confirmation closes (LUM-0302 review) — but only if focus
+  // went down with it. A failed wipe opens the error dialog and focuses it
+  // first, and pulling focus back behind that dialog would strand the reader.
   useEffect(() => {
-    if (showWipeConfirm) wipeCancelRef.current?.focus();
-    else if (wipeConfirmWasOpen.current) resetButtonRef.current?.focus();
+    if (showWipeConfirm) {
+      wipeCancelRef.current?.focus();
+    } else if (wipeConfirmWasOpen.current) {
+      const active = document.activeElement;
+      if (active === null || active === document.body || active === document.documentElement) {
+        resetButtonRef.current?.focus();
+      }
+    }
     wipeConfirmWasOpen.current = showWipeConfirm;
   }, [showWipeConfirm]);
   const [showMerge, setShowMerge] = useState(false);
