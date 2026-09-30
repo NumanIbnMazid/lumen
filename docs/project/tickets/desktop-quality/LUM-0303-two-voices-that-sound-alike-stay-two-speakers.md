@@ -86,7 +86,7 @@ measure CPU and pass time natively and the A/C rate over ten runs. Capabilities:
 (engine code in the established live-rows patterns); the offline evaluator; an independent
 reviewer before merge.
 
-2026-09-30 — Implemented (71e36303): the live attributor now segments each 10 s window of audio
+2026-09-30 — Implemented (PR #455): the live attributor now segments each 10 s window of audio
 once, as it arrives (live passes stop at the last 5 s hop; the final pass reads everything), and
 passes the unit pairs heard as different voices to its passes. Native A/B on the registered fixture
 (driven lane, 5 alternating pairs of builds identical but for this change): A and C saved as one
@@ -103,3 +103,46 @@ Cost, measured natively with a temporary timer (never committed; optimized build
 passes, 2 runs): finding the separations took 6.4–6.9 ms per pass on average and 33–39 ms at most
 (a pass that reads a new window), about half a second over the whole recording — under 1% of one
 core.
+
+2026-09-30 — PR #455 review: changes required; fixed in the same PR. What changed, and
+three corrections to the notes above:
+
+- **Cost, corrected.** The note above timed only the step that finds the separations, on an 82 s
+  recording. On a synthetic long meeting (optimized build; a 2.6 s line every 3 s, six voices, warm
+  cache) a full live pass with separations took 108 ms at 30 minutes and 137–149 ms from one hour,
+  against 58 / 79 ms without: over the 120 ms pass budget, so from about an hour the live window
+  shrank from 700 to 525 units for the rest of the meeting. The extra time was corroboration
+  computing every long pair's cosine again. Now the pass keeps the cosines it already computes, and
+  the scan covers only the newest 700 units (no pass uses older ones): 65 ms at 30 minutes and
+  88 ms at one, two and four hours (79 ms without); the window stays at 700.
+- **Tests for the wiring.** The pass now runs through `Session::attribute`, which takes the window
+  reader, so a test checks that two look-alike voices stay two speakers only when the change between
+  them reaches the pass; reading a window from the tap is its own function, tested at the capture
+  rate (48 kHz): samples from the right place, and nothing for a window missing its start or its end.
+  Ten undo experiments (the pass given no separations, a partly held window accepted, the wrong clock,
+  "heard" from line starts, no cut at the stream, the scan over every unit or from the first window,
+  the cosine floor read from the normalised score, a model error neither recorded nor cached) each
+  fail a test.
+- **The last windows at Stop.** "Heard" is now cut at the audio actually streamed, so a last final
+  that ends a few ms past it no longer makes the final pass skip its last windows. A model error on a
+  window is logged once; loading the model is logged.
+- **The diagnosis, corrected.** The note above says the segmentation model hears A and C as one
+  speaker. Offline, on the same clean audio, it separates them in one of the three windows they
+  share (the reviewer's check) — and with one unit per sentence, A and C stay apart even without
+  separations (99.2% correct, 5 of 5 groups). With the speech service's own row shapes as units
+  (Soniox: 43 rows, mostly 1–2 s, from the 2026-09-26 headless captures), A and C merge with or
+  without separations (75.6%, 4 of 5 groups; one group holds 12 of A's rows and 9 of C's) — the
+  native result. The native logs agree: every live unit was one Soniox row, and no separated pair
+  touched the stretches where A and C are near each other. A short unit carries weak voice evidence
+  and cannot own 1.2 s of a shared window, so no A–C separation forms. The lever is therefore the
+  unit's shape — a live unit made of consecutive rows of one voice (LUM-0292) — and a stronger voice
+  model is not the next step.
+- **The other legs, corrected.** "The other ten legs are unchanged" came from another branch's tree.
+  At this PR's head, with and without the evidence (11 legs):
+  final accuracy and group counts are unchanged on the ten other legs, and live accuracy moves
+  by at most 0.2 points on two: AMI Speechmatics 75.7% → 75.6% (unnamed 4.2% → 5.0%), and the
+  dominant-speaker shape 95.7% → 95.9% (wrong first names 4 → 2). Held-out degraded is as before
+  (final 74.8% → 97.5%, groups 4 → 5, live 75.8% → 89.1%). Measured on top of #446, #447 and #451.
+  Capabilities for this round: no skill loaded (engine code in the established live-rows patterns);
+  the offline evaluator and a run-local timing harness; the same independent reviewer for the delta
+  check.
