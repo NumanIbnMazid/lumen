@@ -105,40 +105,61 @@ the session catalog lists no skills; agent types available are general-purpose, 
 specialised helpers. Selected: none for the measurement, which this session runs in place;
 an independent reviewer (a separate agent) before any merge.
 
-2026-09-30 — Measured with real services, test keys and public audio (the live vendor harness:
-the AMI meeting slice, and four LibriSpeech readers read back to back for continuous speech; short
-paid runs; one to two runs per setting; the replay of each capture for speaker accuracy; word errors
-against the AMI manual transcript). "Words to name" is the time from the end of a line's words to
-its speaker name.
+2026-09-30 — Measured with real services, test keys and public audio (the live vendor harness on
+the AMI meeting slice — not the paused fixtures named in Scope, which were not run — and, for Soniox
+only, four LibriSpeech readers read back to back as continuous speech; short paid runs, one to two
+runs per setting; the replay of each capture for speaker accuracy; word errors against the AMI
+manual transcript). "Words to name" is the time from the end of a line's words to its speaker name,
+counted over the lines that got one.
 
-| Setting | Words to name, median / p90 | Speaker accuracy | Word errors |
-| --- | --- | --- | --- |
-| Soniox, endpoint detection off (own-key sessions) | 7.1 s / 8.3–8.5 s | 78–82% | 18.2% |
-| Soniox, managed endpointing (level 2, 0.3, 1.5 s) | 2.7 s / 6.9–7.0 s | 86% | 20.7% |
-| Soniox, the fastest documented settings | 2.7 s / 5.5 s | 84% | 25.7% |
-| ElevenLabs, 1.5 s pause (the old default) | 16 s / 31 s | 84% | 19.8% |
-| ElevenLabs, 0.8 s pause | 8.0–8.8 s / 25 s | 84% | 16.7% |
-| ElevenLabs, 0.5 s pause | 7.1–7.3 s / 26 s | 81% (one extra group) | 18.9% |
+| Setting | Words to name, median / p90 | Lines never named | Final speaker accuracy | Word errors |
+| --- | --- | --- | --- | --- |
+| Soniox, endpoint detection off (own-key sessions) | 7.1 s / 8.3–8.5 s | 4–5 of 68 | 78–82% | 18.2% |
+| Soniox, managed endpointing (level 2, 0.3, 1.5 s) | 2.7 s / 6.9–7.0 s | 21 of 63–73 | 86% | 20.7% |
+| Soniox, a faster setting (level 3, 0.6, 0.5 s) | 2.7–2.8 s / 5.5 s | 66 of 121–122 | 84% | 25.7% |
+| ElevenLabs, 1.5 s pause (the old default) | 16 s / 31 s | 4–5 | 84.3% | 19.8% |
+| ElevenLabs, 0.8 s pause | 8.0–8.8 s / 25 s | 4–5 | 84.2% | 16.7% |
+| ElevenLabs, 0.5 s pause | 7.1–7.3 s / 26 s | 4–5 | 81% (one extra group) | 18.9% |
 
 - **Built: ElevenLabs finishes a line after 0.8 s of silence** instead of 1.5 s, in the desktop's
-  own-key URL and the API's managed URL. It halves the median wait with the same speaker accuracy
-  and no more word errors. It does not meet criterion 2 for ElevenLabs: a line in ten still waits
-  about 25 s, because some stretches hold no 0.8 s pause.
+  own-key URL and the API's managed URL (managed sessions change once the API is deployed). It
+  halves the median wait with the same final speaker accuracy and no more word errors.
+  - **Cost:** the first name shown was right 84.0% of the time against 85.9% at 1.5 s, and two
+    lines — speaker B opening a turn at 15–18 s — first showed the previous speaker's name and
+    changed to B's 25 s later, in all three 0.8 s runs (ElevenLabs returns the same lines for the
+    same audio and setting); nothing changed at 1.5 s. So criterion 3 holds for final accuracy but
+    not for the first name shown, on this clip.
+  - **Criterion 2 is not met for ElevenLabs:** the median is 8.0–8.8 s against a 3 s target, and a
+    line in ten waits about 25 s. In this meeting the service found a 0.8 s pause only eight times
+    in two minutes; one stretch of about 35 s without one (the AMI word timings show no silence
+    longer than about 0.26 s between 70.5 s and 92 s) makes the tail and lifts the median.
+  - Plan step 2 — a manual commit at a pause the desktop hears — was not measured; it is the next
+    ElevenLabs step if ElevenLabs needs to be faster still. This ticket stays open.
 - **Not built, measured and rejected:**
-  - Soniox's fastest settings: no faster than managed, and more word errors.
-  - Soniox's `max_non_final_tokens_duration_ms` (listed in its API reference, undocumented):
-    no effect at 1.0 or 1.5 s.
-  - Asking Soniox to finish words at a pause the desktop hears (at most every 2 s): lines finish
-    within 0.8 s during continuous speech, and first word to name drops from 8.6 s to 6.5–7.0 s,
-    but on the real meeting speaker accuracy falls from 86% to 80% (0.3 s pause) or 71% (0.2 s).
-- **Managed Soniox**, what managed plans run today, is already fast on conversation. Two things
-  still make a name slow or missing, both in the speaker engine rather than the service:
-  - a continuous speaker's words are held until they pause, so a monologue's first words wait
-    about 8.6 s for their name; the first short line of a *new* voice then waits 4.7–5.3 s more,
-    because a new speaker needs 2 s of voice before it can be created;
-  - other people's backchannels ("Yeah.", "Mm-hm.", "Right.") arrive as their own lines stamped
-    60 ms long — 27–34 of 63–73 lines on the meeting slice — and 21 were never named: that is
-    LUM-0305's ground, and likely much of "a lot of unknown speakers".
-- The first finished lines of every Soniox session arrived about 8.5 s in, in every setting.
+  - The faster Soniox setting: the same median, a faster tail (5.5 s against 7.0 s), but more than
+    half its lines never got a name (66 of 121–122, mostly 60 ms one-word replies) and more word
+    errors (25.7% against 20.7%). Soniox documents sensitivity up to 1.0; nothing above 0.6 was
+    tried.
+  - Soniox's `max_non_final_tokens_duration_ms` (listed in its API reference, undocumented): no
+    effect at 1.0 or 1.5 s, on the continuous recording (one run each, 7 lines).
+  - Asking Soniox to finish words at a pause the desktop hears (at most every 2 s): on the
+    continuous recording lines finish within 0.8 s and first word to name drops from 8.6 s to
+    6.5–7.0 s (one run each, 9–10 lines), but on the meeting speaker accuracy falls from 86% to 80%
+    (0.3 s pause) or 71% (0.2 s).
+- **Managed Soniox**, what managed plans run today, is already fast on conversation for the lines
+  that get a name. Two things still make a name slow or missing, both in the speaker engine rather
+  than the service:
+  - on the continuous recording it held a speaker's words until they paused (lines 4.4 s long), so
+    a monologue's first words waited about 8.6 s for their name; the first lines of the second and
+    third readers then waited 3.1 s and 3.6 s after arriving, because a new speaker needs about 2 s
+    of voice before it can be created;
+  - other people's one-word replies ("Yeah.", "Mm-hm.", "Right.") arrive as their own lines stamped
+    60 ms long — 27–34 of 63–73 lines on the meeting slice — and 21 were never named. Against the
+    AMI manual words, 18 of the 19 that could be matched were said by someone other than the
+    previous line's speaker, mostly over that speaker's voice: that is LUM-0305's ground, and likely
+    much of "a lot of unknown speakers".
+- On the continuous recording the first finished lines arrived 8.5 s in, in every setting; on the
+  meeting 2.6–2.9 s in with managed endpointing and 6.5 s with it off.
 
-Evidence (run directory): bench/names-sooner-a, -b, -c, -d and -continuous, with their summaries.
+Evidence (run directory): bench/names-sooner-a, -b, -c, -d and -continuous, with their summaries;
+findings/reviewer-pr470-20260930.md recomputed every number above from them.

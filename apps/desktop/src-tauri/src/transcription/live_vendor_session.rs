@@ -2703,9 +2703,10 @@ pub(super) struct SessionOutcome {
     /// Wall clock from the first sample entering the ring to the streamer having
     /// stopped, sampled by the caller.
     ///
-    /// **Not first-row latency.** Nothing in this harness timestamps a row at
-    /// arrival, so no reading of it can be reported as one; the direct protocol
-    /// probe is what measures vendor partial/final timing. It is here because a
+    /// **Not first-row latency.** It measures no row's arrival, so no reading of
+    /// it can be reported as one; per-row arrival and naming times come from
+    /// `LUMEN_LIVE_TEXT_OUT` (LUM-0309) or the meeting legs' evidence capture, and
+    /// the direct protocol probe measures vendor partial/final timing. It is here because a
     /// session that ended far short of the audio it fed is otherwise invisible.
     /// Sampled by the caller so that the acoustic drain and the error-settle
     /// wait — harness bookkeeping — stay outside the reported duration.
@@ -2727,8 +2728,8 @@ pub(super) fn observe(
     let acoustic = live_buffer.acoustic_diagnostics();
     let evidence = live_buffer.stream_evidence_snapshot();
     let segments = live_buffer.snapshot_segments();
-    // LUM-0309: the session's words, so a vendor setting that finishes lines sooner can be
-    // scored for word errors against the fixture's public reference. Only when asked.
+    // LUM-0309: each row's words, span, arrival and naming time, so a vendor setting that
+    // finishes lines sooner can be scored for speed and word errors. Only when asked.
     if let Ok(path) = std::env::var("LUMEN_LIVE_TEXT_OUT") {
         let rows: Vec<Value> = segments
             .iter()
@@ -4836,8 +4837,8 @@ fn meeting_capture_after_start<R: tauri::Runtime>(
 /// LUM-0309: the Soniox endpoint policy a meeting leg runs with, from
 /// `LUMEN_LIVE_SONIOX_ENDPOINTING`. Unset keeps the own-key path's (none: endpoint
 /// detection off); `managed` is the policy a managed session receives today
-/// (`DEFAULT_SONIOX_ENDPOINTING` in `@lumen/shared-contracts`); `aggressive` is the
-/// fastest the service documents.
+/// (`DEFAULT_SONIOX_ENDPOINTING` in `@lumen/shared-contracts`); `aggressive` is a faster
+/// setting (level 3, sensitivity 0.6, at most 500 ms).
 fn soniox_endpointing_for_leg() -> Option<crate::cloud::types::SonioxEndpointing> {
     let policy = |level, sensitivity, max_delay_ms| crate::cloud::types::SonioxEndpointing {
         enabled: true,

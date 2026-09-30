@@ -186,8 +186,9 @@ impl ElevenLabsStreamer {
 /// A line gets its speaker only once it is finished, so this is most of how long a name
 /// takes on ElevenLabs. Measured on the public AMI meeting through the live harness
 /// (LUM-0309): at the default 1.5 s a name appeared a median 16 s after the words (p90
-/// 31 s); at 0.8 s, 8–9 s (p90 25 s) with the same speaker accuracy (84%) and no more word
-/// errors; at 0.5 s, barely faster and one extra speaker group. The managed session's URL
+/// 31 s); at 0.8 s, 8–9 s (p90 25 s) with the same final speaker accuracy (84%) and no more
+/// word errors, though the first name shown was right slightly less often (84.0% against
+/// 85.9%); at 0.5 s, barely faster and one extra speaker group. The managed session's URL
 /// is built by the API with the same value (`apps/api/src/providers/live-provisioning.ts`).
 const ELEVENLABS_VAD_SILENCE_SECS: f64 = 0.8;
 

@@ -1620,7 +1620,7 @@ its name arrive", the LUM-0309 options below.
   (`soniox_meeting_attribution_of_turn_openings`) and the continuous leg
   (`soniox_live_session`). Unset runs Soniox as an own-key session does, with
   endpoint detection off; `managed` is the policy managed sessions receive;
-  `aggressive` is the fastest the service documents.
+  `aggressive` is a faster setting (level 3, sensitivity 0.6, at most 500 ms).
 - `LUMEN_LIVE_ELEVENLABS_VAD_SILENCE_SECS=<seconds>` on the ElevenLabs meeting
   leg replaces the shipped 0.8 s pause for one run.
 - `LUMEN_LIVE_TEXT_OUT=<path>` writes each row's words, span, arrival
@@ -1632,9 +1632,11 @@ its name arrive", the LUM-0309 options below.
 
 Measured this way on 2026-09-30 (AMI slice, one to two runs each): from the end
 of a line's words to its name, own-key Soniox 7.1 s median, managed Soniox
-2.7 s, ElevenLabs 16 s at its old 1.5 s pause and 8–9 s at 0.8 s. Managed
-Soniox holds a continuous speaker's words until they pause, so a monologue's
-first words wait about 8.6 s for their name either way.
+2.7 s, ElevenLabs 16 s at its old 1.5 s pause and 8–9 s at 0.8 s. These count
+only lines that got a name: with managed Soniox about 30% of lines — other
+people's one-word replies, stamped 60 ms — never did. On one 32 s continuous
+recording, managed Soniox held a speaker's words until they paused, so a
+monologue's first words waited about 8.6 s for their name.
 
 ElevenLabs finishes a line after 0.8 s of silence (`vad_silence_threshold_secs`)
 and has no vendor realtime diarization, so near-continuous fixtures need a
