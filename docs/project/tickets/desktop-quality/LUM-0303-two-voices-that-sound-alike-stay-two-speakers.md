@@ -85,3 +85,17 @@ compute the evidence in the live attributor, cached per window, for its passes a
 measure CPU and pass time natively and the A/C rate over ten runs. Capabilities: no skill loaded
 (engine code in the established live-rows patterns); the offline evaluator; an independent
 reviewer before merge.
+
+2026-09-30 — Implemented (71e36303): the live attributor now segments each 10 s window of audio
+once, as it arrives (live passes stop at the last 5 s hop; the final pass reads everything), and
+passes the unit pairs heard as different voices to its passes. Native A/B on the registered fixture
+(driven lane, 5 alternating pairs of builds identical but for this change): A and C saved as one
+speaker in 2 of 5 runs with it, 1 of 5 without — no improvement. A temporary log of the final pass's
+separations (never committed; 4 runs) shows why: each run found 15 pairs — A–B 7, C–E 4, D–E 2,
+A–D 2 — and never A–C, although A and C share three 10 s windows with more than 1.2 s each. The
+segmentation model hears these two synthetic voices as one local speaker, just as the speaker model
+rates them as alike as one person's halves. So the change helps where the segmentation model can
+hear the change (offline, held-out degraded: 74.8% → 97.5% final, groups 4 → 5), costs nothing on
+the other ten legs, and cannot fix this pair. Criterion 1 is not met by it. What could: a stronger
+speaker-embedding model (a separate decision: download size, CPU, re-enrolment of every profile), or
+accepting that two voices both models confuse stay one speaker until the reader splits them.
