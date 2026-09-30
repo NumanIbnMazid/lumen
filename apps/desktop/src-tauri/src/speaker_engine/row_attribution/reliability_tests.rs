@@ -852,39 +852,95 @@ fn a_heard_line_between_one_speakers_lines_keeps_no_name_when_its_voice_is_someo
 }
 
 #[test]
-fn a_heard_line_may_be_filled_only_when_its_voice_cleared_the_bar_unrefused() {
-    // LUM-0310. `MarginOnly`, the default: a heard row that sounds like someone already
-    // heard (its best score cleared the recognition bar) and was refused nothing lost only
-    // on the runner-up margin, so the agreeing neighbours may say which group it is.
+fn a_heard_line_may_be_filled_only_when_its_voice_and_its_neighbours_agree() {
+    // LUM-0310. `MarginOnly`, the default: a heard row whose voice cleared the recognition
+    // bar and whose best match is the group its agreeing neighbours share lost only on the
+    // runner-up margin — voice and context point at one person.
     let bar = Opts::default().assign_z;
     let with = |heard_fill| Opts {
         heard_fill,
         ..Opts::default()
     };
+    let margin = with(HeardFill::MarginOnly);
     assert_eq!(Opts::default().heard_fill, HeardFill::MarginOnly);
-    assert!(heard_row_may_fill(with(HeardFill::MarginOnly), bar, false));
-    assert!(heard_row_may_fill(
-        with(HeardFill::MarginOnly),
-        bar + 3.0,
-        false
-    ));
-    assert!(!heard_row_may_fill(
-        with(HeardFill::MarginOnly),
-        bar - 0.01,
-        false
-    ));
-    assert!(!heard_row_may_fill(with(HeardFill::MarginOnly), 0.0, false));
-    assert!(!heard_row_may_fill(
-        with(HeardFill::MarginOnly),
-        bar + 3.0,
-        true
-    ));
-    assert!(heard_row_may_fill(with(HeardFill::Any), -2.0, true));
-    assert!(!heard_row_may_fill(
-        with(HeardFill::Never),
-        bar + 3.0,
-        false
-    ));
+    assert!(heard_row_may_fill(margin, bar, true));
+    assert!(heard_row_may_fill(margin, bar + 3.0, true));
+    assert!(
+        !heard_row_may_fill(margin, bar - 0.01, true),
+        "under the bar"
+    );
+    assert!(!heard_row_may_fill(margin, 0.0, true), "matches nobody");
+    assert!(
+        !heard_row_may_fill(margin, bar + 3.0, false),
+        "neighbours are not its best"
+    );
+    assert!(heard_row_may_fill(with(HeardFill::Any), -2.0, false));
+    assert!(!heard_row_may_fill(with(HeardFill::Never), bar + 3.0, true));
+}
+
+#[test]
+fn a_heard_line_refused_its_own_group_is_not_named_after_another_groups_neighbours() {
+    // The voice matches group c well, but the line overlaps one of c's rows, so cannot-link
+    // refuses it; the rows on both sides belong to another group, c'. The old rule named it
+    // c'; the default leaves it unnamed.
+    let row = |id: &str, start_ms: i64, end_ms: i64| AttributionRow {
+        id: id.into(),
+        start_ms,
+        end_ms,
+        locked_speaker: None,
+    };
+    let rows = vec![
+        row("c", 0, 2_000),
+        row("c-overlapping-the-candidate", 2_100, 6_600),
+        row("c-prime-before", 3_200, 6_200),
+        row("candidate", 6_300, 6_800),
+        row("c-prime-after", 7_000, 10_000),
+    ];
+    let observed = vec![
+        Observed {
+            index: 0,
+            embedding: voice(1.0),
+            voiced: 32_000,
+        },
+        Observed {
+            index: 1,
+            embedding: voice(1.0),
+            voiced: 64_000,
+        },
+        Observed {
+            index: 2,
+            embedding: voice(0.0),
+            voiced: 48_000,
+        },
+        Observed {
+            index: 3,
+            embedding: voice(1.0),
+            voiced: 8_000,
+        },
+        Observed {
+            index: 4,
+            embedding: voice(0.0),
+            voiced: 48_000,
+        },
+    ];
+    let verdicts = attribute_observed_rows(&rows, &[], Opts::default(), &observed);
+    let (c, c_prime) = (verdicts[0].cluster, verdicts[2].cluster);
+    assert!(c.is_some() && c_prime.is_some() && c != c_prime);
+    assert_eq!(verdicts[1].cluster, c);
+    assert_eq!(verdicts[4].cluster, c_prime);
+    assert_eq!(
+        verdicts[3].cluster, None,
+        "refused its own group, not given the neighbours'"
+    );
+    assert_eq!(verdicts[3].reason, Reason::Ambiguous);
+
+    let old_rule = Opts {
+        heard_fill: HeardFill::Any,
+        ..Opts::default()
+    };
+    let filled = attribute_observed_rows(&rows, &[], old_rule, &observed);
+    assert_eq!(filled[3].reason, Reason::Enclosed);
+    assert_eq!(filled[3].cluster, filled[2].cluster);
 }
 
 #[test]
