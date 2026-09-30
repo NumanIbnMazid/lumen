@@ -49,6 +49,9 @@ export function SpeakerInlineChip({
   const [assignOpen, setAssignOpen] = useState(false);
   const [assignAnchor, setAssignAnchor] = useState<DOMRect | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+  const chipRef = useRef<HTMLButtonElement>(null);
+  /** The field closed from the keyboard or its own buttons, so focus goes back to the chip. */
+  const returnFocusRef = useRef(false);
 
   const openAssignPicker = useCallback((anchor: DOMRect) => {
     setAssignAnchor(anchor);
@@ -56,7 +59,15 @@ export function SpeakerInlineChip({
   }, []);
 
   useEffect(() => {
-    if (editing) inputRef.current?.focus();
+    if (editing) {
+      inputRef.current?.focus();
+    } else if (returnFocusRef.current) {
+      // The field and the chip are different elements, so closing the field
+      // dropped focus onto the page (LUM-0302). A blur-commit does not ask for
+      // this: the reader clicked somewhere else on purpose.
+      returnFocusRef.current = false;
+      chipRef.current?.focus();
+    }
   }, [editing]);
 
   useEffect(() => {
@@ -129,8 +140,12 @@ export function SpeakerInlineChip({
             if (mergeConfirm) setMergeConfirm(null);
           }}
           onKeyDown={(e) => {
-            if (e.key === 'Enter') void commit();
+            if (e.key === 'Enter') {
+              returnFocusRef.current = true;
+              void commit();
+            }
             if (e.key === 'Escape') {
+              returnFocusRef.current = true;
               setDraft(unidentified ? '' : display);
               setMergeConfirm(null);
               setEditing(false);
@@ -149,7 +164,10 @@ export function SpeakerInlineChip({
               type="button"
               disabled={busy}
               onMouseDown={(e) => e.preventDefault()}
-              onClick={() => void commit(true)}
+              onClick={() => {
+                returnFocusRef.current = true;
+                void commit(true);
+              }}
               className="rounded px-1.5 py-0.5 font-semibold text-white disabled:opacity-50"
               style={{
                 background:
@@ -162,6 +180,7 @@ export function SpeakerInlineChip({
               type="button"
               onMouseDown={(e) => e.preventDefault()}
               onClick={() => {
+                returnFocusRef.current = true;
                 setDraft(unidentified ? '' : display);
                 setMergeConfirm(null);
                 setEditing(false);
@@ -186,6 +205,7 @@ export function SpeakerInlineChip({
         className={`lumen-speaker-inline-chip group${unidentified ? ' lumen-speaker-inline-chip--unnamed' : ''}`}
       >
         <button
+          ref={chipRef}
           type="button"
           className="lumen-speaker-inline-chip-main lumen-interactive-hover"
           // An unnamed chip said nothing about being nameable (LUM-0302): it now
@@ -193,7 +213,7 @@ export function SpeakerInlineChip({
           {...(unidentified ? { 'aria-label': `Name ${label}` } : {})}
           title={
             unidentified
-              ? `Name ${label}: pick someone in this meeting or the voice library, or type a name`
+              ? 'Pick someone in this meeting or the voice library, or type a name'
               : `Rename ${display}`
           }
           onClick={(e) => {

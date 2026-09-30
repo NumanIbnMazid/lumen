@@ -756,8 +756,9 @@ export function SpeakerQuickPicker(props: SpeakerQuickPickerProps) {
               disabled={busy}
               aria-label="Save name"
               onClick={() => void submitDraft()}
-              className="shrink-0 rounded-md px-2.5 py-2 text-xs font-semibold text-white disabled:opacity-50"
+              className="shrink-0 rounded-md px-2.5 py-2 text-xs font-semibold disabled:opacity-50"
               style={{
+                color: 'var(--lumen-on-accent-text)',
                 background:
                   'linear-gradient(135deg, var(--lumen-accent-from), var(--lumen-accent-via) 52%, var(--lumen-accent-to))',
               }}

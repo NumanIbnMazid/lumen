@@ -77,7 +77,10 @@ function renderChip(subject: Speaker) {
   });
 }
 
-function renderLinePicker(currentSpeakerId: string | null) {
+function renderLinePicker(
+  currentSpeakerId: string | null,
+  origin: 'line' | 'block' | 'slice' = 'line'
+) {
   act(() => {
     root.render(
       <TranscriptSpeakerCorrectionPortal
@@ -87,8 +90,9 @@ function renderLinePicker(currentSpeakerId: string | null) {
           endMs: 9_000,
           currentSpeakerId,
           anchorRect: RECT,
-          scope: 'line',
-          lineCount: 1,
+          scope: origin === 'block' ? 'block' : 'line',
+          origin,
+          lineCount: origin === 'block' ? 3 : 1,
         }}
         meetingId="m1"
         speakers={SPEAKERS}
@@ -110,6 +114,28 @@ describe('speaker correction cues (LUM-0302)', () => {
     expect(chip?.querySelector('.lumen-speaker-inline-name-cue')).not.toBeNull();
   });
 
+  it('describes an unnamed chip without repeating its name', () => {
+    // A screen reader read "Name Speaker 1" twice: once as the name, once at the
+    // start of the description (independent review, 2026-09-30).
+    renderChip(SPEAKERS[0] as Speaker);
+    const chip = host.querySelector<HTMLButtonElement>('.lumen-speaker-inline-chip-main');
+    expect(chip?.title).not.toContain('Name Speaker 1');
+    expect(chip?.title).toContain('type a name');
+  });
+
+  it('puts focus back on the chip when its rename field is closed with Escape', () => {
+    renderChip(SPEAKERS[1] as Speaker);
+    const chip = () => host.querySelector<HTMLButtonElement>('.lumen-speaker-inline-chip-main');
+    act(() => chip()?.click());
+    const field = host.querySelector<HTMLInputElement>('input');
+    expect(document.activeElement).toBe(field);
+    act(() => {
+      field?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    });
+    expect(chip()).not.toBeNull();
+    expect(document.activeElement).toBe(chip());
+  });
+
   it('leaves a named chip as it was', () => {
     renderChip(SPEAKERS[1] as Speaker);
     const chip = host.querySelector<HTMLButtonElement>('.lumen-speaker-inline-chip-main');
@@ -122,10 +148,27 @@ describe('speaker correction cues (LUM-0302)', () => {
     expect(everyLineBox()?.checked).toBe(true);
   });
 
-  it('leaves "every line" unticked for a named speaker or a provisional voice', () => {
+  // One render per test: a second render would reuse the first picker and never
+  // read its starting state again (independent review, 2026-09-30).
+  it('leaves "every line" unticked for a named speaker', () => {
     renderLinePicker('s2');
     expect(everyLineBox()?.checked).toBe(false);
+  });
+
+  it('leaves "every line" unticked for a provisional voice', () => {
     renderLinePicker('s3');
+    expect(everyLineBox()?.checked).toBe(false);
+  });
+
+  it('leaves "every line" unticked when a paragraph header opened the picker', () => {
+    // The header's own name promises its lines, not every line of the speaker.
+    renderLinePicker('s1', 'block');
+    expect(everyLineBox()?.checked).toBe(false);
+  });
+
+  it('leaves "every line" unticked when one slice of a line opened the picker', () => {
+    // "Correct a part" exists to fix one piece of a line.
+    renderLinePicker('s1', 'slice');
     expect(everyLineBox()?.checked).toBe(false);
   });
 });

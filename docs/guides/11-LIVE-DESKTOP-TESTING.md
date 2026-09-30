@@ -1166,14 +1166,17 @@ Open **Meetings**, select the saved meeting, then **Transcript**.
    - type a new name, then choose **Save** (or press Enter) to create the
      intended correction;
    - cancel with `Escape` and verify no change.
-   Opened on a line of a numbered speaker nobody has named yet (“Speaker 3”),
-   **Apply to every line from Speaker 3** starts ticked: typing a name names
-   them everywhere, and picking an existing person asks before it moves all of
-   their lines. Opened on a named speaker's line it starts unticked. Each
+   Opened from the speaker button of a line of a numbered speaker nobody has
+   named yet (“Speaker 3”), **Apply to every line from Speaker 3** starts
+   ticked: a typed name (Save or Enter) or a picked person asks once, then
+   moves all of their lines. Opened on a named speaker's line, from a
+   paragraph header, or from a slice of a line (**Correct a part**) it starts
+   unticked. Each
    person appears once — a voice-library profile named like someone already in
    the meeting is not listed again — and **Mark unidentified** sits below the
    list, never over its last names (LUM-0302). An unnamed chip in the speaker
-   row shows a pencil; its accessible name is “Name Speaker N”.
+   row shows a pencil; its accessible name is “Name Speaker N”. Closing a
+   chip's rename field with `Escape` or Enter leaves focus on the chip.
 5. Verify the corrected line persists after navigating away, reopening the
    meeting, and restarting the isolated app.
 6. Verify an existing-name collision asks before merging identities. Never

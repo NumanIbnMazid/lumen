@@ -156,12 +156,26 @@ item's bottom 72px below the footer's top); it is now a div around the fieldset.
 carries a pencil and the accessible name "Name Speaker N". Checked in the browser design-QA lane
 at 960×640 in Daybreak and Midnight. The picker's own default stays "one line" (its tests pin it);
 the transcript surface sets the new start value, so the chip's cluster picker and other callers
-are unchanged. Seen twice during QA and not reproduced since: the mock transcript briefly read
-"No transcript available" behind an open picker; the same flow on the phase-1 build and on this
-one kept all 10 lines.
+are unchanged. A known browser-lane effect, not a product bug: opening a line picker makes the mock
+transcript read "No transcript available" behind it, on this build and on the phase-1 base; the
+real app keeps its lines (checked in the native window).
 2026-09-30 — Phase 3, after a check in the real macOS window: the only way to keep a typed name in
 the speaker picker was the Enter key, and nothing on screen said so. A **Save** button now appears
 beside the field once a name is typed; it does exactly what Enter does, including the confirmation
 before a name moves every line of the speaker. Checked in the browser design-QA lane in Daybreak and
 Midnight: hidden while the field is empty or only spaces, next in the Tab order after the field,
 with a visible focus ring.
+2026-09-30 — Phase 3 after independent review (findings/reviewer-pr453-20260930.md in the run
+directory: changes required). Fixed: (1) "Apply to every line" now starts ticked only when a line's
+own speaker button opened the picker — a paragraph header (which promises its own lines) or a slice
+of a line ("Correct a part", which fixes one piece) starts unticked; each opener passes its origin;
+(2) the picker is keyed by its target, so one opened for another line starts afresh instead of
+carrying the previous line's tick, typed name and confirmation; the test that could not fail is
+split so each case gets a fresh picker; (3) the runbook no longer says a typed name renames without
+asking — it asks once, as picking a person does; (4) the unnamed chip's description no longer
+repeats its name, so a screen reader reads "Name Speaker 3" once; (5) the Save button's text uses
+the `--lumen-on-accent-text` token; (6) closing a chip's rename field with Escape, Enter, Merge or
+Cancel puts focus back on the chip (deferred from phase 1). Left as a suggestion for the owner: when
+a typed name is new and the speaker has no name yet, the "every line" confirmation could be skipped,
+making naming from a line one step as it is from the chip; kept for now because an earlier review
+asked for the confirmation.

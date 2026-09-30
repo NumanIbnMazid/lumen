@@ -98,9 +98,11 @@ describe('modern attributed speech reads as speaker turns', () => {
     );
     expect(actions).toHaveLength(2);
     act(() => actions[1]?.click());
+    // A slice says it is one: its picker must not start with every line ticked.
     expect(onOpen).toHaveBeenCalledWith(
       expect.objectContaining({ id: 'two', startMs: 1000, endMs: 1900, text: 'the proposal.' }),
-      expect.anything()
+      expect.anything(),
+      'slice'
     );
   });
 

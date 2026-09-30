@@ -16,12 +16,20 @@ export type SpeakerCorrectionAnchor = {
    * covers every row under that header instead of one line.
    */
   scope: 'line' | 'block';
+  /**
+   * Which control opened it: a line's own speaker button, a paragraph header,
+   * or one slice of a line ("Correct a part"). Only a line's own button starts
+   * with "every line" ticked — the header promises its own lines, and a slice
+   * exists to fix one piece (LUM-0302).
+   */
+  origin: 'line' | 'block' | 'slice';
   /** Visible rows the span covers, counted by the transcript surface. */
   lineCount: number;
 };
 
 export type TranscriptSpeakerCorrectionUi = {
-  onOpen: (sentence: Sentence, anchorRect: DOMRect) => void;
+  /** `origin` is `'slice'` from one slice of a line; a line's own button leaves it out. */
+  onOpen: (sentence: Sentence, anchorRect: DOMRect, origin?: 'line' | 'slice') => void;
   /**
    * Opened from a paragraph header — the "root" of a block of one speaker's
    * lines. One correction for every row under that header.
@@ -140,7 +148,9 @@ export function TranscriptSpeakerCorrectionPortal({
       // Even one row can overlap another voice. Null explicitly restricts
       // an unidentified selection to rows that still have no owner.
       restrictToOwner
-      initialApplyToWholeSpeaker={isNumberedUnnamed(speakers, target.currentSpeakerId)}
+      initialApplyToWholeSpeaker={
+        target.origin === 'line' && isNumberedUnnamed(speakers, target.currentSpeakerId)
+      }
       onClose={onClose}
     />
   );

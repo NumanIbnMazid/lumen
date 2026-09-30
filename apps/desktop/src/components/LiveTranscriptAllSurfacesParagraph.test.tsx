@@ -96,7 +96,8 @@ const speakerProjection = {
   ]),
 };
 
-vi.mock('../hooks/useSpeakers.js', () => ({
+vi.mock('../hooks/useSpeakers.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../hooks/useSpeakers.js')>()),
   useSpeakers: () => ({
     ...speakerProjection,
     speakers: speakerProjection.speakers.map((speaker) => ({
@@ -104,6 +105,10 @@ vi.mock('../hooks/useSpeakers.js', () => ({
       label: `${speaker.label}-revision-${state.speakerRevision}`,
     })),
   }),
+}));
+
+vi.mock('../hooks/useVoiceLibrary.js', () => ({
+  useVoiceLibraryProfiles: () => [],
 }));
 
 vi.mock('../hooks/useStickySpeakerNumbering.js', () => ({
@@ -261,6 +266,40 @@ describe('all transcript surfaces use semantic canonical-owner paragraphs', () =
   afterEach(() => {
     act(() => root.unmount());
     container.remove();
+  });
+
+  it('opens a fresh picker when another line is chosen while one is open (LUM-0302)', () => {
+    // A picker kept for another line carried the first line's tick, typed name
+    // and pending confirmation over to it (independent review, 2026-09-30).
+    state.sentences = [0, 1].map((index) => ({
+      id: turnKey(40, index),
+      turnKey: turnKey(40, index),
+      speakerId: index === 0 ? 'cluster-a' : 'cluster-c',
+      startMs: 1_000 + index * 5_000,
+      endMs: 3_000 + index * 5_000,
+      text: `Fresh picker line ${index}.`,
+      speakerUpdatedAt: 100,
+      speakerUpdateReason: 'local_row_attribution',
+      isComplete: true,
+    }));
+    act(() => root.render(surfaceElement('home')));
+    const control = (index: number) =>
+      container.querySelector<HTMLButtonElement>(
+        `[data-transcript-line-correction="${turnKey(40, index)}"]`
+      );
+    const field = () =>
+      document.querySelector<HTMLInputElement>('[role="menu"] input[type="text"]');
+    act(() => control(0)?.click());
+    const typed = field();
+    if (!typed) throw new Error('the first line opened no picker');
+    const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+    act(() => {
+      setValue?.call(typed, 'Somebody');
+      typed.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    expect(field()?.value).toBe('Somebody');
+    act(() => control(1)?.click());
+    expect(field()?.value).toBe('');
   });
 
   for (const surface of ['home', 'overlay', 'pulse', 'saved'] as const) {

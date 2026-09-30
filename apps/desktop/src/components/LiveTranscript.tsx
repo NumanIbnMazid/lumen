@@ -260,17 +260,21 @@ export function LiveTranscript({
   const [speakerCorrectionTarget, setSpeakerCorrectionTarget] =
     useState<SpeakerCorrectionAnchor | null>(null);
   const closeSpeakerCorrection = useCallback(() => setSpeakerCorrectionTarget(null), []);
-  const openSpeakerCorrection = useCallback((sentence: Sentence, anchorRect: DOMRect) => {
-    setSpeakerCorrectionTarget({
-      sentenceId: sentence.id,
-      startMs: sentence.startMs,
-      endMs: sentence.endMs,
-      currentSpeakerId: sentence.speakerId,
-      anchorRect,
-      scope: 'line',
-      lineCount: 1,
-    });
-  }, []);
+  const openSpeakerCorrection = useCallback(
+    (sentence: Sentence, anchorRect: DOMRect, origin: 'line' | 'slice' = 'line') => {
+      setSpeakerCorrectionTarget({
+        sentenceId: sentence.id,
+        startMs: sentence.startMs,
+        endMs: sentence.endMs,
+        currentSpeakerId: sentence.speakerId,
+        anchorRect,
+        scope: 'line',
+        origin,
+        lineCount: 1,
+      });
+    },
+    []
+  );
   /**
    * Opened from a paragraph header, so the span runs from the block's first
    * line to its last and the correction moves the whole block at once.
@@ -284,6 +288,7 @@ export function LiveTranscript({
         currentSpeakerId: block.sentence.speakerId,
         anchorRect,
         scope: 'block',
+        origin: 'block',
         lineCount: block.lineCount,
       });
     },
@@ -1571,6 +1576,9 @@ export function LiveTranscript({
         </div>
         {speakerCorrectionTarget && meetingId ? (
           <TranscriptSpeakerCorrectionPortal
+            // A picker opened for another line starts afresh: its tick, typed
+            // name and pending confirmation belonged to the line before.
+            key={`${speakerCorrectionTarget.scope}:${speakerCorrectionTarget.sentenceId}:${speakerCorrectionTarget.endMs}`}
             target={speakerCorrectionTarget}
             meetingId={meetingId}
             speakers={speakers}
