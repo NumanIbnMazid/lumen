@@ -78,46 +78,47 @@ desktop suite if the display changes; browser and native lanes; an independent r
 session catalog lists no skills; the offline evaluator and this session's own analysis for the
 measurement; an independent reviewer (a separate agent) before any merge.
 
-2026-09-30 — Step 1 measured on the offline replay (14 legs: AMI on three services plus a managed
-Soniox capture, six LibriSpeech shapes, four held-out look-alike legs).
+2026-09-30 — Measured on the offline replay of the live attributor, nobody enrolled: 14 legs (AMI
+on three services plus a managed Soniox capture, six LibriSpeech shapes, four held-out look-alike
+legs, the LUM-0303/0309 cuts) and 16 small meetings composed from the committed public LibriSpeech
+clips, three to five readers each, new people joining one at a time — half with a short interjection
+between the current speaker's lines, half with a longer turn (tools/new-voice-meetings.py in the run
+directory; audio under the evaluation cache). Nothing was measured with enrolled voices.
 
-- **"Matches none of the speakers so far" is not yet a usable mark.** Only 32 lines across the 14
-  legs were heard but unassigned when first judged: 19 from a voice with no group yet, 13 from a
-  known voice. Marking lines that score under z 0.25 against every group would catch 15 of the 19
-  new-voice lines but also mark 5 of the 13 known-voice lines — about 75% precise, on too few cases
-  to build on. More synthetic meetings are needed before deciding (the owner's choice: keep
-  measuring).
-- **A defect found on the way, now fixed:** the neighbour fill ("the lines on both sides agree")
-  also filled lines whose voice was heard but undecided. Filling lines too short to hear was right
-  20 times in 20; filling lines whose voice had been heard was wrong 8 times in 10
-  (tools/fill-counts.py in the run directory) — typically a new person's first short line between
-  two of the current speaker's lines, scoring near zero against that speaker, shown under that
-  speaker's name until the newcomer existed (12 s in the balanced shape). The fill now
-  takes only lines that carried no voice to judge (`Opts::fill_only_unheard`, on by default;
-  `LUMEN_LRA_FILL_ONLY_UNHEARD=0` restores the old behaviour for measurement). Replay (bench
-  fill-a in the run directory, the same cuts as before): shapes' lines first shown with a wrong
-  name 7 → 3 and names changed after showing 7 → 1; AMI and held-out unchanged on every measure
-  except one AMI leg's final accuracy (72.0% → 71.5%) and one shape's extra wrong first name. It
-  makes such lines honest (no name) rather than faster; a newcomer's own label still waits for
-  enough of their voice.
-- Tests: a heard newcomer's line between one speaker's lines keeps no name (and takes that
-  speaker's with the old rule); an unheard line there still takes it; the two guards of the old
-  path (overlap, a rejected name) keep their tests with the old rule switched on. Undo checks: the
-  old default, or the rule removed, fails the new test. Speaker-engine, live-buffer and
-  re-derivation tests: 810 passed.
+- **A "new speaker" mark is not built.** Lines heard but unassigned when first judged, scoring under
+  z 0.5 against every group: on the composed meetings all 21 new-voice lines and none of 4 known-voice
+  lines; on the AMI legs none of their one new-voice line, and 4 known-voice lines falsely (2 on
+  Soniox, 2 on managed Soniox, the owner's configuration). It works on clean synthetic speech and
+  fails on real conversation; real-meeting cases are what it needs next.
+- **A defect found on the way, now fixed:** the neighbour fill ("the lines on both sides agree") also
+  named lines whose voice was heard but not placed. Judged by the name a reader saw
+  (tools/fill-counts.py in the run directory):
 
-2026-09-30 — More new-voice cases (the owner's "keep measuring"): 16 small meetings composed from the
-committed public LibriSpeech clips, three to five readers each, new people joining one at a time —
-half with a short interjection between the current speaker's lines, half with a longer turn
-(tools/new-voice-meetings.py in the run directory; audio under the evaluation cache).
+  | Lines filled from neighbours (old rule) | 14 replay legs | 16 composed meetings |
+  | --- | --- | --- |
+  | Too short to hear | 20, all right | none |
+  | Heard, voice under the recognition bar | 7: 6 wrong, 1 right | 20, all wrong |
+  | Heard, voice cleared the bar | 3, no name shown while filled | 1, right name at first, then a wrong one |
 
-- **The fill fix, on those 16 meetings:** lines first shown with a wrong name 23 → 3, names changed
-  after showing 21 → 3, first name shown right 93.9% → 98.4%, wrong-name time 2.8% → 1.9%; final
-  accuracy unchanged (96.5%); the cost is unnamed time 0.7% → 1.6% and lines never named 3 → 6. On
-  clean audio filling a heard line is often right (16 of 21 fills ended in the right group), but the
-  name it shows first is the one that changes.
-- **The "new speaker" mark:** on the clean meetings, lines scoring under z 0.5 against every group
-  were all 21 new-voice lines and none of the 4 known-voice lines. On the real AMI meeting legs it
-  marked none of their one new-voice line and falsely marked 3 known-voice lines — two of them with
-  managed Soniox, the configuration the owner uses. It works on clean synthetic speech and fails on
-  real conversation, so it is not built; real-meeting cases are what it needs next.
+  The 6 wrong on the legs are two newcomer moments, repeated across shapes built from the same
+  recordings; typically a new person's first line between two of the current speaker's lines, shown
+  under that speaker's name until the newcomer existed.
+- **Three rules measured** (`Opts::heard_fill`; bench fill-b, new-voice-d):
+
+  | Rule | Composed meetings: first name wrong / name changes / never named | Legs: final accuracy, name changes |
+  | --- | --- | --- |
+  | Fill any line (before) | 23 / 21 / 3 | — |
+  | **Fill a heard line only if its voice cleared the bar and it lost only on the runner-up (default)** | **4 / 4 / 5** | unchanged on every leg; no leg with more changes (AMI Speechmatics 176 → 175, shapes 7 → 1), one more wrong first name on AMI Speechmatics (139 → 140) |
+  | Never fill a heard line | 3 / 3 / 6 | AMI Soniox final 72.0% → 71.5% and changes 15 → 16 (criteria 2 and 3 missed by a hair) |
+
+  With the default, final accuracy is 96.5% on the composed meetings as before; the first name shown
+  is right 98.2% of the time against 93.9%, wrong-name time falls from 2.8% to 2.1%, and unnamed time
+  rises from 0.7% to 1.4%. The independent review measured that the right name now also arrives
+  about 1 s sooner on the composed meetings (a first name needs fewer agreeing passes than a changed
+  one), 4 s sooner in the two shape moments; a newcomer's own label still waits for enough of their
+  voice.
+- Tests: the gate on its own (each rule, the bar, a refused group); a heard newcomer's line between
+  one speaker's lines keeps no name by default and with `Never`, and takes that speaker's with `Any`;
+  an unheard line there still takes it; the two guards of the old path (overlap, rejected name) keep
+  their tests with `Any`. Undo checks: the old default, a gate ignoring the bar or the refusals, or no
+  gate each fail a test. Speaker-engine, live-buffer and re-derivation tests: 811 passed.
