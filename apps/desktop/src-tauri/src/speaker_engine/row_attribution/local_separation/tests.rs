@@ -51,6 +51,30 @@ fn only_single_voice_support_in_one_context_can_exclude_rows() {
 }
 
 #[test]
+fn contexts_before_the_first_row_are_not_visited() {
+    // Rows from 100 s on: the scan starts at the context beginning at 95 s, the
+    // first that can hold one, instead of walking the 19 before it.
+    let rows = [row(100_000, 103_000), row(104_000, 107_000)];
+    let visited = Cell::new(0);
+    let mut starts = Vec::new();
+    collect(
+        &rows,
+        110 * 16_000,
+        |start, _| {
+            starts.push(start);
+            Ok(Vec::new())
+        },
+        &|| {
+            visited.set(visited.get() + 1);
+            false
+        },
+    )
+    .unwrap();
+    assert_eq!(starts, vec![95 * 16_000, 100 * 16_000]);
+    assert!(visited.get() <= 8, "visited {} polls", visited.get());
+}
+
+#[test]
 fn local_indices_do_not_cross_contexts() {
     let rows = [
         row(0, 1500),
@@ -168,6 +192,44 @@ fn dense_same_voice_rows_are_rejected_before_unbounded_candidate_work() {
 }
 
 #[test]
+fn rows_under_the_plain_cosine_floor_are_two_groups_however_high_their_score() {
+    // The normalised score says "one voice", but the plain cosine is not even
+    // plausible: the rows stay two groups, so a change heard between them counts.
+    let rows = [row(0, 3000), row(4000, 7000)];
+    let observations = vec![
+        Observed {
+            index: 0,
+            embedding: vec![1.0, 0.0],
+            voiced: 48000,
+        },
+        Observed {
+            index: 1,
+            embedding: vec![0.0, 1.0],
+            voiced: 48000,
+        },
+    ];
+    let floor = Opts::default().found_raw_floor;
+    let corroborated = |cosine: f32| {
+        corroborate(
+            &rows,
+            &observations,
+            &[vec![1.0, cosine], vec![cosine, 1.0]],
+            &[vec![10.0, 10.0], vec![10.0, 10.0]],
+            &[(0.0, 1.0); 2],
+            Opts::default(),
+            &[(0, 1)],
+            &|| false,
+        )
+        .unwrap()
+        .conflicts(0, 1)
+    };
+    assert!(corroborated(floor - 0.05));
+    // A plausible cosine with the same score makes them one group, whose own
+    // halves a heard change cannot split.
+    assert!(!corroborated(floor + 0.05));
+}
+
+#[test]
 fn corroboration_checks_cancellation_between_anchor_comparisons() {
     let rows = [row(0, 3000), row(4000, 7000)];
     let observations = vec![
@@ -186,6 +248,7 @@ fn corroboration_checks_cancellation_between_anchor_comparisons() {
     let result = corroborate(
         &rows,
         &observations,
+        &[vec![1.0, 0.8], vec![0.8, 1.0]],
         &[vec![1.0, 0.8], vec![0.8, 1.0]],
         &[(0.0, 1.0); 2],
         Opts::default(),

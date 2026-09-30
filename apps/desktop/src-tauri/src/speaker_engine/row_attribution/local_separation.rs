@@ -5,7 +5,7 @@ use crate::speaker_engine::segmentation::SegmentedTurn;
 use std::collections::BTreeSet;
 
 const CONTEXT_SAMPLES: usize = 160_000;
-const HOP_SAMPLES: usize = CONTEXT_SAMPLES / 2;
+pub(crate) const HOP_SAMPLES: usize = CONTEXT_SAMPLES / 2;
 const MAX_SEPARATIONS: usize = 1_000_000;
 const MAX_CONTEXT_ROWS: usize = 512;
 
@@ -26,7 +26,16 @@ fn collect_bounded(
     max_pairs: usize,
 ) -> Result<Vec<(usize, usize)>, String> {
     let mut pairs = BTreeSet::new();
-    for start in (0..samples).step_by(HOP_SAMPLES) {
+    // A context ending before the first row starts holds no row, so the scan
+    // begins at the first one that can: a caller that passes only its newest
+    // rows reads only their stretch of audio, however long the meeting.
+    let first = rows
+        .iter()
+        .map(|row| ms_to_sample(row.start_ms))
+        .min()
+        .unwrap_or(samples);
+    let from = (first / HOP_SAMPLES).saturating_sub(1) * HOP_SAMPLES;
+    for start in (from..samples).step_by(HOP_SAMPLES) {
         if cancelled() {
             return Err("cancelled".into());
         }
@@ -120,9 +129,13 @@ impl CorroboratedSeparations {
 /// Local indices alone are noisy. Require the two rows to agree with separate
 /// groups of closest long-row examples before allowing an exclusion to affect
 /// global linkage. These groups never assign final owners or force a merge.
+/// `raw` holds the observations' plain cosines and `sim` their normalised
+/// scores, both as the pass computed them.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn corroborate(
     rows: &[AttributionRow],
     observed: &[Observed],
+    raw: &[Vec<f32>],
     sim: &[Vec<f32>],
     stats: &[(f32, f32)],
     opts: Opts,
@@ -162,9 +175,8 @@ pub(super) fn corroborate(
                 let x = &rows[observed[a].index];
                 let y = &rows[observed[**b].index];
                 !(x.start_ms < y.end_ms && y.start_ms < x.end_ms)
-                    && cosine(&observed[a].embedding, &observed[**b].embedding)
-                        >= opts.found_raw_floor
                     && sim[a][**b] >= opts.found_z
+                    && raw[a][**b] >= opts.found_raw_floor
             })
             .map(|(other, &b)| (other, sim[a][b]))
             .collect();
