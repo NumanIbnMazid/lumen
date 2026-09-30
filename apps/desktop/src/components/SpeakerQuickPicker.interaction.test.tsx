@@ -589,6 +589,21 @@ describe('SpeakerQuickPicker accessibility (LUM-0164 / W28 F7)', () => {
     ]);
   });
 
+  it('still asks before a typed name renames every line of a provisional voice', async () => {
+    renderLine({
+      currentSpeakerId: 's4',
+      speakers: [
+        speaker('s1'),
+        speaker('s2', { name: 'Rahim' }),
+        speaker('s4', { match_source: 'provisional' } as Partial<Speaker>),
+      ],
+    });
+    await toggleWholeSpeaker();
+    await typeAndEnter('Brand New Person');
+    expect(calls).toEqual([]);
+    expect(alertBanner()?.textContent).toContain('Brand New Person');
+  });
+
   it('names an unnamed speaker on only this line when the box is unticked', async () => {
     renderLine({ initialApplyToWholeSpeaker: true });
     await toggleWholeSpeaker();

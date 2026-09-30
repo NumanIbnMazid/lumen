@@ -9,7 +9,7 @@ import {
   useState,
 } from 'react';
 import { createPortal } from 'react-dom';
-import type { Speaker } from '../hooks/useSpeakers.js';
+import { type Speaker, speakerIsProvisional } from '../hooks/useSpeakers.js';
 import { useStickySpeakerNumbering } from '../hooks/useStickySpeakerNumbering.js';
 import type { VoiceLibraryProfile } from '../hooks/useVoiceLibrary.js';
 import {
@@ -396,10 +396,16 @@ export function SpeakerQuickPicker(props: SpeakerQuickPickerProps) {
     wholeSpeakerAvailable && applyToWholeSpeaker && props.scope === 'line'
       ? props.currentSpeakerId
       : null;
-  /** The speaker "every line" would rename has no name yet ("Speaker 3"). */
+  /**
+   * The speaker "every line" would rename is a numbered voice nobody has named
+   * yet ("Speaker 3") — the same test the transcript uses to tick the box for
+   * them by default, so a provisional "Unknown speaker" is not included.
+   */
   const everyLineSpeakerUnnamed = useMemo(() => {
     const speaker = everyLine === null ? undefined : speakers.find((s) => s.id === everyLine);
-    return speaker !== undefined && speakerIsUnidentified(speaker);
+    return (
+      speaker !== undefined && speakerIsUnidentified(speaker) && !speakerIsProvisional(speaker)
+    );
   }, [everyLine, speakers]);
 
   /**

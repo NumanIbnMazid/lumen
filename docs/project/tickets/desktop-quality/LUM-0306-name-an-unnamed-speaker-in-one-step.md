@@ -83,3 +83,9 @@ passed, 76 skipped; typecheck clean. Browser design-QA lane (Vite + dev bridge, 
 a typed name and Enter closed the picker with no confirmation and the announcement above; a named
 speaker's line with the box ticked still showed "This changes every line from Rashid Khan … Move
 every line". Runbook Part III §6 item 4 updated.
+
+2026-09-30 — Review (findings/reviewer-pr461-20260930.md in the run directory): approve with nits.
+The one-step rule also covered a provisional "Unknown speaker" voice when the reader ticked the
+box by hand; it now uses exactly the test the transcript uses to tick the box by default (a
+numbered voice with no name, not provisional), and a test pins that a provisional voice still asks
+(undo check: with the broader rule it fails). The branch is rebased onto main after #455.
