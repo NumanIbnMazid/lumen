@@ -1233,6 +1233,11 @@ Open the saved meeting's **Recap** tab.
 
 1. Wait for diarization/summarization to finish or for an explicit failure. An
    empty recap must never be accepted as an ordinary success.
+   A warning banner above the recap is a success with a known loss, not a
+   failure: record its exact text. Today it says either that a section ran past
+   its length and its last points were left out (the model's retry could not
+   shorten it), or that an action item named a speaker label such as "S1" and
+   its owner now reads "Unassigned".
 2. Check meeting title/context, overview, decisions, action items, owners,
    uncertainty, and key timestamps against human-labelled truth.
 3. Turn evidence timestamps on and click every consequential claim. Verify the

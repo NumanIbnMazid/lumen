@@ -1,6 +1,6 @@
 # LUM-0298 — Recaps of managed meetings stop at the model's output limit
 
-**Status:** In Review
+**Status:** In Progress
 **Issue:** #436
 **Created:** 2026-09-27
 **Updated:** 2026-09-30
@@ -140,3 +140,52 @@ models behind the AssemblyAI gateway). The AssemblyAI gateway documentation conf
 protocol: clean-commit `pnpm ci:parity` passed at the verified head, whose tree the squash commit
 matches, after an independent review (approve with nits, all addressed). In Review until a native run
 shows a fixture meeting getting a complete recap on the managed route (criterion 1).
+
+2026-09-30 — Reopened by native verification. Two native runs on the managed route (Soniox, the
+registered five-voice fixture, the integration build with the fix): in the driven run the recap came
+back in 21.6 s and was saved; in the button-driven run it came back in 23.6 s but the desktop
+rejected it twice — "Recap remained invalid after one bounded repair attempt" (class
+`template_content`) — and saved nothing. Measured on the same request, 8 recaps at `low` effort: 5
+broke the "At a glance" 120-word maximum as the desktop counts it (128–146), because the count
+includes list markers, `###` headings and `[mm:ss]` citations; counting prose words only, 3 of the 5
+are within it (110–117) and 2 are just over (124). Medium effort (the old default) stayed inside
+the limits but is the 80–130 s that timed out. So one long section now discards the whole recap.
+Fix in progress on `fix/lum-0298-recap-word-limits` (PR #442): count prose words, and trim a
+section that is still over its maximum by whole units instead of rejecting the recap.
+
+2026-09-30 — PR #442 reviewed (independent reviewer: approve with nits) and revised:
+
+- **What a section may run to.** A section may run a tenth over its maximum (132 words for a
+  120-word section, 242 for 220): models overshoot by a few words, which no reader notices, and
+  cutting a cited point for that loses more than it gains. Beyond that, the first answer is sent
+  back once, with an instruction to shorten that section by condensing rather than by dropping the
+  latest state of anything that changed (the same one-repair pattern the recap already uses for a
+  speaker label in an action item). If the repaired answer is still too long, whole trailing units
+  (a list item, or a run of paragraph lines) are dropped until the section fits, and the recap shows
+  its warning banner naming the section ("The “At a glance” section ran past its length, so its last
+  2 points were left out …"), because content the reader would have seen is gone. The first unit is
+  never dropped, so one unbroken unit over the allowance is still refused.
+- **Review fixes.** A section with no unit to cut at (only `#` lines) was trimmed to nothing and
+  accepted; it is now left unchanged and refused, and the trim runs before every other check so
+  each check judges the text that is stored. Chunk candidates of long meetings (over about 100,000
+  characters) are not held to the reader's word maximums, since they are never stored and their
+  last points may be the latest state the reconciliation needs; the reconciled recap is. The
+  evidence check and the trim now share one unit split. The log names the template's section title.
+- **Replay of 22 saved gateway recaps** (the probe outputs of 2026-09-29/30, smart recap template):
+  3 sections a few words over (124, 124, 132) are now kept whole; 1 recap (162 words in "At a
+  glance") is sent back once, and if the repair were still too long it would keep 131 words and
+  show the banner.
+- **Delta review (approve with nits) and its fix.** Sending a long first answer back made the recap
+  depend on the retry: a retry that fails for any other reason (the call fails, stops at its
+  output limit, or comes back invalid) lost a recap that trimming would have kept. Now, when the
+  first answer was refused only for a fault the second parse repairs in place — a long section, or
+  a speaker label in an action item — and the retry cannot replace it, the first answer is kept,
+  repaired in place with its banner, provided it passes every other check. A stop by the user is
+  never rescued. So no recap is lost to length alone. Also: a chunked meeting keeps both banners
+  when its final pass trims a section, a cut line that Markdown shows as text counts as a lost
+  point, and the runbook tells the operator to record a banner's text.
+- **A further cause, not changed here.** In the same replay, 3 of 22 recaps are refused because the
+  model added a framing sentence with no citation ("… rather than proposing new, unconfirmed plans",
+  "no assumptions added beyond what was stated"). On main that costs one repair call and fails the
+  recap if the repair repeats it. Next step on this ticket: measure how often the repair clears it,
+  then decide between a prompt change and leaving out an uncited sentence with a notice.
