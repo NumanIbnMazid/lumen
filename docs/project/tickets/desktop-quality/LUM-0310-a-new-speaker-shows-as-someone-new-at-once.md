@@ -105,3 +105,19 @@ Soniox capture, six LibriSpeech shapes, four held-out look-alike legs).
   path (overlap, a rejected name) keep their tests with the old rule switched on. Undo checks: the
   old default, or the rule removed, fails the new test. Speaker-engine, live-buffer and
   re-derivation tests: 810 passed.
+
+2026-09-30 — More new-voice cases (the owner's "keep measuring"): 16 small meetings composed from the
+committed public LibriSpeech clips, three to five readers each, new people joining one at a time —
+half with a short interjection between the current speaker's lines, half with a longer turn
+(tools/new-voice-meetings.py in the run directory; audio under the evaluation cache).
+
+- **The fill fix, on those 16 meetings:** lines first shown with a wrong name 23 → 3, names changed
+  after showing 21 → 3, first name shown right 93.9% → 98.4%, wrong-name time 2.8% → 1.9%; final
+  accuracy unchanged (96.5%); the cost is unnamed time 0.7% → 1.6% and lines never named 3 → 6. On
+  clean audio filling a heard line is often right (16 of 21 fills ended in the right group), but the
+  name it shows first is the one that changes.
+- **The "new speaker" mark:** on the clean meetings, lines scoring under z 0.5 against every group
+  were all 21 new-voice lines and none of the 4 known-voice lines. On the real AMI meeting legs it
+  marked none of their one new-voice line and falsely marked 3 known-voice lines — two of them with
+  managed Soniox, the configuration the owner uses. It works on clean synthetic speech and fails on
+  real conversation, so it is not built; real-meeting cases are what it needs next.
