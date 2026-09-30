@@ -4,7 +4,7 @@
 **Issue:** #448
 **Created:** 2026-09-30
 **Updated:** 2026-09-30
-**Landed:**
+**Landed:** commit ebf7bdf5149dd397b43e0e1a178ea37ef7173679 (PR #455, a partial fix)
 **Owner:** Numan Ibn Mazid
 **Track:** desktop-quality
 **Priority:** P1
@@ -161,3 +161,37 @@ changed, and three corrections to the notes above:
   Capabilities for this round: no skill loaded (engine code in the established live-rows patterns);
   the offline evaluator and a run-local timing harness; the same independent reviewer for the delta
   check.
+
+2026-09-30 — PR #455 landed on main as commit ebf7bdf5 (a partial fix: the live engine now uses the
+voice changes the segmentation model hears; held-out degraded audio keeps its look-alike voices
+apart). This ticket stays In Progress for the clean look-alike pair.
+
+2026-09-30 — Measured both levers before building either (the owner chose this step; nobody
+enrolled; the committed live replay with new test-only knobs: a seeded row-edge jitter, and a
+candidate embedding model whose reference cohort is rebuilt from the committed LibriSpeech fixtures
+by the shipped cohort's own recipe, which regenerates the shipped cohort exactly).
+
+- **Unit shape** (270 runs: every leg family; units as rows, voice-blind grouping of short rows,
+  or the vendor's turn keys; separations off and on; exact cuts and jittered ones). No shape wins
+  everywhere. On the real AMI meeting the vendor turn keys the app uses are best for Soniox (72.0%
+  final, against 64.5% as rows) and Speechmatics (66.2% against 55.4% grouped), but ElevenLabs does
+  better as rows or grouped (72.8% / 73.5% against 66.2%). On the look-alike fixture with Soniox's
+  row shapes, grouping short rows lifts the final score from 84.6% to 90.3% and removes the merges,
+  but splits some cuts; on the LibriSpeech shapes it costs 1.7–2.9 points. Separations matter only
+  with sentence-length units (held-out clean 81.0% → 94.0%, degraded 79.7% → 96.8%).
+- **A stronger voice model** (the same public release as the shipped model: wespeaker ResNet152-LM
+  and ResNet293-LM against the shipped ResNet34-LM; 33 leg-cuts each, separations on). The
+  look-alike fixture with Soniox's row shapes improves (87.9% → 94.2% / 94.0%, merged in 1 of 3 cuts
+  → none), but the real AMI meeting does not (68.1% → 66.6% / 68.2%), the held-out legs split more
+  often (5 → 7 of 18 cuts), and each embedding costs 3.7x / 7.3x as much CPU (23.7 → 87.2 / 172.1 ms
+  for a 2.6 s turn); the models are 80 / 113 MB against 25 MB, and a switch invalidates every voice
+  profile. Not worth it now.
+- **What the measurements point at instead.** On the real AMI meeting every model and every cut
+  splits the four people into 6–9 groups, and about 30% of the speech gets a wrong speaker. Splitting
+  one person into several speakers is the larger real-meeting error; the look-alike merge is a
+  synthetic edge case at the voice model's limit. The next step here is to measure and reduce the
+  splits.
+
+Evidence (run directory): bench/unit-shape-a and bench/model-b with their summaries, and
+bench/model-b.embed-cost.txt. Capabilities: no skill loaded; the offline evaluator; an independent
+reviewer for the tooling change.
