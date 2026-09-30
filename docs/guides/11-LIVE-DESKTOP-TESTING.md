@@ -1609,13 +1609,39 @@ Record rows, characters, unattributed rows, and durable speakers versus
 four-speaker truth from those lines. The harness also prints `session_elapsed`,
 which is the wall clock from the first sample fed to the streamer having
 stopped; **it is not first-row latency and must never be reported as one**.
-Nothing here timestamps a row at arrival. Use the direct protocol probe for
-vendor partial/final timing and native interactive observation for visible
-first-row timing.
+The summary lines do not timestamp a row at arrival. Use the direct protocol
+probe for vendor partial/final timing and native interactive observation for
+visible first-row timing — or, for "how long after the words does a line and
+its name arrive", the LUM-0309 options below.
 
-ElevenLabs commits on detected pauses and has no vendor realtime diarization, so
-near-continuous fixtures need a separate naturally paused leg; do not turn a
-row-count limitation into a false speaker verdict.
+**Timing a vendor setting (LUM-0309).** Test-only switches, all off by default:
+
+- `LUMEN_LIVE_SONIOX_ENDPOINTING=managed|aggressive` on the Soniox meeting leg
+  (`soniox_meeting_attribution_of_turn_openings`) and the continuous leg
+  (`soniox_live_session`). Unset runs Soniox as an own-key session does, with
+  endpoint detection off; `managed` is the policy managed sessions receive;
+  `aggressive` is a faster setting (level 3, sensitivity 0.6, at most 500 ms).
+- `LUMEN_LIVE_ELEVENLABS_VAD_SILENCE_SECS=<seconds>` on the ElevenLabs meeting
+  leg replaces the shipped 0.8 s pause for one run.
+- `LUMEN_LIVE_TEXT_OUT=<path>` writes each row's words, span, arrival
+  (`created_at`) and last naming time (`speaker_updated_at`); the continuous
+  Soniox leg also writes `<path>.start`, the wall clock when audio started, so
+  arrival and naming can be measured against the end of each row's words.
+  The meeting legs' `*-meeting-evidence.json` carries the same arrival times as
+  `elapsed_ms` and can be replayed through the live row attributor.
+
+Measured this way on 2026-09-30 (AMI slice, one to two runs each): from the end
+of a line's words to its name, own-key Soniox 7.1 s median, managed Soniox
+2.7 s, ElevenLabs 16 s at its old 1.5 s pause and 8–9 s at 0.8 s. These count
+only lines that got a name: with managed Soniox about 30% of lines, mostly other
+people's one-word replies stamped 60 ms, never did. On one 32 s continuous
+recording, managed Soniox held a speaker's words until they paused, so a
+monologue's first words waited about 8.6 s for their name.
+
+ElevenLabs finishes a line after 0.8 s of silence (`vad_silence_threshold_secs`)
+and has no vendor realtime diarization, so near-continuous fixtures need a
+separate naturally paused leg; do not turn a row-count limitation into a false
+speaker verdict.
 
 #### Condition legs (nine paid sessions)
 
