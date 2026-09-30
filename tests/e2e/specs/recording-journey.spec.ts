@@ -549,16 +549,22 @@ test.describe('Recording Journey', () => {
     });
 
     test('toggle timestamp (citation) badges button works', async ({ page }) => {
-      const toggleBtn = page.getByRole('button', { name: /Show timestamp badges/i });
+      // LUM-0302: one toggle named "Timestamps"; its pressed state says whether badges show.
+      const toggleBtn = page.getByRole('button', { name: 'Timestamps', exact: true });
       test.skip(
         (await toggleBtn.count()) === 0,
         'summary toggle absent — recap not loaded in mock session'
       );
       await expect(toggleBtn).toBeVisible();
+      const before = await toggleBtn.getAttribute('aria-pressed');
       await toggleBtn.click();
-      await expect(page.getByRole('button', { name: /Hide timestamp badges/i })).toBeVisible({
-        timeout: 3_000,
-      });
+      await expect(toggleBtn).toHaveAttribute(
+        'aria-pressed',
+        before === 'true' ? 'false' : 'true',
+        {
+          timeout: 3_000,
+        }
+      );
     });
 
     test('copy recap as Markdown button is present', async ({ page }) => {

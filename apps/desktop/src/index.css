@@ -1325,6 +1325,23 @@ button.lumen-transcript-time--clickable:focus-visible {
   color: var(--lumen-text-secondary);
 }
 
+/* A single row of chips that scrolls sideways instead of wrapping, so a header keeps one height
+   however many speakers a meeting has (LUM-0302). The padding keeps the 2 px focus ring and its
+   2 px offset inside the clip. */
+.lumen-chip-rail {
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding: 4px;
+  scrollbar-width: none;
+}
+.lumen-chip-rail::-webkit-scrollbar {
+  display: none;
+}
+.lumen-chip-rail > * {
+  flex-shrink: 0;
+}
+
 /* Opaque floating panels (sidebar account menu, portaled dropdowns) — no glass bleed-through. */
 .lumen-popover-panel {
   background-color: var(--lumen-popover-fill);
