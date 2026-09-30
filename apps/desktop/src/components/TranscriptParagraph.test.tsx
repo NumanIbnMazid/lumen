@@ -417,13 +417,20 @@ describe('TranscriptParagraph', () => {
       .filter((rule) => /padding-right:\s*5\.5rem/.test(rule[2] ?? ''))
       .map((rule) => (rule[1] ?? '').replace(/\s+/g, ' ').trim());
     expect(margins).toEqual([
-      '.lumen-transcript-paragraph-line:has(.lumen-transcript-line-actions) .lumen-transcript-paragraph-line-body',
+      '.lumen-transcript-semantic-paragraph:has(.lumen-transcript-line-actions) .lumen-transcript-paragraph-line-body',
     ]);
+  });
+
+  it('drops the toolbar margin in the one-column narrow layout, where the toolbar sits on the time row', () => {
+    const narrow = INDEX_CSS.match(/@media\s*\(max-width:\s*30rem\)\s*\{([\s\S]*?)\n\}/)?.[1];
+    expect(narrow).toMatch(
+      /\.lumen-transcript-semantic-paragraph:has\(\.lumen-transcript-line-actions\)\s*\.lumen-transcript-paragraph-line-body\s*\{[^}]*padding-right:\s*0/
+    );
   });
 
   it('keeps a caption without actions on one row in a narrow window with a mouse', () => {
     expect(INDEX_CSS).toMatch(
-      /@media\s*\(max-width:\s*30rem\)\s*and\s*\(hover:\s*hover\)\s*and\s*\(pointer:\s*fine\)\s*\{\s*\.lumen-transcript-paragraph-line:not\(:has\(\.lumen-transcript-line-actions\)\)\s*\{[^}]*grid-template-columns:\s*minmax\(3\.25rem,\s*auto\)\s*minmax\(0,\s*1fr\)/
+      /@media\s*\(max-width:\s*30rem\)\s*and\s*\(hover:\s*hover\)\s*and\s*\(pointer:\s*fine\)\s*\{\s*\.lumen-transcript-semantic-paragraph:not\(:has\(\.lumen-transcript-line-actions\)\)\s*\.lumen-transcript-paragraph-line\s*\{[^}]*grid-template-columns:\s*minmax\(3\.25rem,\s*auto\)\s*minmax\(0,\s*1fr\)/
     );
   });
 });

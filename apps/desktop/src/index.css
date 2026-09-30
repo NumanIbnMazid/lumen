@@ -987,8 +987,10 @@ textarea:focus-visible,
     grid-template-columns: minmax(3.25rem, auto) minmax(0, 1fr);
   }
 
-  /* Room for the toolbar at the end of the first text row, so it never covers words. */
-  .lumen-transcript-paragraph-line:has(.lumen-transcript-line-actions)
+  /* Room for the toolbar at the end of the first text row, so it never covers
+   * words — on every row of a paragraph that has a toolbar, so a turn split into
+   * several rows keeps one right edge. */
+  .lumen-transcript-semantic-paragraph:has(.lumen-transcript-line-actions)
     .lumen-transcript-paragraph-line-body {
     padding-right: 5.5rem;
   }
@@ -1036,7 +1038,7 @@ textarea:focus-visible,
 
   /* One column puts the time on its own row, and the toolbar floats on that
    * row, not on the words, so the text needs no margin for it. */
-  .lumen-transcript-paragraph-line:has(.lumen-transcript-line-actions)
+  .lumen-transcript-semantic-paragraph:has(.lumen-transcript-line-actions)
     .lumen-transcript-paragraph-line-body {
     padding-right: 0;
   }
@@ -1047,7 +1049,8 @@ textarea:focus-visible,
  * over its text. Keeping time and text on one row saves a row per caption,
  * a third of the window's captions (LUM-0302). */
 @media (max-width: 30rem) and (hover: hover) and (pointer: fine) {
-  .lumen-transcript-paragraph-line:not(:has(.lumen-transcript-line-actions)) {
+  .lumen-transcript-semantic-paragraph:not(:has(.lumen-transcript-line-actions))
+    .lumen-transcript-paragraph-line {
     grid-template-columns: minmax(3.25rem, auto) minmax(0, 1fr);
     row-gap: 0;
   }
