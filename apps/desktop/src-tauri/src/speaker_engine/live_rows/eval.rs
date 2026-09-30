@@ -623,7 +623,9 @@ pub(super) fn score(
         .cloned()
         .collect();
     let mapping: HashMap<String, String> = {
-        let ids: Vec<String> = replay
+        // Sorted: the assignment below breaks ties by position, and a set's order changes
+        // from run to run, so identical replays scored differently (LUM-0310 review).
+        let mut ids: Vec<String> = replay
             .final_display
             .iter()
             .flatten()
@@ -632,6 +634,7 @@ pub(super) fn score(
             .collect::<HashSet<_>>()
             .into_iter()
             .collect();
+        ids.sort();
         let mut weights = vec![vec![0.0; anonymous_speakers.len()]; ids.len()];
         for (row, shown) in replay.final_display.iter().enumerate() {
             let Some(i) = shown
