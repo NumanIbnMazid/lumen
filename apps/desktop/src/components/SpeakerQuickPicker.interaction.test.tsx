@@ -159,6 +159,12 @@ async function toggleWholeSpeaker() {
   });
 }
 
+function saveButton(): HTMLButtonElement | undefined {
+  return Array.from(document.querySelectorAll('button')).find(
+    (b) => b.getAttribute('aria-label') === 'Save name'
+  );
+}
+
 function alertBanner(): HTMLElement | null {
   return document.querySelector('[role="alert"]');
 }
@@ -264,6 +270,30 @@ describe('SpeakerQuickPicker dispatch', () => {
         args: ['m1', 5_000, 9_000, { kind: 'new_name', displayName: 'Karim' }, undefined],
       },
     ]);
+  });
+
+  it('offers Save once a name is typed, and Save does what Enter does', async () => {
+    renderLine();
+    expect(saveButton()).toBeUndefined();
+    await type('   ');
+    expect(saveButton()).toBeUndefined();
+    await type('Karim');
+    await click(saveButton());
+    expect(calls).toEqual([
+      {
+        fn: 'applyLineAssignTarget',
+        args: ['m1', 5_000, 9_000, { kind: 'new_name', displayName: 'Karim' }, undefined],
+      },
+    ]);
+  });
+
+  it('still asks before Save renames every line of the speaker', async () => {
+    renderLine();
+    await toggleWholeSpeaker();
+    await type('Brand New Person');
+    await click(saveButton());
+    expect(calls).toEqual([]);
+    expect(alertBanner()?.textContent).toContain('Brand New Person');
   });
 
   it('cluster rename without collision saves the display name', async () => {

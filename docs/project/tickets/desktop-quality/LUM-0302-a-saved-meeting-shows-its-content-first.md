@@ -159,3 +159,9 @@ the transcript surface sets the new start value, so the chip's cluster picker an
 are unchanged. Seen twice during QA and not reproduced since: the mock transcript briefly read
 "No transcript available" behind an open picker; the same flow on the phase-1 build and on this
 one kept all 10 lines.
+2026-09-30 — Phase 3, after a check in the real macOS window: the only way to keep a typed name in
+the speaker picker was the Enter key, and nothing on screen said so. A **Save** button now appears
+beside the field once a name is typed; it does exactly what Enter does, including the confirmation
+before a name moves every line of the speaker. Checked in the browser design-QA lane in Daybreak and
+Midnight: hidden while the field is empty or only spaces, next in the Tab order after the field,
+with a visible focus ring.

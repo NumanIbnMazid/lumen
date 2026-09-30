@@ -724,7 +724,7 @@ export function SpeakerQuickPicker(props: SpeakerQuickPickerProps) {
         }}
       >
         <p className="lumen-speaker-quick-picker-label">{menuLabel}</p>
-        <div className="px-2.5 pb-2">
+        <div className="flex items-center gap-1.5 px-2.5 pb-2">
           <input
             ref={inputRef}
             type="text"
@@ -732,7 +732,7 @@ export function SpeakerQuickPicker(props: SpeakerQuickPickerProps) {
             disabled={busy}
             placeholder={placeholder}
             aria-label={menuLabel}
-            className="glass-input glass-input-focus w-full rounded-md px-2.5 py-2 text-sm"
+            className="glass-input glass-input-focus min-w-0 flex-1 rounded-md px-2.5 py-2 text-sm"
             style={{
               color: 'var(--lumen-text-primary)',
               background: 'var(--lumen-input-fill)',
@@ -748,6 +748,23 @@ export function SpeakerQuickPicker(props: SpeakerQuickPickerProps) {
               if (e.key === 'Enter') void submitDraft();
             }}
           />
+          {/* Enter was the only way to keep a typed name, and nothing on screen
+              said so (LUM-0302). The button does exactly what Enter does. */}
+          {draft.trim() ? (
+            <button
+              type="button"
+              disabled={busy}
+              aria-label="Save name"
+              onClick={() => void submitDraft()}
+              className="shrink-0 rounded-md px-2.5 py-2 text-xs font-semibold text-white disabled:opacity-50"
+              style={{
+                background:
+                  'linear-gradient(135deg, var(--lumen-accent-from), var(--lumen-accent-via) 52%, var(--lumen-accent-to))',
+              }}
+            >
+              Save
+            </button>
+          ) : null}
         </div>
 
         {wholeSpeakerAvailable ? (

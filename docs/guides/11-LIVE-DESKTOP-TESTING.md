@@ -1163,7 +1163,8 @@ Open **Meetings**, select the saved meeting, then **Transcript**.
 4. In the quick picker:
    - assign only that line to another meeting speaker;
    - assign it to an unlinked voice-library profile;
-   - type a new name and create the intended correction;
+   - type a new name, then choose **Save** (or press Enter) to create the
+     intended correction;
    - cancel with `Escape` and verify no change.
    Opened on a line of a numbered speaker nobody has named yet (“Speaker 3”),
    **Apply to every line from Speaker 3** starts ticked: typing a name names
