@@ -929,9 +929,11 @@ contain the behavior. Two consequences to know before using it:
   needs to look — that is not a hang. A window other windows cover fully stops
   painting (its fade-in never runs), so its window-id screenshots come out
   blank while the accessibility tree still shows every control: when the Mac
-  has been idle for a long time, record the frontmost pid with
-  `front-pid.swift who`, front the replay pid, take the screenshot, and front
-  the recorded pid again. Never do it while a person is using the Mac.
+  has been idle for at least ten minutes — check immediately before, with
+  `ioreg -c IOHIDSystem | awk '/HIDIdleTime/ {print int($NF/1000000000); exit}'`
+  (seconds since the last keyboard or pointer input) — record the frontmost pid
+  with `front-pid.swift who`, front the replay pid, take the screenshot, and
+  front the recorded pid again. Never do it while a person is using the Mac.
 - Drive and observe it only with the no-focus mechanics in Part I §3a:
   pid-scoped AXPress for Start/Stop and `screencapture -l<windowid>` for
   observation. This lane emits **no pointer or keyboard events at all**.
@@ -1503,13 +1505,16 @@ swift scripts/agents/native-lane/front-pid.swift front "$REPLAY_PID"
 swift scripts/agents/native-lane/front-pid.swift front "$previous"
 ```
 
+and confirm the window is the intended instance by its content before any
+click. Right before each `front`, confirm the pid is still the process you mean
+(`ps -p "$pid" -o comm=`): a pid that exited can be reused by another app. Skip
+the restore when `who` printed `-1` (no app was in front). Better still, have
+the operator quit the installed app for the duration.
+
 Do not use `osascript … System Events … set frontmost` for this: it needs the
 terminal to hold an Automation grant for System Events. Without one (measured
 2026-09-30) the call waits two minutes, fails with -1712, and may flash a
 consent prompt on the person's screen.
-
-and confirm the window is the intended instance by its content before any
-click. Better still, have the operator quit the installed app for the duration.
 
 **Activation by process id is not enough, and a screenshot will not tell you.**
 Measured 2026-08-20: with a replay instance running and fronted by its own pid,
