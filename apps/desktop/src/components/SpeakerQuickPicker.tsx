@@ -293,7 +293,15 @@ export function SpeakerQuickPicker(props: SpeakerQuickPickerProps) {
   useEffect(() => {
     return () => {
       const trigger = triggerRef.current;
+      // Only when focus went down with the panel. If it has already moved on —
+      // into the picker that replaces this one when another line is chosen, or
+      // to a control the reader tabbed to — pulling it back would strand it
+      // outside the open picker (LUM-0302 review).
+      const active = document.activeElement;
+      const focusWasLost =
+        active === null || active === document.body || active === document.documentElement;
       if (
+        focusWasLost &&
         trigger?.isConnected &&
         trigger !== document.body &&
         trigger !== document.documentElement

@@ -179,3 +179,8 @@ Cancel puts focus back on the chip (deferred from phase 1). Left as a suggestion
 a typed name is new and the speaker has no name yet, the "every line" confirmation could be skipped,
 making naming from a line one step as it is from the chip; kept for now because an earlier review
 asked for the confirmation.
+2026-09-30 — Phase 3 delta review (approve with nits) follow-up: the picker restores focus to its
+opener only when focus went down with it, so re-targeting another line's picker by keyboard keeps
+focus in the new picker; the chip sets its return-focus flag only as the field closes, so a click
+elsewhere after a name clash is left alone; and a transcript-level test now presses a line's own
+button (ticked), its paragraph header and a slice chip (both unticked).

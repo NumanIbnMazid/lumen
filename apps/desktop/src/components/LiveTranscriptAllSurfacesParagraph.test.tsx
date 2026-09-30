@@ -74,6 +74,16 @@ const speakerProjection = {
       voice_profile_id: 'profile-second',
       match_source: 'voice_library',
     },
+    // A numbered voice nobody has named: the one case where a picker may
+    // start with "every line" ticked (LUM-0302).
+    {
+      id: 'cluster-e',
+      meeting_id: 'surface-meeting',
+      label: 'cluster-e',
+      name: null,
+      voice_profile_id: null,
+      match_source: 'acoustic',
+    },
   ],
   provisionalSpeakerIds: new Set<string>(),
   speakerMap: new Map([
@@ -268,6 +278,80 @@ describe('all transcript surfaces use semantic canonical-owner paragraphs', () =
     container.remove();
   });
 
+  it('starts "every line" ticked only from a line\'s own button (LUM-0302)', () => {
+    const line = (index: number, startMs: number, text: string) => ({
+      id: turnKey(41, index),
+      turnKey: turnKey(41, index),
+      speakerId: 'cluster-e',
+      startMs,
+      endMs: startMs + 1_500,
+      text,
+      speakerUpdatedAt: 100,
+      speakerUpdateReason: 'local_row_attribution',
+      isComplete: true,
+    });
+    const mixedKey = turnKey(41, 2);
+    state.sentences = [
+      line(0, 1_000, 'An unnamed voice speaks.'),
+      line(1, 3_000, 'And carries on.'),
+      {
+        ...line(2, 6_000, 'Mixed words here.'),
+        speakerId: null,
+        ownershipSpans: [
+          {
+            id: 'slice-e',
+            segmentIds: ['slice-e'],
+            turnKey: mixedKey,
+            text: 'Mixed words',
+            startMs: 6_000,
+            endMs: 6_800,
+            speakerId: 'cluster-e',
+          },
+          {
+            id: 'slice-a',
+            segmentIds: ['slice-a'],
+            turnKey: mixedKey,
+            text: ' here.',
+            startMs: 6_800,
+            endMs: 7_500,
+            speakerId: 'cluster-a',
+          },
+        ],
+      },
+    ];
+    act(() => root.render(surfaceElement('home')));
+    const everyLine = () =>
+      document.querySelector<HTMLInputElement>('[role="menu"] input[type="checkbox"]');
+    const close = () =>
+      act(() => document.querySelector<HTMLButtonElement>('button[aria-label="Close"]')?.click());
+
+    act(() =>
+      container
+        .querySelector<HTMLButtonElement>(`[data-transcript-line-correction="${turnKey(41, 0)}"]`)
+        ?.click()
+    );
+    expect(everyLine()?.checked).toBe(true);
+    close();
+
+    const header = container
+      .querySelector(`[data-transcript-line-key="${turnKey(41, 0)}"]`)
+      ?.closest('article')
+      ?.querySelector<HTMLButtonElement>('header button');
+    if (!header) throw new Error('the unnamed voice has no header control');
+    act(() => header.click());
+    expect(everyLine()?.checked).toBe(false);
+    close();
+
+    const slice = Array.from(
+      container.querySelectorAll<HTMLButtonElement>(
+        '[aria-label="Speakers in this caption"] button'
+      )
+    ).find((chip) => chip.title === 'Mixed words');
+    if (!slice) throw new Error('the mixed line shows no slice chips');
+    act(() => slice.click());
+    expect(everyLine()?.checked).toBe(false);
+  });
+
   it('opens a fresh picker when another line is chosen while one is open (LUM-0302)', () => {
     // A picker kept for another line carried the first line's tick, typed name
     // and pending confirmation over to it (independent review, 2026-09-30).
@@ -289,7 +373,10 @@ describe('all transcript surfaces use semantic canonical-owner paragraphs', () =
       );
     const field = () =>
       document.querySelector<HTMLInputElement>('[role="menu"] input[type="text"]');
-    act(() => control(0)?.click());
+    act(() => {
+      control(0)?.focus();
+      control(0)?.click();
+    });
     const typed = field();
     if (!typed) throw new Error('the first line opened no picker');
     const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
@@ -298,8 +385,13 @@ describe('all transcript surfaces use semantic canonical-owner paragraphs', () =
       typed.dispatchEvent(new Event('input', { bubbles: true }));
     });
     expect(field()?.value).toBe('Somebody');
-    act(() => control(1)?.click());
+    act(() => {
+      control(1)?.focus();
+      control(1)?.click();
+    });
     expect(field()?.value).toBe('');
+    // The old picker must not pull focus back to its own line on the way out.
+    expect(document.activeElement).toBe(field());
   });
 
   for (const surface of ['home', 'overlay', 'pulse', 'saved'] as const) {

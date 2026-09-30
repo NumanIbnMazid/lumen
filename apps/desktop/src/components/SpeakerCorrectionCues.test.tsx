@@ -13,6 +13,11 @@ vi.mock('../hooks/useVoiceLibrary.js', () => ({
   useVoiceLibraryProfiles: () => [],
 }));
 
+vi.mock('../lib/speakerAssignActions.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../lib/speakerAssignActions.js')>()),
+  saveSpeakerDisplayName: vi.fn(async () => true),
+}));
+
 import type { Speaker } from '../hooks/useSpeakers.js';
 import { speakerColor } from '../lib/transcript.js';
 import { SpeakerInlineChip } from './SpeakerInlineChip.js';
@@ -134,6 +139,48 @@ describe('speaker correction cues (LUM-0302)', () => {
     });
     expect(chip()).not.toBeNull();
     expect(document.activeElement).toBe(chip());
+  });
+
+  it('leaves focus where the reader clicked after a name clash and a new name', async () => {
+    // An Enter that hit a clash used to leave a flag behind, so the blur-save
+    // after a click elsewhere pulled focus back to the chip (review, 2026-09-30).
+    const outside = document.createElement('button');
+    document.body.appendChild(outside);
+    const people = [speaker('s2', { name: 'Rahim' }), speaker('s4', { name: 'Mina' })];
+    act(() => {
+      root.render(
+        <SpeakerInlineChip
+          meetingId="m1"
+          speaker={people[0] as Speaker}
+          speakerOrder={['s2', 's4']}
+          color={speakerColor('s2', ['s2', 's4'])}
+          allSpeakers={people}
+          voiceLibraryProfiles={[]}
+        />
+      );
+    });
+    act(() => host.querySelector<HTMLButtonElement>('.lumen-speaker-inline-chip-main')?.click());
+    const field = host.querySelector<HTMLInputElement>('input');
+    const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+    const type = (text: string) =>
+      act(() => {
+        setValue?.call(field, text);
+        field?.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+    type('Mina');
+    await act(async () => {
+      field?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    });
+    expect(host.textContent).toContain('merge “Mina”?');
+    type('Mina Rahman');
+    await act(async () => {
+      outside.focus();
+      field?.dispatchEvent(new FocusEvent('focusout', { bubbles: true }));
+      for (let i = 0; i < 4; i++) await Promise.resolve();
+    });
+    expect(host.querySelector('input')).toBeNull();
+    expect(document.activeElement).toBe(outside);
+    outside.remove();
   });
 
   it('leaves a named chip as it was', () => {

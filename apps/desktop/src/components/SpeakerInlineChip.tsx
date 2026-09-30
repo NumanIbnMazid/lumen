@@ -50,7 +50,12 @@ export function SpeakerInlineChip({
   const [assignAnchor, setAssignAnchor] = useState<DOMRect | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const chipRef = useRef<HTMLButtonElement>(null);
-  /** The field closed from the keyboard or its own buttons, so focus goes back to the chip. */
+  /**
+   * Set only as the field closes, by what closed it: the keyboard or the
+   * field's own buttons ask for focus back on the chip; a click elsewhere does
+   * not. A flag set earlier (an Enter that hit a name clash) would otherwise
+   * outlive its reason.
+   */
   const returnFocusRef = useRef(false);
 
   const openAssignPicker = useCallback((anchor: DOMRect) => {
@@ -75,9 +80,10 @@ export function SpeakerInlineChip({
   }, [display, editing, unidentified]);
 
   const commit = useCallback(
-    async (force = false) => {
+    async (force = false, returnFocus = false) => {
       const trimmed = draft.trim();
       if (!trimmed || busy) {
+        returnFocusRef.current = returnFocus;
         setEditing(false);
         setMergeConfirm(null);
         setDraft(unidentified ? '' : display);
@@ -101,6 +107,7 @@ export function SpeakerInlineChip({
       const ok = await saveSpeakerDisplayName(speaker.id, trimmed, meetingId);
       setBusy(false);
       if (ok) {
+        returnFocusRef.current = returnFocus;
         setEditing(false);
         setMergeConfirm(null);
         onNamed?.();
@@ -140,10 +147,7 @@ export function SpeakerInlineChip({
             if (mergeConfirm) setMergeConfirm(null);
           }}
           onKeyDown={(e) => {
-            if (e.key === 'Enter') {
-              returnFocusRef.current = true;
-              void commit();
-            }
+            if (e.key === 'Enter') void commit(false, true);
             if (e.key === 'Escape') {
               returnFocusRef.current = true;
               setDraft(unidentified ? '' : display);
@@ -164,10 +168,7 @@ export function SpeakerInlineChip({
               type="button"
               disabled={busy}
               onMouseDown={(e) => e.preventDefault()}
-              onClick={() => {
-                returnFocusRef.current = true;
-                void commit(true);
-              }}
+              onClick={() => void commit(true, true)}
               className="rounded px-1.5 py-0.5 font-semibold text-white disabled:opacity-50"
               style={{
                 background:
