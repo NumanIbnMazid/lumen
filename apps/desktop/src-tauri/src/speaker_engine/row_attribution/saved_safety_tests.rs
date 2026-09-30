@@ -359,7 +359,7 @@ fn rejected_short_row_cannot_borrow_the_same_profile_from_neighbors() {
     // the path that fills heard rows, which is off by default (LUM-0310).
     let opts = Opts {
         assign_z: f32::INFINITY,
-        fill_only_unheard: false,
+        heard_fill: HeardFill::Any,
         ..Opts::default()
     };
     let run = |negatives: &[LibraryProfile]| {

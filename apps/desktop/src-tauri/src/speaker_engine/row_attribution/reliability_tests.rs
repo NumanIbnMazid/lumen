@@ -713,7 +713,7 @@ fn manual_rows_overlapping_a_founder_cannot_vouch_for_a_fill() {
     // fills heard rows, which is off by default (LUM-0310).
     let opts = Opts {
         assign_z: f32::INFINITY,
-        fill_only_unheard: false,
+        heard_fill: HeardFill::Any,
         ..Opts::default()
     };
     let refused = attribute_observed_rows(&rows, &[], opts, &observed);
@@ -833,14 +833,58 @@ fn a_heard_line_between_one_speakers_lines_keeps_no_name_when_its_voice_is_someo
     );
     assert_eq!(verdicts[1].reason, Reason::Ambiguous);
 
+    // Never filling heard rows leaves it unnamed too.
+    let never = Opts {
+        heard_fill: HeardFill::Never,
+        ..Opts::default()
+    };
+    let unfilled = attribute_observed_rows(&rows, &[], never, &observed);
+    assert_eq!(unfilled[1].cluster, None);
+
     // Filling heard rows as well gives the newcomer the surrounding speaker's name.
     let old_rule = Opts {
-        fill_only_unheard: false,
+        heard_fill: HeardFill::Any,
         ..Opts::default()
     };
     let filled = attribute_observed_rows(&rows, &[], old_rule, &observed);
     assert_eq!(filled[1].reason, Reason::Enclosed);
     assert_eq!(filled[1].cluster, filled[0].cluster);
+}
+
+#[test]
+fn a_heard_line_may_be_filled_only_when_its_voice_cleared_the_bar_unrefused() {
+    // LUM-0310. `MarginOnly`, the default: a heard row that sounds like someone already
+    // heard (its best score cleared the recognition bar) and was refused nothing lost only
+    // on the runner-up margin, so the agreeing neighbours may say which group it is.
+    let bar = Opts::default().assign_z;
+    let with = |heard_fill| Opts {
+        heard_fill,
+        ..Opts::default()
+    };
+    assert_eq!(Opts::default().heard_fill, HeardFill::MarginOnly);
+    assert!(heard_row_may_fill(with(HeardFill::MarginOnly), bar, false));
+    assert!(heard_row_may_fill(
+        with(HeardFill::MarginOnly),
+        bar + 3.0,
+        false
+    ));
+    assert!(!heard_row_may_fill(
+        with(HeardFill::MarginOnly),
+        bar - 0.01,
+        false
+    ));
+    assert!(!heard_row_may_fill(with(HeardFill::MarginOnly), 0.0, false));
+    assert!(!heard_row_may_fill(
+        with(HeardFill::MarginOnly),
+        bar + 3.0,
+        true
+    ));
+    assert!(heard_row_may_fill(with(HeardFill::Any), -2.0, true));
+    assert!(!heard_row_may_fill(
+        with(HeardFill::Never),
+        bar + 3.0,
+        false
+    ));
 }
 
 #[test]
