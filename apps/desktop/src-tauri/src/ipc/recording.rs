@@ -1073,6 +1073,11 @@ mod start_recording_logging_tests {
             ("LUMEN_TEST_API_USER_ID", "lum-0236-test-user".to_string()),
             ("LUMEN_TEST_AUDIO_FILE", bogus_audio.display().to_string()),
         ]);
+        // The sign-in session is process-wide, and another test may have seeded one while
+        // this one runs; the check below then failed in most threaded runs (LUM-0304). Hold
+        // the session lock — after the env lock, the crate's order — and clear it.
+        let _session = crate::sync::supabase_auth::test_session_guard();
+        crate::sync::supabase_auth::test_reset_session_and_disk();
 
         // The precondition this test actually exercises: replay is genuinely
         // active by the same check `RecordingHandle::start` uses, independent
