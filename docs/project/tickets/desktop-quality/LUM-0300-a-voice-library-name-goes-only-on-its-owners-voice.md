@@ -195,8 +195,9 @@ can make a meaningless cosine look like a large z). Three details came from the 
   the weaker group handed the name to the stronger look-alike (measured by the reviewer: final
   accuracy 98.9% → 64.6% on a held-out leg with C enrolled and absent).
 - The refusal becomes a veto the saved meeting's re-derivation respects only when the name is
-  refuted — z below 3.0 (`LIBRARY_VETO_Z`) or raw cosine below 0.30 — not when a match merely falls
-  short of 3.5: correct one-line groups on AMI score z 3.6–4.5, just above the bar.
+  refuted — z below 3.0 (`LIBRARY_VETO_Z`), or raw cosine below 0.30 for a group of two lines or
+  more (the engine calls one line confidently different only below 0.15) — not when a match merely
+  falls short of 3.5: correct one-line groups on AMI score z 3.6–4.5, just above the bar.
 - With no cohort at all the other checks would decide alone; that cannot happen in production, where
   the reference set is built for the shipped embedding model (the matcher itself would fall back to a
   fixed cosine floor).
@@ -222,9 +223,10 @@ recording (same microphone and room) and removed from the meeting, so the enroll
 | The AMI meeting, 12 legs (three vendors × four speakers) | 9,087 → 214 (−98%) | |
 | AMI with D enrolled and absent (B sounds like D) | 9,041 → 182 | 35.6% → 74.5% |
 
-No in-domain leg gets worse. What remains is on the held-out fixture's synthetic look-alikes (A, C
-and D absent: 196, 82 and 233–286 row-passes), which neither the speaker model nor the segmentation
-model tells apart (LUM-0303).
+No in-domain leg gets worse. Of the 1,289 wrong-name row-passes left, 214 are on the real AMI
+meeting (168 of them with D absent on Speechmatics' word-sized lines); the rest are on the held-out
+fixture's synthetic look-alikes (A, C and D absent: 196, 82 and 233–286 row-passes), which neither
+the speaker model nor the segmentation model tells apart (LUM-0303).
 
 Where a measure falls:
 
@@ -233,9 +235,9 @@ Where a measure falls:
   wrongly carried B's name, which the scorer counted as B's own. B's name now first appears at 15.4 s
   instead of 6.4 s.
 - Held-out degraded with only C enrolled (C present): the overlap rule now removes C's name when C's
-  group and its look-alike A's collide, as it did before this change — A's wrong-name row-passes 200
-  (first version of this change) → 64, C's own lines show C's name less (live 59.4% → 44.7%, the
-  base value).
+  group and its look-alike A's collide, as it did before this change — the leg's wrong-name
+  row-passes 200 (first version of this change) → 64, A's own 189 → 60; C's own lines show C's name
+  less (live 59.4% → 44.7%, the base value).
 - The dominant-shape legs vary by about 0.2 points between identical runs; changes that small are
   noise.
 
@@ -294,8 +296,9 @@ so every leg would need re-measuring. It can only ever drop a name, never add a 
 check (z 3.5 against every other enrolled person and the bundled reference voices) was never
 applied by the live row attributor; measured it over every naming candidate in 135 offline legs
 with temporary logging in a scratch copy (never committed) before choosing it; implemented it in
-the naming step and the lone-line rescue (`library_match_z`). Results above. Capabilities: no skill loaded (engine code inside the established speaker-engine
-patterns); the offline evaluator; an independent reviewer before merge.
+the naming step and the lone-line rescue (`library_match_z`). Results above. Capabilities: no
+skill loaded (engine code inside the established speaker-engine patterns); the offline evaluator;
+an independent reviewer before merge.
 
 2026-09-30 — PR #451 review: changes required, all taken. (1) A group refused only by the cohort
 check now still claims the name in the overlap rule; the reviewer's in-domain case (C enrolled and
@@ -309,3 +312,9 @@ fails at least one — both bars at 3.0 or at 4.5, the reference exclusion remov
 bar applied to every group or to none, the overlap claim removed, the veto at the bar itself.
 (6) The helper's doc no longer swallows `duplicate_profile_groups`' doc. (7) The matcher's 0.30 floor
 is copied (26 fewer wrong-name row-passes in the lab, none correct lost).
+
+2026-09-30 — Delta review: approved with nits, all taken. A cosine-floor refusal is a veto only for
+a group of two lines or more; four more tests pin the overlap claim with the refused line first, the
+share guard on the claim, the floor in the lone-line rescue, and where the 3.0 veto bar sits (each
+fails when its behaviour is changed); wording corrected (the only-C leg's counts, where the remaining
+in-domain wrong names are).
