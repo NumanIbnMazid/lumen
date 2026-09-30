@@ -970,6 +970,45 @@ textarea:focus-visible,
 }
 
 /*
+ * LUM-0307 — a reply of one or two words that nobody was found for takes one
+ * quiet row instead of an "Unknown speaker" heading over a one-word line (the
+ * owner's decision until LUM-0305 names such replies). Its heading is kept for
+ * screen readers only; the marker is decoration (its alternative text is
+ * empty, so it is not read out), and the line's own change-speaker action
+ * still fixes it.
+ */
+.lumen-transcript-turn.lumen-transcript-paragraph-row--brief-reply {
+  padding: 0.1rem 0;
+}
+
+.lumen-transcript-paragraph-row--brief-reply .lumen-transcript-semantic-paragraph {
+  margin-top: 0;
+}
+
+.lumen-transcript-paragraph-row--brief-reply .lumen-transcript-paragraph-line-text {
+  color: var(--lumen-text-secondary);
+}
+
+.lumen-transcript-paragraph-row--brief-reply .lumen-transcript-paragraph-line-text::before {
+  /* The plain form first: a WebKit older than Safari 17.4 drops the whole
+   * declaration with alternative text, and the marker is the only visible sign
+   * the line has no speaker. There it may be read out as "question mark". */
+  content: "?";
+  content: "?" / "";
+  display: inline-block;
+  min-width: 1.15em;
+  margin-right: 0.35em;
+  padding: 0 0.2em;
+  border: 1px dashed currentColor;
+  border-radius: 9999px;
+  color: var(--lumen-text-secondary);
+  font-size: 0.72em;
+  line-height: 1.35;
+  text-align: center;
+  vertical-align: 0.12em;
+}
+
+/*
  * LUM-0302 — a line's actions (export a clip, edit the text, change its
  * speaker) belong to the line the reader points at or tabs into, not to every
  * line at once: three icons on every line made a transcript read as a table of
