@@ -113,3 +113,34 @@ closes with Escape, keeping focus. Daybreak and the default dark theme checked. 
 here: the recap editor shows an empty paragraph under the recap title (the grouped-layout marker, an
 HTML comment, renders as an empty line), and pressing Escape in a chip's rename field leaves focus on
 the page body instead of the chip (for phase 3).
+2026-09-30 — Phase 2 (transcript lines), stacked on phase 1. What changed: a line's text is in the
+normal text colour, with the speaker's colour only on their name and avatar (it used to tint every
+word); a line's actions (export a clip, edit the text, change its speaker) moved into a small
+toolbar that appears at the right end of the line on hover or keyboard focus, in a 5.5rem margin
+kept free so it never covers words, which let the time column shrink from 6.75rem to 3.25rem; on
+a touch screen (no hover) the actions keep their place beside the time; and a saved transcript no
+longer opens with "Jump to bottom" over its first lines — the pill appears once the reader has been
+at the end and scrolled away. Checked in the browser design-QA lane at 960×640 and 1440×900, in
+Daybreak and Midnight: hover and Tab both reveal the toolbar, every action shows a focus ring, Tab
+runs time → clip → edit → change speaker, the Audio tab's transcript and the Home live captions
+read the same way. Considered and left for later: moving the first line's time onto the speaker's
+header row (it changes how multi-line paragraphs are built) and the colon after a speaker's name.
+Found, not changed: a wrapped line's second row starts 12px left of its first (the text begins
+with a separator space; present before this change).
+2026-09-30 — Phase 2, after a check in the real macOS window (native lane, background replay build,
+a synthetic five-voice meeting): every saved line had a "Correct a part" link under it, nearly
+doubling the transcript's height. Every line of that meeting is one slice, so the link offered
+nothing the line's own change-speaker button does not. It now appears only on a line built from two
+or more slices, where one part may belong to someone else. The browser lane never showed it because
+its synthetic transcript carries no slices.
+2026-09-30 — Phase 2 after independent review (findings/reviewer-pr452-20260930.md in the run
+directory: changes required). Fixed: (1) a line with no actions renders no toolbar and keeps no
+margin — the recording window, the overlay, Home captions and the Audio tab had lost 88px of text
+width and showed a stray ring on hover; (2) the toolbar is hidden while a line is being edited, so
+it no longer covers the text box ("never covers words" was untrue while editing); (3) the **Live**
+pill follows a live line's words instead of widening its time column, so words no longer jump 23px
+when the line finishes; (4) a live transcript opened from a citation link offers "New captions
+below" again. Also: every row of a wrapped line now gets the text's side padding (only the first
+row was indented), and with a mouse a narrow window keeps a caption's time beside its text — in the
+380px recording window seven captions take 336px instead of 490px (31% less). Not fixed here:
+focus falls to the page after the line editor closes (older, noted for the focus-return work).
