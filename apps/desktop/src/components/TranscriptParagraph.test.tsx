@@ -2,7 +2,7 @@
 import { readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { act } from 'react';
+import { act, createRef } from 'react';
 import { type Root, createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { type Sentence, speakerColor } from '../lib/transcript.js';
@@ -547,5 +547,97 @@ describe('TranscriptParagraph re-flow — LUM-0233', () => {
     const lines = container.querySelectorAll('[data-transcript-line-key]');
     expect(lines).toHaveLength(1);
     expect(lines[0]?.querySelector('[data-transcript-line-correction]')).toBeNull();
+  });
+});
+
+describe('a short unnamed reply (LUM-0307)', () => {
+  const correction: TranscriptSpeakerCorrectionUi = {
+    openSentenceId: null,
+    openBlockSentenceId: null,
+    onOpen: vi.fn(),
+    onOpenBlock: vi.fn(),
+  };
+  const unnamed = (id: string, text: string, startMs: number): Sentence => ({
+    ...sentence(id, 'unused', text, startMs),
+    speakerId: null,
+  });
+
+  it('takes one quiet row: its heading is for screen readers only, its line keeps its action', () => {
+    renderParagraphs(
+      [
+        sentence('a', 'cluster-a', 'Let us move the release to Friday.', 0),
+        unnamed('r', 'Yes.', 3_000),
+        sentence('b', 'cluster-b', 'I will update the plan.', 4_000),
+      ],
+      undefined,
+      correction
+    );
+    const articles = Array.from(container.querySelectorAll('article'));
+    expect(articles).toHaveLength(3);
+    const reply = articles[1];
+    expect(reply?.classList.contains('lumen-transcript-paragraph-row--brief-reply')).toBe(true);
+    const header = reply?.querySelector('header');
+    expect(header?.className).toBe('sr-only');
+    expect(reply?.getAttribute('aria-labelledby')).toBe(header?.id);
+    // Nothing focusable hides in the visually hidden heading.
+    expect(header?.querySelector('button, [tabindex]')).toBeNull();
+    // The line's own change-speaker action still fixes it.
+    expect(reply?.querySelector('[data-transcript-line-correction]')).not.toBeNull();
+    expect(articles[0]?.classList.contains('lumen-transcript-paragraph-row--brief-reply')).toBe(
+      false
+    );
+    expect(articles[2]?.classList.contains('lumen-transcript-paragraph-row--brief-reply')).toBe(
+      false
+    );
+  });
+
+  it('keeps the heading for an unnamed line of three words or more', () => {
+    renderParagraphs([unnamed('r', 'Yes, go ahead.', 3_000)], undefined, correction);
+    const article = container.querySelector('article');
+    expect(article?.classList.contains('lumen-transcript-paragraph-row--brief-reply')).toBe(false);
+    expect(article?.querySelector('header')?.className).toContain(
+      'lumen-transcript-paragraph-owner'
+    );
+  });
+
+  it('leaves the streaming tail alone, so a line never changes shape while its words arrive', () => {
+    const [paragraph] = projectTranscriptParagraphs([unnamed('tail', 'Yes.', 3_000)]);
+    if (!paragraph) throw new Error('no paragraph');
+    act(() => {
+      root.render(
+        <TranscriptParagraph
+          paragraph={paragraph}
+          getLineProps={({ sentence: row }) => ({
+            sentence: row,
+            speakerName: 'Unknown speaker',
+            color: speakerColor(null, []),
+            order: [],
+            displayMs: row.startMs,
+            formatTime: () => '00:03',
+            isLatest: true,
+            isSpeakingNow: true,
+            isLiveTail: true,
+            liveTextRef: createRef<HTMLSpanElement>(),
+            speakerCorrection: correction,
+          })}
+        />
+      );
+    });
+    expect(
+      container
+        .querySelector('article')
+        ?.classList.contains('lumen-transcript-paragraph-row--brief-reply')
+    ).toBe(false);
+  });
+
+  it('styles the reply quietly, with a marker that is not read out but stays visible', () => {
+    // The plain form first, for WebKit before Safari 17.4, which drops the
+    // declaration with alternative text; the marker in the secondary text colour.
+    expect(INDEX_CSS).toMatch(
+      /\.lumen-transcript-paragraph-row--brief-reply \.lumen-transcript-paragraph-line-text::before \{[^}]*content: "\?";\s*content: "\?" \/ "";[^}]*border: 1px dashed currentColor;[^}]*color: var\(--lumen-text-secondary\)/
+    );
+    expect(INDEX_CSS).toMatch(
+      /\.lumen-transcript-paragraph-row--brief-reply \.lumen-transcript-paragraph-line-text \{[^}]*color: var\(--lumen-text-secondary\)/
+    );
   });
 });

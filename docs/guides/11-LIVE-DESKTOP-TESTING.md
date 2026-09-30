@@ -743,7 +743,18 @@ heard so far is re-grouped about once a second. What an operator should see:
   move under their speakers. If nobody is named at all (for example with the
   speaker engine off), the whole live session reads as one `Unknown speaker`
   group; that is expected. The grouping is live only; the no-repeated-chip rule
-  applies to saved transcripts too. Known limit: the turn tracker can start a
+  applies to saved transcripts too. A reply of one or two words that nobody was found
+  for ("Yes.", "Thank you.") sits in one quiet row, muted, with a small **?**
+  marker, instead of under its own `Unknown speaker` heading (LUM-0307). It
+  keeps its own row, set apart only by the **?** and the muted text, so check
+  it does not read as the line above it; a speaker who talks again right after
+  it has their name printed again, on the newest live line too. While the reply
+  is still waiting for a speaker it is not yet a quiet row, so that name appears
+  as the reply settles. Screen readers still hear `Unknown speaker`,
+  and the line's own change-speaker button still fixes it. A longer unnamed
+  line keeps its heading. In live captions a reply first joins the waiting
+  `Unknown speaker` block and collapses to its quiet row, moving the lines
+  below up, once the engine stops waiting for it (about 3 s) — expected. Known limit: the turn tracker can start a
   new turn inside one person's speech (LUM-0292).
 - A speaker the engine gives a line shows on screen within about half a second
   of the engine deciding it — measured in the real app with nobody enrolled,
