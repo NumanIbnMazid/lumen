@@ -38,6 +38,7 @@
 //! LUMEN_LRA_CHANGE_PASSES=… agreeing passes before a shown speaker changes
 //! LUMEN_LRA_SETTLED_PASSES=… the same, for a row on screen LUMEN_LRA_SETTLED_MS
 //! LUMEN_LRA_SETTLED_MS=…  how long a row is on screen before it counts as read
+//! LUMEN_LRA_HEARD_FILL=any|margin|never override Opts::heard_fill (which heard rows neighbours may name)
 //! LUMEN_LRA_RETURN_PASSES=… agreeing passes before going back to a speaker
 //! ```
 
@@ -48,7 +49,7 @@ use super::stable_ids::max_weight_assignment;
 use super::LiveRowAttributor;
 use crate::speaker_engine::embedder::{self, SpeakerEmbedder};
 use crate::speaker_engine::row_attribution::{
-    self, LibraryEvidence, LibraryProfile, Opts, SAMPLE_RATE,
+    self, HeardFill, LibraryEvidence, LibraryProfile, Opts, SAMPLE_RATE,
 };
 
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -622,7 +623,9 @@ pub(super) fn score(
         .cloned()
         .collect();
     let mapping: HashMap<String, String> = {
-        let ids: Vec<String> = replay
+        // Sorted: the assignment below breaks ties by position, and a set's order changes
+        // from run to run, so identical replays scored differently (LUM-0310 review).
+        let mut ids: Vec<String> = replay
             .final_display
             .iter()
             .flatten()
@@ -631,6 +634,7 @@ pub(super) fn score(
             .collect::<HashSet<_>>()
             .into_iter()
             .collect();
+        ids.sort();
         let mut weights = vec![vec![0.0; anonymous_speakers.len()]; ids.len()];
         for (row, shown) in replay.final_display.iter().enumerate() {
             let Some(i) = shown
@@ -1047,6 +1051,14 @@ fn live_row_attribution_replay() {
             .map_or(Opts::default().library_cohort_floor, |v| {
                 v.parse().expect("LUMEN_LRA_LIBRARY_Z_FLOOR")
             }),
+        heard_fill: env("LUMEN_LRA_HEARD_FILL").map_or(Opts::default().heard_fill, |v| {
+            match v.as_str() {
+                "any" => HeardFill::Any,
+                "margin" => HeardFill::MarginOnly,
+                "never" => HeardFill::Never,
+                other => panic!("LUMEN_LRA_HEARD_FILL: any, margin or never, not {other:?}"),
+            }
+        }),
         ..Opts::default()
     };
     let started = std::time::Instant::now();

@@ -374,6 +374,10 @@ pub struct Opts {
     /// Raw cosine a match needs before its cohort z counts. See [`library_match_z`].
     pub library_cohort_floor: f32,
     pub neighbour_fill_gap_ms: i64,
+    /// Which rows the voice check heard may still be named by agreeing neighbours (LUM-0310).
+    /// See the neighbour-fill step in [`attribute_observed_rows_cancellable`] for the
+    /// measurement.
+    pub heard_fill: HeardFill,
     /// Let a decisive library match keep two voices apart. See
     /// [`decisive_profile`].
     pub library_separates: bool,
@@ -398,9 +402,26 @@ impl Default for Opts {
             library_cohort_z_settled: super::gates::MIN_COHORT_Z_FOR_WELL_EVIDENCED_MATCH,
             library_cohort_floor: super::gates::MAX_ACOUSTIC_COSINE_FOR_DISTINCT,
             neighbour_fill_gap_ms: NEIGHBOUR_FILL_GAP_MS,
+            heard_fill: HeardFill::MarginOnly,
             library_separates: true,
         }
     }
+}
+
+/// Which heard rows the neighbour fill may name ([`Opts::heard_fill`], LUM-0310). A row
+/// with no voice to judge may always be named by agreeing neighbours.
+// `Any` and `Never` are measurement settings: only the replay harness builds them.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeardFill {
+    /// Any heard row, however its voice scored (the rule before LUM-0310).
+    Any,
+    /// A heard row only when its voice cleared the recognition bar, lost only on the
+    /// runner-up margin, and its best match is the group the agreeing neighbours share:
+    /// the voice and the context point at the same person.
+    MarginOnly,
+    /// No heard row.
+    Never,
 }
 
 /// An enrolled voice: profile id and its L2-normalised centroid.
@@ -1155,6 +1176,9 @@ fn attribute_observed_rows_cancellable(
     let mut refused_profiles: Vec<std::collections::BTreeSet<String>> =
         vec![Default::default(); rows.len()];
     let mut residual: Vec<usize> = Vec::new();
+    // Each heard row's best group, when it was not placed there: the neighbour fill may use
+    // it to name a row whose voice and context agree ([`HeardFill::MarginOnly`]).
+    let mut best_match: Vec<Option<usize>> = vec![None; rows.len()];
     // The enrolled person each founded cluster decisively is, if any. A short
     // row that is decisively somebody else is not recognised into it.
     let cluster_voice: Vec<Option<usize>> = centroids
@@ -1191,6 +1215,9 @@ fn attribute_observed_rows_cancellable(
         } else {
             if score >= opts.assign_z && margin >= opts.assign_z_margin {
                 membership_refusals[o.index].insert(c);
+            }
+            if !another_person {
+                best_match[o.index] = Some(c);
             }
             verdicts[o.index].score = score;
             residual.push(k);
@@ -1363,6 +1390,9 @@ fn attribute_observed_rows_cancellable(
                 work.spend(rows.len())?;
                 if !row_can_join_cluster(rows, o.index, c, &verdicts, &corroborated) {
                     membership_refusals[o.index].insert(c);
+                    // The library says this row is that person and cannot-link refused them;
+                    // its neighbours must not name it after its acoustic best either.
+                    best_match[o.index] = None;
                     continue;
                 }
             }
@@ -1620,6 +1650,22 @@ fn attribute_observed_rows_cancellable(
     // seconds of silence the neighbours stop describing this row's moment.
     // A row at the very start or end of a meeting has only one side, and one
     // side is not agreement, so it keeps no name.
+    //
+    // Which rows it may name ([`Opts::heard_fill`], LUM-0310). A row that carried no voice
+    // to judge has only context, and on the replay legs (AMI on three services, the
+    // LibriSpeech shapes, the held-out look-alikes) every such fill showed the right name.
+    // A row the voice check HEARD but could not place is different: its audio is evidence,
+    // usually that it is nobody known yet — a new person's first words between two of the
+    // current speaker's lines, scoring under the recognition bar against everyone. Judged by
+    // the name a reader saw, filling those showed a wrong name 6 times on the replay legs (two
+    // newcomer moments, repeated across shapes built from the same recordings) and a right one
+    // once, and 20 of 20 times on 16 meetings composed from the public LibriSpeech clips. So a
+    // heard row is filled only when its voice cleared the bar AND its best match is the group
+    // the agreeing neighbours share (`MarginOnly`): voice and context point at one person, and
+    // only the runner-up margin held it back. That kept every leg's final accuracy and made no
+    // leg's name changes more frequent (one more wrong first name on AMI Speechmatics), and on
+    // the composed meetings cut wrong first names from 23 to 3 and name changes from 21 to 3;
+    // the cost there is three more lines that stay unnamed (3 → 6).
     {
         let mut order: Vec<usize> = (0..rows.len()).collect();
         order.sort_by_key(|i| (rows[*i].start_ms, rows[*i].end_ms));
@@ -1651,6 +1697,15 @@ fn attribute_observed_rows_cancellable(
             else {
                 continue;
             };
+            if verdicts[index].reason != Reason::NoVoicedAudio
+                && !heard_row_may_fill(
+                    opts,
+                    verdicts[index].score,
+                    best_match[index] == Some(before_owner.1),
+                )
+            {
+                continue;
+            }
             // Two named rows agree when the NAME matches, whatever cluster each
             // came from. Two unnamed rows can only agree by cluster.
             let agree = match (&before_owner.0, &after_owner.0) {
@@ -1658,6 +1713,8 @@ fn attribute_observed_rows_cancellable(
                 (None, None) => before_owner.1 == after_owner.1,
                 _ => false,
             };
+            // Rejections are computed only for rows with a voice sample, so this matters only
+            // when heard rows may be filled ([`Opts::heard_fill`] other than `Never`).
             let rejected_owner = before_owner.0.as_ref().is_some_and(|id| {
                 rejection_ids
                     .binary_search(&id.as_str())
@@ -1759,6 +1816,20 @@ fn row_can_join_members(
             || !is_member(verdict)
             || !(rows_overlap(&rows[index], &rows[other]) || separations.conflicts(index, other))
     })
+}
+
+/// Whether the neighbour fill may name a row whose voice was heard but not placed
+/// ([`Opts::heard_fill`], LUM-0310): `score` is its best cohort z against the groups, and
+/// `neighbours_are_best` whether the group the agreeing neighbours share is its best match.
+/// A best match is recorded only when the library does not say the row is someone else,
+/// and the fill checks cannot-link for the neighbours' group itself, so a refused group
+/// never passes here.
+fn heard_row_may_fill(opts: Opts, score: f32, neighbours_are_best: bool) -> bool {
+    match opts.heard_fill {
+        HeardFill::Any => true,
+        HeardFill::MarginOnly => score >= opts.assign_z && neighbours_are_best,
+        HeardFill::Never => false,
+    }
 }
 
 fn row_can_join_cluster(

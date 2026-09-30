@@ -355,8 +355,11 @@ fn rejected_short_row_cannot_borrow_the_same_profile_from_neighbors() {
     ];
     let positives = vec![("profile-a".into(), voice(1.0, 0.0))];
     let negatives = vec![("profile-a".into(), voice(0.0, 1.0))];
+    // Only a heard row can be rejected by a profile's negatives, so this pins the guard on
+    // the path that fills heard rows, which is off by default (LUM-0310).
     let opts = Opts {
         assign_z: f32::INFINITY,
+        heard_fill: HeardFill::Any,
         ..Opts::default()
     };
     let run = |negatives: &[LibraryProfile]| {

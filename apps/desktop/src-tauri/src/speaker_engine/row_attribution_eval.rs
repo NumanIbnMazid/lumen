@@ -413,6 +413,14 @@ fn row_anchored_attribution_replay() {
             .unwrap_or(d.neighbour_fill_gap_ms),
         library_separates: std::env::var("LUMEN_ROW_LIBRARY_SEPARATES")
             .map_or(d.library_separates, |v| v == "1"),
+        heard_fill: std::env::var("LUMEN_ROW_HEARD_FILL").map_or(d.heard_fill, |v| {
+            match v.as_str() {
+                "any" => super::row_attribution::HeardFill::Any,
+                "margin" => super::row_attribution::HeardFill::MarginOnly,
+                "never" => super::row_attribution::HeardFill::Never,
+                other => panic!("LUMEN_ROW_HEARD_FILL: any, margin or never, not {other:?}"),
+            }
+        }),
     };
     let verdicts = attribute_rows(&pcm, &rows, &library, &emb, opts);
     assert_eq!(verdicts.len(), rows.len());
