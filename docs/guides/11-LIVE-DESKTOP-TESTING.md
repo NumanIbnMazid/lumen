@@ -948,8 +948,13 @@ The primary sidebar surfaces are:
 - **Live** — recording setup, Start recording, active recording status, and
   recent meetings;
 - **Meetings** — saved meeting library and cross-meeting Ask panel;
-- **Speakers** — voice library, profile history, rename, merge, unlink, delete,
-  and acoustic diagnostics;
+- **Speakers** (Speaker Studio) — voice library, profile history, rename,
+  merge, unlink, delete, and acoustic diagnostics. A voice enters the library
+  when a speaker is named in a meeting. On a profile, **Delete…** opens a
+  confirmation and merging sits behind **Same person as another profile? Merge
+  them**; **Reset all voice data** is its own section at the end of the page,
+  with its own confirmation. **How Lumen identifies voices** is open while the
+  library is empty and a one-line toggle once it has voices (LUM-0302);
 - **Automations** — post-meeting automation settings;
 - **Settings** — General, Cloud & sync, Devices, Transcription, Recap,
   Appearance, Storage, Help, and About.
