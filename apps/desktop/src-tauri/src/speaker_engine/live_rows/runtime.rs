@@ -16,10 +16,11 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
-use super::{LiveRowAttributor, PassOutcome};
+use super::{LiveRowAttributor, PassOutcome, PassRefused};
 use crate::live_transcript_buffer::{FinalPass, LiveTranscriptBuffer, RowCommit, RowOwner};
 use crate::speaker_engine::embedder::{self, SpeakerEmbedder};
 use crate::speaker_engine::row_attribution::{self, LibraryEvidence, Opts};
+use crate::speaker_engine::segmentation::{self, PyannoteSegmenter, SegmentedTurn};
 use crate::speaker_engine::turn_audio::TurnAudioTap;
 
 /// How often the thread looks for new finals and audio.
@@ -29,10 +30,11 @@ pub(crate) const PASS_INTERVAL_MS: i64 = 1_000;
 /// A live pass observes a unit only once its audio is in the tap. The final
 /// pass observes whatever of it the tap still holds.
 const TAP_GRACE_MS: i64 = 50;
-/// A live pass slower than this makes the next pass re-cluster fewer units;
-/// one well under it lets the window grow back. Passes run about once a second,
-/// so this keeps the attributor near a tenth of one core: a full 700-unit pass
-/// takes about 78 ms in a release build but seconds in a debug build.
+/// A live pass whose clustering is slower than this makes the next pass
+/// re-cluster fewer units; one well under it lets the window grow back. Passes
+/// run about once a second, so this keeps the attributor near a tenth of one
+/// core: a full 700-unit pass takes about 78 ms in a release build but seconds
+/// in a debug build.
 const PASS_BUDGET: Duration = Duration::from_millis(120);
 /// The live window never shrinks below this many units.
 const MIN_WINDOW_UNITS: usize = 120;
@@ -57,6 +59,12 @@ struct FinalRequest {
     waiting: Arc<Mutex<bool>>,
 }
 
+/// Reads one window `[start, end)` of 16 kHz samples for the segmentation model:
+/// `None` when that audio is not in hand, else the model's turns or its error
+/// (LUM-0303). See [`Session::local_separations`].
+pub(crate) type ReadWindow<'a> =
+    dyn FnMut(usize, usize) -> Option<Result<Vec<SegmentedTurn>, String>> + 'a;
+
 /// Turn-key grouping and observation bookkeeping around the attributor.
 pub(crate) struct Session {
     pub attributor: LiveRowAttributor,
@@ -70,6 +78,12 @@ pub(crate) struct Session {
     turn_cap_ms: i64,
     /// Units the next live pass may re-cluster, adapted to how long passes take.
     window_cap: usize,
+    /// Speaker turns the segmentation model found in each window of audio already
+    /// read, keyed by the window's sample span, so each window is read once
+    /// (LUM-0303).
+    segmented: HashMap<(usize, usize), Vec<SegmentedTurn>>,
+    /// The segmentation model has failed on a window this session (logged once).
+    segmentation_failed: bool,
 }
 
 impl Default for Session {
@@ -83,11 +97,148 @@ impl Default for Session {
             synced_until: None,
             turn_cap_ms: turn_unit_cap_ms(),
             window_cap: super::MAX_WINDOW_UNITS,
+            segmented: HashMap::new(),
+            segmentation_failed: false,
         }
     }
 }
 
 impl Session {
+    /// Pairs of units the segmentation model heard as two different people inside
+    /// one window of audio (LUM-0303).
+    ///
+    /// Two voices the speaker model rates as alike as one person's two halves can
+    /// only be kept apart by evidence of a change of voice where they meet. The
+    /// saved pass has always used it; the live attributor was given none, so two
+    /// look-alike voices could stay one speaker to the end.
+    ///
+    /// `segment` reads one window `[start, end)` of 16 kHz samples: `None` when
+    /// that audio is not in hand, and the window is asked again on a later pass;
+    /// otherwise the model's turns, or its error, which is logged once and counts
+    /// as no turns. A live pass reads only up to the last hop boundary, so the
+    /// newest, still-growing window is read once per hop, not once per pass; the
+    /// final pass reads everything heard.
+    pub(crate) fn local_separations(
+        &mut self,
+        heard_samples: usize,
+        final_pass: bool,
+        mut segment: impl FnMut(usize, usize) -> Option<Result<Vec<SegmentedTurn>, String>>,
+    ) -> Vec<(usize, usize)> {
+        let samples = if final_pass {
+            heard_samples
+        } else {
+            heard_samples - heard_samples % row_attribution::LOCAL_SEPARATION_HOP_SAMPLES
+        };
+        // No pass re-clusters more than its largest window of the newest units,
+        // so an older unit could only pair with units no pass uses. Leaving them
+        // out keeps each pass's scan the size of a window, however long the
+        // meeting runs.
+        let first = self
+            .attributor
+            .units()
+            .len()
+            .saturating_sub(super::MAX_WINDOW_UNITS);
+        let rows: Vec<row_attribution::AttributionRow> = self.attributor.units()[first..]
+            .iter()
+            .enumerate()
+            .map(|(index, unit)| row_attribution::AttributionRow {
+                id: (first + index).to_string(),
+                start_ms: unit.start_ms,
+                end_ms: unit.end_ms,
+                locked_speaker: None,
+            })
+            .collect();
+        let cache = &mut self.segmented;
+        let failed = &mut self.segmentation_failed;
+        let found = row_attribution::local_separations(
+            &rows,
+            samples,
+            |start, end| {
+                if let Some(turns) = cache.get(&(start, end)) {
+                    return Ok(turns.clone());
+                }
+                let turns = match segment(start, end) {
+                    None => return Ok(Vec::new()),
+                    Some(Ok(turns)) => turns,
+                    Some(Err(error)) => {
+                        if !*failed {
+                            log::warn!(
+                                "[live-rows] the speaker-change model failed on a window of audio: {error}"
+                            );
+                            *failed = true;
+                        }
+                        Vec::new()
+                    }
+                };
+                cache.insert((start, end), turns.clone());
+                Ok(turns)
+            },
+            &|| false,
+        );
+        match found {
+            Ok(pairs) => pairs
+                .into_iter()
+                .map(|(a, b)| (first + a, first + b))
+                .collect(),
+            Err(error) => {
+                log::debug!("[live-rows] no local separations this pass: {error}");
+                Vec::new()
+            }
+        }
+    }
+
+    /// One pass over the units, or the final one at Stop, with the voice changes
+    /// `segment` hears in the audio so far (LUM-0303). Without a segmenter the
+    /// pass clusters on voices alone.
+    ///
+    /// Audio counts as heard up to the newest unit's end, but never past what the
+    /// tap has streamed: the vendor's last final at Stop routinely ends a few ms
+    /// after it, and a window reaching past the stream is never in hand.
+    pub(crate) fn attribute(
+        &mut self,
+        now_ms: i64,
+        stream_end_ms: i64,
+        final_pass: bool,
+        library: LibraryEvidence<'_>,
+        segment: Option<&mut ReadWindow>,
+        mint: impl FnMut() -> String,
+    ) -> Result<PassOutcome, PassRefused> {
+        let separations = match segment {
+            Some(segment) => {
+                let heard_ms = self
+                    .attributor
+                    .units()
+                    .iter()
+                    .map(|unit| unit.end_ms)
+                    .max()
+                    .unwrap_or(0)
+                    .min(stream_end_ms);
+                let heard = usize::try_from(heard_ms.max(0))
+                    .unwrap_or(0)
+                    .saturating_mul(row_attribution::SAMPLE_RATE)
+                    / 1000;
+                self.local_separations(heard, final_pass, segment)
+            }
+            None => Vec::new(),
+        };
+        // The window caps only the clustering, so only the clustering is timed
+        // against the pass budget: reading audio for the separations costs the
+        // same at any window size, and charging it would shrink the window for
+        // nothing.
+        let started = Instant::now();
+        let outcome = if final_pass {
+            self.attributor
+                .finish(library, &separations, &|| false, mint)
+        } else {
+            self.attributor
+                .pass(now_ms, library, &separations, &|| false, mint)
+        };
+        if !final_pass {
+            self.adapt_window(started.elapsed());
+        }
+        outcome
+    }
+
     /// Put a committed final into its unit: rows sharing a turn key share a
     /// unit, which is the turn the reader sees. A new unit closes the one
     /// before it, so its rows may show their verdict. A final that grew an
@@ -379,6 +530,39 @@ fn load_model(buffer: &Weak<LiveTranscriptBuffer>) -> Option<SpeakerEmbedder> {
     }
 }
 
+/// The segmentation model, once the grid worker has put it on disk. Without it
+/// the attributor clusters on voices alone, as it did before (LUM-0303).
+fn load_segmenter() -> Option<PyannoteSegmenter> {
+    let path = segmentation::segmentation_model_path().filter(|path| path.is_file())?;
+    match PyannoteSegmenter::load(&path) {
+        Ok(segmenter) => {
+            log::info!("[live-rows] local speaker-change evidence on");
+            Some(segmenter)
+        }
+        Err(error) => {
+            log::warn!("[live-rows] no local speaker-change evidence this session: {error}");
+            None
+        }
+    }
+}
+
+/// One window of the tap's audio as 16 kHz samples: `[start, end)` counted in
+/// 16 kHz samples on the tap's clock, whatever rate the tap holds. `None` unless
+/// the tap holds all of it (within 10 ms): the segmentation model's turns are
+/// offsets into the window, so a window missing its start or its end would place
+/// them wrongly. Such a window is asked again on a later pass.
+fn window_audio_16k(tap: &TurnAudioTap, start: usize, end: usize) -> Option<Vec<f32>> {
+    let to_ms = |sample: usize| {
+        i64::try_from(sample.saturating_mul(1000) / row_attribution::SAMPLE_RATE)
+            .unwrap_or(i64::MAX)
+    };
+    let pcm = crate::audio::resample_to_16k(
+        &tap.extract_available_ms(to_ms(start), to_ms(end))?,
+        tap.sample_rate(),
+    );
+    (pcm.len() + row_attribution::SAMPLE_RATE / 100 >= end.saturating_sub(start)).then_some(pcm)
+}
+
 fn run(
     buffer: Weak<LiveTranscriptBuffer>,
     tap: Arc<TurnAudioTap>,
@@ -390,6 +574,7 @@ fn run(
     let Some(embedder) = embedder.or_else(|| load_model(&buffer)) else {
         return;
     };
+    let segmenter = load_segmenter();
     if let Some(handle) = install {
         let Some(buf) = buffer.upgrade() else {
             return;
@@ -413,12 +598,26 @@ fn run(
             return;
         };
         let Some(request) = request else {
-            if let Tick::Pass(outcome) = tick(&mut session, &buf, &tap, &embedder, false) {
+            if let Tick::Pass(outcome) = tick(
+                &mut session,
+                &buf,
+                &tap,
+                &embedder,
+                segmenter.as_ref(),
+                false,
+            ) {
                 publish(&buf, &outcome);
             }
             continue;
         };
-        let result = match tick(&mut session, &buf, &tap, &embedder, true) {
+        let result = match tick(
+            &mut session,
+            &buf,
+            &tap,
+            &embedder,
+            segmenter.as_ref(),
+            true,
+        ) {
             Tick::Idle => FinalPass::Whole,
             Tick::Refused => FinalPass::Missed,
             Tick::Pass(outcome) => {
@@ -458,6 +657,7 @@ fn tick(
     buffer: &LiveTranscriptBuffer,
     tap: &TurnAudioTap,
     embedder: &SpeakerEmbedder,
+    segmenter: Option<&PyannoteSegmenter>,
     final_pass: bool,
 ) -> Tick {
     let now_ms = tap.stream_end_ms();
@@ -500,17 +700,20 @@ fn tick(
             String::new()
         })
     };
-    let started = Instant::now();
-    let outcome = if final_pass {
-        session.attributor.finish(evidence, &[], &|| false, mint)
-    } else {
-        session
-            .attributor
-            .pass(now_ms, evidence, &[], &|| false, mint)
-    };
-    if !final_pass {
-        session.adapt_window(started.elapsed());
-    }
+    let mut segment = segmenter.map(|segmenter| {
+        move |start: usize, end: usize| {
+            window_audio_16k(tap, start, end)
+                .map(|pcm| segmenter.speaker_turn_spans_with_origin(&pcm))
+        }
+    });
+    let outcome = session.attribute(
+        now_ms,
+        tap.stream_end_ms(),
+        final_pass,
+        evidence,
+        segment.as_mut().map(|segment| segment as &mut ReadWindow),
+        mint,
+    );
     session.mark_pass(now_ms);
     match outcome {
         Ok(outcome) => Tick::Pass(outcome),
@@ -565,6 +768,357 @@ mod tests {
             turn_key: Some(turn.into()),
             speaker_id: None,
         }
+    }
+
+    /// One window as the segmentation model hears it: the first local voice over
+    /// `[0, split)` and the second over `[split, end)`, in samples from the window's start.
+    fn two_voices(split: usize, end: usize) -> Vec<SegmentedTurn> {
+        let turn = |start: usize, end: usize, voice: u8| SegmentedTurn {
+            turn: crate::speaker_engine::segmentation::SpeakerTurn {
+                start,
+                end,
+                embed_start: start,
+                embed_end: end,
+                embed_crossed_speaker: false,
+            },
+            origin: crate::speaker_engine::segmentation::TurnOrigin {
+                window: 0,
+                local_speaker: voice,
+            },
+        };
+        vec![turn(0, split, 1), turn(split, end, 2)]
+    }
+
+    /// Two units back to back, three seconds each: six seconds heard.
+    fn two_units() -> Session {
+        let mut s = Session::default();
+        s.attributor.push_unit(0, 3_000);
+        s.attributor.push_unit(3_000, 6_000);
+        s
+    }
+
+    const SIX_SECONDS: usize = 96_000;
+
+    #[test]
+    fn a_change_of_voice_inside_a_window_is_found() {
+        // LUM-0303: the only thing that can keep two look-alike voices apart is hearing
+        // the voice change where they meet. The saved pass had it; the live one did not.
+        let mut s = two_units();
+        let pairs = s.local_separations(SIX_SECONDS, true, |start, end| {
+            Some(Ok(two_voices(48_000 - start, end - start)))
+        });
+        assert_eq!(pairs, vec![(0, 1)]);
+    }
+
+    #[test]
+    fn each_window_is_read_once() {
+        let mut s = two_units();
+        let mut reads = Vec::new();
+        for _ in 0..3 {
+            s.local_separations(SIX_SECONDS, true, |start, end| {
+                reads.push((start, end));
+                Some(Ok(two_voices(48_000 - start, end - start)))
+            });
+        }
+        assert_eq!(reads, vec![(0, SIX_SECONDS)]);
+    }
+
+    #[test]
+    fn a_live_pass_reads_only_up_to_the_last_hop_boundary() {
+        // Six seconds heard, five-second hops: a live pass reads the first five seconds,
+        // so the window still growing is not read again at every pass.
+        let hop = row_attribution::LOCAL_SEPARATION_HOP_SAMPLES;
+        let mut s = two_units();
+        let mut reads = Vec::new();
+        let pairs = s.local_separations(SIX_SECONDS, false, |start, end| {
+            reads.push((start, end));
+            Some(Ok(two_voices(48_000 - start, end - start)))
+        });
+        assert_eq!(reads, vec![(0, hop)]);
+        assert_eq!(pairs, vec![(0, 1)]);
+        // The final pass reads everything heard.
+        s.local_separations(SIX_SECONDS, true, |start, end| {
+            reads.push((start, end));
+            Some(Ok(two_voices(48_000 - start, end - start)))
+        });
+        assert_eq!(reads.last(), Some(&(0, SIX_SECONDS)));
+    }
+
+    #[test]
+    fn a_window_whose_audio_is_not_in_hand_is_asked_again() {
+        let mut s = two_units();
+        let mut reads = 0;
+        let first = s.local_separations(SIX_SECONDS, true, |_, _| {
+            reads += 1;
+            None
+        });
+        assert!(first.is_empty());
+        let second = s.local_separations(SIX_SECONDS, true, |start, end| {
+            reads += 1;
+            Some(Ok(two_voices(48_000 - start, end - start)))
+        });
+        assert_eq!(second, vec![(0, 1)]);
+        assert_eq!(reads, 2);
+    }
+
+    /// A voice `cosine_to_first` of the way to the first one, as the speaker model
+    /// would hear it: 0.55 is a look-alike it would take for the same person.
+    fn voice(cosine_to_first: f32) -> Vec<f32> {
+        let mut v = vec![0.0; 256];
+        v[0] = cosine_to_first;
+        v[1] = (1.0 - cosine_to_first * cosine_to_first).sqrt();
+        v
+    }
+
+    /// Four lines of three seconds, one a second after another, each its own turn:
+    /// a and b in one voice, c and d in a look-alike.
+    fn look_alike_lines() -> Session {
+        let mut s = Session::default();
+        for (i, id) in ["a", "b", "c", "d"].into_iter().enumerate() {
+            let start = i as i64 * 4_000;
+            s.commit(&commit(id, start, start + 3_000, id), start + 3_100);
+        }
+        for (unit, cosine) in [1.0, 1.0, 0.55, 0.55].into_iter().enumerate() {
+            s.attributor.observe_unit(
+                unit,
+                Some(row_attribution::RowObservation {
+                    embedding: voice(cosine),
+                    voiced: 48_000,
+                }),
+            );
+        }
+        s
+    }
+
+    fn no_library() -> LibraryEvidence<'static> {
+        LibraryEvidence {
+            profiles: &[],
+            negatives: &[],
+        }
+    }
+
+    fn minter() -> impl FnMut() -> String {
+        let mut minted = 0;
+        move || {
+            minted += 1;
+            format!("S{minted}")
+        }
+    }
+
+    fn shown(s: &Session, id: &str) -> Option<String> {
+        s.attributor
+            .row(id)
+            .and_then(|row| row.display.displayed.clone())
+    }
+
+    /// The segmentation model hearing the first voice until `change_ms` and the
+    /// second after it, in whichever window it is asked about.
+    fn voices_change_at(
+        change_ms: usize,
+    ) -> impl FnMut(usize, usize) -> Option<Result<Vec<SegmentedTurn>, String>> {
+        move |start, end| {
+            let split = (change_ms * row_attribution::SAMPLE_RATE / 1000).clamp(start, end) - start;
+            Some(Ok(two_voices(split, end - start)))
+        }
+    }
+
+    #[test]
+    fn look_alike_voices_stay_two_speakers_when_the_change_between_them_is_heard() {
+        // LUM-0303: the speaker model takes the two voices for one person, so only
+        // the voice change the segmentation model hears where b hands over to c
+        // keeps them apart — and only if it reaches the pass.
+        let mut s = look_alike_lines();
+        let mut change = voices_change_at(7_500);
+        s.attribute(
+            20_000,
+            20_000,
+            true,
+            no_library(),
+            Some(&mut change),
+            minter(),
+        )
+        .unwrap();
+        assert!(shown(&s, "a").is_some());
+        assert_eq!(shown(&s, "a"), shown(&s, "b"));
+        assert_eq!(shown(&s, "c"), shown(&s, "d"));
+        assert_ne!(shown(&s, "a"), shown(&s, "c"));
+
+        // Without the segmentation model, or when it hears one voice throughout,
+        // the look-alikes are one speaker.
+        let mut s = look_alike_lines();
+        s.attribute(20_000, 20_000, true, no_library(), None, minter())
+            .unwrap();
+        assert!(shown(&s, "a").is_some());
+        assert_eq!(shown(&s, "a"), shown(&s, "c"));
+        let mut s = look_alike_lines();
+        let mut one_voice = voices_change_at(60_000);
+        s.attribute(
+            20_000,
+            20_000,
+            true,
+            no_library(),
+            Some(&mut one_voice),
+            minter(),
+        )
+        .unwrap();
+        assert_eq!(shown(&s, "a"), shown(&s, "c"));
+    }
+
+    #[test]
+    fn the_final_pass_reads_audio_to_the_newest_line_end_but_not_past_the_stream() {
+        // The last line ends at 15 s. Heard runs to its end, not its start (12 s)...
+        let mut s = look_alike_lines();
+        let mut reads = Vec::new();
+        let mut record = |start: usize, end: usize| {
+            reads.push((start, end));
+            Some(Ok(Vec::new()))
+        };
+        s.attribute(
+            20_000,
+            20_000,
+            true,
+            no_library(),
+            Some(&mut record),
+            minter(),
+        )
+        .unwrap();
+        assert_eq!(reads.last(), Some(&(160_000, 240_000)));
+        // ...but a last final that ends past the audio streamed (here 100 ms) is cut
+        // at the stream, so the last windows are still in hand.
+        let mut s = look_alike_lines();
+        let mut reads = Vec::new();
+        let mut record = |start: usize, end: usize| {
+            reads.push((start, end));
+            Some(Ok(Vec::new()))
+        };
+        s.attribute(
+            20_000,
+            14_900,
+            true,
+            no_library(),
+            Some(&mut record),
+            minter(),
+        )
+        .unwrap();
+        assert_eq!(reads.last(), Some(&(160_000, 238_400)));
+    }
+
+    #[test]
+    fn a_slow_window_reader_does_not_shrink_the_live_window() {
+        // Reading audio for the separations costs the same at any window size,
+        // so its time must not count against the clustering's budget.
+        let mut s = look_alike_lines();
+        let mut slow = |start: usize, end: usize| {
+            std::thread::sleep(PASS_BUDGET + Duration::from_millis(30));
+            voices_change_at(7_500)(start, end)
+        };
+        s.attribute(
+            20_000,
+            20_000,
+            false,
+            no_library(),
+            Some(&mut slow),
+            minter(),
+        )
+        .unwrap();
+        assert_eq!(s.window_cap, super::super::MAX_WINDOW_UNITS);
+    }
+
+    #[test]
+    fn a_slow_clustering_pass_shrinks_the_live_window() {
+        // The other half of the budget: the clustering itself is timed. A live pass
+        // whose clustering (here, minting a speaker) runs over the budget makes the
+        // next pass re-cluster fewer units.
+        let mut s = look_alike_lines();
+        let slow_mint = || {
+            std::thread::sleep(PASS_BUDGET + Duration::from_millis(30));
+            "S1".to_string()
+        };
+        s.attribute(20_000, 20_000, false, no_library(), None, slow_mint)
+            .unwrap();
+        assert!(s.window_cap < super::super::MAX_WINDOW_UNITS);
+    }
+
+    #[test]
+    fn a_window_that_fails_in_the_model_is_not_asked_again() {
+        let mut s = two_units();
+        let mut reads = 0;
+        for _ in 0..2 {
+            let pairs = s.local_separations(SIX_SECONDS, true, |_, _| {
+                reads += 1;
+                Some(Err("model failed".into()))
+            });
+            assert!(pairs.is_empty());
+        }
+        assert_eq!(reads, 1);
+        assert!(s.segmentation_failed);
+    }
+
+    #[test]
+    fn only_the_newest_units_a_pass_can_use_are_scanned() {
+        // Units older than the largest live window are never paired: their audio is
+        // not read, and pairs keep the units' own indices.
+        let mut s = Session::default();
+        let older = 50;
+        for i in 0..older + super::super::MAX_WINDOW_UNITS {
+            let start = i as i64 * 3_000;
+            s.attributor.push_unit(start, start + 2_500);
+        }
+        let heard = (older + super::super::MAX_WINDOW_UNITS) * 3 * row_attribution::SAMPLE_RATE;
+        let first_kept_ms = older as i64 * 3_000;
+        let mut earliest = usize::MAX;
+        let pairs = s.local_separations(heard, true, |start, end| {
+            earliest = earliest.min(start);
+            Some(Ok(two_voices((end - start) / 2, end - start)))
+        });
+        let first_kept =
+            usize::try_from(first_kept_ms).unwrap() * row_attribution::SAMPLE_RATE / 1000;
+        assert!(earliest + 2 * row_attribution::LOCAL_SEPARATION_HOP_SAMPLES > first_kept);
+        assert!(pairs.iter().all(|&(a, b)| a >= older && b >= older));
+        assert!(!pairs.is_empty());
+    }
+
+    /// A tap at the capture rate holding `seconds` of audio, every sample the
+    /// millisecond it was captured in, keeping the newest `keep_secs`.
+    fn tap_counting_ms(seconds: usize, keep_secs: u32) -> TurnAudioTap {
+        let rate = crate::audio::mixer::MIXED_RATE as usize;
+        let tap = TurnAudioTap::new(rate as u32, keep_secs);
+        let samples: Vec<i16> = (0..rate * seconds)
+            .map(|i| i16::try_from(i * 1000 / rate).unwrap())
+            .collect();
+        tap.push(&samples);
+        tap
+    }
+
+    #[test]
+    fn a_window_is_read_from_its_own_place_at_16_khz() {
+        let tap = tap_counting_ms(20, 120);
+        let start = row_attribution::LOCAL_SEPARATION_HOP_SAMPLES;
+        let end = start + 2 * row_attribution::LOCAL_SEPARATION_HOP_SAMPLES;
+        let pcm = window_audio_16k(&tap, start, end).expect("the tap holds the whole window");
+        assert_eq!(pcm.len(), end - start);
+        // The window starts at 5 s; its sample k was captured k/16 ms later.
+        for k in [0usize, 1, 15, 16, 80_000, 159_999] {
+            let captured_ms = (pcm[k] * 32_768.0).round() as usize;
+            assert_eq!(captured_ms, 5_000 + k / 16, "sample {k}");
+        }
+    }
+
+    #[test]
+    fn a_window_the_tap_does_not_hold_whole_is_not_read() {
+        // Ten seconds kept of fifteen captured: the first five are gone.
+        let tap = tap_counting_ms(15, 10);
+        assert!(
+            window_audio_16k(&tap, 0, 160_000).is_none(),
+            "start evicted"
+        );
+        assert!(window_audio_16k(&tap, 80_000, 240_000).is_some());
+        // Eight seconds captured: a window to ten is not in hand yet.
+        let tap = tap_counting_ms(8, 120);
+        assert!(
+            window_audio_16k(&tap, 0, 160_000).is_none(),
+            "end not captured"
+        );
     }
 
     #[test]

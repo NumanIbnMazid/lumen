@@ -761,11 +761,16 @@ pub fn observe_row_samples(
     }
 }
 
-#[cfg(test)]
+/// How far apart consecutive [`local_separations`] windows start, in 16 kHz samples. A
+/// caller that segments audio as it arrives can stop at a multiple of it, so a window
+/// still growing is read once per hop rather than once per pass.
+pub(crate) use local_separation::HOP_SAMPLES as LOCAL_SEPARATION_HOP_SAMPLES;
+
 /// Row pairs the segmentation model heard as two different local speakers
 /// inside one context — the same evidence the saved pass collects before it
-/// clusters. `samples` is how much audio exists; contexts past it are skipped
-/// or truncated, so a live caller can ask again as audio arrives.
+/// clusters, and the live attributor gathers as audio arrives (LUM-0303).
+/// `samples` is how much audio exists; contexts past it are skipped or
+/// truncated, so a live caller can ask again as audio arrives.
 pub fn local_separations(
     rows: &[AttributionRow],
     samples: usize,
@@ -974,17 +979,29 @@ fn attribute_observed_rows_cancellable(
         stats.push(cohort_stats(&o.embedding, cohort, COHORT_TOP_N));
     }
     let n = observed.len();
+    // The plain cosines are kept beside their normalised scores: corroborating
+    // a live pass's separations reads every long pair's cosine, and computing
+    // them again made a full window's pass about half as slow again (LUM-0303).
+    let mut raw = vec![vec![0.0f32; n]; n];
     let mut sim = vec![vec![0.0f32; n]; n];
     for i in 0..n {
         work.spend(0)?;
         work.spend(n)?;
         for j in 0..n {
-            let raw = cosine(&observed[i].embedding, &observed[j].embedding);
-            sim[i][j] = asnorm(raw, stats[i], stats[j]);
+            raw[i][j] = cosine(&observed[i].embedding, &observed[j].embedding);
+            sim[i][j] = asnorm(raw[i][j], stats[i], stats[j]);
         }
     }
-    let corroborated =
-        local_separation::corroborate(rows, observed, &sim, &stats, opts, separations, cancelled)?;
+    let corroborated = local_separation::corroborate(
+        rows,
+        observed,
+        &raw,
+        &sim,
+        &stats,
+        opts,
+        separations,
+        cancelled,
+    )?;
     let cannot_link = |a: usize, b: usize| {
         let (a, b) = (observed[a].index, observed[b].index);
         rows_overlap(&rows[a], &rows[b]) || corroborated.conflicts(a, b)
