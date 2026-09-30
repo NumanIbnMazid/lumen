@@ -2727,6 +2727,25 @@ pub(super) fn observe(
     let acoustic = live_buffer.acoustic_diagnostics();
     let evidence = live_buffer.stream_evidence_snapshot();
     let segments = live_buffer.snapshot_segments();
+    // LUM-0309: the session's words, so a vendor setting that finishes lines sooner can be
+    // scored for word errors against the fixture's public reference. Only when asked.
+    if let Ok(path) = std::env::var("LUMEN_LIVE_TEXT_OUT") {
+        let rows: Vec<Value> = segments
+            .iter()
+            .map(|row| {
+                serde_json::json!({
+                    "start_ms": row.start_ms,
+                    "end_ms": row.end_ms,
+                    "text": row.text,
+                    "created_at": row.created_at,
+                    "speaker_updated_at": row.speaker_updated_at,
+                    "named": row.speaker_id.is_some(),
+                })
+            })
+            .collect();
+        std::fs::write(&path, serde_json::to_vec(&rows).expect("rows as JSON"))
+            .expect("write LUMEN_LIVE_TEXT_OUT");
+    }
     let speakers = live_buffer.snapshot_speakers_for_ui();
     let durable_speakers = speakers
         .iter()
@@ -3562,13 +3581,19 @@ fn soniox_live_session() {
             api_key,
             None,
             uplink(),
-            None,
+            soniox_endpointing_for_leg(),
             LiveCredentialRenewal::Reusable,
             Arc::clone(&db),
             Some(Arc::clone(&live_buffer)),
         )
         .expect("soniox streamer started");
 
+    if let Ok(path) = std::env::var("LUMEN_LIVE_TEXT_OUT") {
+        // LUM-0309: when the audio started, on the rows' own clock, so each row's
+        // arrival and naming can be measured against the end of its words.
+        std::fs::write(format!("{path}.start"), crate::db::now_ms().to_string())
+            .expect("write the feed start");
+    }
     let started = Instant::now();
     feed_realtime(&ring, &pcm);
     handle.stop_and_join();
@@ -4808,6 +4833,29 @@ fn meeting_capture_after_start<R: tauri::Runtime>(
     );
 }
 
+/// LUM-0309: the Soniox endpoint policy a meeting leg runs with, from
+/// `LUMEN_LIVE_SONIOX_ENDPOINTING`. Unset keeps the own-key path's (none: endpoint
+/// detection off); `managed` is the policy a managed session receives today
+/// (`DEFAULT_SONIOX_ENDPOINTING` in `@lumen/shared-contracts`); `aggressive` is the
+/// fastest the service documents.
+fn soniox_endpointing_for_leg() -> Option<crate::cloud::types::SonioxEndpointing> {
+    let policy = |level, sensitivity, max_delay_ms| crate::cloud::types::SonioxEndpointing {
+        enabled: true,
+        latency_adjustment_level: level,
+        sensitivity,
+        max_delay_ms,
+    };
+    match std::env::var("LUMEN_LIVE_SONIOX_ENDPOINTING")
+        .ok()
+        .as_deref()
+    {
+        None => None,
+        Some("managed") => Some(policy(2, 0.3, 1_500)),
+        Some("aggressive") => Some(policy(3, 0.6, 500)),
+        Some(other) => panic!("LUMEN_LIVE_SONIOX_ENDPOINTING: unknown policy {other:?}"),
+    }
+}
+
 /// LUM-0206 on Soniox. The owner asked for all three vendors and only
 /// Speechmatics had been driven against meeting audio.
 #[test]
@@ -4829,7 +4877,7 @@ fn soniox_meeting_attribution_of_turn_openings() {
             api_key,
             None,
             uplink(),
-            None,
+            soniox_endpointing_for_leg(),
             LiveCredentialRenewal::Reusable,
             Arc::clone(&db),
             Some(Arc::clone(&live_buffer)),
@@ -4855,6 +4903,14 @@ fn soniox_meeting_attribution_of_turn_openings() {
 #[ignore = "real ElevenLabs session on the AMI meeting slice — set LUMEN_ELEVENLABS_API_KEY and LUMEN_LIVE_VENDOR_LEGS=1"]
 fn elevenlabs_meeting_attribution_of_turn_openings() {
     let api_key = require_vendor_key("LUMEN_ELEVENLABS_API_KEY");
+    if let Ok(secs) = std::env::var("LUMEN_LIVE_ELEVENLABS_VAD_SILENCE_SECS") {
+        let secs: f64 = secs
+            .parse()
+            .expect("LUMEN_LIVE_ELEVENLABS_VAD_SILENCE_SECS is seconds");
+        super::elevenlabs::VAD_SILENCE_SECS_FOR_TEST
+            .set(secs)
+            .expect("the VAD silence is set once per test process");
+    }
     let (pcm, truth_speakers, fixture) = ami_meeting_fixture();
     let (ring, live_buffer, db) = session_scaffold("live-elevenlabs-meeting");
     let app = tauri::test::mock_app();
