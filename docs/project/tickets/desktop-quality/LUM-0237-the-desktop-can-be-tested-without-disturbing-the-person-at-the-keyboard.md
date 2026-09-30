@@ -6,7 +6,7 @@
 **Type:** chore
 **Owner:** Unassigned
 **Created:** 2026-08-21
-**Updated:** 2026-08-21
+**Updated:** 2026-09-30
 **Issue:** #299
 **Related:** LUM-0088 (live-session test harness), LUM-0236 (found in the native lane), LUM-0192,
 LUM-0223
@@ -118,3 +118,9 @@ with -1712, and may have flashed a consent prompt. A fully covered window also s
 WKWebView (its fade-in never runs), so window-id screenshots came out blank while the accessibility
 tree showed every control; fronting the replay pid while the Mac was idle, then restoring the
 previous front pid, fixed that. Runbook Part III §1 and Part IV §3 updated.
+
+2026-09-30 — PR #465 landed on main as commit 421b105e (recorded local-verification protocol;
+the owner's authorization is quoted on the PR): `scripts/agents/native-lane/front-pid.swift` and
+runbook Part III §1 / Part IV §3 now front the background replay app by its process id through
+Accessibility, only after ten idle minutes and a check that each pid still names the intended app,
+and restore the previous app afterwards. The rest of this ticket stays open.
