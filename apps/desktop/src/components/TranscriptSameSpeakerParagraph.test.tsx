@@ -255,6 +255,67 @@ describe('same-speaker transcript paragraph', () => {
     expect(label?.style.color).toContain('--lumen-speaker-label-');
   });
 
+  it('renders no toolbar on a line with nothing to act on (LUM-0302)', () => {
+    // Pulse, the overlay, Home captions and the Audio tab pass no line actions;
+    // an empty toolbar kept an 88px margin and drew a stray ring on hover.
+    renderRows([sentence('turn-a', 'cluster-a', 'Opening line.', 2_000)], new Map(), new Map());
+    expect(container.querySelector('[data-transcript-line-key="turn-a"]')).not.toBeNull();
+    expect(container.querySelector('.lumen-transcript-line-actions')).toBeNull();
+  });
+
+  function renderEditable(row: Sentence, extra: { isLiveTail?: boolean } = {}) {
+    const paragraphs = projectTranscriptParagraphs([row], new Map());
+    act(() => {
+      root.render(
+        paragraphs.map((paragraph) => (
+          <TranscriptParagraph
+            key={paragraph.key}
+            paragraph={paragraph}
+            getLineProps={({ sentence: line }) => ({
+              sentence: line,
+              speakerName: 'Known person',
+              color: speakerColor(line.speakerId, ['cluster-a']),
+              order: ['cluster-a'],
+              displayMs: line.startMs,
+              formatTime: (ms) => String(ms),
+              isLatest: false,
+              isSpeakingNow: false,
+              onExportClip: vi.fn(),
+              onEditText: vi.fn(),
+              ...extra,
+            })}
+          />
+        ))
+      );
+    });
+  }
+
+  it('hides the toolbar while a line is being edited, so it never covers the text box (LUM-0302)', () => {
+    renderEditable(sentence('turn-a', 'cluster-a', 'Opening line.', 2_000));
+    const edit = container.querySelector<HTMLButtonElement>(
+      '[aria-label^="Edit text for transcript line"]'
+    );
+    expect(edit?.closest('.lumen-transcript-line-actions')).not.toBeNull();
+    act(() => edit?.click());
+    expect(container.querySelector('textarea')).not.toBeNull();
+    expect(container.querySelector('.lumen-transcript-line-actions')).toBeNull();
+    const cancel = Array.from(container.querySelectorAll('button')).find(
+      (button) => button.textContent === 'Cancel'
+    );
+    act(() => cancel?.click());
+    expect(container.querySelector('.lumen-transcript-line-actions')).not.toBeNull();
+  });
+
+  it('puts the Live pill after the words, not in the time column (LUM-0302)', () => {
+    // In the time column it widened only the live line's column, so its words
+    // jumped 23px left when the line finished.
+    renderEditable(sentence('turn-a', 'cluster-a', 'Still speaking', 2_000), { isLiveTail: true });
+    const pill = container.querySelector('.lumen-pill-live');
+    expect(pill).not.toBeNull();
+    expect(pill?.closest('.lumen-transcript-paragraph-line-meta')).toBeNull();
+    expect(pill?.closest('.lumen-transcript-paragraph-line-body')).not.toBeNull();
+  });
+
   it('keeps each continuation line correctable and exposes its own heal status', () => {
     const healed = sentence('turn-b', 'cluster-b', 'A healed continuation.', 5_000);
     healed.speakerUpdatedAt = 6_000;

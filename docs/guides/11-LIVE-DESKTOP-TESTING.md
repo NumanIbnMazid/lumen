@@ -1001,7 +1001,9 @@ the same signal twice and contaminate both the mic and system paths.
    audio, first partial, first stable final, and first identified speaker.
 5. Verify Pulse opens with **Captions already expanded** and the window sized to
    the transcript — captions are the default disclosure (LUM-0196), so a session
-   must never open onto an empty shell. Then verify new rows append without
+   must never open onto an empty shell. Each caption's time sits beside its
+   text on one row, and a wrapped caption's rows line up (LUM-0302). Then
+   verify new rows append without
    losing, duplicating, or reordering words. Late acoustic evidence can split a
    mixed-speaker row at a word boundary: compare the complete text before and
    after, check that each part has the correct owner, and confirm stale updates
@@ -1148,10 +1150,16 @@ Open **Meetings**, select the saved meeting, then **Transcript**.
    when the pointer is on it or keyboard focus reaches them (Tab from the
    line's time); a touch screen shows them beside the time. They must never
    cover the line's words, every one must show a focus ring, and none may be
-   missing from the tab order when hidden (LUM-0302). The text itself is in the
-   normal text colour; only the speaker's name and avatar carry their colour.
+   missing from the tab order when hidden (LUM-0302). While a line is being
+   edited its toolbar is hidden. Surfaces with no line actions — the recording
+   window, the captions overlay, Home live captions, the Audio tab — show no
+   toolbar and keep no margin for one. The text itself is in the normal text
+   colour; only the speaker's name and avatar carry their colour. A live line's
+   **Live** pill follows its words, so they do not move when the line finishes.
    A saved transcript opens at its first line with no **Jump to bottom** pill;
-   the pill appears only after you have been at the end and scrolled away.
+   the pill appears only after you have been at the end and scrolled away. A
+   live transcript opened away from its end (a citation link) offers **New
+   captions below** at once.
 4. In the quick picker:
    - assign only that line to another meeting speaker;
    - assign it to an unlinked voice-library profile;

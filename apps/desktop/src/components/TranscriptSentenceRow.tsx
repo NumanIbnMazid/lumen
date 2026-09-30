@@ -652,6 +652,18 @@ export function TranscriptParagraphLineFragment({
       </button>
     ) : null;
 
+  // A line with nothing to act on renders no toolbar, so no margin is kept for
+  // one; nor does a line being edited, whose toolbar would sit on its text box
+  // (LUM-0302).
+  const hasLineActions =
+    !editing &&
+    Boolean(
+      (onExportClip && sentence.isComplete) ||
+        editable ||
+        singleLineCorrectionControl ||
+        mergedLineCorrectionControl
+    );
+
   const meta = showMeta ? (
     <span className="lumen-transcript-paragraph-line-meta">
       {onSeek ? (
@@ -676,54 +688,56 @@ export function TranscriptParagraphLineFragment({
           {formattedTime}
         </span>
       )}
-      <span className="lumen-transcript-line-actions">
-        {onExportClip && sentence.isComplete ? (
-          <button
-            type="button"
-            className="lumen-transcript-paragraph-clip-action lumen-interactive-hover rounded px-1"
-            style={{ color: 'var(--lumen-text-muted)', lineHeight: 1 }}
-            title="Export an audio clip of this moment (±2s)"
-            aria-label={`Export audio clip for transcript line ${displayLine.sourceIndex + 1}`}
-            onClick={() => onExportClip(sentence)}
-          >
-            <svg
-              width="11"
-              height="11"
-              viewBox="0 0 16 16"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="1.6"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-              aria-hidden="true"
+      {hasLineActions ? (
+        <span className="lumen-transcript-line-actions">
+          {onExportClip && sentence.isComplete ? (
+            <button
+              type="button"
+              className="lumen-transcript-paragraph-clip-action lumen-interactive-hover rounded px-1"
+              style={{ color: 'var(--lumen-text-muted)', lineHeight: 1 }}
+              title="Export an audio clip of this moment (±2s)"
+              aria-label={`Export audio clip for transcript line ${displayLine.sourceIndex + 1}`}
+              onClick={() => onExportClip(sentence)}
             >
-              <path d="M8 2v8m0 0 3-3m-3 3L5 7M3 13h10" />
-            </svg>
-          </button>
-        ) : null}
-        {editable && !editing ? (
-          <button
-            type="button"
-            className="lumen-transcript-paragraph-clip-action lumen-interactive-hover rounded px-1"
-            style={{ color: 'var(--lumen-text-muted)', lineHeight: 1 }}
-            title="Edit this line's text"
-            aria-label={`Edit text for transcript line ${displayLine.sourceIndex + 1}`}
-            onClick={() => startEdit()}
-          >
-            <svg width="11" height="11" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-              <path
-                d="M11.013 1.427a1.75 1.75 0 012.474 0l.086.086a1.75 1.75 0 010 2.474l-8.61 8.61a.75.75 0 01-.38.21l-3 .75a.75.75 0 01-.916-.915l.75-3a.75.75 0 01.21-.38l8.61-8.61z"
+              <svg
+                width="11"
+                height="11"
+                viewBox="0 0 16 16"
+                fill="none"
                 stroke="currentColor"
-                strokeWidth="1.2"
+                strokeWidth="1.6"
                 strokeLinecap="round"
                 strokeLinejoin="round"
-              />
-            </svg>
-          </button>
-        ) : null}
-        {singleLineCorrectionControl}
-        {mergedLineCorrectionControl}
-      </span>
+                aria-hidden="true"
+              >
+                <path d="M8 2v8m0 0 3-3m-3 3L5 7M3 13h10" />
+              </svg>
+            </button>
+          ) : null}
+          {editable && !editing ? (
+            <button
+              type="button"
+              className="lumen-transcript-paragraph-clip-action lumen-interactive-hover rounded px-1"
+              style={{ color: 'var(--lumen-text-muted)', lineHeight: 1 }}
+              title="Edit this line's text"
+              aria-label={`Edit text for transcript line ${displayLine.sourceIndex + 1}`}
+              onClick={() => startEdit()}
+            >
+              <svg width="11" height="11" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <path
+                  d="M11.013 1.427a1.75 1.75 0 012.474 0l.086.086a1.75 1.75 0 010 2.474l-8.61 8.61a.75.75 0 01-.38.21l-3 .75a.75.75 0 01-.916-.915l.75-3a.75.75 0 01.21-.38l8.61-8.61z"
+                  stroke="currentColor"
+                  strokeWidth="1.2"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+              </svg>
+            </button>
+          ) : null}
+          {singleLineCorrectionControl}
+          {mergedLineCorrectionControl}
+        </span>
+      ) : null}
       <span
         className="lumen-transcript-corrected-slot"
         data-visible={wasAutoHealed}
@@ -748,7 +762,6 @@ export function TranscriptParagraphLineFragment({
           </svg>
         </span>
       </span>
-      {live ? <span className="lumen-pill lumen-pill-live text-[9px]">Live</span> : null}
     </span>
   ) : (
     // Keeps the two-column grid: a continuation row's text still belongs in
@@ -840,6 +853,12 @@ export function TranscriptParagraphLineFragment({
               />
             ) : null}
           </span>
+          {/* After the words, not beside the time: in the time column it made
+              the live line's words start 23px further right than a finished
+              line's, so they jumped when it finished (LUM-0302). */}
+          {live && showMeta ? (
+            <span className="lumen-pill lumen-pill-live ml-1.5 align-middle text-[9px]">Live</span>
+          ) : null}
           {hasUniformSpeaker(correctionSentence) ? (
             <TranscriptOwnershipControls
               sentence={correctionSentence}

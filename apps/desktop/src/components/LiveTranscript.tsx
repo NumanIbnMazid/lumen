@@ -326,7 +326,8 @@ export function LiveTranscript({
    * Whether the reader has been at the end of this list. A saved transcript
    * opens at its first line; offering "Jump to bottom" before the reader has
    * ever been at the end covered the opening lines with a control nobody asked
-   * for (LUM-0302). Live, the list starts at its end.
+   * for (LUM-0302). Live, the list starts at its end, and a live list opened
+   * elsewhere (a citation's deep link) still offers "New captions below".
    */
   const [reachedEnd, setReachedEnd] = useState(isLiveTailFollowMode);
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -1576,7 +1577,7 @@ export function LiveTranscript({
             onClose={closeSpeakerCorrection}
           />
         ) : null}
-        {!atBottom && reachedEnd && (
+        {!atBottom && (reachedEnd || isLiveCaptionMode) && (
           <button
             type="button"
             onClick={scrollToBottom}

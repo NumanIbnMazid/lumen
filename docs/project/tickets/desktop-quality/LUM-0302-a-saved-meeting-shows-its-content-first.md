@@ -133,3 +133,14 @@ doubling the transcript's height. Every line of that meeting is one slice, so th
 nothing the line's own change-speaker button does not. It now appears only on a line built from two
 or more slices, where one part may belong to someone else. The browser lane never showed it because
 its synthetic transcript carries no slices.
+2026-09-30 — Phase 2 after independent review (findings/reviewer-pr452-20260930.md in the run
+directory: changes required). Fixed: (1) a line with no actions renders no toolbar and keeps no
+margin — the recording window, the overlay, Home captions and the Audio tab had lost 88px of text
+width and showed a stray ring on hover; (2) the toolbar is hidden while a line is being edited, so
+it no longer covers the text box ("never covers words" was untrue while editing); (3) the **Live**
+pill follows a live line's words instead of widening its time column, so words no longer jump 23px
+when the line finishes; (4) a live transcript opened from a citation link offers "New captions
+below" again. Also: every row of a wrapped line now gets the text's side padding (only the first
+row was indented), and with a mouse a narrow window keeps a caption's time beside its text — in the
+380px recording window seven captions take 336px instead of 490px (31% less). Not fixed here:
+focus falls to the page after the line editor closes (older, noted for the focus-return work).

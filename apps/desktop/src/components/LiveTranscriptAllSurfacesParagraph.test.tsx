@@ -2520,6 +2520,27 @@ describe('the main window keeps following the newest line (LUM-0294)', () => {
     expect(container.textContent).toContain('Jump to bottom');
   });
 
+  it('offers "New captions below" in a live transcript opened at a citation', () => {
+    // LUM-0302 review: a live list opened from a deep link (an AI Assistant
+    // citation) starts away from its end while captions keep arriving below.
+    const lines = liveLines(30);
+    state.sentences = lines;
+    act(() =>
+      root.render(
+        <LiveTranscript
+          meetingId="surface-meeting"
+          isActive
+          isFollowingLiveRecording
+          activeMs={lines[3]?.startMs ?? 0}
+          layout="column-fill"
+          compactChrome
+          enableLineSpeakerCorrection
+        />
+      )
+    );
+    expect(container.textContent).toContain('New captions below');
+  });
+
   it('brings the newest line back after a list change no caption announces', async () => {
     const scroller = renderHome(30);
     Object.defineProperties(scroller, {

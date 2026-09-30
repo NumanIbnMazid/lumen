@@ -402,6 +402,30 @@ describe('TranscriptParagraph', () => {
       /@media\s*\(max-width:\s*30rem\)\s*\{[\s\S]*?\.lumen-transcript-paragraph-line\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)/
     );
   });
+
+  // LUM-0302: the recording window (380px) spent a quarter of its width and a
+  // third of its rows on space no toolbar ever used.
+  it('keeps a wrapped line aligned: every row gets the text padding, not just the first', () => {
+    const rule = INDEX_CSS.match(/\.lumen-transcript-paragraph-line-text\s*\{([^}]*)\}/)?.[1];
+    expect(rule).toMatch(/-webkit-box-decoration-break:\s*clone/);
+    expect(rule).toMatch(/(^|[^-])box-decoration-break:\s*clone/);
+  });
+
+  it('reserves the toolbar margin only on a line that has actions', () => {
+    const css = INDEX_CSS.replace(/\/\*[\s\S]*?\*\//g, '');
+    const margins = [...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)]
+      .filter((rule) => /padding-right:\s*5\.5rem/.test(rule[2] ?? ''))
+      .map((rule) => (rule[1] ?? '').replace(/\s+/g, ' ').trim());
+    expect(margins).toEqual([
+      '.lumen-transcript-paragraph-line:has(.lumen-transcript-line-actions) .lumen-transcript-paragraph-line-body',
+    ]);
+  });
+
+  it('keeps a caption without actions on one row in a narrow window with a mouse', () => {
+    expect(INDEX_CSS).toMatch(
+      /@media\s*\(max-width:\s*30rem\)\s*and\s*\(hover:\s*hover\)\s*and\s*\(pointer:\s*fine\)\s*\{\s*\.lumen-transcript-paragraph-line:not\(:has\(\.lumen-transcript-line-actions\)\)\s*\{[^}]*grid-template-columns:\s*minmax\(3\.25rem,\s*auto\)\s*minmax\(0,\s*1fr\)/
+    );
+  });
 });
 
 describe('TranscriptParagraph re-flow — LUM-0233', () => {
