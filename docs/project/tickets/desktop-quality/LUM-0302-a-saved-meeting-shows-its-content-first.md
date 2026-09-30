@@ -1,10 +1,10 @@
 # LUM-0302 — A saved meeting shows its content first, and speakers are easy to name and fix
 
-**Status:** In Progress
+**Status:** In Review
 **Issue:** #443
 **Created:** 2026-09-30
 **Updated:** 2026-09-30
-**Landed:**
+**Landed:** commit 1def8db31c31c03d8c8bc4dea4237e37588bab6e (PR #444), commit 4dc2ab0e1c191f458dd397dd5280feb32ec1bfde (PR #452), commit 9ecc5bb1934284465345a4cb9ccf41ead52781b4 (PR #453), commit c78794080d160216c938bd7d0c14f27f1cafde79 (PR #454)
 **Owner:** Numan Ibn Mazid
 **Track:** desktop-quality
 **Priority:** P1
@@ -219,3 +219,10 @@ follow-up (a modal dialog with focus trapped).
 2026-09-30 — Phase 4 delta review (approve with nits) follow-up: the reset focus returns to the
 button only when focus went down with the confirmation, so a failed wipe leaves focus in the error
 dialog it opened (tested).
+
+2026-09-30 — All four phases landed on main under the recorded local-verification protocol (`pnpm
+ci:parity` passed at the verified head, whose tree the squash commit matches; the owner's written
+authorization is quoted on the PR): phase 1 (#444) as commit 1def8db3, phase 2 (#452) as commit 4dc2ab0e,
+phase 3 (#453) as commit 9ecc5bb1, phase 4 (#454) as commit c7879408. In Review: each
+criterion was checked phase by phase in the browser design-QA lane and the real macOS window
+(Daybreak and Midnight); what remains is the owner's look at the combined result.

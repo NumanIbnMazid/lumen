@@ -1,10 +1,10 @@
 # LUM-0299 — A new voice gets its own speaker label within seconds
 
-**Status:** In Progress
+**Status:** In Review
 **Issue:** #437
 **Created:** 2026-09-30
 **Updated:** 2026-09-30
-**Landed:**
+**Landed:** commit 361eeaf901339e44d0373e90c565a71fb45635a8 (PR #447)
 **Owner:** Numan Ibn Mazid
 **Track:** desktop-quality
 **Priority:** P0
@@ -129,3 +129,9 @@ speakers 2.6–8.7 s after their first line (median 4.4 s); run 11d without it, 
 when the app computed it, 5 speakers 2.2–10.1 s (median 8.8 s). The two read the roster
 differently, so the comparison is indicative; the screen adds the recording window's 0.4 s poll,
 and criterion 1 has not yet been read on screen.
+
+2026-09-30 — PR #447 landed on main as commit 361eeaf9 under the recorded local-verification
+protocol (`pnpm ci:parity` passed at the verified head, whose tree the squash commit matches; the
+owner's written authorization is quoted on the PR). In Review: the code is in; what remains is
+verification — criterion 1 read on screen in the real app, the benchmark measure of criterion 2, and
+the read-only replay of criterion 3.
