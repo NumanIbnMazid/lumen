@@ -94,3 +94,30 @@ replay; independent review.
 open PR"). Capabilities: no skill in this session's catalog fits Rust speaker-engine work, so none
 was loaded. Measurement uses the committed evaluator (`speaker_engine::live_rows::eval`). An
 independent reviewer agent (general-purpose, Opus, no sub-agents) will review the change.
+
+2026-09-30 — First approach measured and not shipped. A row too short or too quiet to embed was
+measured over the silence around it (reach 500 ms each side, guard 150 ms from other rows) and could
+only be recognised as a speaker the meeting already had. Offline, 146 legs (the 135 library legs
+plus 11 with no library), off → on, on the stack of every open fix:
+
+| Family | Never-named rows | Wrong-name time (mean) |
+|---|---|---|
+| AMI ElevenLabs (10 legs) | 29 → 9 | 17.08% → 17.57% |
+| AMI Soniox (10 legs) | 40 → 20 | 19.58% → 20.27% |
+| AMI Speechmatics, held-out, LibriSpeech shapes (126 legs) | 64 → 64 | unchanged |
+
+Row by row on the real AMI meeting (Soniox and ElevenLabs, no library): one reply newly named
+correctly, four newly named wrongly, and one reply the neighbour fill had named correctly turned
+wrong. The wrong names won at high scores (z 4.7–6.6; the correct one scored 5.6): in a real
+meeting a "yeah" overlaps or abuts somebody else's speech, and that louder voice dominates the
+widened window. A stricter bar cannot separate them, so this fails the owner's rule that a wrong
+name is worse than no name. The code stays on a local branch
+(`experiment/lum-0305-reach-around`, not pushed).
+
+Next options, each to be measured before choosing:
+
+- **Precise re-timing.** Find the reply's own voiced burst with a voice-activity check, and refuse
+  any window that holds a second voice or abuts one.
+- **The vendor's own label.** Use the vendor's speaker label on the reply as corroboration.
+- **Presentation (an owner decision).** Show a short unnamed reply compactly, instead of as its own
+  "Unknown speaker" paragraph. This changes how uncertainty looks.
