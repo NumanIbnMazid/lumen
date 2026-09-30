@@ -1,6 +1,6 @@
 # LUM-0299 — A new voice gets its own speaker label within seconds
 
-**Status:** Todo
+**Status:** In Progress
 **Issue:** #437
 **Created:** 2026-09-30
 **Updated:** 2026-09-30
@@ -90,3 +90,42 @@ run with per-line timing (temporary logging, never committed); independent revie
 2026-09-30 — Opened from the independent review of LUM-0295 (its first-name criterion was not met in
 run 7) and the 2026-09-29 real-meeting report. Capabilities: none selected yet; this will need the
 offline evaluator, an implementer and an independent reviewer, as LUM-0296 used.
+
+2026-09-30 — In Progress. Cause located in code (live_transcript_buffer.rs, the speaker roster):
+the live row attributor creates its speakers through the engine and records their voice
+(`set_live_row_evidence`), so the roster treated each of them as a "local hypothesis" of the older
+grid engine and held it provisional — shown as "Unknown speaker" — until it had more than 5 s across
+three finals, two substantial finals, 8 s at once, or (as the only voice) 5 s; and it counted none of
+a speaker's lines from the last two grid contexts (about 8 s, the settle watermark). The attributor
+had already founded that speaker from 2 s of voiced audio or two agreeing rows, and the live view had
+waited two agreeing passes, so these grid gates only added the ~10 s between "the engine named the
+line" (about 2 s in native run 7) and "the line shows a speaker" (about 14 s). Fix: a speaker every
+one of whose lines the attributor wrote is exempt from the placeholder budget, and the watermark no
+longer holds back attributor lines (grid-written lines keep both). Tests: an attributor speaker with
+one 2.4 s line is numbered at once, also inside the watermark; a grid hypothesis with the same line
+stays provisional; with the roster full, a new speaker's recent lines count. Each fails when its
+exemption is undone. Not yet measured natively (the offline evaluator does not include the roster):
+the next native run records the time from a new voice's first line to its own label.
+Capabilities: no skill loaded; an independent reviewer before merge.
+
+2026-09-30 — PR #447 review: changes required, all taken. (1) Exempting an attributor speaker from
+being a "local hypothesis" also skipped the roster's one-way promotion memory, so a numbered
+speaker went back to "Unknown speaker" — and was saved as provisional — as soon as a reader moved
+one line onto it. The exemption is now a confirmation inside the budget, so a numbered speaker is
+remembered like any other (regression test). (2) The exemption also let a group corroborated from
+two sub-second fragments be numbered, and saved as a participant, at once; an attributor speaker
+now needs 2 s of speech (the attributor's own founding amount) — a 2.4 s first line is still
+numbered at once, two 0.4 s fragments wait (test, including the saved `match_source`). Native
+check: none of the 10 driven-lane runs (6 with the first version, 4 without) saved an extra or a
+provisional speaker (4–5 saved for 5 voices). (3) Correction to the note above: the watermark test did not
+test the watermark before this round; with the 2 s floor it now fails when the watermark exemption
+is removed. Undo checks run: no attributor confirmation fails 4 tests; no watermark exemption 2;
+no floor 1; the exemption as first written 2. Grouping: the reviewer found no path from the roster
+back into who is grouped with whom, and the A/B runs agree — voices A and C merged in 3 of 6 runs
+with this change and 2 of 6 without (the look-alike pair of LUM-0300, not this change).
+Measured natively (driven lane, synthetic five-voice fixture; the roster read by a temporary
+per-pass diagnostic, never committed): run 11b with the first version of this change numbered 4
+speakers 2.6–8.7 s after their first line (median 4.4 s); run 11d without it, the roster read only
+when the app computed it, 5 speakers 2.2–10.1 s (median 8.8 s). The two read the roster
+differently, so the comparison is indicative; the screen adds the recording window's 0.4 s poll,
+and criterion 1 has not yet been read on screen.
