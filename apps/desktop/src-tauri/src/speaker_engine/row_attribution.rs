@@ -1632,7 +1632,7 @@ fn attribute_observed_rows_cancellable(
     // right. A row the voice check HEARD but could not decide is different: its audio is
     // evidence, often that it is nobody known yet — a new person's first words between two
     // of the current speaker's lines, scoring near zero against that speaker. Filling those
-    // was wrong 8 times in 9, and put the current speaker's name on a newcomer's opening
+    // was wrong 8 times in 10, and put the current speaker's name on a newcomer's opening
     // line until the newcomer existed. Keeping them unnamed cut the shapes' wrong first
     // names from 7 to 3 and their changes from 7 to 1, with AMI and the held-out legs
     // unchanged apart from one AMI leg's final accuracy (72.0% → 71.5%).

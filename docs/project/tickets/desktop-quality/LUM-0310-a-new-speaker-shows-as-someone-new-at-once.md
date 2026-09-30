@@ -89,9 +89,10 @@ Soniox capture, six LibriSpeech shapes, four held-out look-alike legs).
   measuring).
 - **A defect found on the way, now fixed:** the neighbour fill ("the lines on both sides agree")
   also filled lines whose voice was heard but undecided. Filling lines too short to hear was right
-  20 times in 20; filling heard lines was wrong 8 times in 9 — typically a new person's first short
-  line between two of the current speaker's lines, scoring near zero against that speaker, shown
-  under that speaker's name until the newcomer existed (12 s in the balanced shape). The fill now
+  20 times in 20; filling lines whose voice had been heard was wrong 8 times in 10
+  (tools/fill-counts.py in the run directory) — typically a new person's first short line between
+  two of the current speaker's lines, scoring near zero against that speaker, shown under that
+  speaker's name until the newcomer existed (12 s in the balanced shape). The fill now
   takes only lines that carried no voice to judge (`Opts::fill_only_unheard`, on by default;
   `LUMEN_LRA_FILL_ONLY_UNHEARD=0` restores the old behaviour for measurement). Replay (bench
   fill-a in the run directory, the same cuts as before): shapes' lines first shown with a wrong
