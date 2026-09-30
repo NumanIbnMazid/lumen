@@ -92,7 +92,7 @@ directory; audio under the evaluation cache). Nothing was measured with enrolled
   fails on real conversation; real-meeting cases are what it needs next.
 - **A defect found on the way, now fixed:** the neighbour fill ("the lines on both sides agree") also
   named lines whose voice was heard but not placed. Judged by the name a reader saw
-  (tools/fill-counts.py in the run directory):
+  (tools/fill-counts.py and bench/fill-counts.txt in the run directory):
 
   | Lines filled from neighbours (old rule) | 14 replay legs | 16 composed meetings |
   | --- | --- | --- |
@@ -103,22 +103,28 @@ directory; audio under the evaluation cache). Nothing was measured with enrolled
   The 6 wrong on the legs are two newcomer moments, repeated across shapes built from the same
   recordings; typically a new person's first line between two of the current speaker's lines, shown
   under that speaker's name until the newcomer existed.
-- **Three rules measured** (`Opts::heard_fill`; bench fill-b, new-voice-d):
+- **Three rules measured** (`Opts::heard_fill`; bench fill-c and new-voice-e, with the replay's
+  scorer made deterministic first):
 
-  | Rule | Composed meetings: first name wrong / name changes / never named | Legs: final accuracy, name changes |
+  | Rule | Composed meetings: first name wrong / name changes / never named | Replay legs against the old rule |
   | --- | --- | --- |
   | Fill any line (before) | 23 / 21 / 3 | — |
-  | **Fill a heard line only if its voice cleared the bar and it lost only on the runner-up (default)** | **4 / 4 / 5** | unchanged on every leg; no leg with more changes (AMI Speechmatics 176 → 175, shapes 7 → 1), one more wrong first name on AMI Speechmatics (139 → 140) |
-  | Never fill a heard line | 3 / 3 / 6 | AMI Soniox final 72.0% → 71.5% and changes 15 → 16 (criteria 2 and 3 missed by a hair) |
+  | **Fill a heard line only if its voice cleared the bar and its best match is the neighbours' group (default)** | **3 / 3 / 6** | final accuracy unchanged on every leg; name changes no more frequent on any leg (AMI Speechmatics 176 → 175, shapes 7 → 1); one more wrong first name on AMI Speechmatics (139 → 140) |
+  | Never fill a heard line | 3 / 3 / 6 | AMI Soniox final 72.0% → 71.5% and changes 15 → 16 |
 
-  With the default, final accuracy is 96.5% on the composed meetings as before; the first name shown
-  is right 98.2% of the time against 93.9%, wrong-name time falls from 2.8% to 2.1%, and unnamed time
-  rises from 0.7% to 1.4%. The independent review measured that the right name now also arrives
-  about 1 s sooner on the composed meetings (a first name needs fewer agreeing passes than a changed
-  one), 4 s sooner in the two shape moments; a newcomer's own label still waits for enough of their
-  voice.
-- Tests: the gate on its own (each rule, the bar, a refused group); a heard newcomer's line between
-  one speaker's lines keeps no name by default and with `Never`, and takes that speaker's with `Any`;
-  an unheard line there still takes it; the two guards of the old path (overlap, rejected name) keep
-  their tests with `Any`. Undo checks: the old default, a gate ignoring the bar or the refusals, or no
-  gate each fail a test. Speaker-engine, live-buffer and re-derivation tests: 811 passed.
+  A first version of the default checked only the bar; the review found it filled two heard lines
+  on the composed meetings with the neighbours' group although their voice matched another group
+  (one ended the meeting under the wrong name). Requiring the voice's best match to be the
+  neighbours' group removed both. With the default, final accuracy stays 96.5% on the composed
+  meetings; in the final transcript the first name shown is right 98.4% of the time against 93.9%,
+  wrong-name time falls from 2.8% to 1.9% and unnamed time rises from 0.7% to 1.6%. The review
+  measured that the right name also arrives about 1 s sooner on the composed meetings; a newcomer's
+  own label still waits for enough of their voice.
+- Tests: the gate on its own (each rule, the bar, a best match that is not the neighbours' group);
+  a heard newcomer's line between one speaker's lines keeps no name by default and with `Never`, and
+  takes that speaker's with `Any`; a heard line refused its own group (cannot-link) is not named
+  after another group's neighbours; an unheard line still takes its neighbours' name; the two
+  guards of the old path (overlap, rejected name) keep their tests with `Any`. Undo checks: the old
+  default, a gate ignoring the bar or the best match, the call site's best match forced true, or no
+  gate each fail a test. Speaker-engine, live-buffer and re-derivation tests: 812 passed; the strict
+  `cargo clippy -- -D warnings` passes.
