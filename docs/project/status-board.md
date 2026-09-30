@@ -398,6 +398,8 @@ this queue true at once.
 
 | Ticket | Title | Track | Priority | Issue |
 | --- | --- | --- | --- | --- |
+| [LUM-0303](./tickets/desktop-quality/LUM-0303-two-voices-that-sound-alike-stay-two-speakers.md) | Two voices that sound alike stay two speakers (synthetic voices A and C saved as one speaker in 5 of 10 native runs with nobody enrolled) | desktop-quality | P1 | #448 |
+| [LUM-0304](./tickets/desktop-quality/LUM-0304-a-recording-start-test-no-longer-depends-on-other-tests.md) | A recording-start test no longer depends on state other tests leave behind (fails 6 of 10 threaded `ipc::` runs on main; passes alone and under nextest) | desktop-quality | P2 | #449 |
 | [LUM-0301](./tickets/desktop-quality/LUM-0301-recaps-on-the-eu-gateway-fail-with-the-default-model.md) | Recaps on the EU gateway fail with the default model (the EU host answers "model gpt-5-nano is not supported"; found while measuring LUM-0298) | desktop-quality | P2 | #441 |
 | [LUM-0230](./tickets/desktop-quality/LUM-0230-live-meeting-findings-2026-08-19.md) | The eight live-meeting findings, and where each one lives (index only — no scope of its own) | desktop-quality | P1 | #292 |
 | [LUM-0103](./tickets/desktop-quality/LUM-0103-sparse-observation-speaker-overdetection.md) | Sparse-observation speaker over-detection | desktop-quality | P0 | #138 |
