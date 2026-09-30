@@ -147,7 +147,12 @@ export function SpeakerInlineChip({
             if (mergeConfirm) setMergeConfirm(null);
           }}
           onKeyDown={(e) => {
-            if (e.key === 'Enter') void commit(false, true);
+            if (e.key === 'Enter') {
+              // Once focus is back on the chip, the same key press must not
+              // activate it and reopen the field (LUM-0302 review).
+              e.preventDefault();
+              void commit(false, true);
+            }
             if (e.key === 'Escape') {
               returnFocusRef.current = true;
               setDraft(unidentified ? '' : display);
@@ -157,8 +162,10 @@ export function SpeakerInlineChip({
           }}
           // While the merge confirm is showing, blur must NOT re-commit (the user
           // is reaching for the Merge/Cancel buttons — a blur-commit would loop).
+          // Nor while a save is in flight: disabling the field blurs it, and that
+          // blur would close the field before the save could return focus.
           onBlur={() => {
-            if (!mergeConfirm) void commit();
+            if (!mergeConfirm && !busy) void commit();
           }}
         />
         {mergeConfirm ? (

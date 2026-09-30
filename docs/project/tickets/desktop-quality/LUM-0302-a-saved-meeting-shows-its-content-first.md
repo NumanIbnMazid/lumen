@@ -184,3 +184,6 @@ opener only when focus went down with it, so re-targeting another line's picker 
 focus in the new picker; the chip sets its return-focus flag only as the field closes, so a click
 elsewhere after a name clash is left alone; and a transcript-level test now presses a line's own
 button (ticked), its paragraph header and a slice chip (both unticked).
+Confirmation round follow-up: Enter in a chip's rename field no longer also presses the chip it
+hands focus back to (an emptied field reopened), and the blur a browser fires when a save disables
+the field no longer closes it early, so focus returns to the chip after a slow save.

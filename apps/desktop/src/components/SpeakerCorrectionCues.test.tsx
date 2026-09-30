@@ -13,9 +13,19 @@ vi.mock('../hooks/useVoiceLibrary.js', () => ({
   useVoiceLibraryProfiles: () => [],
 }));
 
+/** A save the test can hold open, to stand in for a real round trip. */
+let pendingSave: ((ok: boolean) => void) | null = null;
+let holdSaves = false;
+
 vi.mock('../lib/speakerAssignActions.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../lib/speakerAssignActions.js')>()),
-  saveSpeakerDisplayName: vi.fn(async () => true),
+  saveSpeakerDisplayName: vi.fn(() =>
+    holdSaves
+      ? new Promise<boolean>((resolve) => {
+          pendingSave = resolve;
+        })
+      : Promise.resolve(true)
+  ),
 }));
 
 import type { Speaker } from '../hooks/useSpeakers.js';
@@ -181,6 +191,55 @@ describe('speaker correction cues (LUM-0302)', () => {
     expect(host.querySelector('input')).toBeNull();
     expect(document.activeElement).toBe(outside);
     outside.remove();
+  });
+
+  it('puts focus back on the chip after Enter saves a name, even when the save takes time', async () => {
+    holdSaves = true;
+    try {
+      renderChip(SPEAKERS[1] as Speaker);
+      const chip = () => host.querySelector<HTMLButtonElement>('.lumen-speaker-inline-chip-main');
+      act(() => chip()?.click());
+      const field = host.querySelector<HTMLInputElement>('input');
+      const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+      act(() => {
+        setValue?.call(field, 'Rahim Uddin');
+        field?.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+      await act(async () => {
+        field?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+      });
+      // A browser blurs a field when the save disables it.
+      await act(async () => {
+        field?.dispatchEvent(new FocusEvent('focusout', { bubbles: true }));
+      });
+      expect(host.querySelector('input')).not.toBeNull();
+      await act(async () => {
+        pendingSave?.(true);
+        for (let i = 0; i < 4; i++) await Promise.resolve();
+      });
+      expect(host.querySelector('input')).toBeNull();
+      expect(document.activeElement).toBe(chip());
+    } finally {
+      holdSaves = false;
+      pendingSave = null;
+    }
+  });
+
+  it('keeps Enter in the field from also pressing the chip it hands focus back to', () => {
+    renderChip(SPEAKERS[1] as Speaker);
+    act(() => host.querySelector<HTMLButtonElement>('.lumen-speaker-inline-chip-main')?.click());
+    const field = host.querySelector<HTMLInputElement>('input');
+    const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+    act(() => {
+      setValue?.call(field, '');
+      field?.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    const enter = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true });
+    act(() => {
+      field?.dispatchEvent(enter);
+    });
+    expect(enter.defaultPrevented).toBe(true);
+    expect(host.querySelector('input')).toBeNull();
   });
 
   it('leaves a named chip as it was', () => {
