@@ -186,41 +186,72 @@ held-out fixture are not in the reference set, so their result needs no such cor
 
 **Decision.** Stage 4 and stage 3d apply the matcher's own rule and cohort (`library_match_z`):
 z 3.5, or 3.3 for a group of ten rows or more (`gates::MIN_COHORT_Z_FOR_MATCH`,
-`MIN_COHORT_Z_FOR_WELL_EVIDENCED_MATCH`, `MIN_OBSERVATIONS_FOR_RELAXED_COHORT_Z`). A group refused
-this way carries the refusal like a share refusal. Without a cohort (a reference set from another
-embedding model and fewer than five other people) the check stands aside, as the matcher's does.
+`MIN_COHORT_Z_FOR_WELL_EVIDENCED_MATCH`, `MIN_OBSERVATIONS_FOR_RELAXED_COHORT_Z`), and, like the
+matcher, never below raw cosine 0.30 (`gates::MAX_ACOUSTIC_COSINE_FOR_DISTINCT`, a tight comparison
+can make a meaningless cosine look like a large z). Three details came from the independent review:
 
-**Result** (committed evaluator, check off → on, all 135 legs), by library condition (mean over
-legs):
+- A group refused only for not standing out still counts in the overlap rule — two groups heard at
+  the same moment that both fit one person lose that person's name together. Without this, refusing
+  the weaker group handed the name to the stronger look-alike (measured by the reviewer: final
+  accuracy 98.9% → 64.6% on a held-out leg with C enrolled and absent).
+- The refusal becomes a veto the saved meeting's re-derivation respects only when the name is
+  refuted — z below 3.0 (`LIBRARY_VETO_Z`) or raw cosine below 0.30 — not when a match merely falls
+  short of 3.5: correct one-line groups on AMI score z 3.6–4.5, just above the bar.
+- With no cohort at all the other checks would decide alone; that cannot happen in production, where
+  the reference set is built for the shipped embedding model (the matcher itself would fall back to a
+  fixed cosine floor).
 
-| Library | Legs | Wrong-name row-passes | Final correct | Live correct |
+**Result** (committed evaluator, check off → on).
+
+135 legs with profiles from another corpus (LibriSpeech readers enrolled; the six shapes' readers are
+in the reference set, which flatters these numbers — see Measured above):
+
+| Library | Legs | Wrong-name row-passes | Final correct (mean) | Live correct (mean) |
 |---|---|---|---|---|
 | One enrolled person who is not in the meeting | 77 | 18,655 → 0 | 85.1% → 94.9% | 82.7% → 93.0% |
-| One enrolled person who is in the meeting | 47 | 3,227 → 2,410 | 91.9% → 91.9% | 87.2% → 89.3% |
+| One enrolled person who is in the meeting | 47 | 3,227 → 2,244 | 91.9% → 91.9% | 87.2% → 89.0% |
 | Everyone enrolled | 11 | 32 → 14 | 93.8% → 94.5% | 92.9% → 93.2% |
 
-The real-meeting legs with an absent person enrolled: AMI Speechmatics 43.5% → 73.5% final (6,073
-wrong-name row-passes → 0) and 64.0% → 73.5%; AMI ElevenLabs 51.9% → 81.5% (847 → 0) and 71.6% →
-81.5%; AMI Soniox 52 → 0 wrong-name row-passes, accuracy unchanged. No correct name was lost on any
-leg; every one-enrolled AMI leg is unchanged. One leg is worse on one measure: held-out degraded
-with only C enrolled, where the look-alike voices A and C sit in one group (LUM-0303). That group
-is now named C more often, so C's own lines show C's name far more (13 → 122 row-passes) and A's
-lines show it more too (60 → 189); the leg's live accuracy still rises (44.7% → 59.4%).
+20 in-domain legs — the owner's case: each AMI and held-out speaker enrolled from their own
+recording (same microphone and room) and removed from the meeting, so the enrolled person is absent
+(the reviewer's recipe and inputs; `tools/indomain-make-inputs.py` in the run directory):
 
+| Legs | Wrong-name row-passes | Final correct (mean) |
+|---|---|---|
+| All 20 | 10,331 → 1,289 (−88%) | 71.1% → 78.1% |
+| The AMI meeting, 12 legs (three vendors × four speakers) | 9,087 → 214 (−98%) | |
+| AMI with D enrolled and absent (B sounds like D) | 9,041 → 182 | 35.6% → 74.5% |
 
-Against the criteria:
+No in-domain leg gets worse. What remains is on the held-out fixture's synthetic look-alikes (A, C
+and D absent: 196, 82 and 233–286 row-passes), which neither the speaker model nor the segmentation
+model tells apart (LUM-0303).
 
-1. Met on AMI (−88%) when the enrolled person is in the meeting. Not met on the held-out fixture:
-   two of its synthetic voices (A and C) are as alike to the embedding model as one real person's
-   split groups (group-to-group z 9.5, against 7.4–9.6 for real splits), so while groups are still
-   short no naming rule can tell them apart; the saved result on clean audio is right (99.2%) but live
-   accuracy on the only-C legs falls 81.2% → 70.2% (clean) and 64.8% → 44.7% (degraded). With the
-   enrolled person absent, met: 18,655 → 0 wrong-name row-passes over 77 legs (the cohort check
-   below).
-2. Not met on one leg: with only B enrolled on Speechmatics' word-sized lines, B's own-name share
-   falls 8 points (every other leg within 2), because some of B's lines sit in groups that are mostly
-   another person, and those groups rightly lose B's name. That leg's overall accuracy still rises
-   51.8% → 75.2%.
+Where a measure falls:
+
+- With only B enrolled on four LibriSpeech shapes, B's own-name share falls 2.3–2.6 points. Harmless:
+  B's first line sits between two of A's lines and shows A's speaker in both runs; before, A's speaker
+  wrongly carried B's name, which the scorer counted as B's own. B's name now first appears at 15.4 s
+  instead of 6.4 s.
+- Held-out degraded with only C enrolled (C present): the overlap rule now removes C's name when C's
+  group and its look-alike A's collide, as it did before this change — A's wrong-name row-passes 200
+  (first version of this change) → 64, C's own lines show C's name less (live 59.4% → 44.7%, the
+  base value).
+- The dominant-shape legs vary by about 0.2 points between identical runs; changes that small are
+  noise.
+
+## Against the criteria (both parts)
+
+1. Wrong names fall to zero on the registered fixture legs and by 80% overall: with the enrolled
+   person in the meeting, met on AMI (−88%, part 1); not met on the held-out fixture's synthetic
+   look-alikes (A and C, group-to-group z 9.5 against 7.4–9.6 for real splits; LUM-0303). With the
+   enrolled person absent: met for profiles from another corpus (18,655 → 0 over 77 legs) and on the
+   real AMI meeting in-domain (−98%); in-domain overall −88%, not zero, the rest on the synthetic
+   look-alikes (part 2, section above).
+2. Correctly named time for enrolled voices falls by no more than 2 points on any leg: not met on
+   five legs — B with only B enrolled on Speechmatics' word-sized lines (−8 points, part 1: some of
+   B's lines sit in groups that are mostly another person, which rightly lose B's name; that leg's
+   accuracy still rises 51.8% → 75.2%), and B on four LibriSpeech shapes (−2.3 to −2.6, part 2,
+   harmless as described above).
 3. Not yet run: a replay of the reported meeting needs a harness that reads the private meeting in
    place, read-only, without copying audio, rows or voiceprints anywhere; not built yet.
 
@@ -263,7 +294,18 @@ so every leg would need re-measuring. It can only ever drop a name, never add a 
 check (z 3.5 against every other enrolled person and the bundled reference voices) was never
 applied by the live row attributor; measured it over every naming candidate in 135 offline legs
 with temporary logging in a scratch copy (never committed) before choosing it; implemented it in
-the naming step and the lone-line rescue (`library_match_z`), with four tests that each fail when
-the check is removed from the step they cover, and two that fail when the bar is set far too high.
-Results above. Capabilities: no skill loaded (engine code inside the established speaker-engine
+the naming step and the lone-line rescue (`library_match_z`). Results above. Capabilities: no skill loaded (engine code inside the established speaker-engine
 patterns); the offline evaluator; an independent reviewer before merge.
+
+2026-09-30 — PR #451 review: changes required, all taken. (1) A group refused only by the cohort
+check now still claims the name in the overlap rule; the reviewer's in-domain case (C enrolled and
+absent, A its look-alike) had fallen 98.9% → 64.6% final without it and is back at 98.9%. (2) The
+benchmark now includes the owner's case — 20 in-domain legs, results above; the claims about
+"zero" are limited to profiles from another corpus. (3) Statements corrected: B's own-name share
+falls on four LibriSpeech legs (harmless, explained above); the criteria have their own heading;
+"stands aside as the matcher does" was wrong. (4) A refusal is a saved-pass veto only when refuted
+(z < 3.0 or cosine < 0.30). (5) Tests: eleven in `library_cohort_tests.rs`; each of these changes
+fails at least one — both bars at 3.0 or at 4.5, the reference exclusion removed, the ten-row relaxed
+bar applied to every group or to none, the overlap claim removed, the veto at the bar itself.
+(6) The helper's doc no longer swallows `duplicate_profile_groups`' doc. (7) The matcher's 0.30 floor
+is copied (26 fewer wrong-name row-passes in the lab, none correct lost).
