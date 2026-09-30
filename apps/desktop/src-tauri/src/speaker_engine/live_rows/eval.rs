@@ -23,6 +23,9 @@
 //! LUMEN_LRA_TURN_CAP_MS=… longest turn-key unit (default: the runtime's cap)
 //! LUMEN_LRA_SEPARATIONS=1 feed local boundary evidence (the runtime does not)
 //! LUMEN_LRA_LIBRARY_SEPARATES=0|1  override Opts::library_separates
+//! LUMEN_LRA_LIBRARY_SIM=…   override Opts::library_similarity (raw cosine floor)
+//! LUMEN_LRA_LIBRARY_SHARE=… override Opts::library_share_of_best (0 disables it)
+//! LUMEN_LRA_LIBRARY_SHARE_BRIEF=… override Opts::library_share_of_best_brief
 //! LUMEN_LRA_DUMP=…        write the final rows, speakers and per-row history
 //! LUMEN_LRA_FIRST_PASSES=… agreeing passes before a row first shows a speaker
 //! LUMEN_LRA_CHANGE_PASSES=… agreeing passes before a shown speaker changes
@@ -460,6 +463,29 @@ pub(super) fn replay(
     }
 }
 
+/// How one reference speaker's lines were shown while live — the questions a
+/// reader asks when somebody new starts talking (LUM-0299) and whether a
+/// library name landed on the wrong voice (LUM-0300). Counts are row-passes: one
+/// row shown one way for one pass (about a second at the default cadence).
+#[derive(Debug, Clone, serde::Serialize)]
+pub(super) struct VoiceOnset {
+    pub speaker: String,
+    pub enrolled: bool,
+    /// Arrival of the first row this speaker holds most of.
+    pub first_row_ms: i64,
+    /// From that arrival until one of the speaker's rows first shows their own
+    /// label: their library name, or the anonymous id that stands for them.
+    pub own_label_after_ms: Option<i64>,
+    /// Row-passes the speaker's rows showed their own label.
+    pub own_row_passes: u32,
+    /// Row-passes the speaker's rows showed another speaker's label.
+    pub borrowed_row_passes: u32,
+    /// Row-passes the speaker's rows showed nobody.
+    pub unknown_row_passes: u32,
+    /// Row-passes an unenrolled speaker's rows showed an enrolled person's name.
+    pub false_name_row_passes: u32,
+}
+
 /// Scores for one replay.
 #[derive(Debug, Clone, serde::Serialize)]
 pub(super) struct Score {
@@ -484,6 +510,12 @@ pub(super) struct Score {
     /// Rows whose first shown speaker holds less than half of the row's
     /// reference speech.
     pub wrong_first_rows: usize,
+    /// One entry per reference speaker: how their lines were shown while live.
+    pub voices: Vec<VoiceOnset>,
+    /// Median, over the speakers nobody enrolled, of [`VoiceOnset::own_label_after_ms`].
+    pub new_voice_own_label_median_ms: Option<i64>,
+    /// Row-passes an unenrolled speaker's lines showed an enrolled person's name.
+    pub false_name_row_passes: u32,
     pub median_name_latency_ms: Option<i64>,
     pub p90_name_latency_ms: Option<i64>,
     pub never_named_rows: usize,
@@ -495,7 +527,7 @@ pub(super) fn score(
     rows: &[ReplayRow],
     truth: &[TruthSegment],
     replay: &Replay,
-    library_mode: bool,
+    enrolled: &[String],
 ) -> Score {
     let under: Vec<BTreeMap<String, f64>> = rows
         .iter()
@@ -511,25 +543,35 @@ pub(super) fn score(
     truth_speakers.sort();
     let total: f64 = under.iter().flat_map(|m| m.values()).sum();
 
-    // Which reference speaker an id stands for.
-    let mapping: HashMap<String, String> = if library_mode {
-        HashMap::new()
-    } else {
-        // One-to-one, over the final display: an over-split second id for the
-        // same person earns nothing.
+    // Which reference speaker an id stands for. A library name says so
+    // directly. An id without one stands for a speaker nobody enrolled,
+    // one-to-one over the final display: an over-split second id for the same
+    // person earns nothing. With every speaker enrolled that leaves no
+    // anonymous speakers, and without a library every id is anonymous.
+    let anonymous_speakers: Vec<String> = truth_speakers
+        .iter()
+        .filter(|s| !enrolled.contains(s))
+        .cloned()
+        .collect();
+    let mapping: HashMap<String, String> = {
         let ids: Vec<String> = replay
             .final_display
             .iter()
             .flatten()
+            .filter(|id| !replay.final_names.contains_key(id.as_str()))
             .cloned()
             .collect::<HashSet<_>>()
             .into_iter()
             .collect();
-        let mut weights = vec![vec![0.0; truth_speakers.len()]; ids.len()];
+        let mut weights = vec![vec![0.0; anonymous_speakers.len()]; ids.len()];
         for (row, shown) in replay.final_display.iter().enumerate() {
-            let Some(id) = shown else { continue };
-            let i = ids.iter().position(|x| x == id).expect("id");
-            for (j, s) in truth_speakers.iter().enumerate() {
+            let Some(i) = shown
+                .as_ref()
+                .and_then(|id| ids.iter().position(|x| x == id))
+            else {
+                continue;
+            };
+            for (j, s) in anonymous_speakers.iter().enumerate() {
                 weights[i][j] += under[row].get(s).copied().unwrap_or(0.0);
             }
         }
@@ -537,7 +579,7 @@ pub(super) fn score(
         let mut m: HashMap<String, String> = ids
             .iter()
             .zip(assignment)
-            .filter_map(|(id, j)| j.map(|j| (id.clone(), truth_speakers[j].clone())))
+            .filter_map(|(id, j)| j.map(|j| (id.clone(), anonymous_speakers[j].clone())))
             .collect();
         // Ids absorbed along the way stand for whoever absorbed them.
         for (from, into) in &replay.absorbed {
@@ -548,11 +590,7 @@ pub(super) fn score(
         m
     };
     let speaker_of = |id: &str, names: &HashMap<String, String>| -> Option<String> {
-        if library_mode {
-            names.get(id).cloned()
-        } else {
-            mapping.get(id).cloned()
-        }
+        names.get(id).cloned().or_else(|| mapping.get(id).cloned())
     };
     let judge = |row: usize, shown: &Option<String>, names: &HashMap<String, String>| {
         let t: f64 = under[row].values().sum();
@@ -591,6 +629,65 @@ pub(super) fn score(
             }
         }
     }
+    let majority: Vec<Option<&String>> = under
+        .iter()
+        .map(|m| {
+            m.iter()
+                .max_by(|a, b| a.1.total_cmp(b.1).then(b.0.cmp(a.0)))
+                .filter(|(_, ms)| **ms > 0.0)
+                .map(|(s, _)| s)
+        })
+        .collect();
+    let mut voices: Vec<VoiceOnset> = truth_speakers
+        .iter()
+        .filter_map(|s| {
+            let first_row_ms = (0..rows.len())
+                .filter(|&r| majority[r] == Some(s))
+                .map(|r| replay.arrival[r])
+                .min()?;
+            Some(VoiceOnset {
+                speaker: s.clone(),
+                enrolled: enrolled.contains(s),
+                first_row_ms,
+                own_label_after_ms: None,
+                own_row_passes: 0,
+                borrowed_row_passes: 0,
+                unknown_row_passes: 0,
+                false_name_row_passes: 0,
+            })
+        })
+        .collect();
+    for ((t, snap), names) in replay.snapshots.iter().zip(&replay.names) {
+        for (&row, shown) in snap {
+            let Some(voice) =
+                majority[row].and_then(|s| voices.iter_mut().find(|v| &v.speaker == s))
+            else {
+                continue;
+            };
+            let Some(id) = shown else {
+                voice.unknown_row_passes += 1;
+                continue;
+            };
+            if speaker_of(id, names).as_deref() == Some(voice.speaker.as_str()) {
+                voice.own_row_passes += 1;
+                if voice.own_label_after_ms.is_none() {
+                    voice.own_label_after_ms = Some((t - voice.first_row_ms).max(0));
+                }
+                continue;
+            }
+            voice.borrowed_row_passes += 1;
+            if !voice.enrolled && names.contains_key(id) {
+                voice.false_name_row_passes += 1;
+            }
+        }
+    }
+    let mut new_voice_latency: Vec<i64> = voices
+        .iter()
+        .filter(|v| !v.enrolled)
+        .filter_map(|v| v.own_label_after_ms)
+        .collect();
+    new_voice_latency.sort_unstable();
+    let false_name_row_passes = voices.iter().map(|v| v.false_name_row_passes).sum();
     let (fs_right, fs_total) = first_shown
         .values()
         .fold((0.0, 0.0), |(a, b), (r, t)| (a + r, b + t));
@@ -638,6 +735,9 @@ pub(super) fn score(
         flips: replay.flips,
         returns,
         wrong_first_rows,
+        new_voice_own_label_median_ms: new_voice_latency.get(new_voice_latency.len() / 2).copied(),
+        false_name_row_passes,
+        voices,
         median_name_latency_ms: lat.get(lat.len() / 2).copied(),
         p90_name_latency_ms: lat.get(lat.len() * 9 / 10).copied(),
         never_named_rows: rows.len() - first_shown.len(),
@@ -694,9 +794,16 @@ fn score_counts_returns_and_wrong_first_names() {
         refused: 0,
         absorbed: Vec::new(),
     };
-    let s = score(&rows, &truth, &replay, false);
+    let s = score(&rows, &truth, &replay, &[]);
     assert_eq!(s.returns, 1);
     assert_eq!(s.wrong_first_rows, 1);
+    // B's row first borrowed A's label, then showed B's own from the second pass.
+    let b = s.voices.iter().find(|v| v.speaker == "B").expect("B");
+    assert_eq!(b.first_row_ms, 2_000);
+    assert_eq!(b.own_label_after_ms, Some(1_000));
+    assert_eq!(b.borrowed_row_passes, 1);
+    assert_eq!(b.own_row_passes, 2);
+    assert_eq!(s.false_name_row_passes, 0);
     assert!((s.final_correct_pct - 100.0).abs() < 1e-9);
 }
 
@@ -735,6 +842,18 @@ fn live_row_attribution_replay() {
     let opts = Opts {
         library_separates: env("LUMEN_LRA_LIBRARY_SEPARATES")
             .map_or(Opts::default().library_separates, |v| v == "1"),
+        library_similarity: env("LUMEN_LRA_LIBRARY_SIM")
+            .map_or(Opts::default().library_similarity, |v| {
+                v.parse().expect("LUMEN_LRA_LIBRARY_SIM")
+            }),
+        library_share_of_best: env("LUMEN_LRA_LIBRARY_SHARE")
+            .map_or(Opts::default().library_share_of_best, |v| {
+                v.parse().expect("LUMEN_LRA_LIBRARY_SHARE")
+            }),
+        library_share_of_best_brief: env("LUMEN_LRA_LIBRARY_SHARE_BRIEF")
+            .map_or(Opts::default().library_share_of_best_brief, |v| {
+                v.parse().expect("LUMEN_LRA_LIBRARY_SHARE_BRIEF")
+            }),
         ..Opts::default()
     };
     let started = std::time::Instant::now();
@@ -749,7 +868,8 @@ fn live_row_attribution_replay() {
         opts,
     );
     let elapsed = started.elapsed();
-    let s = score(&rows, &truth, &result, !library.is_empty());
+    let enrolled: Vec<String> = library.iter().map(|(id, _)| id.clone()).collect();
+    let s = score(&rows, &truth, &result, &enrolled);
     let label = env("LUMEN_LRA_LABEL").unwrap_or_default();
     println!(
         "LRA {label} policy={policy:?} cadence={cadence}ms library={} separations={} audio={:.1}s wall={:.1}s",
@@ -778,6 +898,28 @@ fn live_row_attribution_replay() {
         s.rows,
         s.passes,
         s.refused_passes
+    );
+    let voices: Vec<String> = s
+        .voices
+        .iter()
+        .map(|v| {
+            format!(
+                "{}{} own-label-after={:?}ms own={} borrowed={} unknown={} false-name={}",
+                v.speaker,
+                if v.enrolled { "(enrolled)" } else { "" },
+                v.own_label_after_ms,
+                v.own_row_passes,
+                v.borrowed_row_passes,
+                v.unknown_row_passes,
+                v.false_name_row_passes
+            )
+        })
+        .collect();
+    println!(
+        "LRA {label} voices: new-voice own-label median={:?}ms false-name row-passes={} | {}",
+        s.new_voice_own_label_median_ms,
+        s.false_name_row_passes,
+        voices.join(" | ")
     );
     println!(
         "LRA-JSON {}",
