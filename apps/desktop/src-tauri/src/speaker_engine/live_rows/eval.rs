@@ -29,6 +29,8 @@
 //! LUMEN_LRA_LIBRARY_Z=…    override Opts::library_cohort_z (-inf disables it)
 //! LUMEN_LRA_LIBRARY_Z_SETTLED=… override Opts::library_cohort_z_settled
 //! LUMEN_LRA_LIBRARY_Z_FLOOR=… override Opts::library_cohort_floor (0 disables it)
+//! LUMEN_LRA_JITTER_MS=…   move every row edge by up to ± this many ms (default 0)
+//! LUMEN_LRA_JITTER_SEED=… seed for that movement, so a cut is repeatable (default 1)
 //! LUMEN_LRA_DUMP=…        write the final rows, speakers and per-row history
 //! LUMEN_LRA_FIRST_PASSES=… agreeing passes before a row first shows a speaker
 //! LUMEN_LRA_CHANGE_PASSES=… agreeing passes before a shown speaker changes
@@ -209,6 +211,36 @@ pub(super) fn load_capture_rows(path: &Path) -> Vec<ReplayRow> {
         .collect();
     rows.sort_by_key(|r| (r.arrival_ms, r.start_ms));
     rows
+}
+
+/// Moves every row edge by up to `±max_ms`, from a seeded generator so a run is
+/// repeatable: a stand-in for where a speech service happens to cut its lines
+/// from one run to the next, since whether two look-alike voices stay apart can
+/// hang on a few hundred ms of edge (LUM-0303). A row keeps at least 60 ms, and
+/// arrives no earlier than its new end.
+pub(super) fn jitter_rows(rows: Vec<ReplayRow>, max_ms: i64, seed: u64) -> Vec<ReplayRow> {
+    if max_ms <= 0 {
+        return rows;
+    }
+    let mut state = seed.max(1);
+    let mut shift = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state % (2 * max_ms as u64 + 1)) as i64 - max_ms
+    };
+    rows.into_iter()
+        .map(|row| {
+            let start = (row.start_ms + shift()).max(0);
+            let end = (row.end_ms + shift()).max(start + 60);
+            ReplayRow {
+                start_ms: start,
+                end_ms: end,
+                arrival_ms: row.arrival_ms.max(end),
+                turn: row.turn,
+            }
+        })
+        .collect()
 }
 
 fn load_plain_rows(path: &Path, lag_ms: i64) -> Vec<ReplayRow> {
@@ -750,6 +782,45 @@ pub(super) fn score(
 }
 
 #[test]
+fn jittered_rows_are_repeatable_and_bounded() {
+    let rows = || {
+        (0..50)
+            .map(|i| ReplayRow {
+                start_ms: i * 2_000,
+                end_ms: i * 2_000 + 1_500,
+                arrival_ms: i * 2_000 + 2_500,
+                turn: Some(format!("t{i}")),
+            })
+            .collect::<Vec<_>>()
+    };
+    let a = jitter_rows(rows(), 250, 7);
+    let b = jitter_rows(rows(), 250, 7);
+    let c = jitter_rows(rows(), 250, 8);
+    assert!(a
+        .iter()
+        .zip(&b)
+        .all(|(x, y)| (x.start_ms, x.end_ms) == (y.start_ms, y.end_ms)));
+    assert!(a
+        .iter()
+        .zip(&c)
+        .any(|(x, y)| (x.start_ms, x.end_ms) != (y.start_ms, y.end_ms)));
+    for (moved, (i, original)) in a.iter().zip(rows().iter().enumerate()) {
+        assert!(
+            (moved.start_ms - original.start_ms).abs() <= 250 || moved.start_ms == 0,
+            "{i}"
+        );
+        assert!(moved.end_ms - moved.start_ms >= 60);
+        assert!(moved.arrival_ms >= moved.end_ms);
+        assert_eq!(moved.turn, original.turn);
+    }
+    let unchanged = jitter_rows(rows(), 0, 7);
+    assert!(unchanged
+        .iter()
+        .zip(rows().iter())
+        .all(|(x, y)| x.start_ms == y.start_ms));
+}
+
+#[test]
 fn score_counts_returns_and_wrong_first_names() {
     let rows = [
         ReplayRow {
@@ -821,6 +892,11 @@ fn live_row_attribution_replay() {
         (None, Some(plain)) => load_plain_rows(Path::new(&plain), lag),
         _ => panic!("LUMEN_LRA_CAPTURE or LUMEN_LRA_ROWS"),
     };
+    let rows = jitter_rows(
+        rows,
+        env("LUMEN_LRA_JITTER_MS").map_or(0, |v| v.parse().expect("LUMEN_LRA_JITTER_MS")),
+        env("LUMEN_LRA_JITTER_SEED").map_or(1, |v| v.parse().expect("LUMEN_LRA_JITTER_SEED")),
+    );
     let truth: Vec<TruthSegment> = serde_json::from_slice(
         &std::fs::read(env("LUMEN_LRA_TRUTH").expect("LUMEN_LRA_TRUTH")).expect("truth"),
     )
