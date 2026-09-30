@@ -1633,8 +1633,8 @@ its name arrive", the LUM-0309 options below.
 Measured this way on 2026-09-30 (AMI slice, one to two runs each): from the end
 of a line's words to its name, own-key Soniox 7.1 s median, managed Soniox
 2.7 s, ElevenLabs 16 s at its old 1.5 s pause and 8–9 s at 0.8 s. These count
-only lines that got a name: with managed Soniox about 30% of lines — other
-people's one-word replies, stamped 60 ms — never did. On one 32 s continuous
+only lines that got a name: with managed Soniox about 30% of lines, mostly other
+people's one-word replies stamped 60 ms, never did. On one 32 s continuous
 recording, managed Soniox held a speaker's words until they paused, so a
 monologue's first words waited about 8.6 s for their name.
 
