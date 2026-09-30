@@ -1390,6 +1390,9 @@ fn attribute_observed_rows_cancellable(
                 work.spend(rows.len())?;
                 if !row_can_join_cluster(rows, o.index, c, &verdicts, &corroborated) {
                     membership_refusals[o.index].insert(c);
+                    // The library says this row is that person and cannot-link refused them;
+                    // its neighbours must not name it after its acoustic best either.
+                    best_match[o.index] = None;
                     continue;
                 }
             }

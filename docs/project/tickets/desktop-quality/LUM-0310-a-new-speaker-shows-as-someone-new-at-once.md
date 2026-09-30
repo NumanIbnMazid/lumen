@@ -116,8 +116,8 @@ directory; audio under the evaluation cache). Nothing was measured with enrolled
   on the composed meetings with the neighbours' group although their voice matched another group
   (one ended the meeting under the wrong name). Requiring the voice's best match to be the
   neighbours' group removed both. With the default, final accuracy stays 96.5% on the composed
-  meetings; in the final transcript the first name shown is right 98.4% of the time against 93.9%,
-  wrong-name time falls from 2.8% to 1.9% and unnamed time rises from 0.7% to 1.6%. The review
+  meetings; the first name shown is right 98.4% of the time against 93.9%, and in the final
+  transcript wrong-name time falls from 2.8% to 1.9% and unnamed time rises from 0.7% to 1.6%. The review
   measured that the right name also arrives about 1 s sooner on the composed meetings; a newcomer's
   own label still waits for enough of their voice.
 - Tests: the gate on its own (each rule, the bar, a best match that is not the neighbours' group);
@@ -128,3 +128,8 @@ directory; audio under the evaluation cache). Nothing was measured with enrolled
   default, a gate ignoring the bar or the best match, the call site's best match forced true, or no
   gate each fail a test. Speaker-engine, live-buffer and re-derivation tests: 812 passed; the strict
   `cargo clippy -- -D warnings` passes.
+
+  Library note: a heard row whose library match decisively differs from its best group's, or that the
+  library vouches for as a person cannot-link keeps out of that person's group, gets no recorded best
+  match and so is never filled — by code; not yet tested or measured with enrolled voices, since
+  every replay here ran with nobody enrolled.
