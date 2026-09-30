@@ -1,0 +1,115 @@
+# LUM-0302 — A saved meeting shows its content first, and speakers are easy to name and fix
+
+**Status:** In Progress
+**Issue:** #443
+**Created:** 2026-09-30
+**Updated:** 2026-09-30
+**Landed:**
+**Owner:** Numan Ibn Mazid
+**Track:** desktop-quality
+**Priority:** P1
+**Type:** bug
+**Related:** LUM-0294, LUM-0299, LUM-0300
+
+## Problem
+
+The owner reported on 2026-09-29 that the speaker UI is not intuitive — live caption labels, fixing a
+wrong speaker, the voice library and enrolling, the saved transcript view, and the live transcription
+window — and that "some items took long space and cannot show other stuffs for other tabs as well like
+audio, transcription".
+
+An audit of the real React frontend in the browser design-QA lane (Vite with the dev-only Tauri
+bridge, synthetic data, 960×640 and 1440×900 windows) confirms it:
+
+- **The saved meeting is mostly header.** Above every tab sit a back link, the title with Rename and
+  Move to Trash, a folder and tag row, an overview strip (recorded, length, language, speaker
+  avatars) and the tab bar; each tab then adds its own toolbar (the recap template bar and a status
+  strip; the transcript's speaker chips, "Conversation insights" and a line count). At 960×640 that
+  is about 70% of the window: the Recap tab shows no recap text without scrolling, the Transcript
+  tab shows two lines, and the Audio tab's synced transcript is below the fold. At 1440×900 it is
+  still about half.
+- **Transcript lines are noisy.** Each turn spends a row on "Name :", every line shows three icons
+  (export clip, edit text, change speaker) at all times, the whole text is tinted in the speaker's
+  colour, and a saved transcript opened at the top shows a "Jump to bottom" pill over the text.
+- **Naming a speaker is harder than it looks.** An anonymous "Speaker 3" chip gives no hint that it
+  can be named; the line picker ("Who spoke this line?") lists the same people under "In this
+  meeting" and "Voice library"; "Apply to every line from Speaker 3" is off by default although
+  naming an anonymous speaker almost always means all of their lines; and the "Mark unidentified"
+  footer is drawn over the last list item.
+- **The voice library has no front door for enrolling.** "Speaker Studio" explains recognition well,
+  but a voice enters the library only as a side effect of corrections; there is no "add this voice"
+  action, the duplicate-merge list dominates each profile, and "Reset all voice data" is the most
+  prominent control.
+
+## Goals
+
+- In a saved meeting the content a tab exists for — recap text, transcript lines, audio with its
+  transcript — takes most of the window at common sizes.
+- Transcript lines read like a conversation: one speaker label per turn, actions on hover or focus,
+  readable body text.
+- Naming or correcting a speaker is one obvious step, and naming an anonymous speaker covers all of
+  their lines unless the reader chooses one line.
+- The voice library has an explicit way to add a meeting speaker's voice, and destructive or rare
+  actions are not the loudest.
+
+## Scope
+
+### In scope (in this order, each its own reviewed change)
+
+1. **Compact saved-meeting layout** (`apps/desktop/src/pages/SessionDetail.tsx` and its header
+   components): one compact header (title with inline rename, meeting facts on one line with the
+   folder, tag and an icon-sized Move to Trash), tabs directly under it, and one-row tab toolbars.
+2. **Transcript line layout** (`TranscriptSentenceRow.tsx` and the paragraph renderer): speaker and
+   time once per turn, actions revealed on hover/focus (still reachable by keyboard), body text in
+   the normal text colour with the speaker colour on the label only; no "Jump to bottom" in a saved
+   transcript unless the reader has scrolled away from the end they were at.
+3. **Speaker correction** (the line picker and speaker chips): "Name…" affordance on anonymous
+   speakers, one list without duplicates, "all their lines" as the default for an anonymous source,
+   and the footer overlap fixed.
+4. **Voice library enrolment** (`VoicesLibrary.tsx`): add a meeting speaker's voice to the library
+   explicitly, show how much audio each profile has, and move merge and reset behind deliberate
+   actions.
+
+### Out of scope
+
+- Which speaker the engine picks (LUM-0299, LUM-0300) and live caption behaviour (LUM-0294).
+- New themes or a visual rebrand; every change uses the existing `--lumen-*` tokens.
+
+## Acceptance criteria
+
+1. At 960×640 the first recap section, at least six transcript lines, and the audio player with the
+   start of its transcript are visible without scrolling; at 1440×900 the content area is at least
+   70% of the window height.
+2. Every changed control stays reachable by keyboard with a visible focus ring, and keeps its
+   accessible name.
+3. Daybreak and one dark theme checked for every changed state (hover, focus, disabled, empty,
+   loading, error), per `.rules/lumen-theming.mdc`.
+4. Existing SessionDetail, transcript and picker tests pass; new tests cover the one-row toolbars
+   (the insights popover, the speaker chip rail), the default "all their lines" choice for an
+   anonymous speaker, and the picker's single list.
+
+## Verification
+
+Browser design-QA screenshots at both sizes in both themes (window content only, synthetic data);
+focused vitest suites, the desktop suite, typecheck and lint; a native check in the real window once
+it is visible; independent review of each change.
+
+## Notes
+
+2026-09-30 — Opened from the owner's report and the browser design-QA audit (run journal 20:05Z).
+Capabilities: no skill loaded yet — the change stays inside the established React and token system
+(`apps/desktop/DESIGN.md`, `.rules/lumen-theming.mdc`); an independent reviewer per change.
+
+2026-09-30 — Phase 1 (compact layout) built and checked in the browser design-QA lane (synthetic
+data; a synthetic 40-second tone stood in for recorded audio so the real player rendered). Design
+choices against the plan: the folder and tag stay visible on the facts line rather than behind an
+overflow menu — they fit, and a hidden menu would add a click to a frequent action — and Move to
+Trash becomes an icon at the end of that line, keeping its name and confirmation dialog. Measured
+(before → after): at 960×640 the Transcript tab shows 6 lines (was 2), the Recap tab shows its first
+section (was none), the Audio tab shows the player and 4 lines (was about 1); at 1440×900 the content
+below the tab bar is 82% of the window. Keyboard: every changed control is reachable by Tab with a
+visible ring (the chip rail's padding keeps rings inside its clip); Insights opens with Enter and
+closes with Escape, keeping focus. Daybreak and the default dark theme checked. Found, not changed
+here: the recap editor shows an empty paragraph under the recap title (the grouped-layout marker, an
+HTML comment, renders as an empty line), and pressing Escape in a chip's rename field leaves focus on
+the page body instead of the chip (for phase 3).

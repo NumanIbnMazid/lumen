@@ -658,6 +658,28 @@ describe('all transcript surfaces use semantic canonical-owner paragraphs', () =
     expect(container.textContent).not.toContain(second.text);
   });
 
+  it('shows a toolbar in its own header row, beside the line count', () => {
+    // LUM-0302: a saved meeting's speakers and insights share this row instead of stacking.
+    state.sentences = scheduleSentences(requiredSchedule(0), 0);
+    act(() =>
+      root.render(
+        <LiveTranscript
+          meetingId="surface-meeting"
+          layout="column-fill"
+          compactChrome
+          toolbar={<button type="button">Toolbar probe</button>}
+        />
+      )
+    );
+    const probe = [...container.querySelectorAll('button')].find(
+      (node) => node.textContent === 'Toolbar probe'
+    );
+    const row = probe?.closest('.border-b');
+    expect(row).toBeTruthy();
+    expect(row?.textContent).toMatch(/\d+ lines?/);
+    expect(row?.className).toContain('min-h-12');
+  });
+
   it('highlights the saved line under the playback head without calling it live', () => {
     const finals = scheduleSentences(requiredSchedule(0), 0);
     const second = requiredSentence(finals, 1);

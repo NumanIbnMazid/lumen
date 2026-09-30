@@ -163,8 +163,11 @@ describe('SessionRecapTab regeneration review', () => {
     });
     await flush();
 
-    expect(container.textContent).toContain('Evidence visible');
-    expect(container.textContent).toContain('Hide timestamps');
+    const toggle = [...container.querySelectorAll('button[aria-pressed]')].find((button) =>
+      button.textContent?.includes('Timestamps')
+    );
+    expect(toggle?.getAttribute('aria-pressed')).toBe('true');
+    expect(toggle?.getAttribute('title')).toBe('Hide timestamps');
   });
 
   it('keeps a load failure distinct from an empty recap and offers recovery', async () => {

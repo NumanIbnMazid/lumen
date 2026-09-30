@@ -119,6 +119,30 @@ describe('SpeakerManagementPanel', () => {
     expect(document.querySelector('[data-testid="chip-s2"]')).not.toBeNull();
   });
 
+  it('compact mode keeps every chip on one row that scrolls sideways', () => {
+    // LUM-0302: the chips share the transcript's header row, which must keep one height.
+    render({ compact: true });
+    const rail = document.querySelector('[data-testid="chip-s1"]')?.parentElement;
+    expect(rail?.classList.contains('lumen-chip-rail')).toBe(true);
+    expect(rail?.classList.contains('flex-wrap')).toBe(false);
+    expect(rail?.querySelector('[data-testid="chip-s2"]')).not.toBeNull();
+    // A vertical wheel scrolls an overflowing rail sideways.
+    if (!rail) throw new Error('rail missing');
+    Object.defineProperty(rail, 'scrollWidth', { configurable: true, value: 600 });
+    Object.defineProperty(rail, 'clientWidth', { configurable: true, value: 200 });
+    act(() => {
+      rail.dispatchEvent(new WheelEvent('wheel', { deltaY: 80, bubbles: true }));
+    });
+    expect(rail.scrollLeft).toBe(80);
+  });
+
+  it('the full panel still wraps its chips', () => {
+    render();
+    // The last chip for s1 is the one in the main list; the first sits in the repair queue.
+    const rail = [...document.querySelectorAll('[data-testid="chip-s1"]')].at(-1)?.parentElement;
+    expect(rail?.classList.contains('flex-wrap')).toBe(true);
+  });
+
   it('all-named state shows the rename hint instead of the review prompt', () => {
     render({ speakers: [speaker('s1', { name: 'Ana' }), speaker('s2', { name: 'Rahim' })] });
     expect(document.body.textContent).toContain('Click a name to rename');

@@ -1,4 +1,4 @@
-import { useMemo } from 'react';
+import { type WheelEvent, useMemo } from 'react';
 import { Link } from 'react-router-dom';
 import type { Speaker } from '../hooks/useSpeakers.js';
 import { useStickySpeakerNumbering } from '../hooks/useStickySpeakerNumbering.js';
@@ -22,6 +22,14 @@ interface SpeakerManagementPanelProps {
   compact?: boolean;
   /** Final transcript segments — enables the repair-queue "listen" ▶ control. */
   segments?: readonly TranscriptSegment[];
+}
+
+function scrollRailSideways(event: WheelEvent<HTMLDivElement>) {
+  const rail = event.currentTarget;
+  if (rail.scrollWidth <= rail.clientWidth || Math.abs(event.deltaY) <= Math.abs(event.deltaX)) {
+    return;
+  }
+  rail.scrollLeft += event.deltaY;
 }
 
 export function SpeakerManagementPanel({
@@ -54,7 +62,7 @@ export function SpeakerManagementPanel({
   }
 
   return (
-    <div className={compact ? 'px-1 py-1' : 'rounded-lg px-1 py-1.5'} aria-label="Speakers">
+    <div className={compact ? 'min-w-0' : 'rounded-lg px-1 py-1.5'} aria-label="Speakers">
       {!compact ? (
         <div className="mb-2 flex items-center justify-between gap-2 px-1">
           <p className="text-xs" style={{ color: 'var(--lumen-text-muted)' }}>
@@ -114,7 +122,12 @@ export function SpeakerManagementPanel({
         </div>
       ) : null}
 
-      <div className="flex flex-wrap gap-1.5">
+      {/* Compact: one row that scrolls sideways (a mouse wheel scrolls it too) instead of wrapping,
+          so the transcript's header row keeps one height however many people spoke (LUM-0302). */}
+      <div
+        className={compact ? 'lumen-chip-rail flex gap-1.5' : 'flex flex-wrap gap-1.5'}
+        onWheel={compact ? scrollRailSideways : undefined}
+      >
         {speakers.map((speaker) => (
           <SpeakerInlineChip
             key={speaker.id}
