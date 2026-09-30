@@ -393,3 +393,121 @@ fn two_groups_heard_at_once_that_fit_one_person_both_lose_the_name() {
     assert_ne!(verdicts[0].cluster, verdicts[1].cluster, "two groups");
     assert!(verdicts.iter().all(|v| v.speaker.is_none()));
 }
+
+#[test]
+fn a_match_well_under_the_veto_bar_is_held_against_the_person() {
+    // z 2.8: this voice is plainly somebody else, so the refusal is kept for the saved pass.
+    let (library, others) = six_people();
+    let voice = against_five(&axis(0), &others, 0.18 + 2.8 * 0.0927, 10);
+    let z = z_of(&voice, &library);
+    assert!(z > 2.5 && z < LIBRARY_VETO_Z, "premise: z {z:.2}");
+    let (rows, observed) = rows_of(&voice, 5);
+    let verdicts = attribute_observed_rows(&rows, &library, Opts::default(), &observed);
+    for verdict in verdicts.iter().take(5) {
+        assert_eq!(verdict.speaker, None);
+        assert!(verdict
+            .rejected_profile_ids
+            .contains(&"profile-p".to_string()));
+    }
+}
+
+#[test]
+fn a_one_line_group_under_the_floor_is_not_held_against_the_person() {
+    // One line at cosine 0.28, standing far out from every reference voice: refused its name
+    // (under 0.30), but one observation is not evidence that it is somebody else.
+    let profile = axis(0);
+    let library = vec![("profile-p".to_string(), profile.clone())];
+    let rows = [row(0, 0, 3_000), row(1, 4_000, 7_000)];
+    let observed = [
+        observation(0, axis(2), 48_000),
+        observation(1, blend(&profile, 0.28, &axis(50)), 48_000),
+    ];
+    let verdicts = attribute_observed_rows(&rows, &library, Opts::default(), &observed);
+    assert!(
+        verdicts[1].cluster.is_some(),
+        "the line founds a group of its own"
+    );
+    assert_eq!(verdicts[1].speaker, None);
+    assert!(!verdicts[1]
+        .rejected_profile_ids
+        .contains(&"profile-p".to_string()));
+}
+
+#[test]
+fn the_overlap_claim_holds_whichever_line_comes_first() {
+    // The same two groups as above, with the refused group's line starting first.
+    let (library, others) = six_people();
+    let x = against_five(&axis(0), &others, 0.18 + 4.0 * 0.0927, 10);
+    let y = against_five(&axis(0), &others, 0.18 + 3.25 * 0.0927, 11);
+    let mut rows = Vec::new();
+    let mut observed = Vec::new();
+    for i in 0..5 {
+        let t = i as i64 * 6_000;
+        rows.push(row(2 * i, t, t + 3_000));
+        observed.push(observation(2 * i, y.clone(), 48_000));
+        rows.push(row(2 * i + 1, t + 1_500, t + 4_500));
+        observed.push(observation(2 * i + 1, x.clone(), 48_000));
+    }
+    let verdicts = attribute_observed_rows(&rows, &library, Opts::default(), &observed);
+    assert_ne!(verdicts[0].cluster, verdicts[1].cluster, "two groups");
+    assert!(verdicts.iter().all(|v| v.speaker.is_none()));
+}
+
+#[test]
+fn a_group_refused_for_its_share_does_not_claim_the_name() {
+    // Y fits P at 0.31 — under 0.6 of X's 0.55, so another group is P far more clearly. Only a
+    // group that fits the share can claim the name in the overlap rule; X keeps it.
+    let (library, others) = six_people();
+    let x = against_five(&axis(0), &others, 0.18 + 4.0 * 0.0927, 10);
+    let mut y: Vec<f32> = axis(0).iter().map(|v| v * 0.31).collect();
+    for other in &others {
+        for (a, o) in y.iter_mut().zip(other) {
+            *a += 0.05 * o;
+        }
+    }
+    y[11] = (1.0 - 0.31f32.powi(2) - 5.0 * 0.05f32.powi(2)).sqrt();
+    let mut rows = Vec::new();
+    let mut observed = Vec::new();
+    for i in 0..5 {
+        let t = i as i64 * 6_000;
+        rows.push(row(2 * i, t, t + 3_000));
+        observed.push(observation(2 * i, x.clone(), 48_000));
+        rows.push(row(2 * i + 1, t + 1_500, t + 4_500));
+        observed.push(observation(2 * i + 1, y.clone(), 48_000));
+    }
+    let verdicts = attribute_observed_rows(&rows, &library, Opts::default(), &observed);
+    assert_ne!(verdicts[0].cluster, verdicts[1].cluster, "two groups");
+    assert!(verdicts
+        .iter()
+        .step_by(2)
+        .all(|v| v.speaker.as_deref() == Some("profile-p")));
+    assert!(verdicts
+        .iter()
+        .skip(1)
+        .step_by(2)
+        .all(|v| v.speaker.is_none()));
+}
+
+#[test]
+fn a_lone_line_under_the_floor_is_not_vouched_for() {
+    // The rescue of a single line applies the matcher's floor too.
+    let profile = axis(0);
+    let library = vec![("profile-p".to_string(), profile.clone())];
+    let rows = [row(0, 0, 3_000), row(1, 4_000, 4_500)];
+    let observed = [
+        observation(0, axis(2), 48_000),
+        observation(1, blend(&profile, 0.28, &axis(50)), 8_000),
+    ];
+    let verdicts = attribute_observed_rows(&rows, &library, Opts::default(), &observed);
+    assert_eq!(verdicts[1].cluster, None, "not vouched for: stays unowned");
+    let unguarded = attribute_observed_rows(
+        &rows,
+        &library,
+        Opts {
+            library_cohort_floor: 0.0,
+            ..Opts::default()
+        },
+        &observed,
+    );
+    assert_eq!(unguarded[1].reason, Reason::LibraryVouched);
+}

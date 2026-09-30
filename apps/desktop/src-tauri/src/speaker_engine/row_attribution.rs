@@ -1392,7 +1392,7 @@ fn attribute_observed_rows_cancellable(
     let mut cluster_name_conflicts: BTreeMap<usize, std::collections::BTreeSet<String>> =
         BTreeMap::new();
     // Groups the library naming step refused as somebody else (LUM-0300) — for fitting a person
-    // far worse than that person's own group does, or plainly less than people they are not (see
+    // far worse than that person's own group does, or no more clearly than people they are not (see
     // [`LIBRARY_VETO_Z`]) — with every enrolment of that person. Recorded as a rejection on their
     // rows so a later saved-meeting pass cannot hand the same stored speaker back to them. A
     // brief group refused by the brief share is recorded too, deliberately: the enrolled person's
@@ -1484,8 +1484,11 @@ fn attribute_observed_rows_cancellable(
                 // meeting respects — only when the name is refuted: another group is this
                 // person, or this voice is plainly somebody else. A match that merely fell
                 // short of the bar is not evidence against the person. See [`LIBRARY_VETO_Z`].
+                // The engine calls one observation confidently different only far lower
+                // (`gates::MAX_ACOUSTIC_COSINE_FOR_DISTINCT_SINGLE_OBS`), so a one-line group
+                // under the floor is refused its name but not held against the person.
                 let refuted = !fits_share
-                    || score < opts.library_cohort_floor
+                    || (heard >= 2 && score < opts.library_cohort_floor)
                     || z.is_some_and(|z| z < LIBRARY_VETO_Z);
                 if refuted {
                     let enrolments = library
