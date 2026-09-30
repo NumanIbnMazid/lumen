@@ -14,8 +14,8 @@ import { matchStatusColorVar, matchStatusLabel } from '../lib/speakerDisplay.js'
  * is what turns "why is this person unnamed?" into an understood, actionable
  * state rather than a bug.
  *
- * Pure presentational — no hooks, no Tauri — so it renders in tests and can
- * be reused above any speaker list.
+ * Presentational — no Tauri, only its own open/closed state — so it renders in
+ * tests and can be reused above any speaker list.
  */
 
 interface IdentityState {

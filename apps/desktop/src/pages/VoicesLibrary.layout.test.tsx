@@ -109,6 +109,17 @@ describe('Speaker Studio layout (LUM-0302)', () => {
     expect(buttonNamed('Yes, wipe everything')).toBeDefined();
   });
 
+  it('keeps keyboard focus in the reset section while it asks, and returns it after', async () => {
+    await renderPage();
+    const reset = buttonNamed('Reset all voice data…');
+    act(() => reset?.focus());
+    await act(async () => reset?.click());
+    // The button is replaced by its confirmation; focus lands on the safe answer.
+    expect(document.activeElement).toBe(buttonNamed('Cancel'));
+    await act(async () => buttonNamed('Cancel')?.click());
+    expect(document.activeElement).toBe(buttonNamed('Reset all voice data…'));
+  });
+
   it('asks before showing the merge controls for a profile', async () => {
     await renderPage();
     const toggle = buttonNamed(/Same person as another profile\?/);
@@ -119,6 +130,28 @@ describe('Speaker Studio layout (LUM-0302)', () => {
     await act(async () => toggle?.click());
     expect(toggle?.getAttribute('aria-expanded')).toBe('true');
     expect(panel?.hidden).toBe(false);
+  });
+
+  it('closes the merge question again when another profile is picked', async () => {
+    await renderPage();
+    await act(async () => buttonNamed(/Same person as another profile\?/)?.click());
+    expect(host.querySelector<HTMLElement>('#voice-profile-merge')?.hidden).toBe(false);
+    await act(async () => buttonNamed(/Rahim1 session/)?.click());
+    for (let i = 0; i < 4; i++) {
+      await act(async () => {
+        await Promise.resolve();
+      });
+    }
+    expect(buttonNamed(/Same person as another profile\?/)?.getAttribute('aria-expanded')).toBe(
+      'false'
+    );
+    expect(host.querySelector<HTMLElement>('#voice-profile-merge')?.hidden).toBe(true);
+  });
+
+  it('offers no merge while the library holds one profile', async () => {
+    profilesShown = [PROFILES[0] as (typeof PROFILES)[number]];
+    await renderPage();
+    expect(buttonNamed(/Same person as another profile\?/)?.disabled).toBe(true);
   });
 
   it('keeps the voice explanation to one line once the library has voices', async () => {
@@ -140,6 +173,9 @@ describe('Speaker Studio layout (LUM-0302)', () => {
     const remove = buttonNamed('Delete…');
     expect(remove).toBeDefined();
     expect(remove?.classList.contains('lumen-btn-danger')).toBe(false);
+    // Its hover deepens the rose instead of greying the fill under it.
+    expect(remove?.classList.contains('lumen-danger-hover')).toBe(true);
+    expect(remove?.style.color).toBe('');
     await act(async () => remove?.click());
     expect(host.ownerDocument.querySelector('dialog[open]')).not.toBeNull();
   });

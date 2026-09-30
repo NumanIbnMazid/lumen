@@ -207,3 +207,12 @@ library is empty (where it explains what will appear); the first profile moves f
 to about 370px down. The page's action-error text used a fixed rose colour that is too faint on
 Daybreak; it now uses the `--lumen-error` token (the same colour on dark themes). Checked in the
 browser design-QA lane in Daybreak and Midnight, with the toggle's focus ring.
+2026-09-30 — Phase 4 after independent review (findings/reviewer-pr454-20260930.md in the run
+directory: approve with nits). Fixed: pressing "Reset all voice data…" no longer drops keyboard
+focus onto the page — focus goes to Cancel in the confirmation and back to the button when it
+closes (also after a finished wipe); "Delete…" uses the danger hover, so on Daybreak its hover reads
+about 6.3:1 instead of 4.08:1; the confirmation's border uses the `--lumen-error` token; the legend's
+stale "no hooks" comment is corrected; and the two behaviours with no test now have one each (the
+merge question closes when another profile is picked, and is disabled with one profile). Older and
+not changed here: the Delete and merge dialogs neither take focus nor close on Escape — worth a
+follow-up (a modal dialog with focus trapped).

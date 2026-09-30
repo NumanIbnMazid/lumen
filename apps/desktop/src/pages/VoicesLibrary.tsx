@@ -1,5 +1,5 @@
 import { listen } from '@tauri-apps/api/event';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { AcousticEngineDiagnostics } from '../components/AcousticEngineDiagnostics.js';
 import { SpeakerAvatar } from '../components/SpeakerAvatar.js';
@@ -61,6 +61,17 @@ export function VoicesLibraryPage() {
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
   const [showMergeConfirm, setShowMergeConfirm] = useState(false);
   const [showWipeConfirm, setShowWipeConfirm] = useState(false);
+  const resetButtonRef = useRef<HTMLButtonElement>(null);
+  const wipeCancelRef = useRef<HTMLButtonElement>(null);
+  const wipeConfirmWasOpen = useRef(false);
+  // The reset button is replaced by its confirmation, which dropped keyboard
+  // focus onto the page. Focus goes to Cancel, the safe answer, and back to the
+  // button when the confirmation closes (LUM-0302 review).
+  useEffect(() => {
+    if (showWipeConfirm) wipeCancelRef.current?.focus();
+    else if (wipeConfirmWasOpen.current) resetButtonRef.current?.focus();
+    wipeConfirmWasOpen.current = showWipeConfirm;
+  }, [showWipeConfirm]);
   const [showMerge, setShowMerge] = useState(false);
   const [unlikingSpeakerId, setUnlinkingSpeakerId] = useState<string | null>(null);
   const [mergeTargetId, setMergeTargetId] = useState<string>('');
@@ -563,8 +574,10 @@ export function VoicesLibraryPage() {
                       type="button"
                       onClick={() => setShowDeleteConfirm(true)}
                       disabled={deleting}
-                      className="rounded-lg px-3 py-2 text-xs lumen-interactive-hover disabled:opacity-50"
-                      style={{ color: 'var(--lumen-error)' }}
+                      // The colour is a class, not a style, so the danger hover can
+                      // deepen it: the neutral hover fill left it at 4.08:1 on
+                      // Daybreak (LUM-0302 review).
+                      className="rounded-lg px-3 py-2 text-xs text-[var(--lumen-error)] lumen-danger-hover disabled:opacity-50"
                     >
                       {deleting ? 'Deleting…' : 'Delete…'}
                     </button>
@@ -796,6 +809,7 @@ export function VoicesLibraryPage() {
           </p>
           {!showWipeConfirm && (
             <button
+              ref={resetButtonRef}
               type="button"
               onClick={() => setShowWipeConfirm(true)}
               disabled={wiping}
@@ -808,7 +822,7 @@ export function VoicesLibraryPage() {
             <div
               className="mt-3 rounded-xl border p-3 text-xs"
               style={{
-                borderColor: 'rgba(251, 113, 133, 0.4)',
+                borderColor: 'color-mix(in srgb, var(--lumen-error) 40%, transparent)',
                 color: 'var(--lumen-text-secondary)',
               }}
             >
@@ -831,6 +845,7 @@ export function VoicesLibraryPage() {
                   {wiping ? 'Wiping…' : 'Yes, wipe everything'}
                 </button>
                 <button
+                  ref={wipeCancelRef}
                   type="button"
                   onClick={() => setShowWipeConfirm(false)}
                   disabled={wiping}
