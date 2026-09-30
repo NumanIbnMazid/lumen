@@ -1,10 +1,10 @@
 # LUM-0307 — A short unnamed reply sits compactly in the transcript
 
-**Status:** In Progress
+**Status:** In Review
 **Issue:** #462
 **Created:** 2026-09-30
 **Updated:** 2026-09-30
-**Landed:**
+**Landed:** commit b352ee44784ea8b7de844b6a8a3fd4d18bc893c9 (PR #463)
 **Owner:** Numan Ibn Mazid
 **Track:** desktop-quality
 **Priority:** P2
@@ -108,3 +108,9 @@ line, which the live panes project on its own, so its name popped in only when t
 arrived. `appendTailParagraph` now applies the same rule; a live test on Home, the overlay, Pulse and
 the saved view pins it (undo: the three live surfaces fail). Runbook: while a reply is still waiting,
 the name appears as it settles. Desktop suite passes.
+
+2026-09-30 — PR #463's change landed on main as commit b352ee44 under the recorded
+local-verification protocol (`pnpm ci:parity` passed at the verified head, whose tree the commit
+matches; the owner's written authorization is quoted on the PR). GitHub answered the merge request
+with an error after writing the commit and never marked the pull request merged, so it was closed by
+hand with a note. In Review: what remains is the owner seeing short replies in a real meeting.

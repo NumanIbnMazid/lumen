@@ -247,9 +247,6 @@ this queue true at once.
 
 | Ticket | Title | Track | Priority | Issue |
 | --- | --- | --- | --- | --- |
-| [LUM-0308](./tickets/operations/LUM-0308-the-parity-gate-names-a-failing-test.md) | The local CI gate names the test that failed (a Rust test failed once at PR #455's head and could not be named) | operations | P2 | #464 |
-| [LUM-0306](./tickets/desktop-quality/LUM-0306-name-an-unnamed-speaker-in-one-step.md) | Naming an unnamed speaker from one of their lines takes one step (owner decision 2026-09-30: a brand-new name needs no confirmation; moving lines to an existing person still asks) | desktop-quality | P2 | #460 |
-| [LUM-0307](./tickets/desktop-quality/LUM-0307-a-short-unnamed-reply-sits-compactly.md) | A short unnamed reply sits compactly in the transcript (owner decision 2026-09-30: one quiet row with an unknown marker instead of its own "Unknown speaker" block) | desktop-quality | P2 | #462 |
 | [LUM-0303](./tickets/desktop-quality/LUM-0303-two-voices-that-sound-alike-stay-two-speakers.md) | Two voices that sound alike stay two speakers (synthetic voices A and C saved as one speaker in 5 of 10 native runs with nobody enrolled) | desktop-quality | P1 | #448 |
 | [LUM-0305](./tickets/desktop-quality/LUM-0305-a-short-reply-keeps-its-speaker.md) | A short reply like "Yes." is given to the person who said it (native run: all 5 unnamed lines were one- or two-word replies stamped 60–180 ms; offline 4.7–5.9% of AMI lines never named, mostly rows too short to embed) | desktop-quality | P1 | #457 |
 | [LUM-0298](./tickets/desktop-quality/LUM-0298-managed-recaps-stop-at-the-output-limit.md) | Recaps of managed meetings stop at the model's output limit (measured: the default recap model spends its whole budget on hidden reasoning and takes 80–130 s; a reported real meeting timed out) | desktop-quality | P0 | #436 |
@@ -360,6 +357,9 @@ this queue true at once.
 
 | Ticket | Title | Track | Priority | Issue |
 | --- | --- | --- | --- | --- |
+| [LUM-0306](./tickets/desktop-quality/LUM-0306-name-an-unnamed-speaker-in-one-step.md) | Naming an unnamed speaker from one of their lines takes one step (owner decision 2026-09-30: a brand-new name needs no confirmation; moving lines to an existing person still asks) | desktop-quality | P2 | #460 |
+| [LUM-0307](./tickets/desktop-quality/LUM-0307-a-short-unnamed-reply-sits-compactly.md) | A short unnamed reply sits compactly in the transcript (owner decision 2026-09-30: one quiet row with an unknown marker instead of its own "Unknown speaker" block) | desktop-quality | P2 | #462 |
+| [LUM-0308](./tickets/operations/LUM-0308-the-parity-gate-names-a-failing-test.md) | The local CI gate names the test that failed (a Rust test failed once at PR #455's head and could not be named) | operations | P2 | #464 |
 | [LUM-0302](./tickets/desktop-quality/LUM-0302-a-saved-meeting-shows-its-content-first.md) | A saved meeting shows its content first, and speakers are easy to name and fix (landed in four phases, #444, #452, #453, #454: content first, plain lines with actions on hover, naming in one step, a calmer voice library) | desktop-quality | P1 | #443 |
 | [LUM-0300](./tickets/desktop-quality/LUM-0300-a-voice-library-name-goes-only-on-its-owners-voice.md) | A voice-library name goes only on its owner's voice (landed, #446 and #451: wrong-name time -88% in-domain, -98% on the AMI meeting; the replay criterion is still to read) | desktop-quality | P0 | #438 |
 | [LUM-0299](./tickets/desktop-quality/LUM-0299-a-new-voice-gets-its-own-speaker-label-within-seconds.md) | A new voice gets its own speaker label within seconds (landed, #447: a new speaker is numbered a median 4.4 s after their first line in the driven lane, was 8.8 s; the on-screen reading is still to take) | desktop-quality | P0 | #437 |
