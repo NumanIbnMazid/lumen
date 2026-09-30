@@ -21,7 +21,7 @@
 //! LUMEN_LRA_CADENCE_MS=…  pass cadence in simulated time (default 1000)
 //! LUMEN_LRA_LABEL=…       free-text label printed with the result
 //! LUMEN_LRA_TURN_CAP_MS=… longest turn-key unit (default: the runtime's cap)
-//! LUMEN_LRA_SEPARATIONS=1 feed local boundary evidence (the runtime does not)
+//! LUMEN_LRA_SEPARATIONS=1 feed local boundary evidence, as the runtime does (LUM-0303)
 //! LUMEN_LRA_LIBRARY_SEPARATES=0|1  override Opts::library_separates
 //! LUMEN_LRA_LIBRARY_SIM=…   override Opts::library_similarity (raw cosine floor)
 //! LUMEN_LRA_LIBRARY_SHARE=… override Opts::library_share_of_best (0 disables it)

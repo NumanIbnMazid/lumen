@@ -621,20 +621,29 @@ fn separated_anchor_components_also_exclude_decisively_matched_residual_candidat
         .iter()
         .map(|o| cohort_stats(&o.embedding, cohort, COHORT_TOP_N))
         .collect();
-    let sim: Vec<Vec<_>> = observed
+    let raw: Vec<Vec<_>> = observed
         .iter()
-        .enumerate()
-        .map(|(i, a)| {
+        .map(|a| {
             observed
                 .iter()
+                .map(|b| cosine(&a.embedding, &b.embedding))
+                .collect()
+        })
+        .collect();
+    let sim: Vec<Vec<_>> = raw
+        .iter()
+        .enumerate()
+        .map(|(i, row)| {
+            row.iter()
                 .enumerate()
-                .map(|(j, b)| asnorm(cosine(&a.embedding, &b.embedding), stats[i], stats[j]))
+                .map(|(j, &r)| asnorm(r, stats[i], stats[j]))
                 .collect()
         })
         .collect();
     let constraints = local_separation::corroborate(
         &rows,
         &observed,
+        &raw,
         &sim,
         &stats,
         Opts::default(),
