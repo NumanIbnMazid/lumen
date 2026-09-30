@@ -434,6 +434,22 @@ fn a_one_line_group_under_the_floor_is_not_held_against_the_person() {
 }
 
 #[test]
+fn a_group_of_several_lines_under_the_floor_is_held_against_the_person() {
+    // The same faint fit (cosine 0.28, far out from every reference voice) heard on five
+    // lines is evidence of somebody else, so the refusal is kept for the saved pass.
+    let profile = axis(0);
+    let library = vec![("profile-p".to_string(), profile.clone())];
+    let (rows, observed) = rows_of(&blend(&profile, 0.28, &axis(50)), 5);
+    let verdicts = attribute_observed_rows(&rows, &library, Opts::default(), &observed);
+    for verdict in verdicts.iter().take(5) {
+        assert_eq!(verdict.speaker, None);
+        assert!(verdict
+            .rejected_profile_ids
+            .contains(&"profile-p".to_string()));
+    }
+}
+
+#[test]
 fn the_overlap_claim_holds_whichever_line_comes_first() {
     // The same two groups as above, with the refused group's line starting first.
     let (library, others) = six_people();
