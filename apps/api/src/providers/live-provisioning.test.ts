@@ -104,6 +104,7 @@ describe('provisionLive — authMode dispatch', () => {
       expect(g.vendor).toBe('elevenlabs');
       expect(g.token).toBe('elevenlabs-single-use');
       expect(g.wssUrl).toContain('include_timestamps=true');
+      expect(g.wssUrl).toContain('commit_strategy=vad&vad_silence_threshold_secs=0.8');
     }
     expect(fetch).toHaveBeenCalledWith(
       'https://api.elevenlabs.io/v1/single-use-token/realtime_scribe',

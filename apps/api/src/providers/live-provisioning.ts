@@ -45,8 +45,13 @@ const RelayClaimsSchema = z.strictObject({
 // handshake; the live session continues past it once connected.
 const TEMP_TOKEN_TTL_SECONDS = 60;
 const ELEVENLABS_TOKEN_TTL_MS = 15 * 60_000;
+// `vad_silence_threshold_secs=0.8`: the service finishes a line after 0.8 s of silence
+// instead of its 1.5 s default. A line gets its speaker only once it is finished; on the
+// public AMI meeting (LUM-0309) that moved a name from a median 16 s after the words to
+// 8-9 s, with the same speaker accuracy and no more word errors. The desktop's own-key URL
+// uses the same value (`ELEVENLABS_VAD_SILENCE_SECS` in `transcription/elevenlabs.rs`).
 const ELEVENLABS_RT_WSS =
-  'wss://api.elevenlabs.io/v1/speech-to-text/realtime?model_id=scribe_v2_realtime&audio_format=pcm_16000&commit_strategy=vad&include_language_detection=true&include_timestamps=true';
+  'wss://api.elevenlabs.io/v1/speech-to-text/realtime?model_id=scribe_v2_realtime&audio_format=pcm_16000&commit_strategy=vad&vad_silence_threshold_secs=0.8&include_language_detection=true&include_timestamps=true';
 const SONIOX_TEMP_KEY_URL = 'https://api.soniox.com/v1/auth/temporary-api-key';
 const SONIOX_RT_WSS = 'wss://stt-rt.soniox.com/transcribe-websocket';
 const SONIOX_TEMP_KEY_TTL_SECONDS = 60;
