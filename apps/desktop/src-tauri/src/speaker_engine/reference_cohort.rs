@@ -480,11 +480,39 @@ pub const REFERENCE_COHORT: &[&[f32]] = &[
 /// The reference cohort, or empty when it belongs to a different embedding
 /// model than the one in use.
 pub fn reference_cohort_for(model_tag: &str) -> &'static [&'static [f32]] {
+    #[cfg(test)]
+    if let Some(cohort) = EVALUATION_COHORT.get() {
+        return cohort;
+    }
     if model_tag == REFERENCE_COHORT_MODEL_TAG {
         REFERENCE_COHORT
     } else {
         &[]
     }
+}
+
+/// A cohort the offline replay built for another embedding model (LUM-0303), in
+/// place of the shipped one for the rest of that test process. Test builds only.
+#[cfg(test)]
+static EVALUATION_COHORT: std::sync::OnceLock<&'static [&'static [f32]]> =
+    std::sync::OnceLock::new();
+
+/// Use `vectors` as the reference cohort for the rest of this test process — for
+/// the replay of a candidate embedding model, whose voices live in another space.
+/// It replaces the cohort for every model tag in that process, so run the replay
+/// on its own (nextest gives each test its own process). Set once per process.
+#[cfg(test)]
+pub(crate) fn use_evaluation_cohort(vectors: Vec<Vec<f32>>) {
+    let leaked: Vec<&'static [f32]> = vectors
+        .into_iter()
+        .map(|v| &*Box::leak(v.into_boxed_slice()))
+        .collect();
+    assert!(
+        EVALUATION_COHORT
+            .set(Box::leak(leaked.into_boxed_slice()))
+            .is_ok(),
+        "the evaluation cohort is set once per test process"
+    );
 }
 
 #[cfg(test)]
