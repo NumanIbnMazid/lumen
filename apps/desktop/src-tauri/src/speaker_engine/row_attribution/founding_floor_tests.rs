@@ -16,8 +16,21 @@ fn voice(degrees: f32) -> Vec<f32> {
     v
 }
 
+/// A voice whose plain cosine to the voice at 0 degrees is exactly `cosine`.
+fn at_cosine(cosine: f32) -> Vec<f32> {
+    let mut v = vec![0.0; 256];
+    v[0] = cosine;
+    v[1] = (1.0 - cosine * cosine).sqrt();
+    v
+}
+
 /// Six sequential founding rows, three seconds each, at these angles.
 fn decide(angles: [f32; 6], opts: Opts) -> Vec<RowVerdict> {
+    decide_voices(angles.map(voice), opts)
+}
+
+/// Six sequential founding rows, three seconds each, with these voices.
+fn decide_voices(voices: [Vec<f32>; 6], opts: Opts) -> Vec<RowVerdict> {
     let rows: Vec<AttributionRow> = (0..6)
         .map(|i| AttributionRow {
             id: format!("row-{i}"),
@@ -26,12 +39,12 @@ fn decide(angles: [f32; 6], opts: Opts) -> Vec<RowVerdict> {
             locked_speaker: None,
         })
         .collect();
-    let observed: Vec<Observed> = angles
-        .iter()
+    let observed: Vec<Observed> = voices
+        .into_iter()
         .enumerate()
-        .map(|(index, &angle)| Observed {
+        .map(|(index, embedding)| Observed {
             index,
-            embedding: voice(angle),
+            embedding,
             voiced: 48_000,
         })
         .collect();
@@ -69,7 +82,7 @@ fn one_row_unlike_one_other_no_longer_splits_a_person() {
 #[test]
 fn two_people_only_moderately_alike_stay_two_groups() {
     // Two people 60 degrees apart: every pair between them has a plain cosine of 0.50,
-    // above the per-pair floor, so today's rule merges them; on average they are under
+    // above the per-pair floor, so the per-pair rule merges them; on average they are under
     // the group floor and stay apart.
     let angles = [0.0, 0.0, 0.0, 60.0, 60.0, 60.0];
     let before = decide(angles, per_pair());
@@ -78,4 +91,24 @@ fn two_people_only_moderately_alike_stay_two_groups() {
     assert_eq!(grouped[0].cluster, grouped[2].cluster);
     assert_eq!(grouped[3].cluster, grouped[5].cluster);
     assert_ne!(grouped[0].cluster, grouped[3].cluster);
+}
+
+#[test]
+fn an_average_exactly_at_the_floor_joins_and_just_under_it_does_not() {
+    // Every pair between the two halves sits at the given plain cosine, so that is the
+    // halves' average: the gate bars only an average under the floor.
+    let halves = |cosine: f32| {
+        decide_voices(
+            [1.0, 1.0, 1.0, cosine, cosine, cosine].map(at_cosine),
+            Opts::default(),
+        )
+    };
+    let at_floor = halves(FOUND_GROUP_RAW_FLOOR);
+    assert!(
+        at_floor.iter().all(|v| v.cluster == at_floor[0].cluster),
+        "{:?}",
+        at_floor.iter().map(|v| v.cluster).collect::<Vec<_>>()
+    );
+    let under = halves(FOUND_GROUP_RAW_FLOOR - 0.01);
+    assert_ne!(under[0].cluster, under[3].cluster);
 }

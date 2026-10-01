@@ -106,7 +106,7 @@ by up to 100 ms with two seeds). Run-local tools: `whole-meeting-legs.py`, `regr
   new "Speaker N" labels all meeting (40 different labels on ES2004a and TS3004a with each
   speaker's own turns). Final speech under
   the right person, stamped lines: ES2004a 71.8%, ES2002a 77.5%, TS3004a 41.7% (as built). On TS3004a
-  the main speaker is spread over about six groups. The two-minute clip hid this (4–8 groups).
+  the main speaker is spread over six or more groups. The two-minute clip hid this (4–8 groups).
 - **Cause.** Founding (the step that decides who exists) merged two groups only if every pair of their
   rows had a plain cosine of at least 0.45. Over a whole meeting a person's groups hold hundreds of
   pairs, and one noisy or talked-over line kept them apart for good. On these meetings the normalised
@@ -119,7 +119,7 @@ by up to 100 ms with two seeds). Run-local tools: `whole-meeting-legs.py`, `regr
   of their rows — instead of every pair (`FOUND_GROUP_RAW_FLOOR`, `Opts::found_group_raw_floor`; the
   linkage gained a gate whose sums are exact integers, so the decision does not depend on the order
   rows joined). One person's split groups average 0.60–0.63 on these meetings; two people 0.53 or
-  less; the look-alike test pair 0.49.
+  less; the look-alike test pair 0.49–0.53, so 0.55 keeps them apart by as little as 0.02.
 
   | Replay family (runs) | Before | Group floor 0.45 | 0.50 | **0.55 (shipped)** | 0.60 |
   | --- | --- | --- | --- | --- | --- |
@@ -134,14 +134,39 @@ by up to 100 ms with two seeds). Run-local tools: `whole-meeting-legs.py`, `regr
   under an extra group falls on every whole meeting (stamped, as built: ES2004a 9.1% → 5.1%, ES2002a
   7.8% → 6.2%, TS3004a 25.4% → 9.8%), because the large pieces of one person now join.
 - **Not met, recorded honestly.** Criterion 2 asks that no existing leg lose final accuracy or gain
-  groups. One cut of AMI Speechmatics lost 1.3 points with one more group (59.7% → 58.4%; its other
-  two cuts are unchanged), and the look-alike Soniox-row leg gained three groups over its three cuts
-  while its accuracy rose on every cut (one of them from a merge to the right count). The extra-group
-  count on the whole meetings is about the same (stamped 144 → 142 over nine runs; own turns
-  200 → 218): small fragments of a person remain separate, because a fragment that is only moderately
-  like its person (average 0.45–0.55) is indistinguishable from a look-alike stranger, and keeping two
-  people apart is the recoverable side (a library names both pieces alike). Those fragments, and the
-  "Speaker N" labels they create, are the next step here.
+  groups or name changes. Per cut, 7 of the 54 existing-leg runs are worse on at least one of the
+  three:
+  - AMI Speechmatics, one cut (j100s2), lost 1.3 points (59.7% → 58.4%) with one more group; its
+    other two cuts are unchanged.
+  - AMI Soniox gained a group on one cut (9 → 10) and name changes on two (3 → 6, 3 → 7), while its
+    accuracy rose on all three.
+  - The adverse look-alike Soniox-row leg gained a group on every cut (5 → 7; 4 → 5, the right count
+    for five people; 6 → 7) and name changes on two (8 → 11, 8 → 10), with accuracy up on every cut.
+  - The clean look-alike Soniox-row leg's uncut run went from 4 groups to the right 5, with one more
+    name change (accuracy 75.6% → 96.1%).
+
+  Summed over each leg's three cuts, only AMI Speechmatics (66.2% → 65.8%, one more group) and the
+  adverse Soniox-row leg (groups beyond the right count 1 → 4) are worse, and no leg has more
+  name changes. Everything else is identical on all three measures: the LibriSpeech shapes, the
+  twenty readers, the 16 composed meetings, managed Soniox, ElevenLabs on AMI and the other
+  look-alike legs.
+- **The floor is also stricter for small groups.** For two single lines the average over every pair
+  is their own cosine, so two founding lines now need 0.55 to join where 0.45 was enough, and a line
+  only moderately like its person (0.45–0.55 on every pair) can now stand alone. That is where much
+  of the extra-group count comes from: on the whole meetings groups rose on 11 of 18 runs (own
+  turns 200 → 218 extra groups; stamped 144 → 142), even though the large pieces of one person now
+  join. Small fragments of a person stay separate because a fragment only moderately like its person
+  cannot be told from a look-alike stranger, and keeping two people apart is the recoverable side (a
+  library names both pieces alike). Those fragments, and the "Speaker N" labels they create, are the
+  next step here.
+- **Other costs.** On the AMI two-minute legs, lines first shown under a wrong name rose 209 → 222,
+  all of it on AMI Speechmatics j100s2 (first name right 67.9% → 64.1% there; AMI overall 75.5% →
+  75.2%). One whole-meeting run fell slightly (ES2002a own turns, one cut: 66.7% → 66.6%, groups
+  19 → 22, name changes 274 → 290); the other 17 rose. The number of different "Speaker N" labels
+  shown is not reduced on own-turn lines (ES2004a 40 → 42, ES2002a 23 → 28, TS3004a 40 → 39;
+  stamped 25 → 22, 16 → 18, 35 → 30).
+- **Saved meetings.** The saved meeting's re-derivation uses the same rule; it is measured only on
+  the six speaker-harness shapes (unchanged), not on a whole meeting.
 - **Also found, separate ticket next:** on TS3004a, 15–20% of the speech is never heard at all —
   lines quieter than the embedder's absolute silence floor (RMS 0.0018), though they pass the
   speech-shape check (49 lines over 1 s, all four people).

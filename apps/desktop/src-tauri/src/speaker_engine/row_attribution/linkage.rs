@@ -7,11 +7,12 @@
 //! to twenty-five minutes of meeting — which is also why the live window was
 //! capped below that.
 //!
-//! This one keeps each block's sum and absolute sum, folds them together in
-//! one sweep when two groups join, and caches per row an upper bound on the
-//! best average that row can offer. A step reads the cached bounds, refreshes
-//! only rows that could hold the winner, and averages members only for pairs
-//! whose bounds reach the winner's value.
+//! This one keeps each block's sum and absolute sum (and, when founding gates
+//! on a second matrix, that matrix's exact integer sum; see [`Gate`]), folds
+//! them together in one sweep when two groups join, and caches per row an
+//! upper bound on the best average that row can offer. A step reads the cached
+//! bounds, refreshes only rows that could hold the winner, and averages members
+//! only for pairs whose bounds reach the winner's value.
 //!
 //! # Why it still averages members at all
 //!
