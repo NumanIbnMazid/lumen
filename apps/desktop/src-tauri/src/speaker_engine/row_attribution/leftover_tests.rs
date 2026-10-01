@@ -304,3 +304,13 @@ fn a_leftover_row_the_library_names_as_someone_else_is_left_for_the_library() {
     assert_eq!(on[2].speaker.as_deref(), Some("Q"), "{:?}", on[2]);
     assert_eq!(on[5].speaker.as_deref(), Some("P"), "{:?}", on[5]);
 }
+
+#[test]
+fn a_leftover_row_whose_score_is_not_a_number_joins_nothing() {
+    // Every comparison with a non-number is false, so the rule must be written as what
+    // qualifies; written as what disqualifies, such a row would fall through to a join.
+    let [founded, g1, g2, _] = reply_case();
+    let on = decide([g1, g2, vec![f32::NAN; 256]], &founded, true);
+    assert!(on[2].cluster.is_some(), "the two brief rows corroborate");
+    assert_eq!(on[5].cluster, None, "{:?}", on[5]);
+}

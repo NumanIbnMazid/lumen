@@ -1361,8 +1361,11 @@ fn attribute_observed_rows_cancellable(
                 continue;
             };
             let margin = score - runner.map_or(f32::NEG_INFINITY, |(_, s)| s);
-            if c < first_corroborated || score < opts.corroborate_z || margin < opts.assign_z_margin
-            {
+            // Written as what qualifies, so a score that is not a number never does.
+            let qualifies = c >= first_corroborated
+                && score >= opts.corroborate_z
+                && margin >= opts.assign_z_margin;
+            if !qualifies {
                 continue;
             }
             if let Some(voice) = observed_voice[k] {

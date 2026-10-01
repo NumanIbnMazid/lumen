@@ -127,9 +127,9 @@ then pin").
   services, the look-alike legs, three whole public AMI meetings in two line shapes, the 16 composed
   meetings, the LibriSpeech shapes and twenty readers; `regress-bench.py` in the run directory):
   - applied in every live pass, 69 of 72 runs were identical on every measure, and 3 whole-meeting
-    runs showed one short line under the wrong group for about a minute during the meeting before
-    the final pass named it as before (live wrong share up by 0.01 to 0.09 points, one more name
-    change each; no final result changed). Those placements scored z 1.4 to 2.0, above the stray
+    runs showed one short line under the wrong group for a while during the meeting (about a minute
+    on the two TS3004a runs) before the final pass named it as before (live wrong share up by
+    0.0884, 0.0054 and 0.0001 points, one more name change each; no final result changed). Those placements scored z 1.4 to 2.0, above the stray
     reply's 0.88, so no stricter bar could keep the fix and drop them;
   - applied only in the final pass (shipped), all 72 runs were identical on every measure, live and
     final.
@@ -164,7 +164,7 @@ then pin").
   placed no line on any of the 72 bench runs, so the bench shows it is harmless there, not that its
   placements are right. The evidence that a placement is right is the harness reply, named
   correctly. Its only placements on real meetings came in the rejected every-pass variant, and each
-  showed a wrong name for about a minute before the final pass.
+  showed a wrong name for a while (about a minute on the two TS3004a runs) before the final pass.
 - **Tests.** Three more: a line overlapping a group member never joins that group; a founded
   group within the recognition margin keeps a line out (the margin is taken against every group);
   a line the library names as someone else is left for the library. Undo checks (eight): allowing
