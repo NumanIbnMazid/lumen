@@ -185,8 +185,8 @@ pub const FOUND_RAW_FLOOR: f32 = 0.45;
 /// unchanged. 0.45–0.50 merge the look-alikes (79.9–87.9%); 0.60 splits real people again.
 ///
 /// It cuts both ways. For two single rows the average is their own cosine, so small groups
-/// need 0.55 where the per-pair rule let them join at 0.45: a row only moderately like its
-/// person now stands alone, which is where most of the remaining extra groups come from.
+/// need 0.55 where the per-pair rule let them join at 0.45, and a row only moderately like
+/// its person can stand alone.
 pub const FOUND_GROUP_RAW_FLOOR: f32 = 0.55;
 
 /// How well a row too short to found must match an established centroid before

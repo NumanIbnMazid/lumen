@@ -147,15 +147,18 @@ by up to 100 ms with two seeds). Run-local tools: `whole-meeting-legs.py`, `regr
 
   Summed over each leg's three cuts, only AMI Speechmatics (66.2% → 65.8%, one more group) and the
   adverse Soniox-row leg (groups beyond the right count 1 → 4) are worse, and no leg has more
-  name changes. Everything else is identical on all three measures: the LibriSpeech shapes, the
-  twenty readers, the 16 composed meetings, managed Soniox, ElevenLabs on AMI and the other
-  look-alike legs.
+  name changes. Everything else has the same accuracy and groups and no more name changes: the
+  LibriSpeech shapes, the twenty readers, the 16 composed meetings, managed Soniox, ElevenLabs on
+  AMI and the other look-alike legs, which have fewer name changes on 11 of their 14 runs.
 - **The floor is also stricter for small groups.** For two single lines the average over every pair
   is their own cosine, so two founding lines now need 0.55 to join where 0.45 was enough, and a line
-  only moderately like its person (0.45–0.55 on every pair) can now stand alone. That is where much
-  of the extra-group count comes from: on the whole meetings groups rose on 11 of 18 runs (own
-  turns 200 → 218 extra groups; stamped 144 → 142), even though the large pieces of one person now
-  join. Small fragments of a person stay separate because a fragment only moderately like its person
+  only moderately like its person can stand alone. On the whole meetings groups still rose on 11 of
+  18 runs (own turns 200 → 218 extra groups; stamped 144 → 142). That is mostly groups that were
+  already separate breaking into smaller ones, not lines leaving their person: on the six uncut
+  runs, of the 93 founded extra groups at 0.55, 39 were the same lines at base, 25 came from a base
+  extra group that broke up, 28 were rearranged across several base groups, and 1 line left its
+  person's main group (19 more came from corroboration, which the floor does not touch; 114 → 112
+  extra groups in all). Small fragments of a person stay separate because a fragment only moderately like its person
   cannot be told from a look-alike stranger, and keeping two people apart is the recoverable side (a
   library names both pieces alike). Those fragments, and the "Speaker N" labels they create, are the
   next step here.
