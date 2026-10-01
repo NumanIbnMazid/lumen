@@ -33,8 +33,7 @@ that hold more than one person's speech lose 12–16% on every service, because 
 name; extra groups lose 0–6%; lines under another person's group lose 0–3%; unnamed lines about 1%.
 Moving every line edge by up to 100 ms, a stand-in for where a service happens to cut, drops the
 three non-managed legs to 57–73% with up to 11 groups, while managed Soniox holds 85%. Two
-minutes is too short to show what builds up over a meeting, and the owner's meetings run far
-longer.
+minutes is too short to show what builds up over a meeting, and real meetings run far longer.
 
 ## Goals
 
@@ -153,6 +152,6 @@ by up to 100 ms with two seeds). Run-local tools: `whole-meeting-legs.py`, `regr
   alike people stay two, where the per-pair floor merged them). Undo checks — the old default, the
   gate ignored, a floor of 0.45, merged blocks forgetting their gate sums, a non-number gate score
   not barring its pair — each fail a test. Full Rust suite: 2,080 passed.
-- Capabilities, re-checked 2026-10-01: the catalog now lists skills (engineering, design, code review
-  and others); none changes this measurement work. The independent review stays a separate agent in
-  the reviewer role, as for #470 and #472.
+- Capabilities, re-checked 2026-10-01 and again when work resumed after the afternoon pause: the
+  catalog lists skills (engineering, design, code review and others); none changes this measurement
+  work. The independent review stays a separate agent in the reviewer role, as for #470 and #472.
