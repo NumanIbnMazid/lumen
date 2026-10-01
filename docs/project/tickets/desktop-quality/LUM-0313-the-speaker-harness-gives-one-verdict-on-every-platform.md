@@ -110,3 +110,39 @@ is fragile; the engine computes the same on both.
 - **What that means for the fix.** Pinning one rendering would give one verdict on every platform,
   but choosing the rendering that passes would be choosing the input to pass the gate. The line's
   placement is the real fragility, and it is the short-reply problem of LUM-0305 in miniature.
+
+2026-10-01 — Fixed in the engine, measured, then pinned (the owner's choice: "Measure the fix,
+then pin").
+
+- **The change.** After corroboration, a line still left over may join a corroborated group (one
+  formed from other leftover lines) when that group is its best match at the corroboration bar and
+  beats every other group, founded or corroborated, by the recognition margin. Founded groups never
+  qualify: they already refused the line at the stricter recognition bar, and the corroboration bar
+  is not meant to choose between established speakers. The live engine applies it only in its final
+  pass; saved meetings apply it when they are re-derived (`Opts::join_leftover_groups`, on by
+  default; stage 3c of `row_attribution.rs`).
+- **Measured on every replay leg, against today's engine** (72 runs: AMI two minutes on four
+  services, the look-alike legs, three whole public AMI meetings in two line shapes, the 16 composed
+  meetings, the LibriSpeech shapes and twenty readers; `regress-bench.py` in the run directory):
+  - applied in every live pass, 69 of 72 runs were identical on every measure, and 3 whole-meeting
+    runs showed one short line under the wrong group for about a minute during the meeting before
+    the final pass named it as before (live wrong share up by 0.01 to 0.09 points, one more name
+    change each; no final result changed). Those placements scored z 1.4 to 2.0, above the stray
+    reply's 0.88, so no stricter bar could keep the fix and drop them;
+  - applied only in the final pass (shipped), all 72 runs were identical on every measure, live and
+    final.
+- **The harness line is named.** The Linux-rendered dominant 24k VoIP meeting scores 35 of 35 with
+  the change (34 of 35 without), through the harness and through the live replay (final 100%
+  against 99.45%).
+- **Pinned.** The harness now scores the hosted Linux rendering of its two VoIP meetings, stored as
+  lossless FLAC in `fixtures/audio/harness-voip/` (3.3 MB, registered in the fixture registry); the
+  harness checks the decoded audio's checksum before scoring, and a manual workflow run with
+  "render_voip" ticked scores a fresh rendering to make new pins. On macOS the whole row leg passes
+  on the pinned audio.
+- **Tests.** Three row-level tests (a leftover line joins the corroborated group it decisively
+  matches; never a founded group; a line equally like two groups joins neither) and a live-engine
+  test (periodic passes never use it, the final pass does). Each builds its geometry from the
+  engine's own scores against the reference cohort. Undo checks: allowing founded groups, dropping
+  the margin, using the recognition bar, never running the pass, and running it in every live pass
+  each fail exactly the test meant to catch it. Speaker-engine, live-buffer and re-derivation tests:
+  821 passed.
