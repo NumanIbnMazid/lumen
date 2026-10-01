@@ -1,14 +1,14 @@
 # LUM-0282 — Re-run CI on the commits verified only by local parity
 
-**Status:** Todo
+**Status:** Done
 **Track:** operations
 **Priority:** P1
 **Type:** chore
 **Owner:** Numan Ibn Mazid
 **Created:** 2026-09-04
-**Updated:** 2026-09-04
+**Updated:** 2026-10-01
 **Issue:** https://github.com/NumanIbnMazid/lumen/issues/390
-**Landed:**
+**Landed:** commit 2e9f2226 (main, verified on hosted CI; no code change)
 **Related:** LUM-0281
 
 ## Problem
@@ -59,3 +59,24 @@ here is not theoretical; the repository has just produced an example of it.
 1. Every locally-verified commit has a real hosted run.
 2. Any disagreement between a hosted run and its parity report is filed as a P0
    against `scripts/ci-parity.mjs` before the gate is trusted again.
+
+## Resolution (2026-10-01)
+
+Hosted CI runs again: billing was restored by 11:00Z on 2026-10-01. PR Checks runs only on pull
+requests, so re-running it on each of the 35 commits merged since 2026-09-04 would need one pull
+request per commit. The owner chose to verify the current main instead ("Current main only").
+
+- **PR Checks passes on Linux.** Every job of `pr.yml` passed on hosted Linux for main at
+  commit 2e9f2226 plus PR #474's change (runs 36867779982 and 36873382586); #474 then merged as
+  commit 91c95d55.
+- **Parity agrees with the hosted run.** At PR #474's commit 7bcbdd3e the parity report and the
+  hosted run both pass, job for job, so there is no disagreement to file against
+  `scripts/ci-parity.mjs` (acceptance criterion 2).
+- **The speaker harness fails on Linux on main.** It is a separate workflow, not part of `pr.yml`,
+  so local parity never covered it. On main (run 36868687159) one test line stays unnamed on one
+  meeting shape; it passes on macOS, and the cause is how each ffmpeg version renders that test
+  meeting. Tracked as LUM-0313 (#476).
+- **Acceptance criterion 1** ("every locally-verified commit has a real hosted run") is replaced by
+  the owner's scope decision: main's latest code has one.
+- **A gap worth knowing:** `pnpm ci:parity` mirrors `pr.yml` only, so during a billing block a
+  speaker-engine change also skips the Linux speaker harness.

@@ -4,7 +4,7 @@
 **Issue:** #473
 **Created:** 2026-09-30
 **Updated:** 2026-10-01
-**Landed:**
+**Landed:** commit 91c95d55 (#474; part of the work, the ticket stays open)
 **Owner:** Numan Ibn Mazid
 **Track:** desktop-quality
 **Priority:** P1
@@ -183,3 +183,9 @@ by up to 100 ms with two seeds). Run-local tools: `whole-meeting-legs.py`, `regr
 - Capabilities, re-checked 2026-10-01 and again when work resumed after the afternoon pause: the
   catalog lists skills (engineering, design, code review and others); none changes this measurement
   work. The independent review stays a separate agent in the reviewer role, as for #470 and #472.
+
+2026-10-01 — Landing record: PR #474 merged as commit 91c95d55, on the owner's decision to merge with
+the Linux speaker-harness check red, because it fails identically on main (LUM-0313). Before the
+merge: PR Checks passed on hosted Linux, the independent review approved, and the built app's
+native check on the synthetic five-voice meeting showed five speakers for five voices, each holding
+one voice. The ticket stays In Progress for the fragments of a person that remain.
