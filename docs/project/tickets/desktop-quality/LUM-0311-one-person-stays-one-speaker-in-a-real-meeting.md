@@ -3,7 +3,7 @@
 **Status:** In Progress
 **Issue:** #473
 **Created:** 2026-09-30
-**Updated:** 2026-09-30
+**Updated:** 2026-10-01
 **Landed:**
 **Owner:** Numan Ibn Mazid
 **Track:** desktop-quality
@@ -93,3 +93,66 @@ the desktop suite if the display changes; the native lane; an independent review
 Capabilities: the session catalog lists no skills; the offline replay evaluator and run-local
 scripts for the measurement (no model spend); a paid vendor session only if the offline legs call
 for it; an independent reviewer (a separate agent) before any merge.
+
+2026-10-01 — Measured on whole meetings, root cause found, fix built. Offline replay of the live
+speaker engine (separations on, nobody enrolled) on three whole registered AMI meetings — ES2004a,
+ES2002a and TS3004a, 17–22 minutes, four people each; audio and the corpus's word-level truth in
+the evaluation cache, never in git — with lines cut from the corpus's word timings in two shapes:
+each speaker's own turns, and the same turns with a reply said over someone shrunk to a 60 ms stamp
+as managed Soniox stamps them ("stamped"). Each at three cuts (as built, and every line edge moved
+by up to 100 ms with two seeds). Run-local tools: `whole-meeting-legs.py`, `regress-bench.py`,
+`loss-decompose.py` and `founding-lab.py` in the run directory.
+
+- **Whole meetings fragment.** Today's engine shows 13–31 speakers for four people and keeps adding
+  new "Speaker N" labels all meeting (40 different labels on ES2004a and TS3004a with each
+  speaker's own turns). Final speech under
+  the right person, stamped lines: ES2004a 71.8%, ES2002a 77.5%, TS3004a 41.7% (as built). On TS3004a
+  the main speaker is spread over about six groups. The two-minute clip hid this (4–8 groups).
+- **Cause.** Founding (the step that decides who exists) merged two groups only if every pair of their
+  rows had a plain cosine of at least 0.45. Over a whole meeting a person's groups hold hundreds of
+  pairs, and one noisy or talked-over line kept them apart for good. On these meetings the normalised
+  score does not separate people at all (different people's groups score z 5–8), so the plain cosine
+  is what decides. Turning the floor off halves the extra groups but merges the two look-alike test
+  voices (look-alike legs 89.5% → 67.3%); a softer per-pair penalty (3, 10, 30) does too (76–84%).
+  Turning stage-3 corroboration off or raising its bar left final accuracy on the whole meetings
+  unchanged.
+- **Fix.** Founding now judges the plain cosine between two groups on average — 0.55 over every pair
+  of their rows — instead of every pair (`FOUND_GROUP_RAW_FLOOR`, `Opts::found_group_raw_floor`; the
+  linkage gained a gate whose sums are exact integers, so the decision does not depend on the order
+  rows joined). One person's split groups average 0.60–0.63 on these meetings; two people 0.53 or
+  less; the look-alike test pair 0.49.
+
+  | Replay family (runs) | Before | Group floor 0.45 | 0.50 | **0.55 (shipped)** | 0.60 |
+  | --- | --- | --- | --- | --- | --- |
+  | Whole meetings, stamped (9) | 59.3% | 66.3% | 65.7% | **64.8%** | 62.8% |
+  | Whole meetings, own turns (9) | 52.1% | 57.6% | 57.1% | **56.4%** | 54.9% |
+  | AMI two minutes, four services (12) | 72.4% | 74.2% | 74.2% | **73.3%** | 70.6% |
+  | Look-alike legs (18) | 89.5% | 79.9% | 87.9% | **91.1%** | 91.1% |
+  | LibriSpeech shapes and twenty readers (8); composed meetings (16) | 99.7%; 96.5% | same | same | **same** | 95.7% composed |
+
+  At 0.55 the first name shown is right more often on the look-alike legs (75.6% → 84.5%) and names
+  change less often (172 → 131 changes; whole meetings 1,537 → 1,011 stamped). The speech shown
+  under an extra group falls on every whole meeting (stamped, as built: ES2004a 9.1% → 5.1%, ES2002a
+  7.8% → 6.2%, TS3004a 25.4% → 9.8%), because the large pieces of one person now join.
+- **Not met, recorded honestly.** Criterion 2 asks that no existing leg lose final accuracy or gain
+  groups. One cut of AMI Speechmatics lost 1.3 points with one more group (59.7% → 58.4%; its other
+  two cuts are unchanged), and the look-alike Soniox-row leg gained three groups over its three cuts
+  while its accuracy rose on every cut (one of them from a merge to the right count). The extra-group
+  count on the whole meetings is about the same (stamped 144 → 142 over nine runs; own turns
+  200 → 218): small fragments of a person remain separate, because a fragment that is only moderately
+  like its person (average 0.45–0.55) is indistinguishable from a look-alike stranger, and keeping two
+  people apart is the recoverable side (a library names both pieces alike). Those fragments, and the
+  "Speaker N" labels they create, are the next step here.
+- **Also found, separate ticket next:** on TS3004a, 15–20% of the speech is never heard at all —
+  lines quieter than the embedder's absolute silence floor (RMS 0.0018), though they pass the
+  speech-shape check (49 lines over 1 s, all four people).
+- Tests: the reference linkage gained the same gate and the equivalence test runs every random case
+  again with a random gate (including non-numbers and infinities); two linkage cases (one poor pair
+  keeps two groups apart only without the gate; groups under the floor on average stay apart even
+  with one pair above it) and two founding cases (a split person ends in one group; two moderately
+  alike people stay two, where the per-pair floor merged them). Undo checks — the old default, the
+  gate ignored, a floor of 0.45, merged blocks forgetting their gate sums, a non-number gate score
+  not barring its pair — each fail a test. Full Rust suite: 2,080 passed.
+- Capabilities, re-checked 2026-10-01: the catalog now lists skills (engineering, design, code review
+  and others); none changes this measurement work. The independent review stays a separate agent in
+  the reviewer role, as for #470 and #472.
