@@ -806,6 +806,34 @@ if [ "$LEG" = "all" ] || [ "$LEG" = "rows" ]; then
         LUMEN_MEETING_FIXTURE_ONLY=1 \
         bash "$ROOT/scripts/der-meeting-turn-benchmark.sh" >> "$LOG" 2>&1
     fi
+    # Encoding the VoIP shapes here would use this machine's own Opus build, and
+    # two encoder versions make two different recordings, so hosted Linux and
+    # macOS scored different audio and disagreed (LUM-0313). Those shapes score
+    # the pinned rendering instead; the layout and its truth still come from the
+    # build above, which is the same everywhere. HARNESS_RENDER_VOIP=1 scores a
+    # fresh rendering, to make new pins. Record a checksum of the audio itself
+    # (a WAV header carries the encoder's version), and keep the meeting for the
+    # CI artifact. `want` is this leg's reader count; these names must not
+    # reuse it.
+    local slug pinned pins="$ROOT/fixtures/audio/harness-voip" pcm_sha pinned_sha
+    slug="$(printf '%s' "$label" | tr ' ' '-')"
+    pinned="$pins/$(printf '%s' "$slug" | tr '[:upper:]' '[:lower:]').flac"
+    if [ -f "$pinned" ] && [ "${HARNESS_RENDER_VOIP:-0}" != 1 ]; then
+      ffmpeg -loglevel error -y -i "$pinned" -c:a pcm_s16le "$ROWS_DIR/meeting.wav"
+    fi
+    ffmpeg -loglevel error -y -i "$ROWS_DIR/meeting.wav" -f s16le -c:a pcm_s16le "$ROWS_DIR/meeting.s16le"
+    pcm_sha="$(sha256 "$ROWS_DIR/meeting.s16le")"
+    if [ -f "$pinned" ] && [ "${HARNESS_RENDER_VOIP:-0}" != 1 ]; then
+      pinned_sha="$(awk -F'\t' -v f="$(basename "$pinned")" '$1 == f { print $3 }' "$pins/manifest.tsv")"
+      if [ -z "$pinned_sha" ] || [ "$pcm_sha" != "$pinned_sha" ]; then
+        echo "!! pinned audio $(basename "$pinned") decodes to sha256 $pcm_sha, manifest says ${pinned_sha:-nothing}"
+        exit 1
+      fi
+      echo "== rendered audio [$label]: pinned $(basename "$pinned"), pcm sha256 $pcm_sha" >> "$LOG"
+    else
+      echo "== rendered audio [$label]: pcm sha256 $pcm_sha" >> "$LOG"
+    fi
+    cp "$ROWS_DIR/meeting.wav" "$OUT/row-$slug.wav"
     # The vendor's rows are the fixture's own turns: this leg measures WHO, and
     # feeding it boundaries it did not derive is what keeps that separate from
     # the boundary question the other legs own.
