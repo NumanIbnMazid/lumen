@@ -132,8 +132,7 @@ fn a_leftover_row_never_joins_a_founded_group_at_the_corroboration_bar() {
     let degrees = first_angle(|d| {
         let r = reply(d);
         let to_founded = z(&r, &founded);
-        to_founded < ASSIGN_Z
-            && to_founded >= CORROBORATE_Z + 0.05
+        (CORROBORATE_Z + 0.05..ASSIGN_Z).contains(&to_founded)
             && to_founded - z(&r, &group) >= ASSIGN_Z_MARGIN + 0.05
             && (z(&r, &g1) + z(&r, &g2)) / 2.0 < CORROBORATE_Z
     })
