@@ -88,3 +88,25 @@ same workflow dispatched on main (run 36868687159) failed identically. Capabilit
 lists skills (engineering, design, code review and others); this is measurement and harness work
 done in place, so no skill or extra agent changes it; an independent reviewer (a separate agent)
 before merge.
+
+2026-10-01 — Cause found: the two platforms score different audio, and one short line's placement
+is fragile; the engine computes the same on both.
+
+- **Every rendered meeting differs.** With the new checksums (commit 43e69f04; hosted run
+  36871929197), all six row-leg meetings differ byte for byte between hosted Linux (ffmpeg 6.1,
+  libopus 1.4) and macOS (ffmpeg 9.0.1), the clean ones included. Five shapes still give identical
+  verdicts.
+- **The unnamed line** is 600 ms by speaker E, 78.4–79.0 s into the dominant 24k VoIP meeting. Its
+  nearest enrolled voice is E (cosine 0.496), far ahead of the next, A (0.143).
+- **Swapping the audio settles it.** The macOS engine scoring the Linux-rendered meeting reproduces
+  the Linux result exactly: the same line, reason and similarities. So the arithmetic agrees across
+  platforms, and the verdicts differ only because the audio does.
+- **Why that line tips.** On these shapes founding forms only the dominant speaker's groups. A brief
+  speaker's short line reaches a speaker by corroboration (at least two lines whose voices average
+  z 0.6 or more), or, for a person the meeting has not met, by the library vouching for one line. E
+  is already established, so vouching is refused by design: as a second opinion about a known person
+  it named 76.7% of rows wrongly on the balanced leg. On the macOS rendering the line clears
+  corroboration; on the Linux rendering it just misses, and stays unnamed.
+- **What that means for the fix.** Pinning one rendering would give one verdict on every platform,
+  but choosing the rendering that passes would be choosing the input to pass the gate. The line's
+  placement is the real fragility, and it is the short-reply problem of LUM-0305 in miniature.
