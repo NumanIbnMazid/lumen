@@ -95,7 +95,12 @@ fn saved_source_uncertainty_withholds_neighbor_fill_and_breaks_turns() {
 
 #[test]
 fn saved_late_boundary_unknown_withholds_unsupported_fill_and_breaks_turns() {
-    for reason in [Reason::Enclosed, Reason::Ambiguous, Reason::NoVoicedAudio] {
+    for reason in [
+        Reason::Enclosed,
+        Reason::Ambiguous,
+        Reason::NoVoicedAudio,
+        Reason::ResemblesKnown,
+    ] {
         let mut finals = stored();
         finals[1].speaker_update_reason = Some("late_acoustic_boundary_unknown".into());
         let output = project(&finals, reason);
