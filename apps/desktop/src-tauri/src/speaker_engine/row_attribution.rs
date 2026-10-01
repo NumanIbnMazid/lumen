@@ -2153,3 +2153,7 @@ mod library_cohort_tests;
 #[cfg(test)]
 #[path = "row_attribution/linkage_tests.rs"]
 mod linkage_tests;
+
+#[cfg(test)]
+#[path = "row_attribution/founding_floor_tests.rs"]
+mod founding_floor_tests;
