@@ -84,8 +84,10 @@ fn first_angle(fits: impl Fn(f32) -> bool) -> Option<f32> {
     (0..900).map(|tenth| tenth as f32 / 10.0).find(|&d| fits(d))
 }
 
-#[test]
-fn a_leftover_row_joins_the_corroborated_group_it_decisively_matches() {
+/// The case the pass exists for: a founded voice, two short lines of a brief speaker that
+/// corroborate, and a short reply that misses them line by line but matches their group's
+/// centroid decisively. Shared with the live engine's tests.
+pub(crate) fn reply_case() -> [Vec<f32>; 4] {
     let founded = voice(&[(0, 1.0)]);
     let (g1, g2) = brief_pair();
     let group = mean_voice(&g1, &g2);
@@ -97,8 +99,14 @@ fn a_leftover_row_joins_the_corroborated_group_it_decisively_matches() {
             && z(&r, &group) - z(&r, &founded) >= ASSIGN_Z_MARGIN + 0.05
     })
     .expect("a reply that misses corroboration but clearly matches the group's centroid");
+    [founded, g1, g2, reply(degrees)]
+}
 
-    let off = decide([g1.clone(), g2.clone(), reply(degrees)], &founded, false);
+#[test]
+fn a_leftover_row_joins_the_corroborated_group_it_decisively_matches() {
+    let [founded, g1, g2, reply] = reply_case();
+
+    let off = decide([g1.clone(), g2.clone(), reply.clone()], &founded, false);
     assert!(off[2].cluster.is_some(), "the two brief rows corroborate");
     assert_eq!(off[2].cluster, off[4].cluster);
     assert_eq!(
@@ -107,7 +115,7 @@ fn a_leftover_row_joins_the_corroborated_group_it_decisively_matches() {
     );
     assert_eq!(off[5].reason, Reason::Ambiguous);
 
-    let on = decide([g1, g2, reply(degrees)], &founded, true);
+    let on = decide([g1, g2, reply], &founded, true);
     assert_eq!(on[5].cluster, on[2].cluster);
     assert_eq!(on[5].reason, Reason::Corroborated);
     assert_ne!(on[5].cluster, on[0].cluster);

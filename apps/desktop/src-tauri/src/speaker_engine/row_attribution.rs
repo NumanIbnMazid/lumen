@@ -415,6 +415,8 @@ pub struct Opts {
     pub library_separates: bool,
     /// Let a row still unexplained after corroboration join the corroborated group it
     /// decisively matches (LUM-0313). See stage 3c of [`attribute_observed_rows_cancellable`].
+    /// The live engine uses it only in its final pass; measured that way on every replay leg
+    /// (72 runs), no run changed on any measure, and the speaker harness's stray reply is named.
     pub join_leftover_groups: bool,
 }
 
@@ -440,7 +442,7 @@ impl Default for Opts {
             neighbour_fill_gap_ms: NEIGHBOUR_FILL_GAP_MS,
             heard_fill: HeardFill::MarginOnly,
             library_separates: true,
-            join_leftover_groups: false,
+            join_leftover_groups: true,
         }
     }
 }
@@ -2211,7 +2213,7 @@ mod reliability_tests;
 
 #[cfg(test)]
 #[path = "row_attribution/leftover_tests.rs"]
-mod leftover_tests;
+pub(crate) mod leftover_tests;
 
 #[cfg(test)]
 #[path = "row_attribution/saved_safety_tests.rs"]

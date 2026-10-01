@@ -912,6 +912,60 @@ mod tests {
             .and_then(|row| row.display.displayed.clone())
     }
 
+    #[test]
+    fn a_leftover_line_joins_its_group_in_the_final_pass_only() {
+        // LUM-0313: a short reply that misses its brief speaker's other short lines one by
+        // one, but matches their group decisively, is left unnamed while the meeting runs
+        // and joins that group in the final pass.
+        let [founded, g1, g2, reply] = row_attribution::leftover_tests::reply_case();
+        let lines: [(&str, i64, i64, &Vec<f32>); 7] = [
+            ("f0", 0, 3_000, &founded),
+            ("f1", 4_000, 7_000, &founded),
+            ("g1", 8_000, 9_000, &g1),
+            ("f2", 10_000, 13_000, &founded),
+            ("g2", 14_000, 15_000, &g2),
+            ("r", 16_000, 17_000, &reply),
+            ("f3", 18_000, 21_000, &founded),
+        ];
+        let session = || {
+            let mut s = Session::default();
+            for (unit, (id, start, end, voice)) in lines.iter().enumerate() {
+                s.commit(&commit(id, *start, *end, id), *end + 100);
+                s.attributor.observe_unit(
+                    unit,
+                    Some(row_attribution::RowObservation {
+                        embedding: (*voice).clone(),
+                        voiced: (*end - *start) as usize * 16,
+                    }),
+                );
+            }
+            s
+        };
+
+        let mut live = session();
+        for now in [22_000, 23_000, 24_000] {
+            live.attribute(now, 22_000, false, no_library(), None, minter())
+                .unwrap();
+        }
+        assert!(shown(&live, "g1").is_some());
+        assert_eq!(shown(&live, "g1"), shown(&live, "g2"));
+        assert_eq!(
+            shown(&live, "r"),
+            None,
+            "the meeting still running leaves it unnamed"
+        );
+
+        let mut done = session();
+        done.attribute(22_000, 22_000, true, no_library(), None, minter())
+            .unwrap();
+        assert!(shown(&done, "g1").is_some());
+        assert_eq!(
+            shown(&done, "r"),
+            shown(&done, "g1"),
+            "the final pass joins it"
+        );
+    }
+
     /// The segmentation model hearing the first voice until `change_ms` and the
     /// second after it, in whichever window it is asked about.
     fn voices_change_at(
