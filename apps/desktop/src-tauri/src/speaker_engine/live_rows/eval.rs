@@ -1034,6 +1034,8 @@ fn live_row_attribution_replay() {
     let opts = Opts {
         library_separates: env("LUMEN_LRA_LIBRARY_SEPARATES")
             .map_or(Opts::default().library_separates, |v| v == "1"),
+        join_leftover_groups: env("LUMEN_LRA_JOIN_LEFTOVERS")
+            .map_or(Opts::default().join_leftover_groups, |v| v == "1"),
         library_similarity: env("LUMEN_LRA_LIBRARY_SIM")
             .map_or(Opts::default().library_similarity, |v| {
                 v.parse().expect("LUMEN_LRA_LIBRARY_SIM")

@@ -56,6 +56,29 @@ bash scripts/speaker-harness.sh nspk
 The script concatenates the committed excerpts, generates exact timing truth,
 and runs the production speaker pipeline with machine thresholds.
 
+## Speaker harness VoIP meetings (pinned renderings)
+
+- **Source:** derived from the committed LibriSpeech excerpts above (readers 1089, 1188, 121,
+  1221, 1284) by `scripts/der-meeting-turn-benchmark.sh`, far-end readers band-limited and
+  round-tripped through Opus at 8 kbit/s (`conference`) and 24 kbit/s (`dominant-conference`).
+- **License:** CC BY 4.0, as the source corpus.
+- **Committed files:** `fixtures/audio/harness-voip/conference-8k.flac` and
+  `fixtures/audio/harness-voip/dominant-24k-voip.flac` (lossless, 3.3 MB together).
+- **Attribution/checksums:** `fixtures/audio/harness-voip/ATTRIBUTION.md` and
+  `fixtures/audio/harness-voip/manifest.tsv` (the FLAC file and its decoded PCM).
+- **Why pinned:** rendered at test time, the meetings depended on the machine's ffmpeg and Opus
+  version, so hosted Linux and macOS scored different audio and the row-anchored gate gave two
+  verdicts for one commit (LUM-0313). The pinned files are the hosted Linux rendering; the harness
+  verifies the decoded checksum before scoring.
+- **Use:** the speaker harness's row-anchored leg, shapes "conference 8k" and "dominant 24k VoIP".
+- **Do not use for:** codec-quality claims about a particular Opus version.
+
+Run:
+
+```bash
+bash scripts/speaker-harness.sh rows
+```
+
 ## AMI ES2004a 720–840 s: natural meeting diarization
 
 - **Source:** AMI Meeting Corpus, ES2004a Mix-Headset.

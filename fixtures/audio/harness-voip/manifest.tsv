@@ -1,0 +1,3 @@
+file	flac_sha256	pcm_s16le_sha256	seconds	profile	far_end
+conference-8k.flac	2446754dab634bbbc2d74c2f9a011d333f1e2b090c22f5d661a4c20598464bbe	8695f552657f44cfd5e2af86f8e0009c5d3d666c5619194b5851918f5a54f8f1	108.306000	conference	Opus 8 kbit/s, highpass=f=300,lowpass=f=3400
+dominant-24k-voip.flac	1b97ad5ab1b2f3f7758de5ebd3ad2e5e9855c780dad1bebeb6f1703145b2d5ab	3f340b28a8c9b41208b58196d2bc5e13817e4f907feb618a2989a49276f11241	120.800000	dominant-conference	Opus 24 kbit/s, highpass=f=200,lowpass=f=3800

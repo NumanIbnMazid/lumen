@@ -479,12 +479,20 @@ impl LiveRowAttributor {
             .filter(|(a, b)| *a >= first && *b >= first)
             .map(|(a, b)| (a - first, b - first))
             .collect();
+        // A leftover row joins a corroborated group only in the final pass. Run in every pass on
+        // the whole public meetings, the join showed a short line under the wrong group for a
+        // while (about a minute on two runs) before the final pass named it as it would have
+        // anyway; in the final pass alone it changed nothing on any replay leg (LUM-0313).
+        let opts = Opts {
+            join_leftover_groups: self.opts.join_leftover_groups && final_pass,
+            ..self.opts
+        };
         let mut windowed = row_attribution::attribute_observations(
             &attribution_rows,
             &observations,
             library,
             &local_separations,
-            self.opts,
+            opts,
             cancelled,
         )
         .map_err(PassRefused)?;
