@@ -1,0 +1,76 @@
+# LUM-0312 — Quiet speech is still heard and named
+
+**Status:** In Progress
+**Issue:** #475
+**Created:** 2026-10-01
+**Updated:** 2026-10-01
+**Landed:**
+**Owner:** Numan Ibn Mazid
+**Track:** desktop-quality
+**Priority:** P1
+**Type:** bug
+**Related:** LUM-0311, LUM-0305, LUM-0235, LUM-0199
+
+## Problem
+
+The speaker engine refuses to listen to any line whose level is under a fixed floor
+(`EMBED_SILENCE_FLOOR_RMS`, an RMS of 0.0018, about -55 dBFS): such a line gets no voice and can
+only ever read "Unknown speaker". The floor is absolute, while the voice model's own features are
+level-normalised, so a quiet recording loses whole lines that are plainly speech.
+
+Found while measuring LUM-0311 on the whole public AMI meeting TS3004a (a quiet mix: overall RMS
+0.0023): 49 lines longer than a second, from all four people, were never heard, and 15–20% of the
+meeting's speech stayed unnamed. Those lines pass the speech-shape check that already rejects dither
+and steady noise (LUM-0235: loudness variation 0.42–0.74 against a bar of 0.15) and sit far above
+the meeting's own background (its quietest tenth of 100 ms frames is about 0.0001). ES2002a (RMS
+0.0075) loses 3 such lines, ES2004a (0.0157) none.
+
+## User impact
+
+In a quiet capture — low microphone gain, a participant far from their microphone, a quiet remote
+voice — whole lines stay "Unknown speaker", which is part of what the owner reported as "a lot of
+unknown speakers".
+
+## Goals
+
+- A quiet line that is speech is heard and can be named.
+- Silence, dither and steady noise are still never heard (the LUM-0235 guarantees).
+
+## Scope
+
+### In scope
+
+- Measure the levels involved: the AMI meetings' lines and backgrounds, the registered
+  degenerate-audio fixtures (dither, near-silence), and the LibriSpeech fixtures at reduced gain.
+- A level floor that follows the recording (for example relative to its own background) or a lower
+  fixed floor that leans on the speech-shape check, chosen from that measurement.
+- Tests at the embedder and degenerate-audio layers; the replay legs; the native lane.
+
+### Out of scope
+
+- How well a speech service transcribes quiet speech.
+- Microphone gain or automatic level control.
+- Short lines too brief to embed (LUM-0305).
+
+## Plan
+
+1. Measure; record the distributions.
+2. Choose the rule; keep every existing degenerate-audio test green.
+3. Build it with tests; measure every replay leg and the whole meetings of LUM-0311.
+
+## Acceptance criteria
+
+1. TS3004a's long quiet lines are heard (counted) and its unnamed share falls.
+2. Dither, near-silence and steady-noise fixtures still yield no voice.
+3. No replay leg loses final accuracy or gains groups.
+
+## Verification
+
+Embedder and degenerate-audio tests; the LUM-0311 replay legs and whole meetings; the full Rust
+suite; the native lane; an independent review.
+
+## Notes
+
+2026-10-01 — Opened from the LUM-0311 measurement (journal of the run, 2026-10-01). Capabilities:
+the catalog lists skills (engineering, design, code review and others); none changes this
+measurement; an independent reviewer (a separate agent) before any merge.
