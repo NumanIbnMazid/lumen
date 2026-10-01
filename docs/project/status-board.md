@@ -247,7 +247,6 @@ this queue true at once.
 
 | Ticket | Title | Track | Priority | Issue |
 | --- | --- | --- | --- | --- |
-| [LUM-0313](./tickets/desktop-quality/LUM-0313-the-speaker-harness-gives-one-verdict-on-every-platform.md) | The speaker harness gives one verdict on Linux and macOS (found 2026-10-01 when hosted CI returned: the two platforms scored differently rendered test audio, and one 600 ms reply tipped between named and unnamed; fix: a leftover line joins the corroborated group it decisively matches, in the final pass only — identical on all 72 replay runs — and the VoIP meetings are pinned) | desktop-quality | P1 | #476 |
 | [LUM-0311](./tickets/desktop-quality/LUM-0311-one-person-stays-one-speaker-in-a-real-meeting.md) | One person stays one speaker through a real meeting (owner's next focus 2026-09-30; PR #474, merged as commit 91c95d55 on 2026-10-01, joins a person's groups on average and lifts whole public meetings from 59.3% to 64.8% of speech under the right person; small fragments of a person remain) | desktop-quality | P1 | #473 |
 | [LUM-0310](./tickets/desktop-quality/LUM-0310-a-new-speaker-shows-as-someone-new-at-once.md) | A new speaker shows as someone new as soon as their first line arrives (owner's next step 2026-09-30; a new voice's first line waits 3.1-3.6 s on managed Soniox because a new speaker needs 2 s of voice; PR #472 merged as commit 2e9f2226 on 2026-09-30; the new-speaker mark is not built) | desktop-quality | P1 | #471 |
 | [LUM-0309](./tickets/desktop-quality/LUM-0309-speaker-names-appear-within-seconds-of-speech.md) | A speaker's name appears within a few seconds of their words (owner's next focus 2026-09-30; measured: ElevenLabs 16 s after the words at its old 1.5 s pause and 8 s at 0.8 s; managed Soniox 2.7 s on conversation for lines that got a name; a monologue's first words wait about 8.6 s) | desktop-quality | P1 | #468 |
@@ -491,6 +490,7 @@ this queue true at once.
 
 | Ticket | Title | Track | Priority | Issue |
 | --- | --- | --- | --- | --- |
+| [LUM-0313](./tickets/desktop-quality/LUM-0313-the-speaker-harness-gives-one-verdict-on-every-platform.md) | The speaker harness gives one verdict on Linux and macOS (found 2026-10-01 when hosted CI returned: the two platforms scored differently rendered test audio, and one 600 ms reply tipped between named and unnamed; fix: a leftover line joins the corroborated group it decisively matches, in the final pass only — identical on all 72 replay runs — and the VoIP meetings are pinned; PR #478 merged as commit 5884425a, harness green on Linux and macOS) | desktop-quality | P1 | #476 |
 | [LUM-0282](./tickets/operations/LUM-0282-re-run-ci-on-the-locally-verified-commits.md) | Re-run CI on the commits verified only by local parity (closed 2026-10-01 on the owner's "current main only" decision: PR Checks pass on hosted Linux for main; the speaker harness fails on Linux on main, now LUM-0313) | operations | P1 | https://github.com/NumanIbnMazid/lumen/issues/390 |
 | [LUM-0131](./tickets/desktop-quality/LUM-0131-live-provider-special-token-leak.md) | Live provider model-control tokens reach the saved transcript | desktop-quality | P1 | #172 |
 | [LUM-0208](./tickets/desktop-quality/LUM-0208-correcting-one-speaker-row-relabels-its-neighbours.md) | Correcting one speaker row silently relabels the rows either side | desktop-quality | P0 | #272 |
@@ -546,6 +546,7 @@ this queue true at once.
 
 | Ticket | Title | Track | Priority | Issue |
 | --- | --- | --- | --- | --- |
+| [LUM-0312](./tickets/desktop-quality/LUM-0312-quiet-speech-is-still-heard.md) | Quiet speech is still heard and named (deferred 2026-10-01: on a quiet public meeting, hearing the quiet lines adds wrong names; recognising them only into established speakers gives about four right names per wrong one but still adds wrong names at every bar; reconsider with a voice model that judges quiet speech reliably) | desktop-quality | P1 | #475 |
 | [LUM-0017](./tickets/desktop-quality/LUM-0017-speaker-identification-quality.md) | Speaker identification quality | desktop-quality | P0 | #57 |
 | [LUM-0055](./tickets/desktop-quality/LUM-0055-speaker-embedding-space-unification.md) | Speaker embedding-space unification + match-confidence gate (fix merge + wrong-label defects) | desktop-quality | P0 | #95 |
 | [LUM-0066](./tickets/desktop-quality/LUM-0066-acoustic-first-speaker-clustering.md) | Acoustic-first speaker clustering (originate identity, not just refine vendor labels) | desktop-quality | P0 | #106 |
