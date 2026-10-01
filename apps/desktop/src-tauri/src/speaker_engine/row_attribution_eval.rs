@@ -388,6 +388,11 @@ fn row_anchored_attribution_replay() {
     let opts = Opts {
         found_z: env_f32("LUMEN_ROW_FOUND_Z", d.found_z),
         found_raw_floor: env_f32("LUMEN_ROW_FOUND_RAW", d.found_raw_floor),
+        found_group_raw_floor: match std::env::var("LUMEN_ROW_FOUND_GROUP_RAW").as_deref() {
+            Ok("off") => None,
+            Ok(v) => Some(v.parse().expect("LUMEN_ROW_FOUND_GROUP_RAW")),
+            Err(_) => d.found_group_raw_floor,
+        },
         assign_z: env_f32("LUMEN_ROW_ASSIGN_Z", d.assign_z),
         assign_z_margin: env_f32("LUMEN_ROW_ASSIGN_Z_MARGIN", d.assign_z_margin),
         corroborate_z: env_f32("LUMEN_ROW_CORROBORATE_Z", d.corroborate_z),

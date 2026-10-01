@@ -75,7 +75,7 @@ mod linkage;
 #[path = "row_attribution/local_separation.rs"]
 mod local_separation;
 
-use linkage::average_linkage_matrix_cancellable;
+use linkage::{average_linkage_gated_cancellable, average_linkage_matrix_cancellable, Gate};
 
 /// Sample rate every input here is expected to be at. Callers resample first.
 pub const SAMPLE_RATE: usize = 16_000;
@@ -356,6 +356,10 @@ impl Reason {
 pub struct Opts {
     pub found_z: f32,
     pub found_raw_floor: f32,
+    /// When set, founding judges the plain cosine on each pair of GROUPS — their average must
+    /// reach this floor — instead of refusing any pair of groups that holds one pair of rows
+    /// under [`Opts::found_raw_floor`] (LUM-0311). See the founding step for the measurement.
+    pub found_group_raw_floor: Option<f32>,
     pub assign_z: f32,
     pub assign_z_margin: f32,
     pub corroborate_z: f32,
@@ -388,6 +392,7 @@ impl Default for Opts {
         Self {
             found_z: FOUND_Z,
             found_raw_floor: FOUND_RAW_FLOOR,
+            found_group_raw_floor: None,
             assign_z: ASSIGN_Z,
             assign_z_margin: ASSIGN_Z_MARGIN,
             corroborate_z: CORROBORATE_Z,
@@ -1085,13 +1090,15 @@ fn attribute_observed_rows_cancellable(
     // its way past one — a group carrying a single impossible pair is held back
     // by it, which is the intent.
     let mut founder_sim = Vec::with_capacity(founder_set.len());
+    let mut founder_raw = Vec::new();
     for &a in &founder_set {
         work.spend(founder_set.len())?;
         founder_sim.push(
             founder_set
                 .iter()
                 .map(|&b| {
-                    if a != b
+                    if opts.found_group_raw_floor.is_none()
+                        && a != b
                         && cosine(&observed[a].embedding, &observed[b].embedding)
                             < opts.found_raw_floor
                     {
@@ -1102,14 +1109,21 @@ fn attribute_observed_rows_cancellable(
                 })
                 .collect(),
         );
+        if opts.found_group_raw_floor.is_some() {
+            founder_raw.push(founder_set.iter().map(|&b| raw[a][b]).collect::<Vec<f32>>());
+        }
     }
-    let founder_labels = average_linkage_matrix_cancellable(
+    let founder_labels = average_linkage_gated_cancellable(
         &founder_sim,
         opts.found_z,
         |i, j| {
             cannot_link(founder_set[i], founder_set[j])
                 || voices_differ(founder_set[i], founder_set[j])
         },
+        opts.found_group_raw_floor.map(|floor| Gate {
+            matrix: &founder_raw,
+            floor,
+        }),
         &mut work,
     )?;
     let mut cluster_count = founder_labels.iter().copied().max().map_or(0, |m| m + 1);
