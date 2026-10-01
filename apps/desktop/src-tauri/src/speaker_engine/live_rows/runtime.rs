@@ -862,7 +862,8 @@ mod tests {
     }
 
     /// A voice `cosine_to_first` of the way to the first one, as the speaker model
-    /// would hear it: 0.55 is a look-alike it would take for the same person.
+    /// would hear it: 0.62 is a look-alike it would take for the same person, clearly above
+    /// the founding floors so these tests do not hinge on their exact values.
     fn voice(cosine_to_first: f32) -> Vec<f32> {
         let mut v = vec![0.0; 256];
         v[0] = cosine_to_first;
@@ -878,7 +879,7 @@ mod tests {
             let start = i as i64 * 4_000;
             s.commit(&commit(id, start, start + 3_000, id), start + 3_100);
         }
-        for (unit, cosine) in [1.0, 1.0, 0.55, 0.55].into_iter().enumerate() {
+        for (unit, cosine) in [1.0, 1.0, 0.62, 0.62].into_iter().enumerate() {
             s.attributor.observe_unit(
                 unit,
                 Some(row_attribution::RowObservation {

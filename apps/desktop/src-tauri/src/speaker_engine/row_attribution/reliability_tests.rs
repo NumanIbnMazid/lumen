@@ -415,7 +415,9 @@ fn separations_are_optional_and_do_not_turn_prior_live_labels_into_evidence() {
             locked_speaker: None,
         })
         .collect();
-    let observed: Vec<_> = [1.0, 1.0, 0.55, 0.55]
+    // 0.62 sits clearly above the founding floors, so these controls do not hinge on
+    // the exact value of either.
+    let observed: Vec<_> = [1.0, 1.0, 0.62, 0.62]
         .into_iter()
         .enumerate()
         .map(|(index, c)| Observed {
@@ -992,11 +994,11 @@ fn two_enrolled_people_who_sound_alike_are_not_founded_as_one() {
     let observed: Vec<_> = (0..4)
         .map(|index| Observed {
             index,
-            embedding: voice(if index < 2 { 1.0 } else { 0.55 }),
+            embedding: voice(if index < 2 { 1.0 } else { 0.62 }),
             voiced: 48_000,
         })
         .collect();
-    let library = vec![("A".into(), voice(1.0)), ("C".into(), voice(0.55))];
+    let library = vec![("A".into(), voice(1.0)), ("C".into(), voice(0.62))];
 
     let merged = attribute_observed_rows(
         &rows,

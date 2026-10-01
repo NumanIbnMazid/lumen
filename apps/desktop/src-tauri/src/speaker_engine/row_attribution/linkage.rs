@@ -7,11 +7,12 @@
 //! to twenty-five minutes of meeting — which is also why the live window was
 //! capped below that.
 //!
-//! This one keeps each block's sum and absolute sum, folds them together in
-//! one sweep when two groups join, and caches per row an upper bound on the
-//! best average that row can offer. A step reads the cached bounds, refreshes
-//! only rows that could hold the winner, and averages members only for pairs
-//! whose bounds reach the winner's value.
+//! This one keeps each block's sum and absolute sum (and, when founding gates
+//! on a second matrix, that matrix's exact integer sum; see [`Gate`]), folds
+//! them together in one sweep when two groups join, and caches per row an
+//! upper bound on the best average that row can offer. A step reads the cached
+//! bounds, refreshes only rows that could hold the winner, and averages members
+//! only for pairs whose bounds reach the winner's value.
 //!
 //! # Why it still averages members at all
 //!
@@ -61,6 +62,40 @@ struct Block {
     sum: f64,
     /// `+inf` once the block holds an entry too large to bound.
     magnitude: f64,
+    /// The block's [`Gate`] scores in [`gate_units`]; unused without a gate.
+    gate: i64,
+}
+
+/// A second score two groups must reach on average, over every pair of their rows, before
+/// they may merge at all (LUM-0311). It is judged on the whole block, so one poor pair among
+/// many no longer keeps two groups apart for good, as a `-inf` entry in the scores does.
+#[derive(Clone, Copy)]
+pub(super) struct Gate<'g> {
+    pub matrix: &'g [Vec<f32>],
+    pub floor: f32,
+}
+
+/// Gate scores are summed as integers, a millionth apart, so a block's sum is exact in
+/// whatever order its rows joined — the reference sums them in another order and must
+/// reach the same decisions. Clamped so `MAX_ATTRIBUTION_ROWS²/4` of them cannot overflow.
+const GATE_SCALE: f64 = 1_048_576.0;
+const GATE_LIMIT: i64 = 1 << 40;
+
+/// One gate score in integer units; `None` for a score that is not a number at all.
+pub(super) fn gate_units(x: f32) -> Option<i64> {
+    if x.is_nan() {
+        return None;
+    }
+    Some(((f64::from(x) * GATE_SCALE).round() as i64).clamp(-GATE_LIMIT, GATE_LIMIT))
+}
+
+/// The floor in the same units. A NaN floor admits nothing, as a NaN threshold does.
+fn gate_floor_units(floor: f32) -> i64 {
+    if floor.is_nan() {
+        i64::MAX
+    } else {
+        gate_units(floor).expect("not NaN")
+    }
 }
 
 /// What is known about the old average of one pair of groups.
@@ -102,16 +137,31 @@ pub(super) fn average_linkage_matrix_cancellable(
     cannot_link: impl Fn(usize, usize) -> bool,
     work: &mut AttributionWork<'_>,
 ) -> Result<Vec<usize>, String> {
+    average_linkage_gated_cancellable(sim, threshold, cannot_link, None, work)
+}
+
+/// [`average_linkage_matrix_cancellable`], where a pair of groups may merge only while the
+/// average of `gate` over their rows also reaches its floor.
+pub(super) fn average_linkage_gated_cancellable(
+    sim: &[Vec<f32>],
+    threshold: f32,
+    cannot_link: impl Fn(usize, usize) -> bool,
+    gate: Option<Gate<'_>>,
+    work: &mut AttributionWork<'_>,
+) -> Result<Vec<usize>, String> {
     let n = sim.len();
     if n == 0 {
         return Ok(Vec::new());
     }
     work.spend(0)?;
     work.spend(n.saturating_mul(n))?;
-    if n > MAX_ATTRIBUTION_ROWS || sim.iter().any(|row| row.len() != n) {
+    if n > MAX_ATTRIBUTION_ROWS
+        || sim.iter().any(|row| row.len() != n)
+        || gate.is_some_and(|g| g.matrix.len() != n || g.matrix.iter().any(|row| row.len() != n))
+    {
         return Err(ATTRIBUTION_LIMIT.into());
     }
-    let mut linkage = Linkage::seed(sim, cannot_link, work)?;
+    let mut linkage = Linkage::seed(sim, cannot_link, gate, work)?;
     loop {
         work.spend(0)?;
         let Some(top) = linkage.top_row(work)? else {
@@ -154,12 +204,15 @@ struct Linkage<'s> {
     /// The partner that set `row_bound`; the bound is exact while that pair
     /// still has it.
     row_partner: Vec<usize>,
+    /// The gate's floor in [`gate_units`], when there is a gate.
+    gate_floor: Option<i64>,
 }
 
 impl<'s> Linkage<'s> {
     fn seed(
         sim: &'s [Vec<f32>],
         cannot_link: impl Fn(usize, usize) -> bool,
+        gate: Option<Gate<'_>>,
         work: &mut AttributionWork<'_>,
     ) -> Result<Self, String> {
         let n = sim.len();
@@ -167,6 +220,7 @@ impl<'s> Linkage<'s> {
             Block {
                 sum: 0.0,
                 magnitude: 0.0,
+                gate: 0,
             };
             n * n
         ];
@@ -175,6 +229,13 @@ impl<'s> Linkage<'s> {
             for (j, block) in row.iter_mut().enumerate() {
                 if i != j && cannot_link(i, j) {
                     block.sum = f64::NAN;
+                }
+                if let Some(gate) = gate {
+                    // A gate score that is not a number bars its pair, as a NaN score does.
+                    match gate_units(gate.matrix[i][j]) {
+                        Some(units) => block.gate = units,
+                        None => block.sum = f64::NAN,
+                    }
                 }
             }
         }
@@ -186,6 +247,7 @@ impl<'s> Linkage<'s> {
             live: (0..n).collect(),
             row_bound: vec![f64::NEG_INFINITY; n],
             row_partner: vec![NO_PARTNER; n],
+            gate_floor: gate.map(|g| gate_floor_units(g.floor)),
         };
         for (i, row) in sim.iter().enumerate() {
             work.spend(n)?;
@@ -211,6 +273,12 @@ impl<'s> Linkage<'s> {
         let block = self.blocks[a * self.n + b];
         if block.sum.is_nan() {
             return Pair::Barred;
+        }
+        if let Some(floor) = self.gate_floor {
+            let size = (self.members[a].len() * self.members[b].len()) as i64;
+            if block.gate < floor.saturating_mul(size) {
+                return Pair::Barred;
+            }
         }
         if block.magnitude == f64::INFINITY {
             return Pair::AtMost(f64::INFINITY);
@@ -355,6 +423,7 @@ impl<'s> Linkage<'s> {
                 let block = &mut self.blocks[into];
                 block.sum += moved.sum;
                 block.magnitude += moved.magnitude;
+                block.gate += moved.gate;
             }
             if t > a {
                 let upper = self.pair(a, t).upper();

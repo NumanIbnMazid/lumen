@@ -34,11 +34,14 @@
 //! LUMEN_LRA_JITTER_MS=…   move every row edge by up to ± this many ms (default 0)
 //! LUMEN_LRA_JITTER_SEED=… seed for that movement, so a cut is repeatable (default 1; 0 acts as 1)
 //! LUMEN_LRA_DUMP=…        write the final rows, speakers and per-row history
+//! LUMEN_LRA_EMBED_DUMP=…  write every unit's span and voice, and the reference cohort
 //! LUMEN_LRA_FIRST_PASSES=… agreeing passes before a row first shows a speaker
 //! LUMEN_LRA_CHANGE_PASSES=… agreeing passes before a shown speaker changes
 //! LUMEN_LRA_SETTLED_PASSES=… the same, for a row on screen LUMEN_LRA_SETTLED_MS
 //! LUMEN_LRA_SETTLED_MS=…  how long a row is on screen before it counts as read
 //! LUMEN_LRA_HEARD_FILL=any|margin|never override Opts::heard_fill (which heard rows neighbours may name)
+//! LUMEN_LRA_FOUND_Z=…, LUMEN_LRA_FOUND_RAW_FLOOR=…, LUMEN_LRA_FOUND_GROUP_RAW=…|off, LUMEN_LRA_ASSIGN_Z=…, LUMEN_LRA_ASSIGN_MARGIN=…,
+//! LUMEN_LRA_CORROBORATE_Z=…, LUMEN_LRA_CORROBORATE_ROWS=… override the matching Opts field
 //! LUMEN_LRA_RETURN_PASSES=… agreeing passes before going back to a speaker
 //! ```
 
@@ -370,6 +373,8 @@ pub(super) struct Replay {
     pub passes: usize,
     pub refused: usize,
     pub absorbed: Vec<(String, String)>,
+    /// Every unit at the end: span and, when heard, its voice (LUMEN_LRA_EMBED_DUMP).
+    pub units: Vec<super::Unit>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -529,6 +534,7 @@ pub(super) fn replay(
         flips,
         refused,
         absorbed,
+        units: a.units().to_vec(),
     }
 }
 
@@ -959,6 +965,7 @@ fn score_counts_returns_and_wrong_first_names() {
         passes: 3,
         refused: 0,
         absorbed: Vec::new(),
+        units: Vec::new(),
     };
     let s = score(&rows, &truth, &replay, &[]);
     assert_eq!(s.returns, 1);
@@ -1059,6 +1066,31 @@ fn live_row_attribution_replay() {
                 other => panic!("LUMEN_LRA_HEARD_FILL: any, margin or never, not {other:?}"),
             }
         }),
+        found_z: env("LUMEN_LRA_FOUND_Z").map_or(Opts::default().found_z, |v| {
+            v.parse().expect("LUMEN_LRA_FOUND_Z")
+        }),
+        found_raw_floor: env("LUMEN_LRA_FOUND_RAW_FLOOR")
+            .map_or(Opts::default().found_raw_floor, |v| {
+                v.parse().expect("LUMEN_LRA_FOUND_RAW_FLOOR")
+            }),
+        found_group_raw_floor: env("LUMEN_LRA_FOUND_GROUP_RAW")
+            .map_or(Opts::default().found_group_raw_floor, |v| {
+                (v != "off").then(|| v.parse().expect("LUMEN_LRA_FOUND_GROUP_RAW"))
+            }),
+        assign_z: env("LUMEN_LRA_ASSIGN_Z").map_or(Opts::default().assign_z, |v| {
+            v.parse().expect("LUMEN_LRA_ASSIGN_Z")
+        }),
+        assign_z_margin: env("LUMEN_LRA_ASSIGN_MARGIN")
+            .map_or(Opts::default().assign_z_margin, |v| {
+                v.parse().expect("LUMEN_LRA_ASSIGN_MARGIN")
+            }),
+        corroborate_z: env("LUMEN_LRA_CORROBORATE_Z").map_or(Opts::default().corroborate_z, |v| {
+            v.parse().expect("LUMEN_LRA_CORROBORATE_Z")
+        }),
+        min_rows_to_corroborate: env("LUMEN_LRA_CORROBORATE_ROWS")
+            .map_or(Opts::default().min_rows_to_corroborate, |v| {
+                v.parse().expect("LUMEN_LRA_CORROBORATE_ROWS")
+            }),
         ..Opts::default()
     };
     let started = std::time::Instant::now();
@@ -1130,6 +1162,27 @@ fn live_row_attribution_replay() {
         "LRA-JSON {}",
         serde_json::to_string(&s).expect("score json")
     );
+    if let Some(path) = env("LUMEN_LRA_EMBED_DUMP") {
+        // Each unit's voice and the reference cohort, so the founding step can be studied offline.
+        let units: Vec<_> = result
+            .units
+            .iter()
+            .map(|u| {
+                serde_json::json!({"start_ms": u.start_ms, "end_ms": u.end_ms,
+                    "voiced": u.observation.as_ref().map(|o| o.voiced),
+                    "embedding": u.observation.as_ref().map(|o| &o.embedding)})
+            })
+            .collect();
+        let cohort: Vec<&[f32]> =
+            super::super::reference_cohort::reference_cohort_for(embedder::EMBEDDING_MODEL_TAG)
+                .to_vec();
+        std::fs::write(
+            &path,
+            serde_json::to_vec(&serde_json::json!({"units": units, "cohort": cohort}))
+                .expect("embed dump json"),
+        )
+        .expect("write embed dump");
+    }
     if let Some(dump) = env("LUMEN_LRA_DUMP") {
         let rows_json: Vec<_> = rows
             .iter()
