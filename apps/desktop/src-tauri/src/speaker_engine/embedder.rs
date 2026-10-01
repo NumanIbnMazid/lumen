@@ -69,6 +69,25 @@ pub const MAX_EMBED_SAMPLES: usize = 192_000;
 /// against this constant.
 pub const EMBED_SILENCE_FLOOR_RMS: f32 = 0.0018;
 
+/// The level floor in force: [`EMBED_SILENCE_FLOOR_RMS`].
+#[cfg(not(test))]
+fn silence_floor() -> f32 {
+    EMBED_SILENCE_FLOOR_RMS
+}
+
+/// The level floor in force. A test build reads `LUMEN_EMBED_SILENCE_FLOOR`, so the replay legs
+/// can measure another floor without a rebuild (LUM-0312).
+#[cfg(test)]
+fn silence_floor() -> f32 {
+    static FLOOR: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *FLOOR.get_or_init(|| {
+        std::env::var("LUMEN_EMBED_SILENCE_FLOOR")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(EMBED_SILENCE_FLOOR_RMS)
+    })
+}
+
 /// Frame length, in samples @ 16 kHz, for [`has_speech_envelope`] (100 ms):
 /// long enough that a frame's RMS is a stable estimate, short enough to
 /// resolve the syllable-scale loudness changes real speech has.
@@ -290,7 +309,7 @@ impl SpeakerEmbedder {
             samples
         };
         let rms = (samples.iter().map(|s| s * s).sum::<f32>() / samples.len() as f32).sqrt();
-        if rms < EMBED_SILENCE_FLOOR_RMS {
+        if rms < silence_floor() {
             return Ok(None);
         }
         // LUM-0235: above the level floor is not the same claim as "someone
