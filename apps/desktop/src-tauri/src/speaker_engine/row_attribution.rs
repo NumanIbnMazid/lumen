@@ -2328,6 +2328,10 @@ mod reliability_tests;
 pub(crate) mod leftover_tests;
 
 #[cfg(test)]
+#[path = "row_attribution/lookalike_hide_tests.rs"]
+mod lookalike_hide_tests;
+
+#[cfg(test)]
 #[path = "row_attribution/saved_safety_tests.rs"]
 mod saved_safety_tests;
 
