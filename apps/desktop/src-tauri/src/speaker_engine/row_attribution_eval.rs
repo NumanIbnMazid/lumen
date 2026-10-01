@@ -430,6 +430,8 @@ fn row_anchored_attribution_replay() {
             .unwrap_or(d.neighbour_fill_gap_ms),
         library_separates: std::env::var("LUMEN_ROW_LIBRARY_SEPARATES")
             .map_or(d.library_separates, |v| v == "1"),
+        join_leftover_groups: std::env::var("LUMEN_ROW_JOIN_LEFTOVERS")
+            .map_or(d.join_leftover_groups, |v| v == "1"),
         heard_fill: std::env::var("LUMEN_ROW_HEARD_FILL").map_or(d.heard_fill, |v| {
             match v.as_str() {
                 "any" => super::row_attribution::HeardFill::Any,

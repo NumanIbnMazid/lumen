@@ -413,6 +413,9 @@ pub struct Opts {
     /// Let a decisive library match keep two voices apart. See
     /// [`decisive_profile`].
     pub library_separates: bool,
+    /// Let a row still unexplained after corroboration join the corroborated group it
+    /// decisively matches (LUM-0313). See stage 3c of [`attribute_observed_rows_cancellable`].
+    pub join_leftover_groups: bool,
 }
 
 impl Default for Opts {
@@ -437,6 +440,7 @@ impl Default for Opts {
             neighbour_fill_gap_ms: NEIGHBOUR_FILL_GAP_MS,
             heard_fill: HeardFill::MarginOnly,
             library_separates: true,
+            join_leftover_groups: false,
         }
     }
 }
@@ -1279,6 +1283,7 @@ fn attribute_observed_rows_cancellable(
     // meeting has not met yet. Offline this is honest in a way the online path
     // could never manage — every sighting is already in hand, so a first
     // sighting can be judged against its own later ones.
+    let first_corroborated = cluster_count;
     if residual.len() >= 2 {
         let residual_sim: Vec<Vec<f32>> = residual
             .iter()
@@ -1322,6 +1327,48 @@ fn attribute_observed_rows_cancellable(
         }
     }
     let _ = &weights;
+
+    // Corroboration links leftover rows to each other, row by row, so a short row whose own
+    // voice is noisy can miss its person's group even when that group's centroid, averaged
+    // over several rows, is clearly its best match. On one rendering of the speaker
+    // harness's dominant 24k VoIP meeting a 600 ms reply by a brief speaker cleared
+    // corroboration; on another it missed by a little and stayed unnamed, though its z
+    // against that speaker's group was 0.88 and it beat every other group by 1.20 (LUM-0313).
+    //
+    // So a row still unexplained here may join a corroborated group that is its best match
+    // at the corroboration bar and beats every other group, founded or corroborated, by the
+    // recognition margin. Only corroborated groups qualify: a founded group has already
+    // refused this row at the recognition bar, and the corroboration bar is not meant to
+    // choose between two established speakers.
+    if opts.join_leftover_groups {
+        for &k in &residual {
+            work.spend(0)?;
+            let index = observed[k].index;
+            if verdicts[index].cluster.is_some() {
+                continue;
+            }
+            let (best, runner) = best_two_z(
+                &centroids,
+                &centroid_stats,
+                &observed[k].embedding,
+                stats[k],
+            );
+            let Some((c, score)) = best else {
+                continue;
+            };
+            let margin = score - runner.map_or(f32::NEG_INFINITY, |(_, s)| s);
+            work.spend(rows.len())?;
+            if c >= first_corroborated
+                && score >= opts.corroborate_z
+                && margin >= opts.assign_z_margin
+                && row_can_join_cluster(rows, index, c, &verdicts, &corroborated)
+            {
+                verdicts[index].cluster = Some(c);
+                verdicts[index].score = score;
+                verdicts[index].reason = Reason::Corroborated;
+            }
+        }
+    }
 
     // An embedded row that reached no cluster is AMBIGUOUS, not silent. The
     // initial reason assumes no audio, which is true for rows that never
