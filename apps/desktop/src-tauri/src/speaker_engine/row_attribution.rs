@@ -75,7 +75,7 @@ mod linkage;
 #[path = "row_attribution/local_separation.rs"]
 mod local_separation;
 
-use linkage::average_linkage_matrix_cancellable;
+use linkage::{average_linkage_gated_cancellable, average_linkage_matrix_cancellable, Gate};
 
 /// Sample rate every input here is expected to be at. Callers resample first.
 pub const SAMPLE_RATE: usize = 16_000;
@@ -158,7 +158,36 @@ pub const FOUND_Z: f32 = 1.8;
 /// there. Only founding is gated this way. Recognition and corroboration are
 /// deliberately left on the normalised score alone, because that is where the
 /// scale problem actually bites.
+///
+/// Founding judges two groups on their average plain cosine
+/// ([`FOUND_GROUP_RAW_FLOOR`]); this per-pair floor still gates recalling a quiet
+/// speaker and corroborating a local speaker change, and founding when
+/// [`Opts::found_group_raw_floor`] is off.
 pub const FOUND_RAW_FLOOR: f32 = 0.45;
+
+/// The plain cosine two groups of founding rows must reach ON AVERAGE, over every pair of
+/// their rows, before they may be one person (LUM-0311).
+///
+/// The per-pair [`FOUND_RAW_FLOOR`] made founding a complete linkage on the plain cosine:
+/// one pair under it kept two groups apart for good. Over a whole meeting a person's groups
+/// hold hundreds of pairs, and one noisy or talked-over line is enough — replayed on three
+/// whole public AMI meetings (17–22 min, four people each), one person ended in six or more
+/// groups and the meetings showed 13–31 speakers. There the normalised score does not
+/// separate people at all (different people's groups score z 5–8: the far-field mix sits far
+/// from the clean reference cohort), so the plain cosine is what does.
+///
+/// On the whole meetings one person's split groups average 0.60–0.63, two people 0.53 or
+/// less; the held-out look-alike pair averages 0.49–0.53. Swept on every replay leg (separations
+/// on, nobody enrolled): 0.55 raised final accuracy on the whole meetings (Soniox-like lines
+/// 59.3% → 64.8%, a speaker's own turns 52.1% → 56.4%), the AMI two-minute legs
+/// (72.4% → 73.3%) and the look-alike legs (89.5% → 91.1%, first name shown right 75.6% →
+/// 84.5%), and left the LibriSpeech shapes, the twenty readers and the composed meetings
+/// unchanged. 0.45–0.50 merge the look-alikes (79.9–87.9%); 0.60 splits real people again.
+///
+/// It cuts both ways. For two single rows the average is their own cosine, so small groups
+/// need 0.55 where the per-pair rule let them join at 0.45, and a row only moderately like
+/// its person can stand alone.
+pub const FOUND_GROUP_RAW_FLOOR: f32 = 0.55;
 
 /// How well a row too short to found must match an established centroid before
 /// it is recognised as that speaker.
@@ -356,6 +385,9 @@ impl Reason {
 pub struct Opts {
     pub found_z: f32,
     pub found_raw_floor: f32,
+    /// The plain cosine two founding groups must reach on average ([`FOUND_GROUP_RAW_FLOOR`]).
+    /// `None` restores the per-pair [`Opts::found_raw_floor`] for founding.
+    pub found_group_raw_floor: Option<f32>,
     pub assign_z: f32,
     pub assign_z_margin: f32,
     pub corroborate_z: f32,
@@ -388,6 +420,7 @@ impl Default for Opts {
         Self {
             found_z: FOUND_Z,
             found_raw_floor: FOUND_RAW_FLOOR,
+            found_group_raw_floor: Some(FOUND_GROUP_RAW_FLOOR),
             assign_z: ASSIGN_Z,
             assign_z_margin: ASSIGN_Z_MARGIN,
             corroborate_z: CORROBORATE_Z,
@@ -1079,19 +1112,21 @@ fn attribute_observed_rows_cancellable(
         founders
     };
 
-    // The conjunction: a pair may only merge where the normalised score clears
-    // `found_z` AND the plain cosine is at least plausible. Encoded by pushing
-    // implausible pairs to negative infinity so average linkage cannot average
-    // its way past one — a group carrying a single impossible pair is held back
-    // by it, which is the intent.
+    // The conjunction: two groups may only merge where the normalised score clears
+    // `found_z` AND the plain cosine is plausible — on average over the two groups'
+    // rows ([`FOUND_GROUP_RAW_FLOOR`], the linkage's gate). With the group floor off,
+    // implausible pairs are pushed to negative infinity instead, so a group carrying a
+    // single such pair is held back by it for good.
     let mut founder_sim = Vec::with_capacity(founder_set.len());
+    let mut founder_raw = Vec::new();
     for &a in &founder_set {
         work.spend(founder_set.len())?;
         founder_sim.push(
             founder_set
                 .iter()
                 .map(|&b| {
-                    if a != b
+                    if opts.found_group_raw_floor.is_none()
+                        && a != b
                         && cosine(&observed[a].embedding, &observed[b].embedding)
                             < opts.found_raw_floor
                     {
@@ -1102,14 +1137,21 @@ fn attribute_observed_rows_cancellable(
                 })
                 .collect(),
         );
+        if opts.found_group_raw_floor.is_some() {
+            founder_raw.push(founder_set.iter().map(|&b| raw[a][b]).collect::<Vec<f32>>());
+        }
     }
-    let founder_labels = average_linkage_matrix_cancellable(
+    let founder_labels = average_linkage_gated_cancellable(
         &founder_sim,
         opts.found_z,
         |i, j| {
             cannot_link(founder_set[i], founder_set[j])
                 || voices_differ(founder_set[i], founder_set[j])
         },
+        opts.found_group_raw_floor.map(|floor| Gate {
+            matrix: &founder_raw,
+            floor,
+        }),
         &mut work,
     )?;
     let mut cluster_count = founder_labels.iter().copied().max().map_or(0, |m| m + 1);
@@ -2139,3 +2181,7 @@ mod library_cohort_tests;
 #[cfg(test)]
 #[path = "row_attribution/linkage_tests.rs"]
 mod linkage_tests;
+
+#[cfg(test)]
+#[path = "row_attribution/founding_floor_tests.rs"]
+mod founding_floor_tests;

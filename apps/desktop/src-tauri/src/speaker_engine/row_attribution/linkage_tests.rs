@@ -14,6 +14,18 @@ fn reference(
     cannot_link: impl Fn(usize, usize) -> bool,
     work: &mut AttributionWork<'_>,
 ) -> Result<Vec<usize>, String> {
+    reference_gated(sim, threshold, cannot_link, None, work)
+}
+
+/// The same, where a pair of groups may merge only while the average of the gate over their
+/// rows reaches its floor (LUM-0311): summed by the definition, member by member.
+fn reference_gated(
+    sim: &[Vec<f32>],
+    threshold: f32,
+    cannot_link: impl Fn(usize, usize) -> bool,
+    gate: Option<Gate<'_>>,
+    work: &mut AttributionWork<'_>,
+) -> Result<Vec<usize>, String> {
     let n = sim.len();
     if n == 0 {
         return Ok(Vec::new());
@@ -48,6 +60,22 @@ fn reference(
                     .any(|&i| members[b].iter().any(|&j| blocked[i][j]))
                 {
                     continue;
+                }
+                if let Some(gate) = gate {
+                    let units: Option<i64> = members[a]
+                        .iter()
+                        .flat_map(|&i| members[b].iter().map(move |&j| (i, j)))
+                        .map(|(i, j)| linkage::gate_units(gate.matrix[i][j]))
+                        .sum();
+                    let floor = if gate.floor.is_nan() {
+                        i64::MAX
+                    } else {
+                        linkage::gate_units(gate.floor).unwrap()
+                    };
+                    let size = (members[a].len() * members[b].len()) as i64;
+                    if units.is_none_or(|units| units < floor.saturating_mul(size)) {
+                        continue;
+                    }
                 }
                 let mut acc = 0.0f32;
                 for &i in &members[a] {
@@ -132,6 +160,21 @@ struct Case {
     sim: Vec<Vec<f32>>,
     cannot: Vec<Vec<bool>>,
     threshold: f32,
+}
+
+/// A gate for a case: plain-cosine-shaped scores, now and then a value that is not a
+/// number or is infinite, and a floor from a palette that includes the edges.
+fn gate_for(rng: &mut Rng, n: usize) -> (Vec<Vec<f32>>, f32) {
+    let symmetric = rng.chance(0.75);
+    let matrix = matrix(n, symmetric, |_, _| {
+        if rng.chance(0.02) {
+            rng.pick(&[f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 3.0e38])
+        } else {
+            rng.unit() * 1.6 - 0.6
+        }
+    });
+    let floor = rng.pick(&[0.45, 0.55, 0.6, 0.0, -1.0, f32::NEG_INFINITY, f32::NAN, 1.0]);
+    (matrix, floor)
 }
 
 type Draw = fn(&mut Rng) -> Case;
@@ -314,8 +357,91 @@ fn decisions_match_the_reference_on_every_kind_of_input() {
                 case.sim.len(),
                 case.threshold
             );
+            let (matrix, floor) = gate_for(&mut rng, case.sim.len());
+            let gate = Some(Gate {
+                matrix: &matrix,
+                floor,
+            });
+            let want = reference_gated(&case.sim, case.threshold, cannot, gate, &mut unlimited());
+            let got = average_linkage_gated_cancellable(
+                &case.sim,
+                case.threshold,
+                cannot,
+                gate,
+                &mut AttributionWork::new(&never),
+            );
+            assert_eq!(
+                got,
+                want,
+                "{kind} case {index} with a gate: n={} threshold={} floor={floor}",
+                case.sim.len(),
+                case.threshold
+            );
         }
     }
+}
+
+/// One voice in two groups, and one poor pair between them: the founding step's `-inf`
+/// kept them apart for good; the gate, judging the whole block, joins them (LUM-0311).
+#[test]
+fn one_poor_pair_keeps_two_groups_apart_only_without_the_gate() {
+    // Rows 0-2 and 3-5 are one voice; rows 0 and 5 sound unlike each other.
+    let n = 6;
+    let raw = matrix(n, true, |i, j| {
+        if (i, j) == (0, 5) || (i, j) == (5, 0) {
+            0.3
+        } else {
+            0.7
+        }
+    });
+    let sim = matrix(n, true, |i, j| if (i < 3) == (j < 3) { 4.0 } else { 3.0 });
+    let veto = matrix(n, true, |i, j| {
+        if raw[i][j] < FOUND_RAW_FLOOR {
+            f32::NEG_INFINITY
+        } else {
+            sim[i][j]
+        }
+    });
+    let apart =
+        average_linkage_matrix_cancellable(&veto, FOUND_Z, |_, _| false, &mut unlimited()).unwrap();
+    assert_ne!(
+        apart[0], apart[5],
+        "one pair under the floor bars the merge for good"
+    );
+    let gate = Some(Gate {
+        matrix: &raw,
+        floor: 0.55,
+    });
+    let joined =
+        average_linkage_gated_cancellable(&sim, FOUND_Z, |_, _| false, gate, &mut unlimited())
+            .unwrap();
+    assert!(joined.iter().all(|&label| label == joined[0]), "{joined:?}");
+}
+
+/// Two voices whose rows score alike once normalised but whose plain cosine stays under the
+/// floor on average stay two groups under the gate, however high the normalised score —
+/// even with one pair between them above it.
+#[test]
+fn groups_under_the_gate_floor_on_average_stay_apart() {
+    let n = 6;
+    let raw = matrix(n, true, |i, j| {
+        if (i < 3) == (j < 3) {
+            0.8
+        } else if (i, j) == (2, 3) || (i, j) == (3, 2) {
+            0.7
+        } else {
+            0.5
+        }
+    });
+    let sim = matrix(n, true, |i, j| if (i < 3) == (j < 3) { 9.5 } else { 9.0 });
+    let gate = Some(Gate {
+        matrix: &raw,
+        floor: 0.55,
+    });
+    let labels =
+        average_linkage_gated_cancellable(&sim, FOUND_Z, |_, _| false, gate, &mut unlimited())
+            .unwrap();
+    assert_eq!(labels, vec![0, 0, 0, 1, 1, 1]);
 }
 
 #[test]
