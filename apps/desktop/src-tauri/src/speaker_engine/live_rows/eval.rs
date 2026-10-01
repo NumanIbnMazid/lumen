@@ -1034,6 +1034,12 @@ fn live_row_attribution_replay() {
     let opts = Opts {
         library_separates: env("LUMEN_LRA_LIBRARY_SEPARATES")
             .map_or(Opts::default().library_separates, |v| v == "1"),
+        quiet_floor: env("LUMEN_LRA_QUIET_FLOOR")
+            .map(|v| v.parse().expect("LUMEN_LRA_QUIET_FLOOR"))
+            .or(Opts::default().quiet_floor),
+        quiet_assign_z: env("LUMEN_LRA_QUIET_Z").map_or(Opts::default().quiet_assign_z, |v| {
+            v.parse().expect("LUMEN_LRA_QUIET_Z")
+        }),
         library_similarity: env("LUMEN_LRA_LIBRARY_SIM")
             .map_or(Opts::default().library_similarity, |v| {
                 v.parse().expect("LUMEN_LRA_LIBRARY_SIM")

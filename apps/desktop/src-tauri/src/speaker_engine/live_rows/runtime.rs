@@ -885,6 +885,7 @@ mod tests {
                 Some(row_attribution::RowObservation {
                     embedding: voice(cosine),
                     voiced: 48_000,
+                    quiet: false,
                 }),
             );
         }

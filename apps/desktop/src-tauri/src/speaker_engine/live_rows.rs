@@ -1285,6 +1285,7 @@ mod tests {
         let good = RowObservation {
             embedding: vec![0.6, 0.8],
             voiced: 48_000,
+            quiet: false,
         };
         a.observe_unit(u, Some(good.clone()));
         for bad in [
@@ -1298,6 +1299,7 @@ mod tests {
                 Some(RowObservation {
                     embedding: bad,
                     voiced: 48_000,
+                    quiet: false,
                 }),
             );
             assert_eq!(a.units()[u].observation.as_ref(), Some(&good));
@@ -1418,6 +1420,7 @@ mod tests {
                 Some(RowObservation {
                     embedding: voice.to_vec(),
                     voiced: 48_000,
+                    quiet: false,
                 }),
             );
         }
@@ -1678,6 +1681,7 @@ mod tests {
             Some(RowObservation {
                 embedding: vec![1.0, 0.0],
                 voiced: 16_000,
+                quiet: false,
             }),
         );
         a.observe_unit(
@@ -1685,6 +1689,7 @@ mod tests {
             Some(RowObservation {
                 embedding: vec![0.0, 2.0],
                 voiced: 16_000,
+                quiet: false,
             }),
         );
         let mut mint = minter();
@@ -1751,6 +1756,7 @@ mod tests {
                 Some(RowObservation {
                     embedding: embedding(&mut state, Some(&voice)),
                     voiced: 48_000,
+                    quiet: false,
                 }),
             );
             a.close_unit(u);
@@ -1787,6 +1793,7 @@ mod tests {
         let first = RowObservation {
             embedding: vec![1.0],
             voiced: 16_000,
+            quiet: false,
         };
         a.observe_unit(u, Some(first.clone()));
         a.extend_unit(u, 900);
@@ -1802,6 +1809,7 @@ mod tests {
         let grown = RowObservation {
             embedding: vec![0.5],
             voiced: 32_000,
+            quiet: false,
         };
         a.observe_unit(u, Some(grown.clone()));
         assert_eq!(a.units()[u].observation.as_ref(), Some(&grown));

@@ -413,6 +413,12 @@ pub struct Opts {
     /// Let a decisive library match keep two voices apart. See
     /// [`decisive_profile`].
     pub library_separates: bool,
+    /// A lower level floor for quiet rows (LUM-0312): a row the embedder refuses only for its
+    /// level, but hears at this floor, may be recognised into a founded group at
+    /// [`Opts::quiet_assign_z`], after every other step. `None` hears no quiet row.
+    pub quiet_floor: Option<f32>,
+    /// The bar a quiet row's normalised score against a founded group must reach.
+    pub quiet_assign_z: f32,
 }
 
 impl Default for Opts {
@@ -437,6 +443,8 @@ impl Default for Opts {
             neighbour_fill_gap_ms: NEIGHBOUR_FILL_GAP_MS,
             heard_fill: HeardFill::MarginOnly,
             library_separates: true,
+            quiet_floor: None,
+            quiet_assign_z: 2.0,
         }
     }
 }
@@ -791,6 +799,9 @@ pub struct RowObservation {
     pub embedding: Vec<f32>,
     /// Samples the embedding was computed from.
     pub voiced: usize,
+    /// Heard only at [`Opts::quiet_floor`]: the row takes no part in any step but the last
+    /// (see [`recognise_quiet_rows`]).
+    pub quiet: bool,
 }
 
 /// Observe one row's samples exactly as the pass observes a row: the same
@@ -810,7 +821,21 @@ pub fn observe_row_samples(
         Ok(Some(embedding)) if super::is_usable_embedding(&embedding) => Some(RowObservation {
             embedding,
             voiced: samples.len(),
+            quiet: false,
         }),
+        Ok(None) => {
+            let floor = opts.quiet_floor?;
+            match embedder.embed_samples_16k_at(samples, opts.min_voiced_samples, floor) {
+                Ok(Some(embedding)) if super::is_usable_embedding(&embedding) => {
+                    Some(RowObservation {
+                        embedding,
+                        voiced: samples.len(),
+                        quiet: true,
+                    })
+                }
+                _ => None,
+            }
+        }
         _ => None,
     }
 }
@@ -851,14 +876,155 @@ pub fn attribute_observations(
         .iter()
         .enumerate()
         .filter_map(|(index, o)| {
-            o.as_ref().map(|o| Observed {
+            o.as_ref().filter(|o| !o.quiet).map(|o| Observed {
                 index,
                 embedding: o.embedding.clone(),
                 voiced: o.voiced,
             })
         })
         .collect();
-    attribute_observed_rows_cancellable(rows, library, opts, &observed, separations, cancelled)
+    let mut verdicts = attribute_observed_rows_cancellable(
+        rows,
+        library,
+        opts,
+        &observed,
+        separations,
+        cancelled,
+    )?;
+    let quiet: Vec<(usize, &[f32])> = observations
+        .iter()
+        .enumerate()
+        .filter_map(|(index, o)| {
+            o.as_ref()
+                .filter(|o| o.quiet)
+                .map(|o| (index, o.embedding.as_slice()))
+        })
+        .collect();
+    if !quiet.is_empty() {
+        recognise_quiet_rows(
+            &mut verdicts,
+            rows,
+            library.profiles,
+            opts,
+            &observed,
+            &quiet,
+            separations,
+        );
+    }
+    Ok(verdicts)
+}
+
+/// The last step for rows heard only at [`Opts::quiet_floor`] (LUM-0312). On a quiet far-field
+/// meeting their voices are not reliable: let through every step, about a third of the speech
+/// they carried became right and the rest wrong. So every other step runs exactly as if they
+/// had not been heard, and only then may a quiet row that is still unowned join a founded group
+/// (one whose rows were long enough to found it), when that group is its best match at
+/// [`Opts::quiet_assign_z`], beats every other group by the recognition margin, holds no row
+/// it overlaps or is separated from, and the library does not name the row as someone else.
+fn recognise_quiet_rows(
+    verdicts: &mut [RowVerdict],
+    rows: &[AttributionRow],
+    profiles: &[LibraryProfile],
+    opts: Opts,
+    heard: &[Observed],
+    quiet: &[(usize, &[f32])],
+    separations: &[(usize, usize)],
+) {
+    let cohort =
+        super::reference_cohort::reference_cohort_for(super::embedder::EMBEDDING_MODEL_TAG);
+    // Each group's centroid: its founding rows' when it has them, as recognition uses.
+    let mut groups: BTreeMap<usize, (Vec<f32>, Vec<f32>, Option<String>)> = BTreeMap::new();
+    for o in heard {
+        let Some(c) = verdicts[o.index].cluster else {
+            continue;
+        };
+        let dims = o.embedding.len();
+        let entry = groups
+            .entry(c)
+            .or_insert_with(|| (vec![0.0; dims], vec![0.0; dims], None));
+        let w = o.voiced as f32;
+        for (acc, x) in entry.0.iter_mut().zip(&o.embedding) {
+            *acc += x * w;
+        }
+        if verdicts[o.index].reason == Reason::Founded {
+            for (acc, x) in entry.1.iter_mut().zip(&o.embedding) {
+                *acc += x * w;
+            }
+            if entry.2.is_none() {
+                entry.2 = verdicts[o.index].speaker.clone();
+            }
+        }
+    }
+    let scored: Vec<(usize, bool, Vec<f32>, (f32, f32), Option<String>)> = groups
+        .into_iter()
+        .map(|(c, (mut all, mut founders, name))| {
+            let founded = founders.iter().any(|x| *x != 0.0);
+            let mut centroid = if founded {
+                normalise(&mut founders);
+                founders
+            } else {
+                normalise(&mut all);
+                all
+            };
+            normalise(&mut centroid);
+            let stats = cohort_stats(&centroid, cohort, COHORT_TOP_N);
+            (c, founded, centroid, stats, name)
+        })
+        .collect();
+    let person = duplicate_profile_groups(profiles);
+    let person_of = |id: &str| {
+        profiles
+            .iter()
+            .position(|(pid, _)| pid == id)
+            .map(|p| person[p])
+    };
+    for &(index, embedding) in quiet {
+        if verdicts[index].cluster.is_some() || verdicts[index].reason == Reason::Locked {
+            continue;
+        }
+        let row_stats = cohort_stats(embedding, cohort, COHORT_TOP_N);
+        let mut best: Option<(usize, f32)> = None;
+        let mut runner = f32::NEG_INFINITY;
+        for (k, (_, _, centroid, stats, _)) in scored.iter().enumerate() {
+            let z = asnorm(cosine(centroid, embedding), row_stats, *stats);
+            match best {
+                Some((_, b)) if z <= b => runner = runner.max(z),
+                _ => {
+                    if let Some((_, b)) = best {
+                        runner = runner.max(b);
+                    }
+                    best = Some((k, z));
+                }
+            }
+        }
+        let Some((k, z)) = best else {
+            continue;
+        };
+        let (c, founded, _, _, name) = &scored[k];
+        if !founded || z < opts.quiet_assign_z || z - runner < opts.assign_z_margin {
+            continue;
+        }
+        let separated = verdicts.iter().enumerate().any(|(other, v)| {
+            v.cluster == Some(*c)
+                && (rows_overlap(&rows[index], &rows[other])
+                    || separations.contains(&(index, other))
+                    || separations.contains(&(other, index)))
+        });
+        if separated {
+            continue;
+        }
+        if opts.library_separates && !profiles.is_empty() {
+            let voice = decisive_profile(embedding, profiles, opts).map(|p| person[p]);
+            let group = name.as_deref().and_then(person_of);
+            if voice.is_some() && group.is_some() && voice != group {
+                continue;
+            }
+        }
+        verdicts[index].cluster = Some(*c);
+        verdicts[index].speaker = name.clone();
+        verdicts[index].score = z;
+        verdicts[index].reason = Reason::Recognised;
+    }
 }
 
 #[cfg(test)]

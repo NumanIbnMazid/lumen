@@ -418,6 +418,11 @@ fn row_anchored_attribution_replay() {
             .unwrap_or(d.neighbour_fill_gap_ms),
         library_separates: std::env::var("LUMEN_ROW_LIBRARY_SEPARATES")
             .map_or(d.library_separates, |v| v == "1"),
+        quiet_floor: std::env::var("LUMEN_ROW_QUIET_FLOOR")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .or(d.quiet_floor),
+        quiet_assign_z: env_f32("LUMEN_ROW_QUIET_Z", d.quiet_assign_z),
         heard_fill: std::env::var("LUMEN_ROW_HEARD_FILL").map_or(d.heard_fill, |v| {
             match v.as_str() {
                 "any" => super::row_attribution::HeardFill::Any,

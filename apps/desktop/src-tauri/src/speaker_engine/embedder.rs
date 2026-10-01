@@ -300,6 +300,18 @@ impl SpeakerEmbedder {
         samples: &[f32],
         min_samples: usize,
     ) -> Result<Option<Vec<f32>>, String> {
+        self.embed_samples_16k_at(samples, min_samples, silence_floor())
+    }
+
+    /// [`Self::embed_samples_16k`] with the level floor supplied by the caller. Only row
+    /// attribution's quiet rows use a lower one, and only to be recognised into a group the
+    /// meeting has already established (LUM-0312); every other guard is unchanged.
+    pub fn embed_samples_16k_at(
+        &self,
+        samples: &[f32],
+        min_samples: usize,
+        level_floor: f32,
+    ) -> Result<Option<Vec<f32>>, String> {
         if samples.len() < min_samples {
             return Ok(None);
         }
@@ -309,7 +321,7 @@ impl SpeakerEmbedder {
             samples
         };
         let rms = (samples.iter().map(|s| s * s).sum::<f32>() / samples.len() as f32).sqrt();
-        if rms < silence_floor() {
+        if rms < level_floor {
             return Ok(None);
         }
         // LUM-0235: above the level floor is not the same claim as "someone
