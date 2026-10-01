@@ -1,6 +1,6 @@
 # LUM-0312 — Quiet speech is still heard and named
 
-**Status:** In Progress
+**Status:** Deferred
 **Issue:** #475
 **Created:** 2026-10-01
 **Updated:** 2026-10-01
@@ -110,3 +110,34 @@ become wrong, groups rise by two or three, and the live display changes names ab
 whole-meeting run is worse on wrong names at every lower floor, so a lower level floor on its own
 does not meet the bar this work is held to (no leg may lose accuracy or gain wrong names). The other
 families do not move because their audio is louder than every floor tried.
+
+2026-10-01 — Step 3, "recognise only" (the owner's choice), and the decision: Deferred.
+
+- **The change tried** (branch `fix/lum-0312-quiet-speech-is-heard`, pushed for reference, not merged):
+  a row refused only for its level is heard at a lower floor (0.0005) but takes part in no step at
+  all; every other step runs exactly as today, and only then may such a row join a group founded
+  from long rows, at a stricter bar, when that group beats every other by the recognition margin,
+  holds no row it overlaps, and the library does not name the row as someone else. Measured on the
+  same 72 replay runs; with it off, the result equals today's on every field.
+
+  | Bar for a quiet row | Whole meetings: speech under the right person | Unnamed | Final wrong | Live wrong | Name changes | Other families |
+  | --- | --- | --- | --- | --- | --- | --- |
+  | today (not heard) | 64.8% / 56.4% | 8.2% / 7.6% | 27.0% / 36.0% | 26.9% / 34.0% | 112 / 271 | — |
+  | z 2.0 | 68.6% / 59.3% | 3.6% / 3.9% | 27.9% / 36.8% | 27.9% / 34.9% | 146 / 321 | identical |
+  | z 3.0 | 68.6% / 59.3% | 3.6% / 3.9% | 27.8% / 36.8% | 27.9% / 34.9% | 143 / 319 | identical |
+  | z 4.0 | 68.6% / 59.3% | 3.7% / 4.0% | 27.8% / 36.7% | 27.8% / 34.8% | 139 / 314 | identical |
+
+  (Stamped lines / own turns.) No new groups at any bar.
+- **What it shows.** Recognising only into established groups is far more precise than lowering the
+  floor: about 3.4 points of speech become right for 0.85 that become wrong (a lower floor alone:
+  about 2 right for 3.5 wrong). But every bar still adds wrong names on the whole meetings, nearly
+  all on the quiet TS3004a meeting (final wrong +2 to +3 points per run), and doubling the bar from
+  2.0 to 4.0 barely changes it: for audio this quiet the voice score is as confident when it is
+  wrong as when it is right, so no bar separates the two.
+- **Decision: Deferred**, by the owner's rule for this work (ship only if no replay leg loses
+  accuracy or gains wrong names; otherwise defer with the evidence). Quiet lines keep reading
+  "Unknown speaker", which stays honest when the voice cannot be trusted.
+- **Reconsider when** either the voice model can judge quiet far-field speech reliably (for
+  example after a level-normalised or denoised front end, measured the same way), or the owner
+  decides that about four more right names for each additional wrong one is worth it on quiet
+  meetings.
