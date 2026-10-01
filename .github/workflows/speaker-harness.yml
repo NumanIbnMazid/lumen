@@ -12,6 +12,11 @@ name: Speaker harness
 
 on:
   workflow_dispatch:
+    inputs:
+      render_voip:
+        description: Score freshly rendered VoIP meetings instead of the pinned ones (to make new pins, LUM-0313)
+        type: boolean
+        default: false
   schedule:
     - cron: '17 4 * * 1' # Mondays 04:17 UTC
   pull_request:
@@ -51,6 +56,8 @@ jobs:
           key: speaker-harness-assets-v1
       - name: Run the speaker harness
         run: bash scripts/speaker-harness.sh
+        env:
+          HARNESS_RENDER_VOIP: ${{ inputs.render_voip && '1' || '0' }}
       - name: Upload gate logs
         if: always()
         uses: actions/upload-artifact@v4

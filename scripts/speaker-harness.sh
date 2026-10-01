@@ -806,12 +806,30 @@ if [ "$LEG" = "all" ] || [ "$LEG" = "rows" ]; then
         LUMEN_MEETING_FIXTURE_ONLY=1 \
         bash "$ROOT/scripts/der-meeting-turn-benchmark.sh" >> "$LOG" 2>&1
     fi
-    # The VoIP shapes are encoded with this machine's own Opus build, so two
-    # platforms can score different audio (LUM-0313). Record exactly what was
-    # scored, and keep it for the CI artifact.
-    local slug
+    # Encoding the VoIP shapes here would use this machine's own Opus build, and
+    # two encoder versions make two different recordings, so hosted Linux and
+    # macOS scored different audio and disagreed (LUM-0313). Those shapes score
+    # the pinned rendering instead; the layout and its truth still come from the
+    # build above, which is the same everywhere. HARNESS_RENDER_VOIP=1 scores a
+    # fresh rendering, to make new pins. Record exactly what was scored, and keep
+    # it for the CI artifact.
+    local slug pinned pins="$ROOT/fixtures/audio/harness-voip"
     slug="$(printf '%s' "$label" | tr ' ' '-')"
-    echo "== rendered audio [$label]: sha256 $(sha256 "$ROWS_DIR/meeting.wav")" >> "$LOG"
+    pinned="$pins/$(printf '%s' "$slug" | tr '[:upper:]' '[:lower:]').flac"
+    if [ -f "$pinned" ] && [ "${HARNESS_RENDER_VOIP:-0}" != 1 ]; then
+      local want got
+      want="$(awk -F'\t' -v f="$(basename "$pinned")" '$1 == f { print $3 }' "$pins/manifest.tsv")"
+      ffmpeg -loglevel error -y -i "$pinned" -c:a pcm_s16le "$ROWS_DIR/meeting.wav"
+      ffmpeg -loglevel error -y -i "$ROWS_DIR/meeting.wav" -f s16le -c:a pcm_s16le "$ROWS_DIR/meeting.s16le"
+      got="$(sha256 "$ROWS_DIR/meeting.s16le")"
+      if [ -z "$want" ] || [ "$got" != "$want" ]; then
+        echo "!! pinned audio $(basename "$pinned") decodes to sha256 $got, manifest says ${want:-nothing}"
+        exit 1
+      fi
+      echo "== rendered audio [$label]: pinned $(basename "$pinned"), pcm sha256 $got" >> "$LOG"
+    else
+      echo "== rendered audio [$label]: sha256 $(sha256 "$ROWS_DIR/meeting.wav")" >> "$LOG"
+    fi
     cp "$ROWS_DIR/meeting.wav" "$OUT/row-$slug.wav"
     # The vendor's rows are the fixture's own turns: this leg measures WHO, and
     # feeding it boundaries it did not derive is what keeps that separate from
