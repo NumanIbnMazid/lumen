@@ -90,3 +90,23 @@ variation among heard lines is 0.20, against the bar of 0.15), so every refused 
 level alone. The committed LibriSpeech readers keep a variation of at least 0.57 at any gain (the
 measure does not depend on loudness), and fall under the level floor from about -26 dB (3 of 20
 readers at gain 0.05) to almost all at -34 dB (19 of 20 at gain 0.02).
+
+2026-10-01 — Step 2, a lower level floor measured on every replay leg (72 runs per floor: AMI two
+minutes on four services, the look-alike legs, the 16 composed meetings, the LibriSpeech shapes and
+twenty readers, and the three whole public AMI meetings in two line shapes; separations on, nobody
+enrolled). Averages per run, the two whole-meeting line shapes as stamped / own turns:
+
+| Level floor | Other families | Whole meetings: speech under the right person | Unnamed | Final wrong | Live wrong | Name changes |
+| --- | --- | --- | --- | --- | --- | --- |
+| 0.0018 (today) | — | 64.8% / 56.4% | 8.2% / 7.6% | 27.0% / 36.0% | 26.9% / 34.0% | 112 / 271 |
+| 0.0009 | identical | 66.9% / 58.3% | 2.6% / 2.0% | 30.4% / 39.7% | 32.3% / 39.7% | 214 / 409 |
+| 0.0005 | identical | 67.2% / 58.5% | 2.0% / 1.4% | 30.8% / 40.1% | 32.6% / 39.9% | 221 / 413 |
+| 0.0003 | identical | 67.2% / 58.5% | 2.0% / 1.4% | 30.8% / 40.1% | 32.6% / 39.9% | 222 / 413 |
+
+The quiet lines are heard, but on the quiet far-field meeting their voices are not reliable: of
+about six points of speech that stops being unnamed, roughly two become right and three to four
+become wrong, groups rise by two or three, and the live display changes names about twice as often
+(TS3004a carries nearly all of it; for example one cut's final wrong share 24.0% → 39.6%). Every
+whole-meeting run is worse on wrong names at every lower floor, so a lower level floor on its own
+does not meet the bar this work is held to (no leg may lose accuracy or gain wrong names). The other
+families do not move because their audio is louder than every floor tried.
