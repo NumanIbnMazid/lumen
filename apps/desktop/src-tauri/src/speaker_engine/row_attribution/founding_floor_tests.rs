@@ -38,9 +38,10 @@ fn decide(angles: [f32; 6], opts: Opts) -> Vec<RowVerdict> {
     attribute_observed_rows(&rows, &[], opts, &observed)
 }
 
-fn group_floor(floor: f32) -> Opts {
+/// Founding as it was before LUM-0311: every pair of rows must clear the plain-cosine floor.
+fn per_pair() -> Opts {
     Opts {
-        found_group_raw_floor: Some(floor),
+        found_group_raw_floor: None,
         ..Opts::default()
     }
 }
@@ -51,12 +52,12 @@ fn one_row_unlike_one_other_no_longer_splits_a_person() {
     // under the 0.45 floor) though close to rows 3-4. Between the two halves the plain
     // cosine averages 0.66.
     let angles = [0.0, 0.0, 10.0, 40.0, 40.0, 70.0];
-    let per_pair = decide(angles, Opts::default());
+    let before = decide(angles, per_pair());
     assert_ne!(
-        per_pair[0].cluster, per_pair[5].cluster,
+        before[0].cluster, before[5].cluster,
         "under the per-pair floor rows 0 and 5 can never share a group"
     );
-    let grouped = decide(angles, group_floor(0.55));
+    let grouped = decide(angles, Opts::default());
     assert!(grouped[0].cluster.is_some());
     assert!(
         grouped.iter().all(|v| v.cluster == grouped[0].cluster),
@@ -71,9 +72,9 @@ fn two_people_only_moderately_alike_stay_two_groups() {
     // above the per-pair floor, so today's rule merges them; on average they are under
     // the group floor and stay apart.
     let angles = [0.0, 0.0, 0.0, 60.0, 60.0, 60.0];
-    let per_pair = decide(angles, Opts::default());
-    assert!(per_pair.iter().all(|v| v.cluster == per_pair[0].cluster));
-    let grouped = decide(angles, group_floor(0.55));
+    let before = decide(angles, per_pair());
+    assert!(before.iter().all(|v| v.cluster == before[0].cluster));
+    let grouped = decide(angles, Opts::default());
     assert_eq!(grouped[0].cluster, grouped[2].cluster);
     assert_eq!(grouped[3].cluster, grouped[5].cluster);
     assert_ne!(grouped[0].cluster, grouped[3].cluster);
