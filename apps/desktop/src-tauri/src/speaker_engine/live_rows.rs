@@ -672,6 +672,17 @@ impl LiveRowAttributor {
                 .units
                 .iter()
                 .all(|&(u, _)| units[u].observation.is_some());
+            // A live pass that leaves the row unnamed only because its small group sounds
+            // like an established speaker (LUM-0311) has not learned that the row is
+            // nobody's. What the row shows stays until the final pass, so a line does not
+            // blink between a speaker and unnamed as small groups form and dissolve.
+            let resembles_known = !final_pass
+                && cluster.is_none()
+                && row.units.iter().any(|&(u, _)| {
+                    verdicts
+                        .get(u)
+                        .is_some_and(|v| v.reason == Reason::ResemblesKnown)
+                });
             let settle = Settle {
                 candidate,
                 absorbed_into: absorbed,
@@ -679,7 +690,7 @@ impl LiveRowAttributor {
                 mature,
                 age_ms: now_ms.saturating_sub(row.committed_ms),
                 final_pass,
-                heard,
+                heard: heard && !resembles_known,
                 rules,
             };
             if settle_row(&mut row.display, settle) {

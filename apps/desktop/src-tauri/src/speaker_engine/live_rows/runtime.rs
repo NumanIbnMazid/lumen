@@ -966,6 +966,73 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_shown_line_keeps_its_speaker_until_stop_when_its_small_group_sounds_like_another() {
+        // LUM-0311: two lines heard before anyone else show a speaker of their own. Once a
+        // speaker they sound like has said more, their small group is left unnamed as a
+        // look-alike. While the meeting runs a line already showing a speaker keeps it, so it
+        // does not blink; the final pass at Stop leaves it unnamed.
+        let voice = |degrees: f32| {
+            let mut v = vec![0.0; 256];
+            v[0] = degrees.to_radians().cos();
+            v[1] = degrees.to_radians().sin();
+            v
+        };
+        let mut s = Session {
+            attributor: LiveRowAttributor::new(Opts {
+                hide_lookalike_z: Some(8.0),
+                ..Opts::default()
+            }),
+            ..Session::default()
+        };
+        let mut mint = minter();
+        let say = |s: &mut Session, unit: usize, id: &str, start: i64, degrees: f32| {
+            s.commit(&commit(id, start, start + 3_000, id), start + 3_100);
+            s.attributor.observe_unit(
+                unit,
+                Some(row_attribution::RowObservation {
+                    embedding: voice(degrees),
+                    voiced: 48_000,
+                }),
+            );
+        };
+        say(&mut s, 0, "q0", 0, 60.0);
+        say(&mut s, 1, "q1", 4_000, 60.0);
+        for now in [8_000, 9_000, 10_000] {
+            s.attribute(now, 7_100, false, no_library(), None, &mut mint)
+                .unwrap();
+        }
+        let first = shown(&s, "q0");
+        assert!(first.is_some(), "the two lines show a speaker of their own");
+
+        for (unit, id) in ["e0", "e1", "e2", "e3"].into_iter().enumerate() {
+            say(&mut s, unit + 2, id, 8_000 + unit as i64 * 4_000, 0.0);
+        }
+        for now in (24_000..=32_000).step_by(1_000) {
+            s.attribute(now, 23_100, false, no_library(), None, &mut mint)
+                .unwrap();
+        }
+        assert_eq!(
+            s.attributor.debug_verdicts.get("q0").map(|v| v.0),
+            Some("row_resembles_known"),
+            "precondition: the live passes leave the small group unnamed"
+        );
+        assert!(shown(&s, "e0").is_some());
+        assert_ne!(shown(&s, "e0"), first);
+        assert_eq!(
+            shown(&s, "q0"),
+            first,
+            "it keeps its speaker while the meeting runs"
+        );
+        assert_eq!(shown(&s, "q1"), first);
+
+        s.attribute(33_000, 23_100, true, no_library(), None, &mut mint)
+            .unwrap();
+        assert!(shown(&s, "e0").is_some());
+        assert_eq!(shown(&s, "q0"), None, "the final pass leaves it unnamed");
+        assert_eq!(shown(&s, "q1"), None);
+    }
+
     /// The segmentation model hearing the first voice until `change_ms` and the
     /// second after it, in whichever window it is asked about.
     fn voices_change_at(
