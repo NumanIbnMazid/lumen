@@ -2210,6 +2210,10 @@ mod tests {
 mod reliability_tests;
 
 #[cfg(test)]
+#[path = "row_attribution/leftover_tests.rs"]
+mod leftover_tests;
+
+#[cfg(test)]
 #[path = "row_attribution/saved_safety_tests.rs"]
 mod saved_safety_tests;
 
