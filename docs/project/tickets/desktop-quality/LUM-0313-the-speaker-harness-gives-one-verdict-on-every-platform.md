@@ -1,10 +1,10 @@
 # LUM-0313 — The speaker harness gives one verdict on Linux and macOS
 
-**Status:** In Progress
+**Status:** Done
 **Issue:** #476
 **Created:** 2026-10-01
 **Updated:** 2026-10-01
-**Landed:**
+**Landed:** commit 5884425a (#478)
 **Owner:** Numan Ibn Mazid
 **Track:** desktop-quality
 **Priority:** P1
@@ -171,4 +171,18 @@ then pin").
   founded groups, dropping the margin, the recognition bar, never running the pass, the margin
   among leftover groups only, no membership check, no library guard, and every live pass each fail
   exactly the tests meant to catch them. Speaker-engine, live-buffer and re-derivation tests: 824
-  passed.
+  passed. A confirmation round then found that writing the checks as early exits let a score that
+  is not a number fall through to a join; the rule is written as what qualifies again, with a test
+  for a non-number voice (the ninth undo check). Final: seven row-level tests and one live-engine
+  test, nine undo checks, 825 passed.
+
+2026-10-01 — Landed: PR #478 merged as commit 5884425a, on the owner's decision ("merge when the
+harness passes"), after three review rounds and with every hosted check green on Linux at the
+reviewed commit, the Speaker harness included: both pinned meetings verified by checksum, every
+reader covered, all six row-anchored shapes at 100%, and the four clean meetings' decoded audio
+identical to macOS's. The speaker harness passes on Linux and macOS at the same commit with every
+ceiling unchanged (acceptance criterion 2); the cause is recorded (criterion 1); an unnamed line's
+detail is printed in the log (criterion 3).
+
+2026-10-01 — Verified on main: the Speaker harness dispatched on main at commit 5884425a (hosted run
+36901473642) passes on Linux. Done.
