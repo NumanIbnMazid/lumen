@@ -363,6 +363,10 @@ pub enum Reason {
     /// Alone and too short to found, but an enrolled voice matches it
     /// decisively — corroboration from outside the meeting.
     LibraryVouched,
+    /// Its group was small and its voice strongly resembled an established speaker's, so the
+    /// row is shown unnamed rather than as somebody new (LUM-0311). See
+    /// [`hide_small_lookalike_groups`].
+    ResemblesKnown,
 }
 
 impl Reason {
@@ -376,6 +380,7 @@ impl Reason {
             Reason::Enclosed => "row_enclosed_by_agreement",
             Reason::Corroborated => "row_corroborated",
             Reason::LibraryVouched => "row_library_vouched",
+            Reason::ResemblesKnown => "row_resembles_known",
         }
     }
 }
@@ -413,6 +418,12 @@ pub struct Opts {
     /// Let a decisive library match keep two voices apart. See
     /// [`decisive_profile`].
     pub library_separates: bool,
+    /// Show an unnamed group of at most [`Opts::small_group_lines`] rows and
+    /// [`Opts::small_group_ms`] of speech as unnamed when its voice scores at least this z against
+    /// an established group (LUM-0311). `None` leaves every group as it is.
+    pub hide_lookalike_z: Option<f32>,
+    pub small_group_lines: usize,
+    pub small_group_ms: i64,
     /// Let a row still unexplained after corroboration join the corroborated group it
     /// decisively matches (LUM-0313). See stage 3c of [`attribute_observed_rows_cancellable`].
     /// The live engine uses it only in its final pass; measured that way on every replay leg
@@ -442,6 +453,9 @@ impl Default for Opts {
             neighbour_fill_gap_ms: NEIGHBOUR_FILL_GAP_MS,
             heard_fill: HeardFill::MarginOnly,
             library_separates: true,
+            hide_lookalike_z: None,
+            small_group_lines: 3,
+            small_group_ms: 10_000,
             join_leftover_groups: true,
         }
     }
@@ -1894,10 +1908,96 @@ fn attribute_observed_rows_cancellable(
         v.rejected_profile_ids.dedup();
     }
 
+    hide_small_lookalike_groups(&mut verdicts, rows, observed, opts, cohort);
+
     if cancelled() {
         return Err("cancelled".into());
     }
     Ok(verdicts)
+}
+
+/// A small unnamed group whose voice strongly resembles an established group is shown unnamed
+/// rather than as somebody new (LUM-0311). Over a whole meeting most such groups are pieces of a
+/// person already shown, and the voice cannot say whose: on three whole public meetings it named
+/// another person for about one fragment in four, so moving the rows is not safe. Showing them as
+/// a new "Speaker N" is wrong too, and that is what the reader kept seeing appear. Unnamed is the
+/// honest answer. A group the library or the reader named is never hidden, and neither is one
+/// whose voice is unlike every established group, so a newcomer still appears.
+fn hide_small_lookalike_groups(
+    verdicts: &mut [RowVerdict],
+    rows: &[AttributionRow],
+    observed: &[Observed],
+    opts: Opts,
+    cohort: &[&[f32]],
+) {
+    let Some(bar) = opts.hide_lookalike_z else {
+        return;
+    };
+    struct Group {
+        lines: usize,
+        ms: i64,
+        named: bool,
+        voice: Vec<f32>,
+    }
+    let mut groups: BTreeMap<usize, Group> = BTreeMap::new();
+    for (index, v) in verdicts.iter().enumerate() {
+        let Some(c) = v.cluster else {
+            continue;
+        };
+        let g = groups.entry(c).or_insert_with(|| Group {
+            lines: 0,
+            ms: 0,
+            named: false,
+            voice: Vec::new(),
+        });
+        g.lines += 1;
+        g.ms += (rows[index].end_ms - rows[index].start_ms).max(0);
+        g.named |= v.speaker.is_some();
+    }
+    for o in observed {
+        let Some(g) = verdicts[o.index].cluster.and_then(|c| groups.get_mut(&c)) else {
+            continue;
+        };
+        if g.voice.is_empty() {
+            g.voice = vec![0.0; o.embedding.len()];
+        }
+        let w = o.voiced as f32;
+        for (acc, x) in g.voice.iter_mut().zip(&o.embedding) {
+            *acc += x * w;
+        }
+    }
+    let scored: BTreeMap<usize, (Vec<f32>, (f32, f32))> = groups
+        .iter()
+        .filter(|(_, g)| !g.voice.is_empty())
+        .map(|(&c, g)| {
+            let mut voice = g.voice.clone();
+            normalise(&mut voice);
+            let stats = cohort_stats(&voice, cohort, COHORT_TOP_N);
+            (c, (voice, stats))
+        })
+        .collect();
+    let small = |g: &Group| g.lines <= opts.small_group_lines && g.ms <= opts.small_group_ms;
+    let hidden: Vec<usize> = groups
+        .iter()
+        .filter(|(c, g)| small(g) && !g.named && scored.contains_key(c))
+        .filter(|(c, _)| {
+            let (voice, stats) = &scored[c];
+            groups.iter().any(|(e, eg)| {
+                !small(eg)
+                    && scored.get(e).is_some_and(|(ev, es)| {
+                        // Written as what qualifies, so a score that is not a number never does.
+                        asnorm(cosine(voice, ev), *stats, *es) >= bar
+                    })
+            })
+        })
+        .map(|(&c, _)| c)
+        .collect();
+    for v in verdicts.iter_mut() {
+        if v.cluster.is_some_and(|c| hidden.contains(&c)) {
+            v.cluster = None;
+            v.reason = Reason::ResemblesKnown;
+        }
+    }
 }
 
 fn rows_overlap(a: &AttributionRow, b: &AttributionRow) -> bool {

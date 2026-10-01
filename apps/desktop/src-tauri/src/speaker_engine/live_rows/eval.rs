@@ -1034,6 +1034,16 @@ fn live_row_attribution_replay() {
     let opts = Opts {
         library_separates: env("LUMEN_LRA_LIBRARY_SEPARATES")
             .map_or(Opts::default().library_separates, |v| v == "1"),
+        hide_lookalike_z: env("LUMEN_LRA_HIDE_LOOKALIKE_Z")
+            .map(|v| v.parse().expect("LUMEN_LRA_HIDE_LOOKALIKE_Z"))
+            .or(Opts::default().hide_lookalike_z),
+        small_group_lines: env("LUMEN_LRA_SMALL_LINES")
+            .map_or(Opts::default().small_group_lines, |v| {
+                v.parse().expect("LUMEN_LRA_SMALL_LINES")
+            }),
+        small_group_ms: env("LUMEN_LRA_SMALL_MS").map_or(Opts::default().small_group_ms, |v| {
+            v.parse().expect("LUMEN_LRA_SMALL_MS")
+        }),
         join_leftover_groups: env("LUMEN_LRA_JOIN_LEFTOVERS")
             .map_or(Opts::default().join_leftover_groups, |v| v == "1"),
         library_similarity: env("LUMEN_LRA_LIBRARY_SIM")

@@ -173,7 +173,10 @@ pub(crate) fn project_verdicts(
                     )
                     && matches!(
                         verdict.reason,
-                        Reason::Enclosed | Reason::Ambiguous | Reason::NoVoicedAudio
+                        Reason::Enclosed
+                            | Reason::Ambiguous
+                            | Reason::NoVoicedAudio
+                            | Reason::ResemblesKnown
                     )
             })
         })

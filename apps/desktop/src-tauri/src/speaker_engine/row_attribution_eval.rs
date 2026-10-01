@@ -430,6 +430,15 @@ fn row_anchored_attribution_replay() {
             .unwrap_or(d.neighbour_fill_gap_ms),
         library_separates: std::env::var("LUMEN_ROW_LIBRARY_SEPARATES")
             .map_or(d.library_separates, |v| v == "1"),
+        hide_lookalike_z: std::env::var("LUMEN_ROW_HIDE_LOOKALIKE_Z")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .or(d.hide_lookalike_z),
+        small_group_lines: env_usize("LUMEN_ROW_SMALL_LINES", d.small_group_lines),
+        small_group_ms: std::env::var("LUMEN_ROW_SMALL_MS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(d.small_group_ms),
         join_leftover_groups: std::env::var("LUMEN_ROW_JOIN_LEFTOVERS")
             .map_or(d.join_leftover_groups, |v| v == "1"),
         heard_fill: std::env::var("LUMEN_ROW_HEARD_FILL").map_or(d.heard_fill, |v| {
