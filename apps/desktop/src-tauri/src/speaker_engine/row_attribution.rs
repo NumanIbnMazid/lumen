@@ -1341,7 +1341,9 @@ fn attribute_observed_rows_cancellable(
     // at the corroboration bar and beats every other group, founded or corroborated, by the
     // recognition margin. Only corroborated groups qualify: a founded group has already
     // refused this row at the recognition bar, and the corroboration bar is not meant to
-    // choose between two established speakers.
+    // choose between two established speakers. A row whose voice the library decisively
+    // names joins only a group the library names as the same person; otherwise it is left
+    // for the library to vouch for below, or to stay unnamed.
     if opts.join_leftover_groups {
         for &k in &residual {
             work.spend(0)?;
@@ -1359,12 +1361,19 @@ fn attribute_observed_rows_cancellable(
                 continue;
             };
             let margin = score - runner.map_or(f32::NEG_INFINITY, |(_, s)| s);
-            work.spend(rows.len())?;
-            if c >= first_corroborated
-                && score >= opts.corroborate_z
-                && margin >= opts.assign_z_margin
-                && row_can_join_cluster(rows, index, c, &verdicts, &corroborated)
+            if c < first_corroborated || score < opts.corroborate_z || margin < opts.assign_z_margin
             {
+                continue;
+            }
+            if let Some(voice) = observed_voice[k] {
+                work.spend(library.len())?;
+                if decisive_profile(&centroids[c], library, opts).map(|p| person[p]) != Some(voice)
+                {
+                    continue;
+                }
+            }
+            work.spend(rows.len())?;
+            if row_can_join_cluster(rows, index, c, &verdicts, &corroborated) {
                 verdicts[index].cluster = Some(c);
                 verdicts[index].score = score;
                 verdicts[index].reason = Reason::Corroborated;

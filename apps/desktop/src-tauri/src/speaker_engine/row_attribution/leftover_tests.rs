@@ -37,19 +37,38 @@ fn mean_voice(a: &[f32], b: &[f32]) -> Vec<f32> {
     v
 }
 
-/// Seven sequential rows: a founded speaker on the long rows 0, 1, 3 and 6, and three short
+/// Seven rows in time order: a founded speaker on the long rows 0, 1, 3 and 6, and three short
 /// rows 2, 4 and 5. Row 5 sits between a short row and a founded one, so its neighbours never
 /// agree on who it is.
 fn decide(short: [Vec<f32>; 3], founded: &[f32], join: bool) -> Vec<RowVerdict> {
-    let starts = [0, 4_000, 8_000, 10_000, 14_000, 16_000, 18_000];
+    decide_in(short, founded, (16_000, 17_000), &[], join)
+}
+
+/// [`decide`] with row 5's bounds and the enrolled library chosen by the test.
+fn decide_in(
+    short: [Vec<f32>; 3],
+    founded: &[f32],
+    reply_ms: (i64, i64),
+    library: &[LibraryProfile],
+    join: bool,
+) -> Vec<RowVerdict> {
+    let bounds = [
+        (0, 3_000),
+        (4_000, 7_000),
+        (8_000, 9_000),
+        (10_000, 13_000),
+        (14_000, 15_000),
+        reply_ms,
+        (18_000, 21_000),
+    ];
     let long = |i: usize| matches!(i, 0 | 1 | 3 | 6);
-    let rows: Vec<AttributionRow> = starts
+    let rows: Vec<AttributionRow> = bounds
         .iter()
         .enumerate()
-        .map(|(i, &start)| AttributionRow {
+        .map(|(i, &(start_ms, end_ms))| AttributionRow {
             id: format!("row-{i}"),
-            start_ms: start,
-            end_ms: start + if long(i) { 3_000 } else { 1_000 },
+            start_ms,
+            end_ms,
             locked_speaker: None,
         })
         .collect();
@@ -69,7 +88,7 @@ fn decide(short: [Vec<f32>; 3], founded: &[f32], join: bool) -> Vec<RowVerdict> 
         join_leftover_groups: join,
         ..Opts::default()
     };
-    attribute_observed_rows(&rows, &[], opts, &observed)
+    attribute_observed_rows(&rows, library, opts, &observed)
 }
 
 /// Two short rows of one brief speaker, 30 degrees either side of axis 3: they corroborate.
@@ -223,4 +242,65 @@ fn a_leftover_row_between_two_groups_joins_neither() {
     );
     assert_eq!(verdicts[8].cluster, None, "{:?}", verdicts[8]);
     assert_eq!(verdicts[8].reason, Reason::Ambiguous);
+}
+
+#[test]
+fn a_leftover_row_never_joins_a_group_holding_a_line_it_overlaps() {
+    // The reply overlaps the brief speaker's second line, so the two cannot be one person.
+    let [founded, g1, g2, reply] = reply_case();
+    let on = decide_in([g1, g2, reply], &founded, (14_500, 15_500), &[], true);
+    assert!(on[2].cluster.is_some(), "the two brief rows corroborate");
+    assert_eq!(on[5].cluster, None, "{:?}", on[5]);
+}
+
+#[test]
+fn a_founded_group_within_the_margin_keeps_a_leftover_row_out() {
+    // The reply's best match is the brief speaker's group, but the founded speaker is within
+    // the recognition margin of it. The margin is taken against every group, founded ones
+    // included, so the reply stays out.
+    let founded = voice(&[(0, 1.0)]);
+    let (g1, g2) = brief_pair();
+    let group = mean_voice(&g1, &g2);
+    let cohort = super::super::reference_cohort::reference_cohort_for(
+        super::super::embedder::EMBEDDING_MODEL_TAG,
+    );
+    let stats = |v: &[f32]| cohort_stats(v, cohort, COHORT_TOP_N);
+    let fixed = [&founded, &g1, &g2, &group].map(|v| (v, stats(v)));
+    let reply = |d: f32, t: f32| {
+        let (cd, sd) = (d.to_radians().cos(), d.to_radians().sin());
+        let (ct, st) = (t.to_radians().cos(), t.to_radians().sin());
+        voice(&[(0, cd * ct), (3, cd * st), (5, sd)])
+    };
+    let fits = |r: &[f32]| {
+        let rs = stats(r);
+        let [za, z1, z2, zg] = fixed.map(|(v, vs)| asnorm(cosine(r, v), rs, vs));
+        zg >= CORROBORATE_Z + 0.05
+            && za < ASSIGN_Z
+            && (0.0..ASSIGN_Z_MARGIN - 0.05).contains(&(zg - za))
+            && (z1 + z2) / 2.0 < CORROBORATE_Z
+    };
+    let (d, t) = (0..180)
+        .flat_map(|d| (0..=90).map(move |t| (d as f32 / 2.0, t as f32)))
+        .find(|&(d, t)| fits(&reply(d, t)))
+        .expect("a reply nearest the brief group, with the founded speaker within the margin");
+
+    let on = decide([g1, g2, reply(d, t)], &founded, true);
+    assert!(on[2].cluster.is_some(), "the two brief rows corroborate");
+    assert_eq!(on[5].cluster, None, "{:?}", on[5]);
+    assert_eq!(on[5].reason, Reason::Ambiguous);
+}
+
+#[test]
+fn a_leftover_row_the_library_names_as_someone_else_is_left_for_the_library() {
+    // The brief speaker is enrolled as Q and the reply's own voice as P. The reply's best group
+    // is Q's, but the library decisively says it is P, so the pass leaves it alone and the
+    // library vouches for it as P.
+    let [founded, g1, g2, reply] = reply_case();
+    let library: Vec<LibraryProfile> = vec![
+        ("Q".into(), mean_voice(&g1, &g2)),
+        ("P".into(), reply.clone()),
+    ];
+    let on = decide_in([g1, g2, reply], &founded, (16_000, 17_000), &library, true);
+    assert_eq!(on[2].speaker.as_deref(), Some("Q"), "{:?}", on[2]);
+    assert_eq!(on[5].speaker.as_deref(), Some("P"), "{:?}", on[5]);
 }
