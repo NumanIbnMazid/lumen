@@ -74,3 +74,19 @@ suite; the native lane; an independent review.
 2026-10-01 — Opened from the LUM-0311 measurement (journal of the run, 2026-10-01). Capabilities:
 the catalog lists skills (engineering, design, code review and others); none changes this
 measurement; an independent reviewer (a separate agent) before any merge.
+
+2026-10-01 — Step 1, the levels (run-local `quiet-levels.py`; the AMI turns of at least a second
+that the whole-meeting legs use; the embedder's two gates computed exactly as it does: RMS over
+the row's last 12 s, and the variation of 100 ms frame levels).
+
+| Meeting | Lines heard | Lines under the level floor, all speech-shaped | Their RMS | Meeting background (quietest tenth of 100 ms frames) |
+| --- | --- | --- | --- | --- |
+| ES2004a (loud mix, RMS 0.0157) | 145 | 0 | — | 0.00019 |
+| ES2002a (RMS 0.0075) | 143 | 3 lines, 12 s | 0.0008–0.0012 (7–9x background) | 0.00010 |
+| TS3004a (quiet mix, RMS 0.0023) | 153 | 50 lines, 172 s | 0.0003–0.0018, median 0.0015 (median 16x, least 3x background) | 0.00009 |
+
+No line of a second or more is refused for its shape on any of the three meetings (the lowest
+variation among heard lines is 0.20, against the bar of 0.15), so every refused line is refused on
+level alone. The committed LibriSpeech readers keep a variation of at least 0.57 at any gain (the
+measure does not depend on loudness), and fall under the level floor from about -26 dB (3 of 20
+readers at gain 0.05) to almost all at -34 dB (19 of 20 at gain 0.02).
