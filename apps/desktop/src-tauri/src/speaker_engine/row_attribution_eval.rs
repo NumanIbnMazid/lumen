@@ -50,6 +50,18 @@ fn env_usize(key: &str, default: usize) -> usize {
         .unwrap_or(default)
 }
 
+/// Cosine of two vectors, normalising both; for the printed diagnostics only.
+fn unit_cosine(a: &[f32], b: &[f32]) -> f32 {
+    let dot: f32 = a.iter().zip(b).map(|(x, y)| x * y).sum();
+    let na = a.iter().map(|x| x * x).sum::<f32>().sqrt();
+    let nb = b.iter().map(|x| x * x).sum::<f32>().sqrt();
+    if na == 0.0 || nb == 0.0 {
+        0.0
+    } else {
+        dot / (na * nb)
+    }
+}
+
 /// Compare saved attribution paths on registered natural conversation without
 /// enrolling any public speaker. Row cuts come from a separately frozen vendor
 /// capture; their hash is retained so this is not confused with oracle cuts.
@@ -437,7 +449,7 @@ fn row_anchored_attribution_replay() {
     let mut unscorable = 0usize;
     let mut covered: BTreeSet<String> = BTreeSet::new();
     let mut reasons: BTreeMap<&'static str, usize> = BTreeMap::new();
-    let mut wrong_detail: Vec<String> = Vec::new();
+    let mut row_detail: Vec<String> = Vec::new();
 
     for (row, verdict) in rows.iter().zip(verdicts.iter()) {
         *reasons.entry(verdict.reason.as_str()).or_default() += 1;
@@ -446,14 +458,45 @@ fn row_anchored_attribution_replay() {
             continue;
         };
         match verdict.speaker.as_deref() {
-            None => unnamed += 1,
+            None => {
+                unnamed += 1;
+                // An unnamed row that was heard sat between two people. Which two,
+                // and how close, is what tells a real near-tie from audio that
+                // differs between machines, so print it rather than needing a rerun.
+                let voiced = super::row_attribution::row_samples(&pcm, row.start_ms, row.end_ms);
+                let nearest = match emb.embed_samples_16k(voiced, 4_400) {
+                    Ok(Some(v)) => {
+                        let mut sims: Vec<(f32, &str)> = library
+                            .iter()
+                            .map(|(id, p)| (unit_cosine(&v, p), id.as_str()))
+                            .collect();
+                        sims.sort_by(|a, b| b.0.total_cmp(&a.0));
+                        match sims.as_slice() {
+                            [(s1, p1), (s2, p2), ..] => {
+                                format!("nearest {p1} {s1:.3} / {p2} {s2:.3} (gap {:.3})", s1 - s2)
+                            }
+                            [(s1, p1)] => format!("nearest {p1} {s1:.3}"),
+                            [] => "no library".to_string(),
+                        }
+                    }
+                    _ => "no voice".to_string(),
+                };
+                row_detail.push(format!(
+                    "  row {}..{} ({}ms) truth={want} unnamed voiced={}ms reason={} {nearest}",
+                    row.start_ms,
+                    row.end_ms,
+                    row.end_ms - row.start_ms,
+                    voiced.len() / 16,
+                    verdict.reason.as_str()
+                ));
+            }
             Some(got) if got == want => {
                 correct += 1;
                 covered.insert(want);
             }
             Some(got) => {
                 wrong += 1;
-                wrong_detail.push(format!(
+                row_detail.push(format!(
                     "  row {}..{} ({}ms) truth={want} got={got} score={:.3} reason={}",
                     row.start_ms,
                     row.end_ms,
@@ -578,7 +621,7 @@ fn row_anchored_attribution_replay() {
         truth_speakers.len()
     );
     println!("reasons: {reasons:?}");
-    for line in &wrong_detail {
+    for line in &row_detail {
         println!("{line}");
     }
 

@@ -58,3 +58,14 @@ jobs:
           name: speaker-harness-logs
           path: /tmp/lumen-speaker-harness/*.log
           if-no-files-found: ignore
+      # The meetings the row-anchored leg scored, rendered on this runner, so a
+      # verdict that differs between platforms can be traced to the audio
+      # (LUM-0313). Built only from the committed public LibriSpeech fixtures.
+      - name: Upload rendered row-leg audio
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: speaker-harness-audio
+          path: /tmp/lumen-speaker-harness/row-*.wav
+          if-no-files-found: ignore
+          retention-days: 7

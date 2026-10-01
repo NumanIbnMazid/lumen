@@ -806,6 +806,13 @@ if [ "$LEG" = "all" ] || [ "$LEG" = "rows" ]; then
         LUMEN_MEETING_FIXTURE_ONLY=1 \
         bash "$ROOT/scripts/der-meeting-turn-benchmark.sh" >> "$LOG" 2>&1
     fi
+    # The VoIP shapes are encoded with this machine's own Opus build, so two
+    # platforms can score different audio (LUM-0313). Record exactly what was
+    # scored, and keep it for the CI artifact.
+    local slug
+    slug="$(printf '%s' "$label" | tr ' ' '-')"
+    echo "== rendered audio [$label]: sha256 $(sha256 "$ROWS_DIR/meeting.wav")" >> "$LOG"
+    cp "$ROWS_DIR/meeting.wav" "$OUT/row-$slug.wav"
     # The vendor's rows are the fixture's own turns: this leg measures WHO, and
     # feeding it boundaries it did not derive is what keeps that separate from
     # the boundary question the other legs own.
