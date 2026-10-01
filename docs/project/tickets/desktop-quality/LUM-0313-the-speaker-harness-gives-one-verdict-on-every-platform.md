@@ -92,10 +92,12 @@ before merge.
 2026-10-01 — Cause found: the two platforms score different audio, and one short line's placement
 is fragile; the engine computes the same on both.
 
-- **Every rendered meeting differs.** With the new checksums (commit 43e69f04; hosted run
-  36871929197), all six row-leg meetings differ byte for byte between hosted Linux (ffmpeg 6.1,
-  libopus 1.4) and macOS (ffmpeg 9.0.1), the clean ones included. Five shapes still give identical
-  verdicts.
+- **The codec-encoded meetings differ.** The two meetings encoded with Opus carry different audio on
+  hosted Linux (ffmpeg 6.1, libopus 1.4) and on macOS (ffmpeg 9.0.1). (The first checksums, at
+  commit 43e69f04 and in hosted run 36871929197, hashed whole WAV files and so differed for all six
+  meetings; the review found that the four clean meetings carry identical audio and only their
+  file header's encoder tag differs. The harness now checksums the decoded audio.) The other
+  shapes give identical verdicts on both.
 - **The unnamed line** is 600 ms by speaker E, 78.4–79.0 s into the dominant 24k VoIP meeting. Its
   nearest enrolled voice is E (cosine 0.496), far ahead of the next, A (0.143).
 - **Swapping the audio settles it.** The macOS engine scoring the Linux-rendered meeting reproduces
@@ -146,3 +148,27 @@ then pin").
   the margin, using the recognition bar, never running the pass, and running it in every live pass
   each fail exactly the test meant to catch it. Speaker-engine, live-buffer and re-derivation tests:
   821 passed.
+
+2026-10-01 — Independent review (PR #478) and what the evidence shows.
+
+- **A bug in the pinning, fixed.** The pinned-audio branch of the harness reused the leg's reader
+  count for the checksum, which switched "every reader named" off for both pinned meetings. Fixed;
+  demanding nine readers on the pinned dominant meeting now fails as it should, and the leg passes
+  with the real counts on macOS.
+- **Library guard, added.** With voices enrolled, a leftover line whose voice the library
+  decisively names joins only a group the library names as the same person; otherwise it is left
+  for the library to vouch for, or stays unnamed. Without it, on test geometry a one-line enrolled
+  speaker could take another person's name. The 72-run bench is unaffected (nobody enrolled), and
+  the harness reply is still named.
+- **What "identical on 72 runs" does and does not show.** Applied in the final pass only, the pass
+  placed no line on any of the 72 bench runs, so the bench shows it is harmless there, not that its
+  placements are right. The evidence that a placement is right is the harness reply, named
+  correctly. Its only placements on real meetings came in the rejected every-pass variant, and each
+  showed a wrong name for about a minute before the final pass.
+- **Tests.** Three more: a line overlapping a group member never joins that group; a founded
+  group within the recognition margin keeps a line out (the margin is taken against every group);
+  a line the library names as someone else is left for the library. Undo checks (eight): allowing
+  founded groups, dropping the margin, the recognition bar, never running the pass, the margin
+  among leftover groups only, no membership check, no library guard, and every live pass each fail
+  exactly the tests meant to catch them. Speaker-engine, live-buffer and re-derivation tests: 824
+  passed.
