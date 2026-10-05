@@ -418,10 +418,11 @@ pub struct Opts {
     /// The live engine uses it only in its final pass; measured that way on every replay leg
     /// (72 runs), no run changed on any measure, and the speaker harness's stray reply is named.
     pub join_leftover_groups: bool,
-    /// A row this share or more of whose heard speech the segmentation model heard as two
-    /// voices at once may not found a speaker, nor corroborate one; it can still be recognised
-    /// into a speaker the meeting already has ([`VoiceCounts::mostly_two`], LUM-0311). `None`
-    /// turns the rule off.
+    /// A group made only of rows this share or more of whose heard speech the segmentation
+    /// model heard as two voices at once may not become a speaker, founded or corroborated
+    /// ([`VoiceCounts::mostly_two`], LUM-0311). Such rows still take part, so they join a group
+    /// that also holds a row heard as one voice, and can be recognised into a speaker the
+    /// meeting already has. `None` turns the rule off.
     pub two_voice_bar: Option<f32>,
 }
 
@@ -1155,13 +1156,6 @@ fn attribute_observed_rows_cancellable(
     // Letting short rows found was the previous shape and it is what made a
     // five-person call render as twelve speakers: every brief row failed to
     // reach any bar tuned for long rows, so each one became its own person.
-    //
-    // Nor may a row the segmentation model heard as two people talking at once
-    // ([`Opts::two_voice_bar`], LUM-0311). Its voice is a mix of two people, so it
-    // resembles neither enough to join them and founds a group of its own: on three
-    // whole public meetings three quarters of the speech in such extra groups was
-    // crosstalk, against a quarter in people's main groups. It can still be recognised
-    // into a speaker the meeting already has.
     let two_voices = |k: usize| {
         opts.two_voice_bar.is_some_and(|bar| {
             voices
@@ -1173,18 +1167,16 @@ fn attribute_observed_rows_cancellable(
         .filter(|&k| {
             observed[k].voiced >= opts.min_voiced_to_found
                 && rows[observed[k].index].locked_speaker.is_none()
-                && !two_voices(k)
         })
         .collect();
 
     // A meeting whose every row is short still deserves an answer. With nothing
     // long enough to found, every automatic observation takes part — less
     // reliable, which is the honest state of that meeting. Reader-supplied
-    // owners remain locked evidence; they are never automatic founders, and
-    // neither is a row heard as two voices.
+    // owners remain locked evidence; they are never automatic founders.
     let founder_set: Vec<usize> = if founders.is_empty() {
         (0..n)
-            .filter(|&k| rows[observed[k].index].locked_speaker.is_none() && !two_voices(k))
+            .filter(|&k| rows[observed[k].index].locked_speaker.is_none())
             .collect()
     } else {
         founders
@@ -1233,6 +1225,36 @@ fn attribute_observed_rows_cancellable(
         &mut work,
     )?;
     let mut cluster_count = founder_labels.iter().copied().max().map_or(0, |m| m + 1);
+
+    // A group every founder of which the segmentation model heard as two people talking
+    // at once ([`Opts::two_voice_bar`], LUM-0311) is no speaker. A line holding two voices
+    // resembles neither person enough to join them, so on its own it founds a group of its
+    // own: on three whole public meetings three quarters of the speech in extra groups was
+    // crosstalk, against a quarter in people's main groups. Such lines still take part
+    // here, so they join a person's group alongside that person's own lines; taken out of
+    // founding altogether they could only be recognised, which a line resembling two
+    // people rarely is decisively, and a person's own long lines fell to unnamed. Only a
+    // group made of them alone is dissolved; its rows go on to be recognised, like rows too
+    // short to found.
+    let mut one_voice = vec![false; cluster_count];
+    for (slot, &k) in founder_set.iter().enumerate() {
+        if !two_voices(k) {
+            one_voice[founder_labels[slot]] = true;
+        }
+    }
+    let mut kept = vec![None; cluster_count];
+    cluster_count = 0;
+    for (c, alone) in one_voice.iter().enumerate() {
+        if *alone {
+            kept[c] = Some(cluster_count);
+            cluster_count += 1;
+        }
+    }
+    let (founder_set, founder_labels): (Vec<usize>, Vec<usize>) = founder_set
+        .iter()
+        .zip(&founder_labels)
+        .filter_map(|(&k, &c)| kept[c].map(|c| (k, c)))
+        .unzip();
 
     // Cluster centroids, weighted by voiced audio: a cluster's identity should
     // be dominated by the audio that carries the most of it, not by however
@@ -1357,34 +1379,32 @@ fn attribute_observed_rows_cancellable(
     // meeting has not met yet. Offline this is honest in a way the online path
     // could never manage — every sighting is already in hand, so a first
     // sighting can be judged against its own later ones.
-    //
-    // A row heard as two voices at once takes no part: two such rows of the same
-    // pair of people agree with each other and would found a speaker who does not exist.
     let first_corroborated = cluster_count;
-    let corroborating: Vec<usize> = residual
-        .iter()
-        .copied()
-        .filter(|&k| !two_voices(k))
-        .collect();
-    if corroborating.len() >= 2 {
-        let residual_sim: Vec<Vec<f32>> = corroborating
+    if residual.len() >= 2 {
+        let residual_sim: Vec<Vec<f32>> = residual
             .iter()
-            .map(|&a| corroborating.iter().map(|&b| sim[a][b]).collect())
+            .map(|&a| residual.iter().map(|&b| sim[a][b]).collect())
             .collect();
         let labels = average_linkage_matrix_cancellable(
             &residual_sim,
             opts.corroborate_z,
-            |i, j| cannot_link(corroborating[i], corroborating[j]),
+            |i, j| cannot_link(residual[i], residual[j]),
             &mut work,
         )?;
         let groups = labels.iter().copied().max().map_or(0, |m| m + 1);
         for g in 0..groups {
             work.spend(0)?;
-            let members: Vec<usize> = (0..corroborating.len())
+            let members: Vec<usize> = (0..residual.len())
                 .filter(|&slot| labels[slot] == g)
-                .map(|slot| corroborating[slot])
+                .map(|slot| residual[slot])
                 .collect();
             if members.len() < opts.min_rows_to_corroborate {
+                continue;
+            }
+            // Nor does a group of rows each heard as two voices (see stage 1): two such
+            // rows of the same pair of people agree with each other, and would found a
+            // speaker who does not exist.
+            if members.iter().all(|&k| two_voices(k)) {
                 continue;
             }
             let c = cluster_count;

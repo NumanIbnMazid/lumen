@@ -1,5 +1,6 @@
-//! LUM-0311 — a row the segmentation model heard as two people talking at once may not found a
-//! speaker or corroborate one, but can still be recognised into a speaker the meeting has.
+//! LUM-0311 — a group made only of rows the segmentation model heard as two people talking at
+//! once may not become a speaker, founded or corroborated. Such rows still take part, so they
+//! join a person's group alongside that person's own lines.
 //!
 //! On three whole public meetings, three quarters of the speech in extra "Speaker N" groups was
 //! crosstalk, against a quarter in people's main groups: a line holding two voices resembles
@@ -66,8 +67,14 @@ fn after_a(last: (Vec<f32>, usize)) -> Vec<(Vec<f32>, usize)> {
     vec![(a(), LONG), (a(), LONG), (a(), LONG), last]
 }
 
+/// Short rows of one brief speaker, `degrees` either side of axis 3: they corroborate.
+fn brief(degrees: f32) -> (Vec<f32>, usize) {
+    let (c, s) = (degrees.to_radians().cos(), degrees.to_radians().sin());
+    (voice(&[(3, c), (4, s)]), SHORT)
+}
+
 #[test]
-fn a_row_heard_as_two_voices_founds_no_speaker() {
+fn a_group_made_only_of_two_voice_rows_is_no_speaker() {
     let rows = after_a((voice(&[(2, 1.0)]), LONG));
     let voices = [SOLO, SOLO, SOLO, MIXED];
 
@@ -88,26 +95,23 @@ fn a_row_heard_as_two_voices_founds_no_speaker() {
 }
 
 #[test]
-fn a_row_heard_as_two_voices_still_joins_the_speaker_it_matches() {
+fn a_row_heard_as_two_voices_joins_its_persons_group_through_founding() {
+    // Taken out of founding, a line resembling two people could only be recognised, which it
+    // rarely is decisively; a person's own long lines fell to unnamed on the whole meetings.
     let rows = after_a((voice(&[(0, 0.98), (5, 0.2)]), LONG));
-    let voices = [SOLO, SOLO, SOLO, MIXED];
-
-    let off = decide(&rows, &voices, None);
-    assert_eq!(off[3].cluster, off[0].cluster);
-    assert_eq!(off[3].reason, Reason::Founded);
-
-    let on = decide(&rows, &voices, Some(0.5));
-    assert_eq!(on[3].cluster, on[0].cluster);
-    assert_eq!(on[3].reason, Reason::Recognised);
+    let on = decide(&rows, &[SOLO, SOLO, SOLO, MIXED], Some(0.5));
+    assert!(on[0].cluster.is_some());
+    assert!(on
+        .iter()
+        .all(|v| v.cluster == on[0].cluster && v.reason == Reason::Founded));
 }
 
 #[test]
-fn rows_heard_as_two_voices_corroborate_no_speaker() {
+fn rows_heard_as_two_voices_corroborate_no_speaker_on_their_own() {
     // Two short rows that resemble each other and nobody established: on their own voices
     // they are somebody the meeting has not met yet, unless both are crosstalk.
-    let (c, s) = (30f32.to_radians().cos(), 30f32.to_radians().sin());
-    let mut rows = after_a((voice(&[(3, c), (4, s)]), SHORT));
-    rows.push((voice(&[(3, c), (4, -s)]), SHORT));
+    let mut rows = after_a(brief(30.0));
+    rows.push(brief(-30.0));
 
     let off = decide(&rows, &[SOLO, SOLO, SOLO, MIXED, MIXED], None);
     assert_eq!(off[3].reason, Reason::Corroborated);
@@ -118,32 +122,55 @@ fn rows_heard_as_two_voices_corroborate_no_speaker() {
         .iter()
         .all(|v| v.cluster.is_none() && v.reason == Reason::Ambiguous));
 
-    let solo = decide(&rows, &[SOLO; 5], Some(0.5));
-    assert_eq!(
-        solo[3].reason,
-        Reason::Corroborated,
-        "only crosstalk is held back"
-    );
-    assert_eq!(solo[3].cluster, solo[4].cluster);
+    // One of them heard as one voice is enough for the group to be somebody.
+    let one = decide(&rows, &[SOLO, SOLO, SOLO, MIXED, SOLO], Some(0.5));
+    assert_eq!(one[3].reason, Reason::Corroborated);
+    assert_eq!(one[3].cluster, one[4].cluster);
+    assert_ne!(one[3].cluster, one[0].cluster);
 }
 
 #[test]
-fn when_every_row_is_two_voices_nobody_is_founded() {
-    // The fallback that lets every row take part when none is long enough to found
-    // still leaves out a row heard as two voices.
+fn a_two_voice_group_becomes_a_speaker_once_one_of_its_rows_is_heard_as_one_voice() {
     let rows = vec![(a(), LONG), (a(), LONG)];
     let off = decide(&rows, &[MIXED, MIXED], None);
     assert!(off.iter().all(|v| v.cluster.is_some()));
-
     let on = decide(&rows, &[MIXED, MIXED], Some(0.5));
     assert!(on.iter().all(|v| v.cluster.is_none()));
 
-    // A short row heard as one voice may found through the fallback, and the long
-    // two-voice rows are then recognised into it.
-    let rows = vec![(a(), LONG), (a(), LONG), (a(), SHORT)];
+    let rows = vec![(a(), LONG), (a(), LONG), (a(), LONG)];
     let on = decide(&rows, &[MIXED, MIXED, SOLO], Some(0.5));
-    assert_eq!(on[2].reason, Reason::Founded);
-    assert!(on.iter().all(|v| v.cluster == on[2].cluster));
+    assert!(on[0].cluster.is_some());
+    assert!(on
+        .iter()
+        .all(|v| v.cluster == on[0].cluster && v.reason == Reason::Founded));
+}
+
+#[test]
+fn a_dissolved_group_leaves_no_gap_in_the_speaker_numbers() {
+    let (c, d) = (voice(&[(2, 1.0)]), voice(&[(4, 1.0)]));
+    let rows = vec![
+        (a(), LONG),
+        (a(), LONG),
+        (c.clone(), LONG),
+        (c, LONG),
+        (d.clone(), LONG),
+        (d, LONG),
+    ];
+    let voices = [SOLO, SOLO, MIXED, MIXED, SOLO, SOLO];
+    let off = decide(&rows, &voices, None);
+    let groups = |v: &[RowVerdict]| {
+        v.iter()
+            .filter_map(|v| v.cluster)
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    assert_eq!(groups(&off).len(), 3);
+
+    let on = decide(&rows, &voices, Some(0.5));
+    assert_eq!(groups(&on), [0, 1].into_iter().collect());
+    assert!(on[2..4].iter().all(|v| v.cluster.is_none()));
+    assert_eq!(on[0].cluster, on[1].cluster);
+    assert_eq!(on[4].cluster, on[5].cluster);
+    assert_ne!(on[0].cluster, on[4].cluster);
 }
 
 #[test]
