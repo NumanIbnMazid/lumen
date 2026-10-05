@@ -3,7 +3,7 @@
 **Status:** In Progress
 **Issue:** #473
 **Created:** 2026-09-30
-**Updated:** 2026-10-01
+**Updated:** 2026-10-05
 **Landed:** commit 91c95d55 (#474; part of the work, the ticket stays open)
 **Owner:** Numan Ibn Mazid
 **Track:** desktop-quality
@@ -189,3 +189,102 @@ the Linux speaker-harness check red, because it fails identically on main (LUM-0
 merge: PR Checks passed on hosted Linux, the independent review approved, and the built app's
 native check on the synthetic five-voice meeting showed five speakers for five voices, each holding
 one voice. The ticket stays In Progress for the fragments of a person that remain.
+
+2026-10-01 — Fragments of one person: a rule built and measured, not shipped.
+
+The owner chose "Build and measure it" for this rule: when a small group of lines (at most three
+lines and ten seconds of speech) sounds strongly like a speaker already on screen, show its lines
+as "Unknown speaker" instead of as a new "Speaker N". The owner's condition: ship only if no replay
+leg loses accuracy or gains wrong names, live or final, with tests and an independent review, and
+report how much more speech shows as Unknown.
+
+Why this rule and not moving the pieces to their person: on the three whole meetings the voice
+cannot say whose a fragment is. The closest established speaker is someone else for about one
+fragment in four, so the honest answer for a fragment is "unknown". The offline estimate (final
+groups of the uncut runs only) said a strictness of 8 would hide about 3% of the speech, all of it
+wrong, and no real person.
+
+What the full replay bench found (72 runs per setting: AMI on four services, the LibriSpeech
+shapes and twenty readers, the held-out look-alike legs, the 16 composed meetings and the whole
+meetings, live display included):
+
+- Strictness 6, 8 and 10 all fail. On the held-out look-alike legs, a genuine person with a
+  look-alike voice who says little can end a cut with a small group of their own, and the rule
+  hides it. At 10, accuracy falls on four runs (adverse ElevenLabs-shaped lines 77.9% → 74.9% and
+  79.5% → 72.7%; adverse Soniox-shaped lines 86.4% → 83.9% and 83.1% → 80.6%), wrong live speech
+  rises on four, and a new voice waits longer for its own label there (3.2 s → 5.1 s on average).
+  The offline estimate missed this because it saw neither the cut variants nor the live passes.
+- On the whole meetings at 10, accuracy is unchanged on all 18 runs. Wrong speech falls (final
+  27.0% → 25.9% on stamped lines and 36.0% → 32.2% on each speaker's own turns; live 26.9% → 25.5%
+  and 34.0% → 30.5%), groups fall (19.8 → 17.9 and 28.2 → 23.2 per meeting), and Unknown rises
+  (8.2% → 9.3% and 7.6% → 11.4%).
+- Lines blinked. Run at every live pass, the rule hid a small group in one pass and not the next,
+  so its lines lost and regained a speaker: on one meeting, lines went from a speaker to Unknown 71
+  times instead of 13. Changed so that while the meeting runs a line keeps the speaker it already
+  shows, and Stop leaves it unnamed.
+- Stricter settings, tried first on the seven runs that failed: 12 still loses 6.8 points on one,
+  and 14 loses nothing on any. Offline, 14 hides one fragment in the six uncut whole meetings
+  (0.04% of their speech), against 33 at 8.
+
+The full bench with the no-blink change, at 12, 14 and 16:
+
+- 12 fails: one look-alike run loses 6.8 points again, and wrong live speech rises on three
+  look-alike runs.
+- 14 loses accuracy nowhere, but wrong live speech rises on two look-alike runs (14.7% → 16.1% and
+  8.7% → 8.8%), so it fails too. What it buys on the whole meetings is small: about half a group
+  fewer per meeting (19.8 → 19.4 on stamped lines, 28.2 → 27.7 on own turns), wrong speech at the
+  end 27.0% → 26.5% and 36.0% → 35.4%, Unknown up 0.2 and 0.4 points, and no more name changes.
+  The blinking is gone: lines go from a speaker to Unknown about as often as without the rule.
+- 16 changes almost nothing anywhere (whole-meeting groups 28.2 → 28.0 at best).
+
+Under the owner's condition the rule does not ship: every setting that changes anything either
+hides a genuine quiet speaker with a look-alike voice or shows more wrong names while the meeting
+runs. The branch stays for reference, not merged (`feat/lum-0311-hide-lookalike-fragments`, at
+commit a1cfd27f).
+
+Where the fragments come from. On the whole meetings, 74.7% of the speech in extra groups is
+crosstalk (lines where two people talk at once, each for at least a fifth of the line), against
+24.4% in people's main groups. A crosstalk line's voice is a mix of two people, so it founds a
+group of its own. A rule that looks only at how much a group sounds like someone cannot tell such
+a group from a quiet person with a look-alike voice.
+
+One scorer detail, recorded rather than argued away: on one whole-meeting run (ES2002a, own turns,
+one cut) the scorer's accuracy fell 1.7 points at strictness 6 and 8, while a strict
+one-label-per-person count is identical with and without the rule (64.9%). The difference is the
+scorer's credit for leftover lines still showing a label that was merged into a person's main
+label earlier; the rule moved exactly those lines to Unknown. The run counts as a loss under the
+owner's condition.
+
+Tests (branch only): eight cases at the row-attribution layer, the saved-meeting case, and a live
+case (a shown line keeps its speaker until Stop), with an undo check for each. Capabilities: the
+replay bench and run-local measurement tools; no paid vendor sessions; the independent review
+only if a change is proposed for merge.
+
+2026-10-05 — Next: lines where two people talk at once (the owner's choice).
+
+Asked what to do after the look-alike rule failed, the owner chose "Try two-voices signal". The
+segmentation model (pyannote segmentation-3.0, which marks who is speaking in every 17 ms frame)
+already marks the frames where two voices overlap, but it uses them only to end a turn. Founding,
+the step that decides who exists, never learns how much of a line was two voices at once.
+
+Plan, in order:
+
+1. An offline check, with no change to the app. On the three whole meetings: each line's share of
+   overlapped frames, and how well that share separates the lines in extra groups from the lines
+   in each person's main group. On the look-alike legs and the composed meetings: how often a
+   genuine new speaker's first lines would be flagged. If the marks do not pick out the fragment
+   lines, stop and report.
+2. If they do: a rule, off by default, that a line which is mostly two voices cannot start a new
+   speaker. It can still join a speaker it matches; otherwise it shows as Unknown speaker. The
+   share is measured from the segmentation masks (`speaker_engine/segmentation.rs`) where a line's
+   audio is embedded, live (`speaker_engine/live_rows/runtime.rs`) and saved
+   (`speaker_rederivation/row_replay.rs`), and founding (`speaker_engine/row_attribution.rs`)
+   reads it.
+3. Measured on every replay leg under the owner's rule (no leg loses accuracy or gains wrong
+   names, live or final), with tests, undo checks and an independent review. The Unknown-speaker
+   increase and a new voice's wait for its own label are reported, because a new person whose
+   first words overlap someone else's may wait longer.
+
+Capabilities, re-checked at the resume: the replay bench and run-local tools for the measurement;
+the plain-language writing skill for owner-facing text; the independent reviewer (a separate agent
+in the reviewer role) before any merge; no paid vendor sessions.
