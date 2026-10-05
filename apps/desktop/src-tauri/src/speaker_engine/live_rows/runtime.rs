@@ -19,8 +19,8 @@ use std::time::{Duration, Instant};
 use super::{LiveRowAttributor, PassOutcome, PassRefused, Unit};
 use crate::live_transcript_buffer::{FinalPass, LiveTranscriptBuffer, RowCommit, RowOwner};
 use crate::speaker_engine::embedder::{self, SpeakerEmbedder};
-use crate::speaker_engine::row_attribution::{self, LibraryEvidence, Opts};
-use crate::speaker_engine::segmentation::{self, PyannoteSegmenter, SegmentedTurn};
+use crate::speaker_engine::row_attribution::{self, LibraryEvidence, LocalEvidence, Opts};
+use crate::speaker_engine::segmentation::{self, ContextReading, PyannoteSegmenter};
 use crate::speaker_engine::turn_audio::TurnAudioTap;
 
 /// How often the thread looks for new finals and audio.
@@ -60,16 +60,16 @@ struct FinalRequest {
 }
 
 /// Reads one window `[start, end)` of 16 kHz samples for the segmentation model:
-/// `None` when that audio is not in hand, else the model's turns or its error
-/// (LUM-0303). See [`Session::local_separations`].
+/// `None` when that audio is not in hand, else the model's reading or its error
+/// (LUM-0303, LUM-0311). See [`read_local_evidence`].
 pub(crate) type ReadWindow<'a> =
-    dyn FnMut(usize, usize) -> Option<Result<Vec<SegmentedTurn>, String>> + 'a;
+    dyn FnMut(usize, usize) -> Option<Result<ContextReading, String>> + 'a;
 
 /// Windows of audio the segmentation model has already read, keyed by their sample
 /// span, so each window is read once (LUM-0303).
 #[derive(Default)]
 pub(crate) struct WindowCache {
-    turns: HashMap<(usize, usize), Vec<SegmentedTurn>>,
+    readings: HashMap<(usize, usize), ContextReading>,
     /// The model has failed on a window this session (logged once).
     failed: bool,
 }
@@ -90,10 +90,11 @@ pub(crate) fn heard_samples(units: &[Unit], stream_end_ms: i64) -> usize {
         / 1000
 }
 
-/// Pairs of units the segmentation model heard as two different people inside one
-/// window of audio (LUM-0303), read the way every live pass reads them. The replay
-/// evaluator reads them through this too, so its passes see the evidence a meeting
-/// would, when the meeting would.
+/// What the segmentation model heard in the windows of audio under the units, read the
+/// way every live pass reads them: pairs of units heard as two different people inside
+/// one window (LUM-0303), and each unit's speech heard as one voice and as two
+/// (LUM-0311), by unit index. The replay evaluator reads them through this too, so its
+/// passes see the evidence a meeting would, when the meeting would.
 ///
 /// Two voices the speaker model rates as alike as one person's two halves can
 /// only be kept apart by evidence of a change of voice where they meet. The
@@ -102,17 +103,17 @@ pub(crate) fn heard_samples(units: &[Unit], stream_end_ms: i64) -> usize {
 ///
 /// `segment` reads one window `[start, end)` of 16 kHz samples: `None` when
 /// that audio is not in hand, and the window is asked again on a later pass;
-/// otherwise the model's turns, or its error, which is logged once and counts
-/// as no turns. A live pass reads only up to the last hop boundary, so the
+/// otherwise the model's reading, or its error, which is logged once and counts
+/// as nothing heard. A live pass reads only up to the last hop boundary, so the
 /// newest, still-growing window is read once per hop, not once per pass; the
-/// final pass reads everything heard.
-pub(crate) fn read_local_separations(
+/// final pass reads everything heard. A unit past the audio read has no voices yet.
+pub(crate) fn read_local_evidence(
     units: &[Unit],
     heard_samples: usize,
     final_pass: bool,
     windows: &mut WindowCache,
-    mut segment: impl FnMut(usize, usize) -> Option<Result<Vec<SegmentedTurn>, String>>,
-) -> Vec<(usize, usize)> {
+    mut segment: impl FnMut(usize, usize) -> Option<Result<ContextReading, String>>,
+) -> LocalEvidence {
     let samples = if final_pass {
         heard_samples
     } else {
@@ -133,18 +134,18 @@ pub(crate) fn read_local_separations(
             locked_speaker: None,
         })
         .collect();
-    let cache = &mut windows.turns;
+    let cache = &mut windows.readings;
     let failed = &mut windows.failed;
-    let found = row_attribution::local_separations(
+    let found = row_attribution::local_evidence(
         &rows,
         samples,
         |start, end| {
-            if let Some(turns) = cache.get(&(start, end)) {
-                return Ok(turns.clone());
+            if let Some(reading) = cache.get(&(start, end)) {
+                return Ok(reading.clone());
             }
-            let turns = match segment(start, end) {
-                None => return Ok(Vec::new()),
-                Some(Ok(turns)) => turns,
+            let reading = match segment(start, end) {
+                None => return Ok(ContextReading::default()),
+                Some(Ok(reading)) => reading,
                 Some(Err(error)) => {
                     if !*failed {
                         log::warn!(
@@ -152,22 +153,28 @@ pub(crate) fn read_local_separations(
                         );
                         *failed = true;
                     }
-                    Vec::new()
+                    ContextReading::default()
                 }
             };
-            cache.insert((start, end), turns.clone());
-            Ok(turns)
+            cache.insert((start, end), reading.clone());
+            Ok(reading)
         },
         &|| false,
     );
     match found {
-        Ok(pairs) => pairs
-            .into_iter()
-            .map(|(a, b)| (first + a, first + b))
-            .collect(),
+        Ok(found) => LocalEvidence {
+            separations: found
+                .separations
+                .into_iter()
+                .map(|(a, b)| (first + a, first + b))
+                .collect(),
+            voices: std::iter::repeat_n(Default::default(), first)
+                .chain(found.voices)
+                .collect(),
+        },
         Err(error) => {
-            log::debug!("[live-rows] no local separations this pass: {error}");
-            Vec::new()
+            log::debug!("[live-rows] no local evidence this pass: {error}");
+            LocalEvidence::default()
         }
     }
 }
@@ -206,21 +213,32 @@ impl Default for Session {
 }
 
 impl Session {
-    /// Pairs of units the segmentation model heard as two different people inside
-    /// one window of audio (LUM-0303). See [`read_local_separations`].
-    pub(crate) fn local_separations(
+    /// What the segmentation model heard under the units so far. See
+    /// [`read_local_evidence`].
+    pub(crate) fn local_evidence(
         &mut self,
         heard_samples: usize,
         final_pass: bool,
-        segment: impl FnMut(usize, usize) -> Option<Result<Vec<SegmentedTurn>, String>>,
-    ) -> Vec<(usize, usize)> {
-        read_local_separations(
+        segment: impl FnMut(usize, usize) -> Option<Result<ContextReading, String>>,
+    ) -> LocalEvidence {
+        read_local_evidence(
             self.attributor.units(),
             heard_samples,
             final_pass,
             &mut self.windows,
             segment,
         )
+    }
+
+    #[cfg(test)]
+    fn local_separations(
+        &mut self,
+        heard_samples: usize,
+        final_pass: bool,
+        segment: impl FnMut(usize, usize) -> Option<Result<ContextReading, String>>,
+    ) -> Vec<(usize, usize)> {
+        self.local_evidence(heard_samples, final_pass, segment)
+            .separations
     }
 
     /// One pass over the units, or the final one at Stop, with the voice changes
@@ -235,12 +253,12 @@ impl Session {
         segment: Option<&mut ReadWindow>,
         mint: impl FnMut() -> String,
     ) -> Result<PassOutcome, PassRefused> {
-        let separations = match segment {
+        let evidence = match segment {
             Some(segment) => {
                 let heard = heard_samples(self.attributor.units(), stream_end_ms);
-                self.local_separations(heard, final_pass, segment)
+                self.local_evidence(heard, final_pass, segment)
             }
-            None => Vec::new(),
+            None => LocalEvidence::default(),
         };
         // The window caps only the clustering, so only the clustering is timed
         // against the pass budget: reading audio for the separations costs the
@@ -248,11 +266,22 @@ impl Session {
         // nothing.
         let started = Instant::now();
         let outcome = if final_pass {
-            self.attributor
-                .finish(library, &separations, &|| false, mint)
+            self.attributor.finish(
+                library,
+                &evidence.separations,
+                &evidence.voices,
+                &|| false,
+                mint,
+            )
         } else {
-            self.attributor
-                .pass(now_ms, library, &separations, &|| false, mint)
+            self.attributor.pass(
+                now_ms,
+                library,
+                &evidence.separations,
+                &evidence.voices,
+                &|| false,
+                mint,
+            )
         };
         if !final_pass {
             self.adapt_window(started.elapsed());
@@ -723,8 +752,7 @@ fn tick(
     };
     let mut segment = segmenter.map(|segmenter| {
         move |start: usize, end: usize| {
-            window_audio_16k(tap, start, end)
-                .map(|pcm| segmenter.speaker_turn_spans_with_origin(&pcm))
+            window_audio_16k(tap, start, end).map(|pcm| segmenter.read_context(&pcm))
         }
     });
     let outcome = session.attribute(
@@ -780,6 +808,8 @@ fn publish(buffer: &LiveTranscriptBuffer, outcome: &PassOutcome) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::speaker_engine::row_attribution::VoiceCounts;
+    use crate::speaker_engine::segmentation::SegmentedTurn;
 
     fn commit(id: &str, start: i64, end: i64, turn: &str) -> RowCommit {
         RowCommit {
@@ -793,7 +823,7 @@ mod tests {
 
     /// One window as the segmentation model hears it: the first local voice over
     /// `[0, split)` and the second over `[split, end)`, in samples from the window's start.
-    fn two_voices(split: usize, end: usize) -> Vec<SegmentedTurn> {
+    fn two_voices(split: usize, end: usize) -> ContextReading {
         let turn = |start: usize, end: usize, voice: u8| SegmentedTurn {
             turn: crate::speaker_engine::segmentation::SpeakerTurn {
                 start,
@@ -807,7 +837,10 @@ mod tests {
                 local_speaker: voice,
             },
         };
-        vec![turn(0, split, 1), turn(split, end, 2)]
+        ContextReading {
+            turns: vec![turn(0, split, 1), turn(split, end, 2)],
+            voices: Vec::new(),
+        }
     }
 
     /// Two units back to back, three seconds each: six seconds heard.
@@ -826,7 +859,7 @@ mod tests {
         // the voice change where they meet. The saved pass had it; the live one did not.
         let mut s = two_units();
         let pairs = s.local_separations(SIX_SECONDS, true, |start, end| {
-            Some(Ok(two_voices(48_000 - start, end - start)))
+            voices_change_at(3_000)(start, end)
         });
         assert_eq!(pairs, vec![(0, 1)]);
     }
@@ -838,10 +871,12 @@ mod tests {
         for _ in 0..3 {
             s.local_separations(SIX_SECONDS, true, |start, end| {
                 reads.push((start, end));
-                Some(Ok(two_voices(48_000 - start, end - start)))
+                voices_change_at(3_000)(start, end)
             });
         }
-        assert_eq!(reads, vec![(0, SIX_SECONDS)]);
+        // The window from 5 s holds only the second unit and is read for its voices.
+        let hop = row_attribution::LOCAL_SEPARATION_HOP_SAMPLES;
+        assert_eq!(reads, vec![(0, SIX_SECONDS), (hop, SIX_SECONDS)]);
     }
 
     #[test]
@@ -853,16 +888,16 @@ mod tests {
         let mut reads = Vec::new();
         let pairs = s.local_separations(SIX_SECONDS, false, |start, end| {
             reads.push((start, end));
-            Some(Ok(two_voices(48_000 - start, end - start)))
+            voices_change_at(3_000)(start, end)
         });
         assert_eq!(reads, vec![(0, hop)]);
         assert_eq!(pairs, vec![(0, 1)]);
         // The final pass reads everything heard.
         s.local_separations(SIX_SECONDS, true, |start, end| {
             reads.push((start, end));
-            Some(Ok(two_voices(48_000 - start, end - start)))
+            voices_change_at(3_000)(start, end)
         });
-        assert_eq!(reads.last(), Some(&(0, SIX_SECONDS)));
+        assert_eq!(reads[1..], [(0, SIX_SECONDS), (hop, SIX_SECONDS)]);
     }
 
     #[test]
@@ -876,10 +911,48 @@ mod tests {
         assert!(first.is_empty());
         let second = s.local_separations(SIX_SECONDS, true, |start, end| {
             reads += 1;
-            Some(Ok(two_voices(48_000 - start, end - start)))
+            voices_change_at(3_000)(start, end)
         });
         assert_eq!(second, vec![(0, 1)]);
-        assert_eq!(reads, 2);
+        // Both windows, each asked once on each pass.
+        assert_eq!(reads, 4);
+    }
+
+    #[test]
+    fn each_unit_gets_the_voices_heard_under_it() {
+        // LUM-0311: one voice throughout, except two voices from 2 s to 3 s, in
+        // whichever window is asked; the window from 5 s counts the last second again.
+        let mut s = two_units();
+        let evidence = s.local_evidence(SIX_SECONDS, true, |start, end| {
+            let at =
+                |ms: usize| (ms * row_attribution::SAMPLE_RATE / 1000).clamp(start, end) - start;
+            let run = |a: usize, b: usize, mask: u8| segmentation::StrictMaskRun {
+                start: a,
+                end: b,
+                mask,
+            };
+            Some(Ok(ContextReading {
+                turns: Vec::new(),
+                voices: vec![
+                    run(0, at(2_000), 0b001),
+                    run(at(2_000), at(3_000), 0b011),
+                    run(at(3_000), end - start, 0b001),
+                ],
+            }))
+        });
+        assert_eq!(
+            evidence.voices,
+            vec![
+                VoiceCounts {
+                    one: 32_000,
+                    two: 16_000
+                },
+                VoiceCounts {
+                    one: 48_000 + 16_000,
+                    two: 0
+                },
+            ]
+        );
     }
 
     /// A voice `cosine_to_first` of the way to the first one, as the speaker model
@@ -991,7 +1064,7 @@ mod tests {
     /// second after it, in whichever window it is asked about.
     fn voices_change_at(
         change_ms: usize,
-    ) -> impl FnMut(usize, usize) -> Option<Result<Vec<SegmentedTurn>, String>> {
+    ) -> impl FnMut(usize, usize) -> Option<Result<ContextReading, String>> {
         move |start, end| {
             let split = (change_ms * row_attribution::SAMPLE_RATE / 1000).clamp(start, end) - start;
             Some(Ok(two_voices(split, end - start)))
@@ -1047,7 +1120,7 @@ mod tests {
         let mut reads = Vec::new();
         let mut record = |start: usize, end: usize| {
             reads.push((start, end));
-            Some(Ok(Vec::new()))
+            Some(Ok(ContextReading::default()))
         };
         s.attribute(
             20_000,
@@ -1065,7 +1138,7 @@ mod tests {
         let mut reads = Vec::new();
         let mut record = |start: usize, end: usize| {
             reads.push((start, end));
-            Some(Ok(Vec::new()))
+            Some(Ok(ContextReading::default()))
         };
         s.attribute(
             20_000,
@@ -1126,7 +1199,8 @@ mod tests {
             });
             assert!(pairs.is_empty());
         }
-        assert_eq!(reads, 1);
+        // Both windows, each asked once.
+        assert_eq!(reads, 2);
         assert!(s.windows.failed);
     }
 
@@ -1143,10 +1217,24 @@ mod tests {
         let heard = (older + super::super::MAX_WINDOW_UNITS) * 3 * row_attribution::SAMPLE_RATE;
         let first_kept_ms = older as i64 * 3_000;
         let mut earliest = usize::MAX;
-        let pairs = s.local_separations(heard, true, |start, end| {
+        let evidence = s.local_evidence(heard, true, |start, end| {
             earliest = earliest.min(start);
-            Some(Ok(two_voices((end - start) / 2, end - start)))
+            let mut reading = two_voices((end - start) / 2, end - start);
+            reading.voices = vec![segmentation::StrictMaskRun {
+                start: 0,
+                end: end - start,
+                mask: 0b001,
+            }];
+            Some(Ok(reading))
         });
+        let pairs = evidence.separations;
+        // Counts come back for every unit; the ones the scan left out heard nothing.
+        assert_eq!(
+            evidence.voices.len(),
+            older + super::super::MAX_WINDOW_UNITS
+        );
+        assert!(evidence.voices[..older].iter().all(|v| v.one + v.two == 0));
+        assert!(evidence.voices[older..].iter().all(|v| v.one > 0));
         let first_kept =
             usize::try_from(first_kept_ms).unwrap() * row_attribution::SAMPLE_RATE / 1000;
         assert!(earliest + 2 * row_attribution::LOCAL_SEPARATION_HOP_SAMPLES > first_kept);

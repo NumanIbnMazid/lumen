@@ -440,6 +440,8 @@ fn row_anchored_attribution_replay() {
                 other => panic!("LUMEN_ROW_HEARD_FILL: any, margin or never, not {other:?}"),
             }
         }),
+        // This evaluator reads no segmentation, so the rule would have nothing to judge.
+        two_voice_bar: d.two_voice_bar,
     };
     let verdicts = attribute_rows(&pcm, &rows, &library, &emb, opts);
     assert_eq!(verdicts.len(), rows.len());

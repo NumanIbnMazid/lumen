@@ -418,6 +418,11 @@ pub struct Opts {
     /// The live engine uses it only in its final pass; measured that way on every replay leg
     /// (72 runs), no run changed on any measure, and the speaker harness's stray reply is named.
     pub join_leftover_groups: bool,
+    /// A row this share or more of whose heard speech the segmentation model heard as two
+    /// voices at once may not found a speaker, nor corroborate one; it can still be recognised
+    /// into a speaker the meeting already has ([`VoiceCounts::mostly_two`], LUM-0311). `None`
+    /// turns the rule off.
+    pub two_voice_bar: Option<f32>,
 }
 
 impl Default for Opts {
@@ -443,6 +448,7 @@ impl Default for Opts {
             heard_fill: HeardFill::MarginOnly,
             library_separates: true,
             join_leftover_groups: true,
+            two_voice_bar: None,
         }
     }
 }
@@ -759,10 +765,10 @@ pub fn attribute_rows_with_library_evidence(
         return Err("cancelled".into());
     }
     admit_attribution(rows.len(), library)?;
-    let separations = local_separation::collect(
+    let evidence = local_separation::collect(
         rows,
         pcm16k.len(),
-        |start, end| segmenter.speaker_turn_spans_with_origin(&pcm16k[start..end]),
+        |start, end| segmenter.read_context(&pcm16k[start..end]),
         cancelled,
     )?;
     let observed = observe_rows_cancellable(pcm16k, rows, embedder, opts, cancelled)?;
@@ -771,7 +777,8 @@ pub fn attribute_rows_with_library_evidence(
         library,
         opts,
         &observed,
-        &separations,
+        &evidence.separations,
+        &evidence.voices,
         cancelled,
     )?;
     if cancelled() {
@@ -826,18 +833,44 @@ pub fn observe_row_samples(
 /// still growing is read once per hop rather than once per pass.
 pub(crate) use local_separation::HOP_SAMPLES as LOCAL_SEPARATION_HOP_SAMPLES;
 
-/// Row pairs the segmentation model heard as two different local speakers
-/// inside one context — the same evidence the saved pass collects before it
-/// clusters, and the live attributor gathers as audio arrives (LUM-0303).
-/// `samples` is how much audio exists; contexts past it are skipped or
-/// truncated, so a live caller can ask again as audio arrives.
-pub fn local_separations(
+/// How much of one row the segmentation model heard as one voice and as two at once, in
+/// 16 kHz samples summed over every context that covers it (LUM-0311). Contexts overlap by
+/// half, so most audio counts twice; only the proportion is used.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VoiceCounts {
+    pub one: usize,
+    pub two: usize,
+}
+
+impl VoiceCounts {
+    /// At least `bar` of what was heard in the row was two voices at once. Written as what
+    /// qualifies, so a bar that is not a number never does, and a row nothing was heard in
+    /// never does.
+    pub fn mostly_two(&self, bar: f32) -> bool {
+        let heard = self.one.saturating_add(self.two);
+        heard > 0 && self.two as f64 >= f64::from(bar) * heard as f64
+    }
+}
+
+/// What the segmentation model adds to the rows' own voices — the same evidence the saved
+/// pass collects before it clusters, and the live attributor gathers as audio arrives.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LocalEvidence {
+    /// Row pairs heard as two different local speakers inside one context (LUM-0303).
+    pub separations: Vec<(usize, usize)>,
+    /// Each row's speech heard as one voice and as two, in the rows' order (LUM-0311).
+    pub voices: Vec<VoiceCounts>,
+}
+
+/// [`LocalEvidence`] for `rows`. `samples` is how much audio exists; contexts past it are
+/// skipped or truncated, so a live caller can ask again as audio arrives.
+pub(crate) fn local_evidence(
     rows: &[AttributionRow],
     samples: usize,
-    segment: impl FnMut(usize, usize) -> Result<Vec<super::segmentation::SegmentedTurn>, String>,
+    read: impl FnMut(usize, usize) -> Result<super::segmentation::ContextReading, String>,
     cancelled: &dyn Fn() -> bool,
-) -> Result<Vec<(usize, usize)>, String> {
-    local_separation::collect(rows, samples, segment, cancelled)
+) -> Result<LocalEvidence, String> {
+    local_separation::collect(rows, samples, read, cancelled)
 }
 
 /// The pass over observations computed earlier — [`attribute_rows_with_library_evidence`]
@@ -847,6 +880,7 @@ pub fn attribute_observations(
     observations: &[Option<RowObservation>],
     library: LibraryEvidence<'_>,
     separations: &[(usize, usize)],
+    voices: &[VoiceCounts],
     opts: Opts,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Vec<RowVerdict>, String> {
@@ -864,7 +898,15 @@ pub fn attribute_observations(
             })
         })
         .collect();
-    attribute_observed_rows_cancellable(rows, library, opts, &observed, separations, cancelled)
+    attribute_observed_rows_cancellable(
+        rows,
+        library,
+        opts,
+        &observed,
+        separations,
+        voices,
+        cancelled,
+    )
 }
 
 #[cfg(test)]
@@ -938,6 +980,18 @@ fn attribute_observed_rows_with_separations(
     observed: &[Observed],
     separations: &[(usize, usize)],
 ) -> Vec<RowVerdict> {
+    attribute_observed_rows_with_evidence(rows, library, opts, observed, separations, &[])
+}
+
+#[cfg(test)]
+fn attribute_observed_rows_with_evidence(
+    rows: &[AttributionRow],
+    library: &[LibraryProfile],
+    opts: Opts,
+    observed: &[Observed],
+    separations: &[(usize, usize)],
+    voices: &[VoiceCounts],
+) -> Vec<RowVerdict> {
     attribute_observed_rows_cancellable(
         rows,
         LibraryEvidence {
@@ -947,6 +1001,7 @@ fn attribute_observed_rows_with_separations(
         opts,
         observed,
         separations,
+        voices,
         &|| false,
     )
     .expect("uncancellable constraints cannot be cancelled")
@@ -958,6 +1013,7 @@ fn attribute_observed_rows_cancellable(
     opts: Opts,
     observed: &[Observed],
     separations: &[(usize, usize)],
+    voices: &[VoiceCounts],
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Vec<RowVerdict>, String> {
     let mut work = AttributionWork::new(cancelled);
@@ -1099,20 +1155,36 @@ fn attribute_observed_rows_cancellable(
     // Letting short rows found was the previous shape and it is what made a
     // five-person call render as twelve speakers: every brief row failed to
     // reach any bar tuned for long rows, so each one became its own person.
+    //
+    // Nor may a row the segmentation model heard as two people talking at once
+    // ([`Opts::two_voice_bar`], LUM-0311). Its voice is a mix of two people, so it
+    // resembles neither enough to join them and founds a group of its own: on three
+    // whole public meetings three quarters of the speech in such extra groups was
+    // crosstalk, against a quarter in people's main groups. It can still be recognised
+    // into a speaker the meeting already has.
+    let two_voices = |k: usize| {
+        opts.two_voice_bar.is_some_and(|bar| {
+            voices
+                .get(observed[k].index)
+                .is_some_and(|counts| counts.mostly_two(bar))
+        })
+    };
     let founders: Vec<usize> = (0..n)
         .filter(|&k| {
             observed[k].voiced >= opts.min_voiced_to_found
                 && rows[observed[k].index].locked_speaker.is_none()
+                && !two_voices(k)
         })
         .collect();
 
     // A meeting whose every row is short still deserves an answer. With nothing
     // long enough to found, every automatic observation takes part — less
     // reliable, which is the honest state of that meeting. Reader-supplied
-    // owners remain locked evidence; they are never automatic founders.
+    // owners remain locked evidence; they are never automatic founders, and
+    // neither is a row heard as two voices.
     let founder_set: Vec<usize> = if founders.is_empty() {
         (0..n)
-            .filter(|&k| rows[observed[k].index].locked_speaker.is_none())
+            .filter(|&k| rows[observed[k].index].locked_speaker.is_none() && !two_voices(k))
             .collect()
     } else {
         founders
@@ -1285,24 +1357,32 @@ fn attribute_observed_rows_cancellable(
     // meeting has not met yet. Offline this is honest in a way the online path
     // could never manage — every sighting is already in hand, so a first
     // sighting can be judged against its own later ones.
+    //
+    // A row heard as two voices at once takes no part: two such rows of the same
+    // pair of people agree with each other and would found a speaker who does not exist.
     let first_corroborated = cluster_count;
-    if residual.len() >= 2 {
-        let residual_sim: Vec<Vec<f32>> = residual
+    let corroborating: Vec<usize> = residual
+        .iter()
+        .copied()
+        .filter(|&k| !two_voices(k))
+        .collect();
+    if corroborating.len() >= 2 {
+        let residual_sim: Vec<Vec<f32>> = corroborating
             .iter()
-            .map(|&a| residual.iter().map(|&b| sim[a][b]).collect())
+            .map(|&a| corroborating.iter().map(|&b| sim[a][b]).collect())
             .collect();
         let labels = average_linkage_matrix_cancellable(
             &residual_sim,
             opts.corroborate_z,
-            |i, j| cannot_link(residual[i], residual[j]),
+            |i, j| cannot_link(corroborating[i], corroborating[j]),
             &mut work,
         )?;
         let groups = labels.iter().copied().max().map_or(0, |m| m + 1);
         for g in 0..groups {
             work.spend(0)?;
-            let members: Vec<usize> = (0..residual.len())
+            let members: Vec<usize> = (0..corroborating.len())
                 .filter(|&slot| labels[slot] == g)
-                .map(|slot| residual[slot])
+                .map(|slot| corroborating[slot])
                 .collect();
             if members.len() < opts.min_rows_to_corroborate {
                 continue;
@@ -2226,6 +2306,10 @@ mod reliability_tests;
 #[cfg(test)]
 #[path = "row_attribution/leftover_tests.rs"]
 pub(crate) mod leftover_tests;
+
+#[cfg(test)]
+#[path = "row_attribution/two_voice_tests.rs"]
+mod two_voice_tests;
 
 #[cfg(test)]
 #[path = "row_attribution/saved_safety_tests.rs"]

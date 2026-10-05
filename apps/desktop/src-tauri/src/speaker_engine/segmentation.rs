@@ -115,6 +115,28 @@ pub(crate) struct StrictMaskRun {
     pub mask: u8,
 }
 
+/// One window of audio as the row passes read it (LUM-0303, LUM-0311): the model's
+/// single-speaker turns, and how many voices it heard in every frame as strict runs.
+/// One run of the model gives both.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct ContextReading {
+    pub turns: Vec<SegmentedTurn>,
+    pub voices: Vec<StrictMaskRun>,
+}
+
+/// [`PyannoteSegmenter::read_context`] after the model: the turns
+/// [`PyannoteSegmenter::speaker_turn_spans_with_origin`] cuts from one window and the runs
+/// [`PyannoteSegmenter::strict_frame_support`] reports for it.
+fn context_reading_from_masks(masks: &[u8], samples: usize) -> ContextReading {
+    let valid = (samples / FRAME_SHIFT).min(masks.len());
+    let mut turns = Vec::new();
+    turns_from_masks(&mut turns, 0, &masks[..valid], samples);
+    ContextReading {
+        turns,
+        voices: strict_runs_from_masks(masks, samples),
+    }
+}
+
 fn strict_runs_from_masks(masks: &[u8], samples: usize) -> Vec<StrictMaskRun> {
     let frames = (samples / FRAME_SHIFT).min(masks.len());
     let mut runs: Vec<StrictMaskRun> = Vec::new();
@@ -316,6 +338,22 @@ impl PyannoteSegmenter {
         window[..pcm.len()].copy_from_slice(pcm);
         let masks = self.window_masks(&window)?;
         Ok(strict_runs_from_masks(&masks, pcm.len()))
+    }
+
+    /// One context of at most one window, read once for both of its uses: the turns
+    /// that keep two rows apart and the voice counts that say whether a row was two
+    /// people talking at once ([`ContextReading`]).
+    pub(crate) fn read_context(&self, pcm16k: &[f32]) -> Result<ContextReading, String> {
+        if pcm16k.len() > WINDOW_SAMPLES {
+            return Err("context_too_long".into());
+        }
+        if pcm16k.is_empty() {
+            return Ok(ContextReading::default());
+        }
+        let mut window = vec![0.0; WINDOW_SAMPLES];
+        window[..pcm16k.len()].copy_from_slice(pcm16k);
+        let masks = self.window_masks(&window)?;
+        Ok(context_reading_from_masks(&masks, pcm16k.len()))
     }
 
     /// Speaker-aware single-speaker turns over `pcm16k`. Non-overlapping 10 s
@@ -969,6 +1007,33 @@ mod tests {
 #[cfg(test)]
 mod strict_support_tests {
     use super::*;
+    #[test]
+    fn one_reading_keeps_the_turns_and_every_frames_voice_count() {
+        // LUM-0311: 80 frames of one voice, 20 of two at once, 80 of another.
+        let mut masks = vec![0b001u8; 80];
+        masks.extend([0b011u8; 20]);
+        masks.extend([0b010u8; 80]);
+        let samples = masks.len() * FRAME_SHIFT;
+        let reading = context_reading_from_masks(&masks, samples);
+        let run = |a: usize, b: usize, mask: u8| StrictMaskRun {
+            start: a * FRAME_SHIFT,
+            end: b * FRAME_SHIFT,
+            mask,
+        };
+        assert_eq!(
+            reading.voices,
+            vec![run(0, 80, 0b001), run(80, 100, 0b011), run(100, 180, 0b010)]
+        );
+        let mut turns = Vec::new();
+        turns_from_masks(&mut turns, 0, &masks, samples);
+        assert_eq!(reading.turns, turns);
+        for voice in [0b001, 0b010] {
+            assert!(reading
+                .turns
+                .iter()
+                .any(|t| t.origin.local_speaker == voice));
+        }
+    }
     #[test]
     fn strict_saved_masks_keep_tiny_changes_overlap_and_silence() {
         let masks = [1, 1, 2, 1, 3, 1, 0, 1];

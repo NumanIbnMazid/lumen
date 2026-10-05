@@ -37,7 +37,7 @@ mod eval;
 use std::collections::{BTreeMap, HashMap};
 
 use super::row_attribution::{
-    self, AttributionRow, LibraryEvidence, Opts, Reason, RowObservation, RowVerdict,
+    self, AttributionRow, LibraryEvidence, Opts, Reason, RowObservation, RowVerdict, VoiceCounts,
 };
 use stable_ids::{map_clusters, settle_row, PassRow, RowDisplay, Settle, MATURE_UNIT_MS};
 
@@ -367,17 +367,20 @@ impl LiveRowAttributor {
     /// Re-cluster everything heard so far and settle what every row shows.
     ///
     /// `separations` are unit index pairs known to be different people (for
-    /// example two local speakers inside one segmentation window). `mint`
-    /// creates a new session id when a new person appears.
+    /// example two local speakers inside one segmentation window), and `voices`
+    /// each unit's speech heard as one voice and as two, by unit index; a unit
+    /// past its end has not been heard yet. `mint` creates a new session id when a
+    /// new person appears.
     pub(crate) fn pass(
         &mut self,
         now_ms: i64,
         library: LibraryEvidence<'_>,
         separations: &[(usize, usize)],
+        voices: &[VoiceCounts],
         cancelled: &dyn Fn() -> bool,
         mint: impl FnMut() -> String,
     ) -> Result<PassOutcome, PassRefused> {
-        self.run(now_ms, false, library, separations, cancelled, mint)
+        self.run(now_ms, false, library, separations, voices, cancelled, mint)
     }
 
     /// The pass at Stop: every unit is complete and nobody is watching lines
@@ -386,13 +389,22 @@ impl LiveRowAttributor {
         &mut self,
         library: LibraryEvidence<'_>,
         separations: &[(usize, usize)],
+        voices: &[VoiceCounts],
         cancelled: &dyn Fn() -> bool,
         mint: impl FnMut() -> String,
     ) -> Result<PassOutcome, PassRefused> {
         for unit in &mut self.units {
             unit.closed = true;
         }
-        self.run(i64::MAX / 4, true, library, separations, cancelled, mint)
+        self.run(
+            i64::MAX / 4,
+            true,
+            library,
+            separations,
+            voices,
+            cancelled,
+            mint,
+        )
     }
 
     /// When rows first show a speaker and when a shown speaker may change. The
@@ -416,12 +428,14 @@ impl LiveRowAttributor {
         self.last_window_first == 0
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run(
         &mut self,
         now_ms: i64,
         final_pass: bool,
         library: LibraryEvidence<'_>,
         separations: &[(usize, usize)],
+        voices: &[VoiceCounts],
         cancelled: &dyn Fn() -> bool,
         mint: impl FnMut() -> String,
     ) -> Result<PassOutcome, PassRefused> {
@@ -479,6 +493,7 @@ impl LiveRowAttributor {
             .filter(|(a, b)| *a >= first && *b >= first)
             .map(|(a, b)| (a - first, b - first))
             .collect();
+        let local_voices: &[VoiceCounts] = voices.get(first..).unwrap_or(&[]);
         // A leftover row joins a corroborated group only in the final pass. Run in every pass on
         // the whole public meetings, the join showed a short line under the wrong group for a
         // while (about a minute on two runs) before the final pass named it as it would have
@@ -492,6 +507,7 @@ impl LiveRowAttributor {
             &observations,
             library,
             &local_separations,
+            local_voices,
             opts,
             cancelled,
         )
@@ -1532,7 +1548,9 @@ mod tests {
             profiles: &oversized,
             negatives: &[],
         };
-        assert!(a.pass(12_000, evidence, &[], &|| false, minter()).is_ok());
+        assert!(a
+            .pass(12_000, evidence, &[], &[], &|| false, minter())
+            .is_ok());
         assert!(
             a.last_pass_covered_all(),
             "the window still covers the meeting"
@@ -1647,6 +1665,49 @@ mod tests {
         a.commit_row("r0", 0, 4000, vec![(u0, 2000), (u1, 2000)], 4000, None);
         let v = [verdict(Some(0), None), verdict(Some(1), None)];
         assert_eq!(dominant_cluster(&a.rows()[0], &v), None);
+    }
+
+    #[test]
+    fn a_narrowed_pass_reads_the_voice_counts_of_its_own_units() {
+        // LUM-0311: counts come by unit index, so a pass that re-clusters only the
+        // newest units must judge them by their own counts, not the oldest units'.
+        let rows = [(0, 3000), (4000, 7000), (8000, 11000), (12000, 15000)];
+        let last_row = |voices: &[VoiceCounts]| {
+            let mut a = LiveRowAttributor::new(Opts {
+                two_voice_bar: Some(0.5),
+                ..Opts::default()
+            });
+            a.set_display_rules(immediate_rules());
+            for (i, &(s, e)) in rows.iter().enumerate() {
+                let u = a.push_unit(s, e);
+                a.commit_row(&format!("r{i}"), s, e, vec![(u, e - s)], e, None);
+                a.observe_unit(
+                    u,
+                    Some(RowObservation {
+                        embedding: voice(if i == 3 { 2 } else { 0 }),
+                        voiced: 48_000,
+                    }),
+                );
+            }
+            a.set_window_cap(2);
+            let nobody = LibraryEvidence {
+                profiles: &[],
+                negatives: &[],
+            };
+            a.pass(20_000, nobody, &[], voices, &|| false, minter())
+                .expect("pass");
+            shown(&a)[3].clone()
+        };
+        let solo = VoiceCounts {
+            one: 48_000,
+            two: 0,
+        };
+        let mixed = VoiceCounts {
+            one: 0,
+            two: 48_000,
+        };
+        assert_eq!(last_row(&[solo, solo, solo, mixed]), None);
+        assert!(last_row(&[solo, mixed, solo, solo]).is_some());
     }
 
     #[test]
@@ -1772,7 +1833,7 @@ mod tests {
 
         // Every step merges, which is the linkage's heaviest shape.
         let outcome = a
-            .pass(i64::MAX / 4, typical, &[], &|| false, minter())
+            .pass(i64::MAX / 4, typical, &[], &[], &|| false, minter())
             .expect("a full window fits the pass's work budget");
         assert_eq!(outcome.minted, ["S1"]);
         assert_eq!(outcome.names, [("S1".to_owned(), Some("p0".to_owned()))]);
@@ -1780,10 +1841,10 @@ mod tests {
 
         // A slow machine narrows live passes; the pass at Stop stays whole.
         a.set_window_cap(100);
-        a.pass(i64::MAX / 4, typical, &[], &|| false, minter())
+        a.pass(i64::MAX / 4, typical, &[], &[], &|| false, minter())
             .expect("narrowed pass");
         assert!(!a.last_pass_covered_all());
-        a.finish(typical, &[], &|| false, minter())
+        a.finish(typical, &[], &[], &|| false, minter())
             .expect("final pass");
         assert!(a.last_pass_covered_all());
     }
