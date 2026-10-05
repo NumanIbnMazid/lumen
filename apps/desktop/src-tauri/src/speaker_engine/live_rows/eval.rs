@@ -388,10 +388,7 @@ pub(super) fn replay(
     cadence_ms: i64,
     opts: Opts,
 ) -> Replay {
-    let mut segment_cache: HashMap<
-        (usize, usize),
-        Vec<crate::speaker_engine::segmentation::SegmentedTurn>,
-    > = HashMap::new();
+    let mut windows = super::runtime::WindowCache::default();
     let mut a = LiveRowAttributor::new(opts);
     a.set_display_rules(display_rules_from_env());
     let mut builder = UnitBuilder::new(policy);
@@ -442,38 +439,23 @@ pub(super) fn replay(
             a.observe_unit(u, obs);
             observed_ends.insert(u, e);
         }
+        // Read as the runtime reads them: up to the newest unit's end within the audio
+        // streamed so far, and in a live pass only to the last hop boundary.
         let separations = match segmenter {
             Some(seg) => {
-                let available = if stop {
-                    pcm.len()
+                let stream_end_ms = if stop {
+                    i64::try_from(pcm.len() * 1000 / SAMPLE_RATE).unwrap_or(i64::MAX)
                 } else {
-                    ((t.max(0) as usize).saturating_mul(SAMPLE_RATE) / 1000).min(pcm.len())
+                    t
                 };
-                let unit_rows: Vec<row_attribution::AttributionRow> = a
-                    .units()
-                    .iter()
-                    .enumerate()
-                    .map(|(i, u)| row_attribution::AttributionRow {
-                        id: i.to_string(),
-                        start_ms: u.start_ms,
-                        end_ms: u.end_ms,
-                        locked_speaker: None,
-                    })
-                    .collect();
-                row_attribution::local_separations(
-                    &unit_rows,
-                    available,
-                    |start, end| {
-                        if let Some(hit) = segment_cache.get(&(start, end)) {
-                            return Ok(hit.clone());
-                        }
-                        let turns = seg.speaker_turn_spans_with_origin(&pcm[start..end])?;
-                        segment_cache.insert((start, end), turns.clone());
-                        Ok(turns)
-                    },
-                    &|| false,
+                let heard = super::runtime::heard_samples(a.units(), stream_end_ms);
+                super::runtime::read_local_separations(
+                    a.units(),
+                    heard,
+                    stop,
+                    &mut windows,
+                    |start, end| Some(seg.speaker_turn_spans_with_origin(&pcm[start..end])),
                 )
-                .unwrap_or_default()
             }
             None => Vec::new(),
         };

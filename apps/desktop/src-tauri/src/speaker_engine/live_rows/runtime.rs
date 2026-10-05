@@ -16,7 +16,7 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
-use super::{LiveRowAttributor, PassOutcome, PassRefused};
+use super::{LiveRowAttributor, PassOutcome, PassRefused, Unit};
 use crate::live_transcript_buffer::{FinalPass, LiveTranscriptBuffer, RowCommit, RowOwner};
 use crate::speaker_engine::embedder::{self, SpeakerEmbedder};
 use crate::speaker_engine::row_attribution::{self, LibraryEvidence, Opts};
@@ -65,6 +65,113 @@ struct FinalRequest {
 pub(crate) type ReadWindow<'a> =
     dyn FnMut(usize, usize) -> Option<Result<Vec<SegmentedTurn>, String>> + 'a;
 
+/// Windows of audio the segmentation model has already read, keyed by their sample
+/// span, so each window is read once (LUM-0303).
+#[derive(Default)]
+pub(crate) struct WindowCache {
+    turns: HashMap<(usize, usize), Vec<SegmentedTurn>>,
+    /// The model has failed on a window this session (logged once).
+    failed: bool,
+}
+
+/// Audio a pass counts as heard: up to the newest unit's end, but never past what the
+/// tap has streamed. The vendor's last final at Stop routinely ends a few ms after it,
+/// and a window reaching past the stream is never in hand.
+pub(crate) fn heard_samples(units: &[Unit], stream_end_ms: i64) -> usize {
+    let heard_ms = units
+        .iter()
+        .map(|unit| unit.end_ms)
+        .max()
+        .unwrap_or(0)
+        .min(stream_end_ms);
+    usize::try_from(heard_ms.max(0))
+        .unwrap_or(0)
+        .saturating_mul(row_attribution::SAMPLE_RATE)
+        / 1000
+}
+
+/// Pairs of units the segmentation model heard as two different people inside one
+/// window of audio (LUM-0303), read the way every live pass reads them. The replay
+/// evaluator reads them through this too, so its passes see the evidence a meeting
+/// would, when the meeting would.
+///
+/// Two voices the speaker model rates as alike as one person's two halves can
+/// only be kept apart by evidence of a change of voice where they meet. The
+/// saved pass has always used it; the live attributor was given none, so two
+/// look-alike voices could stay one speaker to the end.
+///
+/// `segment` reads one window `[start, end)` of 16 kHz samples: `None` when
+/// that audio is not in hand, and the window is asked again on a later pass;
+/// otherwise the model's turns, or its error, which is logged once and counts
+/// as no turns. A live pass reads only up to the last hop boundary, so the
+/// newest, still-growing window is read once per hop, not once per pass; the
+/// final pass reads everything heard.
+pub(crate) fn read_local_separations(
+    units: &[Unit],
+    heard_samples: usize,
+    final_pass: bool,
+    windows: &mut WindowCache,
+    mut segment: impl FnMut(usize, usize) -> Option<Result<Vec<SegmentedTurn>, String>>,
+) -> Vec<(usize, usize)> {
+    let samples = if final_pass {
+        heard_samples
+    } else {
+        heard_samples - heard_samples % row_attribution::LOCAL_SEPARATION_HOP_SAMPLES
+    };
+    // No pass re-clusters more than its largest window of the newest units,
+    // so an older unit could only pair with units no pass uses. Leaving them
+    // out keeps each pass's scan the size of a window, however long the
+    // meeting runs.
+    let first = units.len().saturating_sub(super::MAX_WINDOW_UNITS);
+    let rows: Vec<row_attribution::AttributionRow> = units[first..]
+        .iter()
+        .enumerate()
+        .map(|(index, unit)| row_attribution::AttributionRow {
+            id: (first + index).to_string(),
+            start_ms: unit.start_ms,
+            end_ms: unit.end_ms,
+            locked_speaker: None,
+        })
+        .collect();
+    let cache = &mut windows.turns;
+    let failed = &mut windows.failed;
+    let found = row_attribution::local_separations(
+        &rows,
+        samples,
+        |start, end| {
+            if let Some(turns) = cache.get(&(start, end)) {
+                return Ok(turns.clone());
+            }
+            let turns = match segment(start, end) {
+                None => return Ok(Vec::new()),
+                Some(Ok(turns)) => turns,
+                Some(Err(error)) => {
+                    if !*failed {
+                        log::warn!(
+                            "[live-rows] the speaker-change model failed on a window of audio: {error}"
+                        );
+                        *failed = true;
+                    }
+                    Vec::new()
+                }
+            };
+            cache.insert((start, end), turns.clone());
+            Ok(turns)
+        },
+        &|| false,
+    );
+    match found {
+        Ok(pairs) => pairs
+            .into_iter()
+            .map(|(a, b)| (first + a, first + b))
+            .collect(),
+        Err(error) => {
+            log::debug!("[live-rows] no local separations this pass: {error}");
+            Vec::new()
+        }
+    }
+}
+
 /// Turn-key grouping and observation bookkeeping around the attributor.
 pub(crate) struct Session {
     pub attributor: LiveRowAttributor,
@@ -78,12 +185,8 @@ pub(crate) struct Session {
     turn_cap_ms: i64,
     /// Units the next live pass may re-cluster, adapted to how long passes take.
     window_cap: usize,
-    /// Speaker turns the segmentation model found in each window of audio already
-    /// read, keyed by the window's sample span, so each window is read once
-    /// (LUM-0303).
-    segmented: HashMap<(usize, usize), Vec<SegmentedTurn>>,
-    /// The segmentation model has failed on a window this session (logged once).
-    segmentation_failed: bool,
+    /// Windows of audio the segmentation model has already read (LUM-0303).
+    windows: WindowCache,
 }
 
 impl Default for Session {
@@ -97,103 +200,32 @@ impl Default for Session {
             synced_until: None,
             turn_cap_ms: turn_unit_cap_ms(),
             window_cap: super::MAX_WINDOW_UNITS,
-            segmented: HashMap::new(),
-            segmentation_failed: false,
+            windows: WindowCache::default(),
         }
     }
 }
 
 impl Session {
     /// Pairs of units the segmentation model heard as two different people inside
-    /// one window of audio (LUM-0303).
-    ///
-    /// Two voices the speaker model rates as alike as one person's two halves can
-    /// only be kept apart by evidence of a change of voice where they meet. The
-    /// saved pass has always used it; the live attributor was given none, so two
-    /// look-alike voices could stay one speaker to the end.
-    ///
-    /// `segment` reads one window `[start, end)` of 16 kHz samples: `None` when
-    /// that audio is not in hand, and the window is asked again on a later pass;
-    /// otherwise the model's turns, or its error, which is logged once and counts
-    /// as no turns. A live pass reads only up to the last hop boundary, so the
-    /// newest, still-growing window is read once per hop, not once per pass; the
-    /// final pass reads everything heard.
+    /// one window of audio (LUM-0303). See [`read_local_separations`].
     pub(crate) fn local_separations(
         &mut self,
         heard_samples: usize,
         final_pass: bool,
-        mut segment: impl FnMut(usize, usize) -> Option<Result<Vec<SegmentedTurn>, String>>,
+        segment: impl FnMut(usize, usize) -> Option<Result<Vec<SegmentedTurn>, String>>,
     ) -> Vec<(usize, usize)> {
-        let samples = if final_pass {
-            heard_samples
-        } else {
-            heard_samples - heard_samples % row_attribution::LOCAL_SEPARATION_HOP_SAMPLES
-        };
-        // No pass re-clusters more than its largest window of the newest units,
-        // so an older unit could only pair with units no pass uses. Leaving them
-        // out keeps each pass's scan the size of a window, however long the
-        // meeting runs.
-        let first = self
-            .attributor
-            .units()
-            .len()
-            .saturating_sub(super::MAX_WINDOW_UNITS);
-        let rows: Vec<row_attribution::AttributionRow> = self.attributor.units()[first..]
-            .iter()
-            .enumerate()
-            .map(|(index, unit)| row_attribution::AttributionRow {
-                id: (first + index).to_string(),
-                start_ms: unit.start_ms,
-                end_ms: unit.end_ms,
-                locked_speaker: None,
-            })
-            .collect();
-        let cache = &mut self.segmented;
-        let failed = &mut self.segmentation_failed;
-        let found = row_attribution::local_separations(
-            &rows,
-            samples,
-            |start, end| {
-                if let Some(turns) = cache.get(&(start, end)) {
-                    return Ok(turns.clone());
-                }
-                let turns = match segment(start, end) {
-                    None => return Ok(Vec::new()),
-                    Some(Ok(turns)) => turns,
-                    Some(Err(error)) => {
-                        if !*failed {
-                            log::warn!(
-                                "[live-rows] the speaker-change model failed on a window of audio: {error}"
-                            );
-                            *failed = true;
-                        }
-                        Vec::new()
-                    }
-                };
-                cache.insert((start, end), turns.clone());
-                Ok(turns)
-            },
-            &|| false,
-        );
-        match found {
-            Ok(pairs) => pairs
-                .into_iter()
-                .map(|(a, b)| (first + a, first + b))
-                .collect(),
-            Err(error) => {
-                log::debug!("[live-rows] no local separations this pass: {error}");
-                Vec::new()
-            }
-        }
+        read_local_separations(
+            self.attributor.units(),
+            heard_samples,
+            final_pass,
+            &mut self.windows,
+            segment,
+        )
     }
 
     /// One pass over the units, or the final one at Stop, with the voice changes
     /// `segment` hears in the audio so far (LUM-0303). Without a segmenter the
-    /// pass clusters on voices alone.
-    ///
-    /// Audio counts as heard up to the newest unit's end, but never past what the
-    /// tap has streamed: the vendor's last final at Stop routinely ends a few ms
-    /// after it, and a window reaching past the stream is never in hand.
+    /// pass clusters on voices alone. Audio counts as heard as [`heard_samples`] says.
     pub(crate) fn attribute(
         &mut self,
         now_ms: i64,
@@ -205,18 +237,7 @@ impl Session {
     ) -> Result<PassOutcome, PassRefused> {
         let separations = match segment {
             Some(segment) => {
-                let heard_ms = self
-                    .attributor
-                    .units()
-                    .iter()
-                    .map(|unit| unit.end_ms)
-                    .max()
-                    .unwrap_or(0)
-                    .min(stream_end_ms);
-                let heard = usize::try_from(heard_ms.max(0))
-                    .unwrap_or(0)
-                    .saturating_mul(row_attribution::SAMPLE_RATE)
-                    / 1000;
+                let heard = heard_samples(self.attributor.units(), stream_end_ms);
                 self.local_separations(heard, final_pass, segment)
             }
             None => Vec::new(),
@@ -1106,7 +1127,7 @@ mod tests {
             assert!(pairs.is_empty());
         }
         assert_eq!(reads, 1);
-        assert!(s.segmentation_failed);
+        assert!(s.windows.failed);
     }
 
     #[test]
