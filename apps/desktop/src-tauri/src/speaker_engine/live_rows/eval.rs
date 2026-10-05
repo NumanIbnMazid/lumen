@@ -44,7 +44,6 @@
 //! LUMEN_LRA_CORROBORATE_Z=…, LUMEN_LRA_CORROBORATE_ROWS=… override the matching Opts field
 //! LUMEN_LRA_RETURN_PASSES=… agreeing passes before going back to a speaker
 //! LUMEN_LRA_TWO_VOICE_BAR=… override Opts::two_voice_bar (needs LUMEN_LRA_SEPARATIONS=1)
-//! LUMEN_LRA_TWO_VOICE_LIVE=0 the two-voice rule judges only the final pass
 //! ```
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -443,7 +442,7 @@ pub(super) fn replay(
         }
         // Read as the runtime reads them: up to the newest unit's end within the audio
         // streamed so far, and in a live pass only to the last hop boundary.
-        let mut evidence = match segmenter {
+        let evidence = match segmenter {
             Some(seg) => {
                 let stream_end_ms = if stop {
                     i64::try_from(pcm.len() * 1000 / SAMPLE_RATE).unwrap_or(i64::MAX)
@@ -461,10 +460,6 @@ pub(super) fn replay(
             }
             None => row_attribution::LocalEvidence::default(),
         };
-        // LUMEN_LRA_TWO_VOICE_LIVE=0: the two-voice rule judges only the final pass.
-        if !stop && env("LUMEN_LRA_TWO_VOICE_LIVE").as_deref() == Some("0") {
-            evidence.voices.clear();
-        }
         let outcome = if stop {
             a.finish(
                 library_evidence,

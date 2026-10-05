@@ -1,6 +1,6 @@
-//! LUM-0311 — a group made only of rows the segmentation model heard as two people talking at
-//! once may not become a speaker, founded or corroborated. Such rows still take part, so they
-//! join a person's group alongside that person's own lines.
+//! LUM-0311 — rows the segmentation model heard as two people talking at once found no speaker
+//! on their own: a founded group made only of them is dissolved, and they take no part in
+//! corroboration. They still join a person's founded group alongside that person's own lines.
 //!
 //! On three whole public meetings, three quarters of the speech in extra "Speaker N" groups was
 //! crosstalk, against a quarter in people's main groups: a line holding two voices resembles
@@ -122,11 +122,48 @@ fn rows_heard_as_two_voices_corroborate_no_speaker_on_their_own() {
         .iter()
         .all(|v| v.cluster.is_none() && v.reason == Reason::Ambiguous));
 
-    // One of them heard as one voice is enough for the group to be somebody.
+    // A row heard as two voices does not count toward the two rows corroboration needs.
     let one = decide(&rows, &[SOLO, SOLO, SOLO, MIXED, SOLO], Some(0.5));
-    assert_eq!(one[3].reason, Reason::Corroborated);
-    assert_eq!(one[3].cluster, one[4].cluster);
-    assert_ne!(one[3].cluster, one[0].cluster);
+    assert!(one[3..].iter().all(|v| v.cluster.is_none()));
+}
+
+#[test]
+fn a_row_heard_as_two_voices_may_join_the_group_others_corroborate() {
+    // Two one-voice rows of a brief speaker corroborate; a two-voice row that decisively
+    // matches their group joins it afterwards, as any leftover row may.
+    let mut rows = after_a(brief(30.0));
+    rows.push(brief(-30.0));
+    rows.push(brief(0.0));
+    let on = decide(&rows, &[SOLO, SOLO, SOLO, SOLO, SOLO, MIXED], Some(0.5));
+    assert_eq!(on[3].reason, Reason::Corroborated);
+    assert_eq!(on[3].cluster, on[4].cluster);
+    assert_eq!(on[5].cluster, on[3].cluster);
+    assert_ne!(on[3].cluster, on[0].cluster);
+}
+
+#[test]
+fn a_dissolved_group_does_not_gather_again_around_another_line() {
+    // On one AMI cut, a founded group made only of two-voice rows was dissolved and came
+    // back in corroboration around three short one-voice lines of another person.
+    let c = voice(&[(2, 1.0)]);
+    let rows = vec![
+        (a(), LONG),
+        (a(), LONG),
+        (a(), LONG),
+        (c.clone(), LONG),
+        (c, LONG),
+        (voice(&[(2, 0.97), (6, 0.24)]), SHORT),
+    ];
+    let voices = [SOLO, SOLO, SOLO, MIXED, MIXED, SOLO];
+    let off = decide(&rows, &voices, None);
+    assert!(off[3].cluster.is_some());
+    assert_eq!(off[5].cluster, off[3].cluster);
+
+    let on = decide(&rows, &voices, Some(0.5));
+    assert!(on[3..].iter().all(|v| v.cluster.is_none()));
+    assert!(on[..3]
+        .iter()
+        .all(|v| v.cluster == on[0].cluster && v.cluster.is_some()));
 }
 
 #[test]

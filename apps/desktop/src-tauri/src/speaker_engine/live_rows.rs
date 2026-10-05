@@ -498,8 +498,16 @@ impl LiveRowAttributor {
         // the whole public meetings, the join showed a short line under the wrong group for a
         // while (about a minute on two runs) before the final pass named it as it would have
         // anyway; in the final pass alone it changed nothing on any replay leg (LUM-0313).
+        //
+        // The two-voice rule (LUM-0311) also judges only the final pass. In every live pass it
+        // made a new voice wait longer for its own label on the noisy look-alike legs (3.2 s to
+        // 4.7 s on average at a bar of 0.3): a live pass reads the newest lines from a window
+        // cut at the last hop, and in noisy audio that flags more of them as two voices. Lines
+        // also changed speaker more often while the meeting ran. At Stop alone none of that
+        // happened, and the whole meetings kept their gain.
         let opts = Opts {
             join_leftover_groups: self.opts.join_leftover_groups && final_pass,
+            two_voice_bar: self.opts.two_voice_bar.filter(|_| final_pass),
             ..self.opts
         };
         let mut windowed = row_attribution::attribute_observations(
@@ -1667,47 +1675,84 @@ mod tests {
         assert_eq!(dominant_cluster(&a.rows()[0], &v), None);
     }
 
+    const SOLO: VoiceCounts = VoiceCounts {
+        one: 48_000,
+        two: 0,
+    };
+    const MIXED: VoiceCounts = VoiceCounts {
+        one: 0,
+        two: 48_000,
+    };
+
+    /// Units of one voice, three seconds each, except the last on axis 2, with the two-voice
+    /// rule on; every unit observed and committed as its own row. Each line's voice carries a
+    /// little noise, as the full-window test's do: exactly equal scores are a shape no
+    /// meeting has, and they run the grouping past its work budget.
+    fn two_voice_meeting(units: usize) -> LiveRowAttributor {
+        let mut a = LiveRowAttributor::new(Opts {
+            two_voice_bar: Some(0.5),
+            ..Opts::default()
+        });
+        a.set_display_rules(immediate_rules());
+        let mut state = 0x0311_u64;
+        let person = embedding(&mut state, None);
+        for i in 0..units {
+            let (s, e) = (i as i64 * 4_000, i as i64 * 4_000 + 3_000);
+            let u = a.push_unit(s, e);
+            a.commit_row(&format!("r{i}"), s, e, vec![(u, e - s)], e, None);
+            a.observe_unit(
+                u,
+                Some(RowObservation {
+                    embedding: if i + 1 == units {
+                        voice(2)
+                    } else {
+                        embedding(&mut state, Some(&person))
+                    },
+                    voiced: 48_000,
+                }),
+            );
+        }
+        a
+    }
+
+    fn nobody() -> LibraryEvidence<'static> {
+        LibraryEvidence {
+            profiles: &[],
+            negatives: &[],
+        }
+    }
+
     #[test]
-    fn a_narrowed_pass_reads_the_voice_counts_of_its_own_units() {
-        // LUM-0311: counts come by unit index, so a pass that re-clusters only the
-        // newest units must judge them by their own counts, not the oldest units'.
-        let rows = [(0, 3000), (4000, 7000), (8000, 11000), (12000, 15000)];
-        let last_row = |voices: &[VoiceCounts]| {
-            let mut a = LiveRowAttributor::new(Opts {
-                two_voice_bar: Some(0.5),
-                ..Opts::default()
-            });
-            a.set_display_rules(immediate_rules());
-            for (i, &(s, e)) in rows.iter().enumerate() {
-                let u = a.push_unit(s, e);
-                a.commit_row(&format!("r{i}"), s, e, vec![(u, e - s)], e, None);
-                a.observe_unit(
-                    u,
-                    Some(RowObservation {
-                        embedding: voice(if i == 3 { 2 } else { 0 }),
-                        voiced: 48_000,
-                    }),
-                );
-            }
-            a.set_window_cap(2);
-            let nobody = LibraryEvidence {
-                profiles: &[],
-                negatives: &[],
-            };
-            a.pass(20_000, nobody, &[], voices, &|| false, minter())
-                .expect("pass");
-            shown(&a)[3].clone()
+    fn the_two_voice_rule_judges_only_the_final_pass() {
+        // LUM-0311: live passes leave a line heard as two voices free to found, so a new
+        // voice is not held back while the meeting runs; the pass at Stop applies the rule.
+        let mut a = two_voice_meeting(4);
+        let voices = [SOLO, SOLO, SOLO, MIXED];
+        a.pass(20_000, nobody(), &[], &voices, &|| false, minter())
+            .expect("live pass");
+        assert!(shown(&a)[3].is_some());
+        assert_ne!(shown(&a)[3], shown(&a)[0]);
+        a.finish(nobody(), &[], &voices, &|| false, minter())
+            .expect("final pass");
+        assert_eq!(shown(&a)[3], None);
+        assert!(shown(&a)[0].is_some());
+    }
+
+    #[test]
+    fn a_final_pass_over_a_long_meeting_reads_each_units_own_counts() {
+        // Counts come by unit index. A meeting longer than the window leaves its oldest
+        // units out even at Stop, so the window's units must be judged by their own counts.
+        let units = MAX_WINDOW_UNITS + 3;
+        let last_shown = |voices: &[VoiceCounts]| {
+            let mut a = two_voice_meeting(units);
+            a.finish(nobody(), &[], voices, &|| false, minter())
+                .expect("final pass");
+            shown(&a)[units - 1].clone()
         };
-        let solo = VoiceCounts {
-            one: 48_000,
-            two: 0,
-        };
-        let mixed = VoiceCounts {
-            one: 0,
-            two: 48_000,
-        };
-        assert_eq!(last_row(&[solo, solo, solo, mixed]), None);
-        assert!(last_row(&[solo, mixed, solo, solo]).is_some());
+        let mut voices = vec![SOLO; units];
+        voices[units - 1] = MIXED;
+        assert_eq!(last_shown(&voices), None);
+        assert!(last_shown(&vec![SOLO; units]).is_some());
     }
 
     #[test]
