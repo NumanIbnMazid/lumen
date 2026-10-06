@@ -235,15 +235,78 @@ fn the_rule_is_on_at_its_measured_bar_and_a_row_with_no_counts_is_not_judged() {
 #[test]
 fn the_share_reaches_the_bar_inclusively_and_only_for_heard_speech() {
     let half = VoiceCounts { one: 10, two: 10 };
-    assert!(half.mostly_two(0.5));
-    assert!(!half.mostly_two(0.51));
+    assert!(half.reaches(0.5));
+    assert!(!half.reaches(0.51));
     assert!(
-        !VoiceCounts::default().mostly_two(0.0),
+        !VoiceCounts::default().reaches(0.0),
         "nothing heard is never two voices"
     );
-    assert!(!VoiceCounts { one: 0, two: 10 }.mostly_two(f32::NAN));
-    assert!(VoiceCounts { one: 0, two: 10 }.mostly_two(1.0));
-    assert!(!VoiceCounts { one: 1, two: 10 }.mostly_two(1.0));
+    assert!(!VoiceCounts { one: 0, two: 10 }.reaches(f32::NAN));
+    assert!(VoiceCounts { one: 0, two: 10 }.reaches(1.0));
+    assert!(!VoiceCounts { one: 1, two: 10 }.reaches(1.0));
+}
+
+#[test]
+fn the_saved_pass_judges_rows_by_the_voice_counts_its_contexts_read() {
+    // Every context hears the fourth row, 12-15 s, as two voices: its group of one is
+    // dissolved in the saved pass, and founds without the rule.
+    let rows: Vec<AttributionRow> = (0..4)
+        .map(|i| AttributionRow {
+            id: format!("row-{i}"),
+            start_ms: i * 4_000,
+            end_ms: i * 4_000 + 3_000,
+            locked_speaker: None,
+        })
+        .collect();
+    let observed: Vec<Observed> = (0..4)
+        .map(|index| Observed {
+            index,
+            embedding: if index == 3 { voice(&[(2, 1.0)]) } else { a() },
+            voiced: LONG,
+        })
+        .collect();
+    let read = |start: usize, end: usize| {
+        let at = |ms: usize| (ms * 16).clamp(start, end) - start;
+        let run = |a, b, mask| crate::speaker_engine::segmentation::StrictMaskRun {
+            start: a,
+            end: b,
+            mask,
+        };
+        Ok(crate::speaker_engine::segmentation::ContextReading {
+            turns: Vec::new(),
+            voices: vec![
+                run(0, at(12_000), 0b001),
+                run(at(12_000), at(15_000), 0b011),
+                run(at(15_000), end - start, 0b001),
+            ],
+        })
+    };
+    let saved = |bar: Option<f32>| {
+        attribute_saved_rows(
+            &rows,
+            LibraryEvidence {
+                profiles: &[],
+                negatives: &[],
+            },
+            Opts {
+                two_voice_bar: bar,
+                ..Opts::default()
+            },
+            15_000 * 16,
+            read,
+            || Ok(observed.clone()),
+            &|| false,
+        )
+        .expect("saved pass")
+    };
+    let off = saved(None);
+    assert_eq!(off[3].reason, Reason::Founded);
+    assert_ne!(off[3].cluster, off[0].cluster);
+    let on = saved(Some(TWO_VOICE_BAR));
+    assert_eq!(on[3].cluster, None);
+    assert!(on[..3]
+        .iter()
+        .all(|v| v.cluster == on[0].cluster && v.cluster.is_some()));
 }
 
 /// The saved pass — a saved meeting attributed again — reads the counts from the same model run

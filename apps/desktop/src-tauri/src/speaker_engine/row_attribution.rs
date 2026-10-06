@@ -192,15 +192,15 @@ pub const FOUND_GROUP_RAW_FLOOR: f32 = 0.55;
 /// Share of a row's heard speech the segmentation model must hear as two voices at once for
 /// the row to found no speaker on its own ([`Opts::two_voice_bar`], LUM-0311).
 ///
-/// Measured on every replay leg (72 runs), with the rule in the final pass only: at 0.4 no run
-/// lost accuracy, and nothing changed while a meeting ran (new-voice wait, name latency and
-/// lines never named identical everywhere). On three whole public meetings, extra groups fell
-/// from 28.2 to 19.4 and from 19.8 to 17.4 per meeting (each speaker's own turns; lines as
-/// managed Soniox stamps them), wrong speech from 36.0% to 29.3% and from 27.0% to 25.6%, and
-/// unnamed speech rose from 7.6% to 13.5% and from 8.2% to 9.3%. At 0.3 and at 0.5 one whole
-/// meeting lost a little accuracy. One AMI cut gains 0.6 points of wrong names at 0.4 (about
-/// 0.7 s): short one-voice lines once recognised into a dissolved group corroborate with
-/// another person's lines. The owner accepted that exception on 2026-10-06.
+/// Measured on every replay leg (72 runs, nobody enrolled), with the rule in the final pass
+/// only: at 0.4 no run lost accuracy, and nothing changed while a meeting ran (new-voice wait,
+/// name latency and lines never named identical everywhere). On three whole public meetings of
+/// four people, the groups shown fell from 28.2 to 19.4 and from 19.8 to 17.4 per meeting (each
+/// speaker's own turns; lines as managed Soniox stamps them), wrong speech from 36.0% to 29.3%
+/// and from 27.0% to 25.6%, and unnamed speech rose from 7.6% to 13.5% and from 8.2% to 9.3%.
+/// At 0.3 and at 0.5 one whole meeting lost a little accuracy. One AMI cut gains 0.6 points of
+/// wrong names at 0.4 (about 0.7 s): short one-voice lines once recognised into a dissolved
+/// group corroborate with another person's lines.
 pub const TWO_VOICE_BAR: f32 = 0.4;
 
 /// How well a row too short to found must match an established centroid before
@@ -432,12 +432,12 @@ pub struct Opts {
     /// The live engine uses it only in its final pass; measured that way on every replay leg
     /// (72 runs), no run changed on any measure, and the speaker harness's stray reply is named.
     pub join_leftover_groups: bool,
-    /// Rows this share or more of whose heard speech the segmentation model heard as two
-    /// voices at once ([`VoiceCounts::mostly_two`], LUM-0311) found no speaker on their own:
-    /// a founded group made only of them is dissolved, and they take no part in corroboration.
-    /// They still join a founded group that also holds a row heard as one voice, and can be
-    /// recognised into a speaker the meeting already has. `None` turns the rule off. The live
-    /// engine uses it only in its final pass.
+    /// The two-voice rule (LUM-0311). A row counts as two voices when at least this share of
+    /// the speech heard in it was two people talking at once ([`VoiceCounts::reaches`]). Such
+    /// rows cannot make a speaker by themselves: a founded group made only of them is
+    /// dissolved, and they take no part in corroboration. They still join a founded group that
+    /// also holds a one-voice row, and can be recognised into an existing speaker. `None` turns
+    /// the rule off. The live engine applies it only in its final pass.
     pub two_voice_bar: Option<f32>,
 }
 
@@ -766,8 +766,9 @@ pub fn attribute_rows_with_local_turns(
 
 /// Saved attribution: retain the original row-audio algorithm, but refuse work
 /// beyond its budget and stop before returning any partial result on cancellation.
-/// Independent local acoustic turns only add different-speaker constraints;
-/// they never assign an owner on their own.
+/// The segmentation model's readings add different-speaker constraints and each
+/// row's voice counts, which can dissolve a founded group made only of two-voice
+/// rows ([`Opts::two_voice_bar`]); they never assign an owner on their own.
 pub fn attribute_rows_with_library_evidence(
     pcm16k: &[f32],
     rows: &[AttributionRow],
@@ -777,17 +778,34 @@ pub fn attribute_rows_with_library_evidence(
     opts: Opts,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Vec<RowVerdict>, String> {
+    attribute_saved_rows(
+        rows,
+        library,
+        opts,
+        pcm16k.len(),
+        |start, end| segmenter.read_context(&pcm16k[start..end]),
+        || observe_rows_cancellable(pcm16k, rows, embedder, opts, cancelled),
+        cancelled,
+    )
+}
+
+/// [`attribute_rows_with_library_evidence`] after the models: `read` gives each context's
+/// reading and `observe` the rows' voices, in that order.
+fn attribute_saved_rows(
+    rows: &[AttributionRow],
+    library: LibraryEvidence<'_>,
+    opts: Opts,
+    samples: usize,
+    read: impl FnMut(usize, usize) -> Result<super::segmentation::ContextReading, String>,
+    observe: impl FnOnce() -> Result<Vec<Observed>, String>,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Vec<RowVerdict>, String> {
     if cancelled() {
         return Err("cancelled".into());
     }
     admit_attribution(rows.len(), library)?;
-    let evidence = local_separation::collect(
-        rows,
-        pcm16k.len(),
-        |start, end| segmenter.read_context(&pcm16k[start..end]),
-        cancelled,
-    )?;
-    let observed = observe_rows_cancellable(pcm16k, rows, embedder, opts, cancelled)?;
+    let evidence = local_separation::collect(rows, samples, read, cancelled)?;
+    let observed = observe()?;
     let verdicts = attribute_observed_rows_cancellable(
         rows,
         library,
@@ -859,10 +877,10 @@ pub struct VoiceCounts {
 }
 
 impl VoiceCounts {
-    /// At least `bar` of what was heard in the row was two voices at once. Written as what
-    /// qualifies, so a bar that is not a number never does, and a row nothing was heard in
-    /// never does.
-    pub fn mostly_two(&self, bar: f32) -> bool {
+    /// The share of the row's heard speech that was two voices at once is at least `bar`.
+    /// Written as what qualifies, so a bar that is not a number never does, and a row nothing
+    /// was heard in never does.
+    pub fn reaches(&self, bar: f32) -> bool {
         let heard = self.one.saturating_add(self.two);
         heard > 0 && self.two as f64 >= f64::from(bar) * heard as f64
     }
@@ -1175,7 +1193,7 @@ fn attribute_observed_rows_cancellable(
         opts.two_voice_bar.is_some_and(|bar| {
             voices
                 .get(observed[k].index)
-                .is_some_and(|counts| counts.mostly_two(bar))
+                .is_some_and(|counts| counts.reaches(bar))
         })
     };
     let founders: Vec<usize> = (0..n)
