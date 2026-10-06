@@ -1,10 +1,10 @@
 # LUM-0298 — Recaps of managed meetings stop at the model's output limit
 
-**Status:** In Progress
+**Status:** Done
 **Issue:** #436
 **Created:** 2026-09-27
 **Updated:** 2026-10-06
-**Landed:** commit 505677368462fa051b78b7e52165b34e548ba40a (PR #439), commit ee9f39954d0abb1150ac6b7914bcc3731ef70a29 (PR #442)
+**Landed:** commit 505677368462fa051b78b7e52165b34e548ba40a (PR #439), commit ee9f39954d0abb1150ac6b7914bcc3731ef70a29 (PR #442), commit bc238fc75c7af552e7a3dd6b1e753090027557d7 (PR #488)
 **Owner:** Numan Ibn Mazid
 **Track:** desktop-quality
 **Priority:** P0
@@ -234,3 +234,19 @@ above: 3 of 22 replayed recaps are refused for an uncited framing sentence.
   independent review (approve with fixes; all made except the long-meeting banner limit, recorded
   above) and a delta review (approve). Capabilities: writing-for-humans for the banner the reader
   sees; a fresh reviewer agent.
+
+2026-10-06 — Landed and closed.
+
+- PR #488 (keep a recap whose only fault is an uncited point) merged on main as commit bc238fc7, a
+  squash of the reviewed and checked head, after an independent review and a delta review (both
+  approve), CI 13 of 13, and a native check of that build (driven native core lane, background
+  variant, the registered five-voice fixture, managed Soniox): five speakers for five voices, and
+  the recap saved 24 s after Stop with five sections, four action items and no banner, from a single
+  recap call.
+- **Acceptance criteria met.** (1) The fixture meeting gets a complete recap on the managed route in
+  the native lane, again today on two builds. (2) An answer cut off at the output limit is still
+  refused with the clear message, unchanged and tested. (3) The causes are recorded above with the
+  measurements behind them.
+- **Status: Done.** The remaining cause, the shared recap instructions asking for uncited summary
+  lines that the built-in templates refuse, moves to LUM-0316 (#489), which measures a prompt fix
+  before anything ships.
