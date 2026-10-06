@@ -73,6 +73,19 @@ repository's own CI and checks; the independent reviewer before merge.
 2026-10-06 — Started. `CI Pass` now reads every needed job's result and fails unless all of them are `success`,
 printing each job that is not with its result (`cancelled`, `skipped` or `failure`). The other
 workflows have no pass/fail summary job (`audit.yml`'s report job and the deploy steps in `docs.yml`
-and `release.yml` depend on other jobs, but none of them is a gate). `scripts/ci-parity.mjs` reads
-only the summary job's `needs:` list, which is unchanged. Capabilities: none beyond the repository's
-own CI; a fresh reviewer agent before merge.
+and `release.yml` depend on other jobs, but none of them is a gate; `speaker-harness.yml` is a
+single job). `scripts/ci-parity.mjs` reads only the summary job's `needs:` list, which is unchanged.
+Capabilities: none beyond the repository's own CI; a fresh reviewer agent before merge.
+
+- **Verified on GitHub** (PR #498, run 37532562022). Attempt 1: all 11 jobs succeeded and `CI Pass`
+  was green ("All CI jobs passed."). Attempt 2, re-run and cancelled by hand while 10 jobs were in
+  progress: 8 jobs cancelled and 3 succeeded; `CI Pass` still ran and failed, naming each cancelled
+  job; before the change that run would have been green. Attempt 3, a full re-run: green.
+- **What changes for readers of the checks.** A run that a newer push supersedes
+  (`cancel-in-progress`) now shows `CI Pass` red on the old commit; the newer run is the one that
+  counts. A red `CI Pass` caused by cancelled jobs is cleared by "Re-run failed jobs", which re-runs
+  cancelled jobs too and carries the passed ones over as successes.
+- **Independent review:** approve with nits. Applied: a guard so an empty job-results value fails
+  instead of reporting a pass; a comment on why `if: always()` stays (the documented `!cancelled()`
+  alternative would make a cancelled run show `CI Pass` skipped, which reports success); these
+  notes.
