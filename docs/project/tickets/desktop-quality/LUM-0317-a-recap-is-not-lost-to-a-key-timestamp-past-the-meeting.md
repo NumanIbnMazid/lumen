@@ -1,6 +1,7 @@
 # LUM-0317 — A recap is not lost to a key timestamp past the meeting
 
-**Status:** In Progress
+**Status:** Done
+**Landed:** commit a1caddf74c1685ad61a6df3c344dfd83632aa335 (PR #493)
 **Issue:** #491
 **Created:** 2026-10-06
 **Updated:** 2026-10-06
@@ -109,3 +110,20 @@ reader sees; a fresh reviewer agent before merge.
   second-check test was added) and a follow-up review of the fixes (approve, with wording nits now
   applied). The runbook notes that key timestamps are saved but not shown, and that one may be left
   out.
+
+2026-10-06 — Landed and closed.
+
+- PR #493 merged on main as commit a1caddf7, a squash of the reviewed and checked head, after an
+  independent review and a follow-up review of the fixes (both approve), CI 13 of 13, and a native
+  check of that build (driven native core lane, background variant, the registered five-voice
+  fixture, managed Soniox, launched with the owner's consent while the Mac was in use): five
+  speakers for five voices, and the recap saved 29 s after Stop with five sections, one action item,
+  eight key timestamps all inside the 81 s recording, and no banner, from a single recap call.
+- **Acceptance criteria met.** (1) A recap whose only fault is such a key timestamp is stored
+  without a repair call, with in-range entries kept in order (tests on the first and second checks,
+  both edges of the range). (2) Every other check is unchanged; a recap tied only by a bogus key
+  timestamp is still refused on transcripts of 120 words or more, now for custom templates too. (3)
+  Replaying the LUM-0316 measurement stores all 40 recaps, including the 7 that were lost. (4) The
+  full suite passes (2121 tests) and the native lane saved a complete recap.
+- **Status: Done.** If key timestamps are ever shown in the app, revisit leaving them out on the
+  first check instead of asking the repair to fix them.
