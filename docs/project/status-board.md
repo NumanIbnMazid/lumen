@@ -247,6 +247,7 @@ this queue true at once.
 
 | Ticket | Title | Track | Priority | Issue |
 | --- | --- | --- | --- | --- |
+| [LUM-0314](./tickets/operations/LUM-0314-the-ci-gate-fails-when-a-check-never-ran.md) | The CI gate fails when a check never ran (started 2026-10-06; opened the same day: `CI Pass` stayed green while six jobs never got a runner during GitHub's Actions outage) | operations | P2 | #481 |
 | [LUM-0310](./tickets/desktop-quality/LUM-0310-a-new-speaker-shows-as-someone-new-at-once.md) | A new speaker shows as someone new as soon as their first line arrives (owner's next step 2026-09-30; a new voice's first line waits 3.1-3.6 s on managed Soniox because a new speaker needs 2 s of voice; PR #472 merged as commit 2e9f2226 on 2026-09-30; the new-speaker mark is not built) | desktop-quality | P1 | #471 |
 | [LUM-0309](./tickets/desktop-quality/LUM-0309-speaker-names-appear-within-seconds-of-speech.md) | A speaker's name appears within a few seconds of their words (owner's next focus 2026-09-30; measured: ElevenLabs 16 s after the words at its old 1.5 s pause and 8 s at 0.8 s; managed Soniox 2.7 s on conversation for lines that got a name; a monologue's first words wait about 8.6 s) | desktop-quality | P1 | #468 |
 | [LUM-0303](./tickets/desktop-quality/LUM-0303-two-voices-that-sound-alike-stay-two-speakers.md) | Two voices that sound alike stay two speakers (synthetic voices A and C saved as one speaker in 5 of 10 native runs with nobody enrolled) | desktop-quality | P1 | #448 |
@@ -406,7 +407,6 @@ this queue true at once.
 | Ticket | Title | Track | Priority | Issue |
 | --- | --- | --- | --- | --- |
 | [LUM-0315](./tickets/desktop-quality/LUM-0315-a-crosstalk-group-kept-for-an-enrolled-person-ends-up-named.md) | A crosstalk group kept for an enrolled person ends up named (follow-up of LUM-0311: on the library bench most groups the two-voice rule keeps for the library still end as anonymous Speaker N groups) | desktop-quality | P2 | #484 |
-| [LUM-0314](./tickets/operations/LUM-0314-the-ci-gate-fails-when-a-check-never-ran.md) | The CI gate fails when a check never ran (opened 2026-10-06: `CI Pass` stayed green while six jobs never got a runner during GitHub's Actions outage) | operations | P2 | #481 |
 | [LUM-0301](./tickets/desktop-quality/LUM-0301-recaps-on-the-eu-gateway-fail-with-the-default-model.md) | Recaps on the EU gateway fail with the default model (the EU host answers "model gpt-5-nano is not supported"; found while measuring LUM-0298) | desktop-quality | P2 | #441 |
 | [LUM-0230](./tickets/desktop-quality/LUM-0230-live-meeting-findings-2026-08-19.md) | The eight live-meeting findings, and where each one lives (index only — no scope of its own) | desktop-quality | P1 | #292 |
 | [LUM-0103](./tickets/desktop-quality/LUM-0103-sparse-observation-speaker-overdetection.md) | Sparse-observation speaker over-detection | desktop-quality | P0 | #138 |
