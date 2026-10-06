@@ -764,6 +764,26 @@ mod tests {
     }
 
     #[test]
+    fn a_speaker_that_held_the_floor_while_named_keeps_its_place_when_the_name_goes() {
+        // Named by the library early (5 s against a 2 s floor), then the name is withdrawn when the
+        // floor is about 18 s: still numbered while the meeting runs, judged afresh at Stop.
+        let b = LiveTranscriptBuffer::new("m".into());
+        b.set_local_first(true);
+        b.enable_row_attribution();
+        b.load_profile_names(vec![("vp-a".into(), "Synthetic A".into())]);
+        let early = line(&b, 0, 5_000);
+        let named = attributor_speaker_on(&b, &[early]);
+        assert!(b.name_row_attribution_speaker(&named, Some("vp-a")));
+        assert_eq!(roster_source(&b, &named), "voice_library");
+        long_meeting(&b, 10_000, 600);
+        assert!(b.name_row_attribution_speaker(&named, None));
+        assert_eq!(roster_source(&b, &named), "unknown");
+
+        assert!(b.drain_embedding_pipeline(std::time::Duration::from_millis(50)));
+        assert_eq!(roster_source(&b, &named), "provisional");
+    }
+
+    #[test]
     fn a_speaker_numbered_early_keeps_its_number_while_the_meeting_runs() {
         // Early on the floor is 2 s, so a 3 s speaker is numbered; the floor rising later does
         // not take the number away while the meeting runs.

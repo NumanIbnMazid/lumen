@@ -808,8 +808,9 @@ const MIN_ATTRIBUTOR_SPEECH_MS: i64 =
 /// grows, so does the floor, and the short fragments a long meeting accumulates stay
 /// "Unknown speaker" instead of becoming "Speaker 5", "Speaker 6". On three whole public meetings,
 /// 71 of 81 extra speakers held under 10 s and every real person over 20 s; on the replay bench
-/// this floor saved about 5 speakers for those meetings' 4 people, against 17-19, losing no one,
-/// and left the short test meetings exactly as they were.
+/// this floor saved about 5 speakers for those meetings' 4 people, against 17-19, losing no one.
+/// It left the 16 short composed meetings and the held-out legs exactly as they were, and hid 6
+/// brief speakers (2.6-6.8 s) in the two-minute clips and the dominant-speaker shapes.
 const ATTRIBUTOR_SPEECH_SHARE_PERCENT: i64 = 3;
 /// The most line time an anonymous speaker the attributor founded needs, however long the
 /// meeting (LUM-0318).
@@ -8813,6 +8814,17 @@ impl LiveTranscriptBuffer {
             // voice-library recognition, consolidation); it may not be
             // withdrawn to Unknown speaker.
             if local_hypothesis && !would_be_provisional {
+                self.mark_cluster_promoted(&row.id);
+            }
+            // A library name the attributor gave can be withdrawn later. A speaker that held the
+            // floor while it was named keeps its place when the name goes, as it would have kept
+            // it unnamed (LUM-0318); once the meeting has finished it is judged afresh like any
+            // other unnamed speaker.
+            if written_only_by_attributor
+                && !unattributed
+                && embedding_count > 0
+                && stat.duration_ms >= attributor_floor_ms
+            {
                 self.mark_cluster_promoted(&row.id);
             }
             // Once the meeting has finished, a speaker the attributor founded is judged
