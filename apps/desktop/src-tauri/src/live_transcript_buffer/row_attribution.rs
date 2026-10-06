@@ -781,6 +781,24 @@ mod tests {
 
         assert!(b.drain_embedding_pipeline(std::time::Duration::from_millis(50)));
         assert_eq!(roster_source(&b, &named), "provisional");
+        assert!(b.speakers_dropped_at_stop());
+    }
+
+    #[test]
+    fn a_named_speaker_that_never_held_the_floor_gets_no_place_when_the_name_goes() {
+        // Named late with 10 s against a floor of about 12 s: the name kept it on the roster, but
+        // it never held the floor, so once the name goes the floor decides while recording.
+        let b = LiveTranscriptBuffer::new("m".into());
+        b.set_local_first(true);
+        b.enable_row_attribution();
+        b.load_profile_names(vec![("vp-a".into(), "Synthetic A".into())]);
+        long_meeting(&b, 0, 400);
+        let late = line(&b, 400_000, 410_000);
+        let named = attributor_speaker_on(&b, &[late]);
+        assert!(b.name_row_attribution_speaker(&named, Some("vp-a")));
+        assert_eq!(roster_source(&b, &named), "voice_library");
+        assert!(b.name_row_attribution_speaker(&named, None));
+        assert_eq!(roster_source(&b, &named), "provisional");
     }
 
     #[test]
