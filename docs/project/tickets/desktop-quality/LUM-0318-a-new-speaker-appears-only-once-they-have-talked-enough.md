@@ -1,6 +1,7 @@
 # LUM-0318 — A new speaker appears only once they have talked enough
 
-**Status:** In Progress
+**Status:** Done
+**Landed:** commit 060019a9f7144008ff95db99b21b221ebbed5056 (PR #496)
 **Issue:** #494
 **Created:** 2026-10-06
 **Updated:** 2026-10-06
@@ -168,3 +169,24 @@ eval-only change and bench runs); an independent reviewer before anything ships.
   lone voice among unowned lines; a speaker that held the floor while named keeps its place when the
   name goes; the docs say how much "Unknown speaker" grows and that numbers close up when a speaker
   leaves at Stop.
+
+2026-10-06 — Landed and closed.
+
+- PR #496 merged on main as commit 060019a9, a squash of the reviewed and checked head, after an
+  independent review (request changes, all fixed) and a follow-up review (approve with nits,
+  applied), CI 14 of 14 including the DER regression gate, and a native check of that build (driven
+  native core lane, background variant, the registered five-voice fixture, managed Soniox, launched
+  with the owner's consent): five saved speakers for five voices, all numbered, none taken away at
+  Stop, and the recap saved with no banner.
+- **Acceptance criteria met.** (1) The lab measured every floor against today's rule, and (2) the
+  numbers reached the owner, who chose the floor that grows with the meeting, before anything
+  shipped. (3) While recording, an anonymous speaker the attributor founded is numbered on the
+  growing floor alone and keeps its number (tests for the floor, the cap and every grid route). (4)
+  Once Stop's speaker drain has finished, such a speaker under the whole meeting's floor is saved as
+  "Unknown speaker" with its lines still pointing at it, and the views re-read (tests; the drain
+  condition is stated). (5) Named, reader-touched and grid speakers keep today's rules, and a
+  withdrawn library name keeps its place only if it held the floor while named (tests). (6) Undo
+  checks caught, two reviews, CI green, and the native lane kept the fixture's five speakers.
+- **Status: Done.** Next: the owner's own live meeting on the new build. Reconsider the trigger at
+  Stop if drain timeouts turn out to be common on long meetings, and the live view if about nine
+  different speakers over a long meeting of four is still too many.
