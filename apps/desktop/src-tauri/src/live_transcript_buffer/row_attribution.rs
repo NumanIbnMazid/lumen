@@ -710,6 +710,60 @@ mod tests {
     }
 
     #[test]
+    fn three_short_lines_or_two_five_second_lines_no_longer_number_an_attributor_fragment() {
+        // The grid's routes numbered more than 5 s across three separate lines, and two separate
+        // lines of 5 s each. In a long meeting (417 s of lines, a floor of about 12.5 s) neither
+        // numbers a speaker the attributor founded.
+        let b = LiveTranscriptBuffer::new("m".into());
+        b.set_local_first(true);
+        b.enable_row_attribution();
+        long_meeting(&b, 0, 400);
+        let short: Vec<String> = [400_000, 404_000, 408_000]
+            .into_iter()
+            .map(|start| line(&b, start, start + 2_000))
+            .collect();
+        let five: Vec<String> = [412_000, 420_000]
+            .into_iter()
+            .map(|start| line(&b, start, start + 5_500))
+            .collect();
+        let three_lines = b
+            .create_row_attribution_speaker()
+            .expect("attributor speaker");
+        b.record_row_attribution_evidence(&three_lines, &[1.0, 0.0, 0.0, 0.0], 3);
+        show(
+            &b,
+            &three_lines,
+            &short.iter().map(String::as_str).collect::<Vec<_>>(),
+        );
+        let two_lines = b
+            .create_row_attribution_speaker()
+            .expect("attributor speaker");
+        b.record_row_attribution_evidence(&two_lines, &[1.0, 0.0, 0.0, 0.0], 2);
+        show(
+            &b,
+            &two_lines,
+            &five.iter().map(String::as_str).collect::<Vec<_>>(),
+        );
+        assert_eq!(roster_source(&b, &three_lines), "provisional");
+        assert_eq!(roster_source(&b, &two_lines), "provisional");
+    }
+
+    #[test]
+    fn a_lone_voice_among_unowned_lines_waits_for_the_floor() {
+        // Lines nobody owns yet count toward the meeting's line time, and being the only voice
+        // with a speaker is no shortcut: 6 s among 406 s of lines stays "Unknown speaker".
+        let b = LiveTranscriptBuffer::new("m".into());
+        b.set_local_first(true);
+        b.enable_row_attribution();
+        for i in 0..40 {
+            line(&b, i * 10_000, i * 10_000 + 10_000);
+        }
+        let own = line(&b, 400_000, 406_000);
+        let lone = attributor_speaker_on(&b, &[own]);
+        assert_eq!(roster_source(&b, &lone), "provisional");
+    }
+
+    #[test]
     fn a_speaker_numbered_early_keeps_its_number_while_the_meeting_runs() {
         // Early on the floor is 2 s, so a 3 s speaker is numbered; the floor rising later does
         // not take the number away while the meeting runs.
@@ -728,8 +782,8 @@ mod tests {
     fn at_stop_a_speaker_under_the_whole_meetings_floor_is_saved_as_unknown() {
         // The same brief speaker, judged afresh once the meeting has finished: 3 s against a
         // floor of about 12 s. Saved as "Unknown speaker", with its line still pointing at it
-        // (LUM-0146); the host, a speaker a reader moved a line onto, and a named speaker keep
-        // theirs.
+        // (LUM-0146); the host, a speaker a reader moved a line onto, and a speaker the library
+        // named keep theirs.
         let b = LiveTranscriptBuffer::new("m".into());
         b.set_local_first(true);
         b.enable_row_attribution();
@@ -744,6 +798,10 @@ mod tests {
         let host = long_meeting(&b, 10_000, 400);
         let moved = line(&b, 420_000, 421_000);
         assert!(b.assign_segment_speaker(&moved, &touched, "manual_sentence_assign"));
+        b.load_profile_names(vec![("vp-a".into(), "Synthetic A".into())]);
+        let named_line = line(&b, 425_000, 428_000);
+        let named = attributor_speaker_on(&b, &[named_line]);
+        assert!(b.name_row_attribution_speaker(&named, Some("vp-a")));
         assert_eq!(roster_source(&b, &brief), "unknown");
         assert_eq!(roster_source(&b, &touched), "unknown");
 
@@ -751,6 +809,7 @@ mod tests {
         assert_eq!(roster_source(&b, &brief), "provisional");
         assert_eq!(roster_source(&b, &touched), "unknown");
         assert_eq!(roster_source(&b, &host), "unknown");
+        assert_eq!(roster_source(&b, &named), "voice_library");
         assert!(b.speakers_dropped_at_stop());
 
         let saved = crate::db::transcript_document::transcript_json_from_live_buffer_with_budget(
