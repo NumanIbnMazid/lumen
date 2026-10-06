@@ -943,13 +943,14 @@ fn join_recap_notices(first: &str, second: &str) -> String {
 }
 
 /// Whether a fault confined to part of the recap is a hard validation failure or is repaired in
-/// place: a diarization token in `action_items[]` (LUM-0171), and a section beyond its word
-/// allowance (LUM-0298).
+/// place: a diarization token in `action_items[]` (LUM-0171), a section beyond its word
+/// allowance, and a section point without valid transcript evidence (LUM-0298).
 ///
 /// The first parse rejects, so the model gets its one bounded repair attempt. The second parse
-/// degrades — the token becomes "Unassigned", the section loses whole trailing units — and the
-/// recap says so, so a model that will not comply costs the user one owner slot or a section's
-/// last points instead of the whole recap. That asymmetry is deliberate: repair success is not
+/// degrades — the token becomes "Unassigned", the section loses whole trailing units, an uncited
+/// point is left out — and the recap says so, so a model that will not comply costs the user one
+/// owner slot or a few points instead of the whole recap. That asymmetry is deliberate: repair
+/// success is not
 /// measurable offline because it needs a live gateway round-trip, so the safe fallback cannot
 /// depend on an unknown repair rate. Every other hard-failing class is structural (schema,
 /// template shape).
@@ -978,14 +979,17 @@ fn parse_recap_json_with_single_repair(
             let first_class = recap_validation_class(&first_error);
             let instruction = recap_repair_instruction(&first_error);
             // LUM-0298: an answer refused for a fault the second parse repairs in place — a long
-            // section, a speaker label in an action item — is still a recap. When the repair
-            // cannot replace it (the call fails, stops at its output limit, or comes back
-            // invalid), keep the first answer repaired in place, with its banner, if it then passes
-            // every check, rather than lose the recap. Never after the user stopped processing.
+            // section, a speaker label in an action item, a point without a citation — is still a
+            // recap. When the repair cannot replace it (the call fails, stops at its output limit,
+            // or comes back invalid), keep the first answer repaired in place, with its banner, if
+            // it then passes every check, rather than lose the recap. Never after the user stopped
+            // processing.
             let keep_first_repaired = |why: &str| {
                 if !matches!(
                     first_class,
-                    RecapValidationClass::SectionLength | RecapValidationClass::ActionSpeakerToken
+                    RecapValidationClass::SectionLength
+                        | RecapValidationClass::ActionSpeakerToken
+                        | RecapValidationClass::SectionEvidence
                 ) {
                     return None;
                 }
@@ -1305,16 +1309,63 @@ fn recap_section_units(lines: &[&str]) -> Vec<std::ops::Range<usize>> {
     units
 }
 
+/// Whether one unit of `lines` ends with valid transcript evidence or is a safe "not discussed"
+/// statement — the evidence check and the uncited-point trim judge a unit by this one test.
+fn unit_has_evidence(
+    lines: &[&str],
+    range: std::ops::Range<usize>,
+    source_max_s: Option<u64>,
+) -> bool {
+    let unit = lines[range]
+        .iter()
+        .map(|line| line.trim())
+        .collect::<Vec<_>>()
+        .join(" ");
+    safe_empty_evidence_statement(&unit) || unit_ends_with_recap_citation(&unit, source_max_s)
+}
+
 fn markdown_units_have_evidence(content: &str, source_max_s: Option<u64>) -> bool {
     let lines: Vec<&str> = content.lines().collect();
-    recap_section_units(&lines).into_iter().all(|range| {
-        let unit = lines[range]
+    recap_section_units(&lines)
+        .into_iter()
+        .all(|range| unit_has_evidence(&lines, range, source_max_s))
+}
+
+/// Leaves out a section's units without valid transcript evidence, and a heading left with nothing
+/// under it (LUM-0298). Once the model's one repair has not fixed it, a point the reader cannot
+/// trace to the meeting is not worth losing the whole recap over. When no unit with evidence would
+/// remain, the content comes back unchanged, so validation still refuses a section that is nothing
+/// but uncited claims. Returns the kept content and how many units went.
+fn drop_uncited_units(content: &str, source_max_s: Option<u64>) -> (String, usize) {
+    let lines: Vec<&str> = content.lines().collect();
+    let units = recap_section_units(&lines);
+    let uncited: Vec<std::ops::Range<usize>> = units
+        .iter()
+        .filter(|range| !unit_has_evidence(&lines, (*range).clone(), source_max_s))
+        .cloned()
+        .collect();
+    if uncited.is_empty() || uncited.len() == units.len() {
+        return (content.to_string(), 0);
+    }
+    let kept: Vec<&str> = lines
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| !uncited.iter().any(|range| range.contains(index)))
+        .map(|(_, line)| *line)
+        .collect();
+    // A heading whose every point went says nothing on its own.
+    let mut out: Vec<&str> = Vec::with_capacity(kept.len());
+    for (index, line) in kept.iter().enumerate() {
+        let heading = is_markdown_heading(line.trim());
+        let next = kept[index + 1..]
             .iter()
-            .map(|line| line.trim())
-            .collect::<Vec<_>>()
-            .join(" ");
-        safe_empty_evidence_statement(&unit) || unit_ends_with_recap_citation(&unit, source_max_s)
-    })
+            .find(|line| !line.trim().is_empty());
+        if heading && next.is_none_or(|next| is_markdown_heading(next.trim())) {
+            continue;
+        }
+        out.push(line);
+    }
+    (out.join("\n"), uncited.len())
 }
 
 /// A section's length the way its reader and its writer count it: the words of its prose.
@@ -1405,6 +1456,29 @@ fn shortened_sections_notice(shortened: &[(&str, usize)]) -> Option<String> {
             let named: Vec<String> = init.iter().map(|(title, _)| format!("“{title}”")).collect();
             Some(format!(
                 "The {} and “{last}” sections ran past their length, so their last points were left out.",
+                named.join(", ")
+            ))
+        }
+    }
+}
+
+/// The first sentence of the recap banner when sections lost points without a citation.
+fn uncited_points_notice(uncited: &[(&str, usize)]) -> Option<String> {
+    match uncited {
+        [] => None,
+        [(title, 1)] => Some(format!(
+            "The “{title}” section had a point with no timestamp linking it to the meeting, so it \
+             was left out."
+        )),
+        [(title, dropped)] => Some(format!(
+            "The “{title}” section had {dropped} points with no timestamp linking them to the \
+             meeting, so they were left out."
+        )),
+        [init @ .., (last, _)] => {
+            let named: Vec<String> = init.iter().map(|(title, _)| format!("“{title}”")).collect();
+            Some(format!(
+                "The {} and “{last}” sections had points with no timestamp linking them to the \
+                 meeting, so they were left out.",
                 named.join(", ")
             ))
         }
@@ -1736,8 +1810,23 @@ fn parse_recap_json_response_with_contract_and_source(
     // says nothing about what is kept. The first answer is refused instead, so the model gets one
     // chance to shorten the section itself.
     let mut shortened: Vec<(&str, usize)> = Vec::new();
+    let mut uncited: Vec<(&str, usize)> = Vec::new();
     if let (Some(contract), LocalFaultPolicy::Degrade) = (contract, local_faults) {
         for (section, expected) in out.sections.iter_mut().zip(contract) {
+            // LUM-0298: points without evidence go first, so the length fit and every check judge
+            // only what is kept.
+            if expected.evidence_policy == "all-factual-claims" {
+                let (kept, dropped) = drop_uncited_units(&section.content, source_max_s);
+                if dropped > 0 {
+                    log::warn!(
+                        "Recap auto-repair: section {:?} left out {dropped} unit(s) without valid \
+                         transcript evidence",
+                        expected.title
+                    );
+                    uncited.push((expected.title.as_str(), dropped));
+                    section.content = kept;
+                }
+            }
             let before = prose_word_count(&section.content);
             let (kept, dropped) = fit_section_to_word_limit(&section.content, expected.max_words);
             if dropped > 0 {
@@ -1831,8 +1920,14 @@ fn parse_recap_json_response_with_contract_and_source(
     if let Some(contract) = contract {
         validate_builtin_recap_output(&out, contract, source_max_s)?;
     }
-    // Content the reader would have seen is gone, so the recap says so (LUM-0171/0172).
-    if let Some(first) = shortened_sections_notice(&shortened) {
+    // Content the reader would have seen is gone, so the recap says so (LUM-0171/0172, LUM-0298).
+    for first in [
+        shortened_sections_notice(&shortened),
+        uncited_points_notice(&uncited),
+    ]
+    .into_iter()
+    .flatten()
+    {
         out.degradation_notice = Some(match out.degradation_notice.take() {
             Some(existing) => join_recap_notices(&first, &existing),
             None => format!("{first} {RECAP_NOTICE_TAIL}"),
@@ -1915,7 +2010,7 @@ mod tests {
     use super::{
         add_transcript_coverage_instruction, build_recap_user_prompt, chunk_candidate_contract,
         chunk_transcript_for_recap, default_reasoning_effort, direct_recap_request,
-        fit_section_to_word_limit, is_markdown_heading, join_recap_notices,
+        drop_uncited_units, fit_section_to_word_limit, is_markdown_heading, join_recap_notices,
         markdown_units_have_evidence, parse_recap_json_response,
         parse_recap_json_response_with_contract,
         parse_recap_json_response_with_contract_and_source, parse_recap_json_with_single_repair,
@@ -2290,6 +2385,185 @@ mod tests {
         assert_eq!(repair_calls, 1);
         assert!(repair_instruction.contains("Every factual sentence and bullet"));
         assert_eq!(repaired.sections[0].content, "Ship Tuesday. [00:12]");
+    }
+
+    fn decisions_contract(max_words: usize) -> Vec<RecapSectionContract> {
+        vec![RecapSectionContract {
+            title: "Decisions".to_string(),
+            required: true,
+            max_words,
+            empty_behavior: "empty-string".to_string(),
+            evidence_policy: "all-factual-claims".to_string(),
+        }]
+    }
+
+    fn decisions_recap(content: &str) -> String {
+        serde_json::json!({
+            "title": "Review",
+            "sections": [{"title": "Decisions", "content": content}],
+            "action_items": [],
+            "key_timestamps": [{"label": "Decision", "time_s": 12}]
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn an_uncited_point_is_left_out_but_never_the_last_point_with_evidence() {
+        // A framing sentence beside cited points goes; the cited points stay in order.
+        let (kept, dropped) = drop_uncited_units(
+            "- Ship Tuesday. [00:12]\nThe team agreed rather than proposing new plans.\n- Mina owns QA. [00:20]",
+            Some(60),
+        );
+        assert_eq!(kept, "- Ship Tuesday. [00:12]\n- Mina owns QA. [00:20]");
+        assert_eq!(dropped, 1);
+        // A safe "not discussed" statement is evidence enough.
+        let (kept, dropped) =
+            drop_uncited_units("- Not discussed.\n- They seemed aligned.", Some(60));
+        assert_eq!((kept.as_str(), dropped), ("- Not discussed.", 1));
+        // A paragraph is one point, judged whole: a claim cannot ride on a safe statement.
+        let paragraph = "Not discussed.\nThey seemed aligned.";
+        assert_eq!(
+            drop_uncited_units(paragraph, Some(60)),
+            (paragraph.to_string(), 0)
+        );
+        // A heading left with nothing under it goes too.
+        let (kept, dropped) = drop_uncited_units(
+            "### Risks\n- Nobody raised any.\n### Next\n- Ship Tuesday. [00:12]",
+            Some(60),
+        );
+        assert_eq!(kept, "### Next\n- Ship Tuesday. [00:12]");
+        assert_eq!(dropped, 1);
+        // Nothing with evidence would remain: unchanged, so validation still refuses it.
+        let (kept, dropped) = drop_uncited_units("Ship Tuesday.\n- Mina owns QA.", Some(60));
+        assert_eq!(
+            (kept.as_str(), dropped),
+            ("Ship Tuesday.\n- Mina owns QA.", 0)
+        );
+        // A citation past the end of the meeting is no evidence.
+        let (kept, dropped) =
+            drop_uncited_units("- Ship Tuesday. [00:12]\n- Mina owns QA. [09:00]", Some(60));
+        assert_eq!((kept.as_str(), dropped), ("- Ship Tuesday. [00:12]", 1));
+        // Every point cited: unchanged.
+        let all = "- Ship Tuesday. [00:12]\n- Mina owns QA. [00:20]";
+        assert_eq!(drop_uncited_units(all, Some(60)), (all.to_string(), 0));
+    }
+
+    #[test]
+    fn a_repair_that_keeps_an_uncited_point_still_saves_the_recap_without_it() {
+        let contract = decisions_contract(40);
+        let mixed = decisions_recap("- Ship Tuesday. [00:12]\nOverall the team stayed aligned.");
+        let mut repairs = 0;
+        let recap = parse_recap_json_with_single_repair(
+            mixed.clone(),
+            Some(&contract),
+            Some(60),
+            RecapSourceContext::default(),
+            |instruction| {
+                repairs += 1;
+                assert!(instruction.contains("Every factual sentence and bullet"));
+                Ok(mixed.clone())
+            },
+        )
+        .expect("an uncited point alone must not lose the recap");
+        assert_eq!(repairs, 1, "the model still gets its one repair first");
+        assert_eq!(recap.sections[0].content, "- Ship Tuesday. [00:12]");
+        let notice = recap
+            .degradation_notice
+            .expect("the reader is told a point went");
+        assert!(notice.starts_with(
+            "The “Decisions” section had a point with no timestamp linking it to the meeting, so \
+             it was left out."
+        ));
+        assert!(notice.ends_with(RECAP_NOTICE_TAIL));
+    }
+
+    #[test]
+    fn a_failed_repair_keeps_the_first_answer_without_its_uncited_point() {
+        let contract = decisions_contract(40);
+        let mixed = decisions_recap("- Ship Tuesday. [00:12]\nOverall the team stayed aligned.");
+        for repair in [
+            Err("llm gateway timed out after 120s".to_string()),
+            Ok(r#"{"title":"Review","sections":[]}"#.to_string()),
+        ] {
+            let recap = parse_recap_json_with_single_repair(
+                mixed.clone(),
+                Some(&contract),
+                Some(60),
+                RecapSourceContext::default(),
+                |_| repair.clone(),
+            )
+            .expect("the first answer, less its uncited point, is still a recap");
+            assert_eq!(recap.sections[0].content, "- Ship Tuesday. [00:12]");
+            assert!(recap
+                .degradation_notice
+                .is_some_and(|notice| notice.contains("left out")));
+        }
+    }
+
+    #[test]
+    fn a_section_of_only_uncited_claims_still_loses_the_recap() {
+        let contract = decisions_contract(40);
+        let uncited = decisions_recap("Ship Tuesday.\n- Mina owns QA.");
+        let error = parse_recap_json_with_single_repair(
+            uncited.clone(),
+            Some(&contract),
+            Some(60),
+            RecapSourceContext::default(),
+            |_| Ok(uncited.clone()),
+        )
+        .expect_err("a section with nothing traceable is not a recap section");
+        assert_eq!(
+            error,
+            "Recap remained invalid after one bounded repair attempt. Try generating it again."
+        );
+    }
+
+    #[test]
+    fn a_long_section_and_an_uncited_point_share_one_banner() {
+        let contract = decisions_contract(6);
+        let both = decisions_recap(
+            "- Ship Tuesday after the review. [00:12]\nOverall aligned.\n- Mina owns the QA plan. [00:20]",
+        );
+        let recap = parse_recap_json_with_single_repair(
+            both.clone(),
+            Some(&contract),
+            Some(60),
+            RecapSourceContext::default(),
+            |_| Ok(both.clone()),
+        )
+        .expect("both faults are repaired in place");
+        assert_eq!(
+            recap.sections[0].content,
+            "- Ship Tuesday after the review. [00:12]"
+        );
+        let notice = recap.degradation_notice.expect("banner");
+        assert!(notice.starts_with("The “Decisions” section had a point with no timestamp"));
+        assert!(notice.contains("ran past its length, so its last point was left out."));
+        assert_eq!(notice.matches(RECAP_NOTICE_TAIL).count(), 1);
+    }
+
+    #[test]
+    fn leaving_out_an_uncited_point_first_spares_a_cited_one_from_the_length_trim() {
+        // Nine prose words against a five-word section (allowance six): without the uncited
+        // middle point the two cited points fit, so neither is cut for length.
+        let contract = decisions_contract(5);
+        let raw = decisions_recap(
+            "- Ship it Tuesday. [00:12]\nWe broadly agreed.\n- Mina owns QA. [00:20]",
+        );
+        let recap = parse_recap_json_with_single_repair(
+            raw.clone(),
+            Some(&contract),
+            Some(60),
+            RecapSourceContext::default(),
+            |_| Ok(raw.clone()),
+        )
+        .expect("repaired in place");
+        assert_eq!(
+            recap.sections[0].content,
+            "- Ship it Tuesday. [00:12]\n- Mina owns QA. [00:20]"
+        );
+        let notice = recap.degradation_notice.expect("banner");
+        assert!(!notice.contains("ran past its length"), "{notice}");
     }
 
     #[test]
