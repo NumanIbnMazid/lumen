@@ -432,3 +432,31 @@ this fixture. The first run was closed 51 s after Stop, before its recap arrived
 recap was saved 24 s after Stop (5 sections, 4 action items, no warning banner). The ticket stays In
 Progress: small fragments of one person remain on real meetings, and LUM-0315 follows up the
 crosstalk groups kept for the library that still end unnamed.
+
+2026-10-06 — Measured, not shipped: judging a line by its main voice. After #483, leftover "Speaker
+N" fragments still held 9.1% of the speech on the three whole public meetings (81 groups across six
+runs). About half of that sat in groups that are one person split off; most of it sat in lines where
+someone else talks underneath, too little of the line for the 40% rule. The owner chose an offline
+lab: build each line's voice fingerprint without the moments the segmentation model hears two
+voices, so a line with a voice underneath counts as its main speaker.
+
+The first form cut every moment any window heard as two voices. It lifted whole-meeting accuracy
+(stamped lines 65.1% to 66.7% right) and cut fragments to 7.2% of the speech, but it broke the
+look-alike legs: the synthetic look-alike meeting has no overlapping speech, yet in its noisy
+version some window hears two voices in 12.5% of the audio, so the cut removed real speech (one run
+fell from 92.2% to 62.6% right). Requiring every window that covers a moment to agree removes those
+false cuts (0.3% of that audio, and nothing with a 200 ms minimum) while keeping about half of the
+real overlap in the AMI meetings (a two-minute cut: 11.4% to 5.7% of the audio; whole ES2004a: 8.4%
+to 4.7%).
+
+With agreement and the 200 ms minimum, the look-alike legs, the composed meetings and the
+LibriSpeech shapes come out exactly as before, and the averages still improve: whole meetings,
+stamped lines 65.1% to 66.6% right and 25.6% to 23.7% wrong, own turns 57.2% to 58.7% right, with
+fewer groups and label changes. But 13 of 72 runs get worse on accuracy or wrong names (up to 2.1
+points more wrong names at Stop, and 4.7 points more shown live on one two-minute AMI cut), and a
+new voice waits longer for its label on some whole meetings. That misses the bar that no run loses
+accuracy or gains wrong names, so it is not shipped and the lab code stays off main.
+
+Found along the way: the 40% rule from #483 counts every window, so noise heard by one window can
+mark a solo line as two voices (2 of 41 and 1 of 43 lines in the noisy look-alike legs). Next, the
+owner's choice: measure the rule counting only the moments every covering window agrees on.
