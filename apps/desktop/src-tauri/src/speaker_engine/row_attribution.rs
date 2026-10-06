@@ -1279,13 +1279,16 @@ fn attribute_observed_rows_cancellable(
     // ([`library_name_holds`], with the bars the naming step would pick for the group's
     // founders). Dissolved, such a group's lines lost an enrolled person's name — with one
     // speaker enrolled, four AMI cuts lost 1.3–1.8 points of accuracy. A group that only
-    // resembles a profile is not exempt. Later steps can still leave a kept group unnamed: on
-    // the library bench, 5 of the 8 kept with one speaker enrolled and all 8 with everyone
-    // enrolled (LUM-0315 follows that up). In two narrow cases this is stricter than the
-    // naming step: the cohort bar comes from the founders, where a group that grows to ten
-    // rows would be named at the settled bar, and the best fit counts groups this step goes
-    // on to dissolve.
+    // resembles a profile is not exempt. In two narrow cases this is stricter than the naming
+    // step: the cohort bar comes from the founders, where a group that grows to ten rows would
+    // be named at the settled bar, and the best fit counts groups this step goes on to dissolve.
+    //
+    // A group kept only this way claims a name more weakly than a person's own group, and is
+    // dissolved after naming if it ends without one (LUM-0315; see the naming step): later
+    // steps left most kept groups unnamed, and the overlap rule let them take the name off the
+    // person's own group.
     let mut stays = vec![false; cluster_count];
+    let mut kept_by_library = vec![false; cluster_count];
     let mut founded_voice: Vec<Vec<f32>> = vec![Vec::new(); cluster_count];
     for (slot, &k) in founder_set.iter().enumerate() {
         let c = founder_labels[slot];
@@ -1363,6 +1366,7 @@ fn attribute_observed_rows_cancellable(
                 opts,
             );
             stays[c] = stands_out && fits_share;
+            kept_by_library[c] = stays[c];
         }
     }
     let mut kept = vec![None; cluster_count];
@@ -1378,6 +1382,15 @@ fn attribute_observed_rows_cancellable(
         .zip(&founder_labels)
         .filter_map(|(&k, &c)| kept[c].map(|c| (k, c)))
         .unzip();
+    let mut kept_for_library = vec![false; cluster_count];
+    for (old, new) in kept.iter().enumerate() {
+        if let Some(new) = new {
+            kept_for_library[*new] = kept_by_library[old];
+        }
+    }
+    let kept_for_library = |c: usize| kept_for_library.get(c).copied().unwrap_or(false);
+    let mut dissolved_after_naming: std::collections::BTreeSet<usize> =
+        std::collections::BTreeSet::new();
 
     // Cluster centroids, weighted by voiced audio: a cluster's identity should
     // be dominated by the audio that carries the most of it, not by however
@@ -1906,14 +1919,24 @@ fn attribute_observed_rows_cancellable(
                     .or_else(|| contested.get(&other))
                     .is_some_and(|name| name == profile)
                 {
-                    cluster_name_conflicts
-                        .entry(c)
-                        .or_default()
-                        .insert(profile.clone());
-                    cluster_name_conflicts
-                        .entry(other)
-                        .or_default()
-                        .insert(profile.clone());
+                    // A group kept only because the library approved its crosstalk founders
+                    // overlaps the person it resembles by nature, so it is no evidence that the
+                    // person's own group is somebody else: it gives the name up alone (LUM-0315).
+                    // On the library bench such a 2-10 s group took the name off 100-390 s of the
+                    // enrolled person's own lines, in 20 of 30 kept groups with everyone enrolled.
+                    let (c_kept, other_kept) = (kept_for_library(c), kept_for_library(other));
+                    if c_kept || !other_kept {
+                        cluster_name_conflicts
+                            .entry(c)
+                            .or_default()
+                            .insert(profile.clone());
+                    }
+                    if other_kept || !c_kept {
+                        cluster_name_conflicts
+                            .entry(other)
+                            .or_default()
+                            .insert(profile.clone());
+                    }
                 }
             }
         }
@@ -1927,6 +1950,27 @@ fn attribute_observed_rows_cancellable(
                     v.speaker = Some(name.clone());
                     v.score = *score;
                 }
+            }
+        }
+        // A group kept only because the library approved it, that ends without the name, is
+        // crosstalk after all: dissolved, as the two-voice rule would have done (LUM-0315). Kept,
+        // it showed as an extra anonymous speaker. Its rows are left unowned; the neighbour fill
+        // below may still place them. A group holding a row a reader decided is left alone.
+        dissolved_after_naming = (0..cluster_count)
+            .filter(|&c| kept_for_library(c) && !cluster_named.contains_key(&c))
+            .filter(|&c| {
+                !verdicts
+                    .iter()
+                    .any(|v| v.cluster == Some(c) && v.reason == Reason::Locked)
+            })
+            .collect();
+        for v in verdicts.iter_mut() {
+            if v.cluster
+                .is_some_and(|c| dissolved_after_naming.contains(&c))
+            {
+                v.cluster = None;
+                v.speaker = None;
+                v.reason = Reason::Ambiguous;
             }
         }
     }
@@ -2097,6 +2141,27 @@ fn attribute_observed_rows_cancellable(
         }
         v.rejected_profile_ids.sort();
         v.rejected_profile_ids.dedup();
+    }
+
+    // Groups dissolved after naming leave no gap in the group numbers, as at founding.
+    if !dissolved_after_naming.is_empty() {
+        let mut renumber = vec![None; cluster_count];
+        let mut next = 0;
+        for (c, slot) in renumber.iter_mut().enumerate() {
+            if !dissolved_after_naming.contains(&c) {
+                *slot = Some(next);
+                next += 1;
+            }
+        }
+        let renumbered = |c: usize| renumber.get(c).copied().flatten();
+        for v in verdicts.iter_mut() {
+            v.cluster = v.cluster.and_then(renumbered);
+            v.refused_clusters = v
+                .refused_clusters
+                .iter()
+                .filter_map(|&c| renumbered(c))
+                .collect();
+        }
     }
 
     if cancelled() {
@@ -2484,3 +2549,7 @@ mod linkage_tests;
 #[cfg(test)]
 #[path = "row_attribution/founding_floor_tests.rs"]
 mod founding_floor_tests;
+
+#[cfg(test)]
+#[path = "row_attribution/kept_group_tests.rs"]
+mod kept_group_tests;
