@@ -4,7 +4,7 @@
 **Issue:** #473
 **Created:** 2026-09-30
 **Updated:** 2026-10-06
-**Landed:** commit 91c95d55 (#474; part of the work, the ticket stays open)
+**Landed:** commit 91c95d55 (#474), commit 94215686 (#483); parts of the work, the ticket stays open
 **Owner:** Numan Ibn Mazid
 **Track:** desktop-quality
 **Priority:** P1
@@ -421,3 +421,14 @@ a library-approved group can stay; and a unit test drives the saved pass with ma
 CI guards its wiring; a test pins the share bar chosen for a crosstalk group's founders. Undo
 checks: 25 for the rule, 24 caught by tests; the trim of frames past the audio cannot be told apart
 because the turn cutter already stops at the audio's end.
+
+2026-10-06 — Landed: PR #483 merged as commit 94215686, a squash of the reviewed head
+(commit b68dc134), with every check green including the Linux speaker harness. Before the merge the
+native app check ran twice (driven native core lane, background variant; a build of commit b68dc134;
+the synthetic five-voice fixture; managed Soniox; nobody enrolled; a fresh data root each time).
+Both runs saved 32 lines, 27 with a speaker, and found 5 speakers for 5 voices, each speaker holding
+only its own voice's lines; no speaker disappeared at Stop, which the runbook treats as a defect on
+this fixture. The first run was closed 51 s after Stop, before its recap arrived; in the second the
+recap was saved 24 s after Stop (5 sections, 4 action items, no warning banner). The ticket stays In
+Progress: small fragments of one person remain on real meetings, and LUM-0315 follows up the
+crosstalk groups kept for the library that still end unnamed.
