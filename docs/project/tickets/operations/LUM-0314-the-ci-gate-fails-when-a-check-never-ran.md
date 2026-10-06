@@ -1,6 +1,6 @@
 # LUM-0314 — The CI gate fails when a check never ran
 
-**Status:** Todo
+**Status:** In Progress
 **Issue:** #481
 **Created:** 2026-10-06
 **Updated:** 2026-10-06
@@ -69,3 +69,10 @@ if the rules mention the gate; an independent review.
 2026-10-06 — Opened on the owner's decision ("Yes, open a ticket"), found while PR #480 waited out
 GitHub's Actions outage (LUM-0311 run). To be fixed in its own PR. Capabilities: none beyond the
 repository's own CI and checks; the independent reviewer before merge.
+
+2026-10-06 — Started. `CI Pass` now reads every needed job's result and fails unless all of them are `success`,
+printing each job that is not with its result (`cancelled`, `skipped` or `failure`). The other
+workflows have no pass/fail summary job (`audit.yml`'s report job and the deploy steps in `docs.yml`
+and `release.yml` depend on other jobs, but none of them is a gate). `scripts/ci-parity.mjs` reads
+only the summary job's `needs:` list, which is unchanged. Capabilities: none beyond the repository's
+own CI; a fresh reviewer agent before merge.
