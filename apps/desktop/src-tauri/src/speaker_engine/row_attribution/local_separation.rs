@@ -1,7 +1,7 @@
 //! Independent local turn evidence for saved-row clustering.
 
 use super::*;
-use crate::speaker_engine::segmentation::SegmentedTurn;
+use crate::speaker_engine::segmentation::ContextReading;
 use std::collections::BTreeSet;
 
 const CONTEXT_SAMPLES: usize = 160_000;
@@ -12,20 +12,21 @@ const MAX_CONTEXT_ROWS: usize = 512;
 pub(super) fn collect(
     rows: &[AttributionRow],
     samples: usize,
-    segment: impl FnMut(usize, usize) -> Result<Vec<SegmentedTurn>, String>,
+    read: impl FnMut(usize, usize) -> Result<ContextReading, String>,
     cancelled: &dyn Fn() -> bool,
-) -> Result<Vec<(usize, usize)>, String> {
-    collect_bounded(rows, samples, segment, cancelled, MAX_SEPARATIONS)
+) -> Result<LocalEvidence, String> {
+    collect_bounded(rows, samples, read, cancelled, MAX_SEPARATIONS)
 }
 
 fn collect_bounded(
     rows: &[AttributionRow],
     samples: usize,
-    mut segment: impl FnMut(usize, usize) -> Result<Vec<SegmentedTurn>, String>,
+    mut read: impl FnMut(usize, usize) -> Result<ContextReading, String>,
     cancelled: &dyn Fn() -> bool,
     max_pairs: usize,
-) -> Result<Vec<(usize, usize)>, String> {
+) -> Result<LocalEvidence, String> {
     let mut pairs = BTreeSet::new();
+    let mut voices = vec![VoiceCounts::default(); rows.len()];
     // A context ending before the first row starts holds no row, so the scan
     // begins at the first one that can: a caller that passes only its newest
     // rows reads only their stretch of audio, however long the meeting.
@@ -52,13 +53,36 @@ fn collect_bounded(
                 support.push((index, [0usize; 3]));
             }
         }
+        // Every context that holds a row says how many voices it heard there
+        // (LUM-0311); only one that holds two rows can also tell them apart.
+        if support.is_empty() {
+            continue;
+        }
+        let reading = read(start, end)?;
+        for run in &reading.voices {
+            let heard = run.mask.count_ones();
+            if heard == 0 {
+                continue;
+            }
+            for (index, _) in &support {
+                let row = &rows[*index];
+                let a = ms_to_sample(row.start_ms).max(start.saturating_add(run.start));
+                let b = ms_to_sample(row.end_ms).min(start.saturating_add(run.end));
+                let counts = &mut voices[*index];
+                if heard == 1 {
+                    counts.one = counts.one.saturating_add(b.saturating_sub(a));
+                } else {
+                    counts.two = counts.two.saturating_add(b.saturating_sub(a));
+                }
+            }
+        }
         if support.len() < 2 {
             continue;
         }
         // A context is never larger than one model window. Local indices are
         // discarded before advancing, so equal indices across windows cannot
         // manufacture agreement or disagreement.
-        for span in segment(start, end)? {
+        for span in &reading.turns {
             if cancelled() {
                 return Err("cancelled".into());
             }
@@ -102,7 +126,10 @@ fn collect_bounded(
     if cancelled() {
         return Err("cancelled".into());
     }
-    Ok(pairs.into_iter().collect())
+    Ok(LocalEvidence {
+        separations: pairs.into_iter().collect(),
+        voices,
+    })
 }
 
 #[derive(Default)]

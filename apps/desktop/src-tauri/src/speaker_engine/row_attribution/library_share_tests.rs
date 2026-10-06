@@ -65,6 +65,7 @@ fn decide(voices: &[Vec<f32>], profiles: &[LibraryProfile], opts: Opts) -> Vec<R
         opts,
         &observed(voices),
         &[],
+        &[],
         &|| false,
     )
     .unwrap()

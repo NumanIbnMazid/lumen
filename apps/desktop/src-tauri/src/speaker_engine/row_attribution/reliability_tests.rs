@@ -300,10 +300,11 @@ fn synthetic_saved_row_attribution_diagnostic() {
     let local_pairs = local_separation::collect(
         &rows,
         pcm.len(),
-        |start, end| segmenter.speaker_turn_spans_with_origin(&pcm[start..end]),
+        |start, end| segmenter.read_context(&pcm[start..end]),
         &|| false,
     )
-    .expect("bounded independent segmentation");
+    .expect("bounded independent segmentation")
+    .separations;
     for &(a, b) in &local_pairs {
         println!(
             "{}",

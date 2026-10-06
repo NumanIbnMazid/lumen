@@ -189,6 +189,23 @@ pub const FOUND_RAW_FLOOR: f32 = 0.45;
 /// its person can stand alone.
 pub const FOUND_GROUP_RAW_FLOOR: f32 = 0.55;
 
+/// Share of a row's heard speech the segmentation model must hear as two voices at once for
+/// the row to found no speaker on its own ([`Opts::two_voice_bar`], LUM-0311).
+///
+/// Measured on every replay leg (72 runs, nobody enrolled), with the rule in the final pass
+/// only: at 0.4 no run lost accuracy, and nothing changed while a meeting ran (new-voice wait,
+/// name latency and lines never named identical everywhere). On three whole public meetings of
+/// four people, the groups shown fell from 28.2 to 19.4 and from 19.8 to 17.4 per meeting (each
+/// speaker's own turns; lines as managed Soniox stamps them), wrong speech from 36.0% to 29.3%
+/// and from 27.0% to 25.6%, and unnamed speech rose from 7.6% to 13.5% and from 8.2% to 9.3%.
+/// At 0.3 and at 0.5 one whole meeting lost a little accuracy. One AMI cut gains 0.6 points of
+/// wrong names at 0.4 (about 0.7 s): short one-voice lines once recognised into a dissolved
+/// group corroborate with another person's lines. With a voice library, keeping a group the
+/// library's naming test approves, no run gained wrong names; with one speaker enrolled, one
+/// 1.1 s look-alike line went from its speaker to unnamed (it takes no part in corroboration)
+/// and two whole meetings lost 0.03-0.04 points; with everyone enrolled, one lost 0.03.
+pub const TWO_VOICE_BAR: f32 = 0.4;
+
 /// How well a row too short to found must match an established centroid before
 /// it is recognised as that speaker.
 ///
@@ -418,6 +435,15 @@ pub struct Opts {
     /// The live engine uses it only in its final pass; measured that way on every replay leg
     /// (72 runs), no run changed on any measure, and the speaker harness's stray reply is named.
     pub join_leftover_groups: bool,
+    /// The two-voice rule (LUM-0311). A row counts as two voices when at least this share of
+    /// the speech heard in it was two people talking at once ([`VoiceCounts::reaches`]). Such
+    /// rows cannot make a speaker by themselves: a founded group made only of them is
+    /// dissolved unless the voice library's naming test approves it when groups are founded
+    /// (a later step can still leave it unnamed), and they take no part in
+    /// corroboration. They still join a founded group that also holds a one-voice row, and can
+    /// be recognised into an existing speaker. `None` turns the rule off. The live engine
+    /// applies it only in its final pass.
+    pub two_voice_bar: Option<f32>,
 }
 
 impl Default for Opts {
@@ -443,6 +469,7 @@ impl Default for Opts {
             heard_fill: HeardFill::MarginOnly,
             library_separates: true,
             join_leftover_groups: true,
+            two_voice_bar: Some(TWO_VOICE_BAR),
         }
     }
 }
@@ -744,8 +771,9 @@ pub fn attribute_rows_with_local_turns(
 
 /// Saved attribution: retain the original row-audio algorithm, but refuse work
 /// beyond its budget and stop before returning any partial result on cancellation.
-/// Independent local acoustic turns only add different-speaker constraints;
-/// they never assign an owner on their own.
+/// The segmentation model's readings add different-speaker constraints and each
+/// row's voice counts, which can dissolve a founded group made only of two-voice
+/// rows ([`Opts::two_voice_bar`]); they never assign an owner on their own.
 pub fn attribute_rows_with_library_evidence(
     pcm16k: &[f32],
     rows: &[AttributionRow],
@@ -755,23 +783,41 @@ pub fn attribute_rows_with_library_evidence(
     opts: Opts,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Vec<RowVerdict>, String> {
+    attribute_saved_rows(
+        rows,
+        library,
+        opts,
+        pcm16k.len(),
+        |start, end| segmenter.read_context(&pcm16k[start..end]),
+        || observe_rows_cancellable(pcm16k, rows, embedder, opts, cancelled),
+        cancelled,
+    )
+}
+
+/// [`attribute_rows_with_library_evidence`] after the models: `read` gives each context's
+/// reading and `observe` each row's own embedding, in that order.
+fn attribute_saved_rows(
+    rows: &[AttributionRow],
+    library: LibraryEvidence<'_>,
+    opts: Opts,
+    samples: usize,
+    read: impl FnMut(usize, usize) -> Result<super::segmentation::ContextReading, String>,
+    observe: impl FnOnce() -> Result<Vec<Observed>, String>,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Vec<RowVerdict>, String> {
     if cancelled() {
         return Err("cancelled".into());
     }
     admit_attribution(rows.len(), library)?;
-    let separations = local_separation::collect(
-        rows,
-        pcm16k.len(),
-        |start, end| segmenter.speaker_turn_spans_with_origin(&pcm16k[start..end]),
-        cancelled,
-    )?;
-    let observed = observe_rows_cancellable(pcm16k, rows, embedder, opts, cancelled)?;
+    let evidence = local_separation::collect(rows, samples, read, cancelled)?;
+    let observed = observe()?;
     let verdicts = attribute_observed_rows_cancellable(
         rows,
         library,
         opts,
         &observed,
-        &separations,
+        &evidence.separations,
+        &evidence.voices,
         cancelled,
     )?;
     if cancelled() {
@@ -826,18 +872,44 @@ pub fn observe_row_samples(
 /// still growing is read once per hop rather than once per pass.
 pub(crate) use local_separation::HOP_SAMPLES as LOCAL_SEPARATION_HOP_SAMPLES;
 
-/// Row pairs the segmentation model heard as two different local speakers
-/// inside one context — the same evidence the saved pass collects before it
-/// clusters, and the live attributor gathers as audio arrives (LUM-0303).
-/// `samples` is how much audio exists; contexts past it are skipped or
-/// truncated, so a live caller can ask again as audio arrives.
-pub fn local_separations(
+/// How much of one row the segmentation model heard as one voice and as two at once, in
+/// 16 kHz samples summed over every context that covers it (LUM-0311). Contexts overlap by
+/// half, so most audio counts twice; only the proportion is used.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VoiceCounts {
+    pub one: usize,
+    pub two: usize,
+}
+
+impl VoiceCounts {
+    /// The share of the row's heard speech that was two voices at once is at least `bar`.
+    /// Written as what qualifies, so a bar that is not a number never does, and a row nothing
+    /// was heard in never does.
+    pub fn reaches(&self, bar: f32) -> bool {
+        let heard = self.one.saturating_add(self.two);
+        heard > 0 && self.two as f64 >= f64::from(bar) * heard as f64
+    }
+}
+
+/// What the segmentation model adds to the rows' own voices — the same evidence the saved
+/// pass collects before it clusters, and the live attributor gathers as audio arrives.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LocalEvidence {
+    /// Row pairs heard as two different local speakers inside one context (LUM-0303).
+    pub separations: Vec<(usize, usize)>,
+    /// Each row's speech heard as one voice and as two, in the rows' order (LUM-0311).
+    pub voices: Vec<VoiceCounts>,
+}
+
+/// [`LocalEvidence`] for `rows`. `samples` is how much audio exists; contexts past it are
+/// skipped or truncated, so a live caller can ask again as audio arrives.
+pub(crate) fn local_evidence(
     rows: &[AttributionRow],
     samples: usize,
-    segment: impl FnMut(usize, usize) -> Result<Vec<super::segmentation::SegmentedTurn>, String>,
+    read: impl FnMut(usize, usize) -> Result<super::segmentation::ContextReading, String>,
     cancelled: &dyn Fn() -> bool,
-) -> Result<Vec<(usize, usize)>, String> {
-    local_separation::collect(rows, samples, segment, cancelled)
+) -> Result<LocalEvidence, String> {
+    local_separation::collect(rows, samples, read, cancelled)
 }
 
 /// The pass over observations computed earlier — [`attribute_rows_with_library_evidence`]
@@ -847,6 +919,7 @@ pub fn attribute_observations(
     observations: &[Option<RowObservation>],
     library: LibraryEvidence<'_>,
     separations: &[(usize, usize)],
+    voices: &[VoiceCounts],
     opts: Opts,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Vec<RowVerdict>, String> {
@@ -864,7 +937,15 @@ pub fn attribute_observations(
             })
         })
         .collect();
-    attribute_observed_rows_cancellable(rows, library, opts, &observed, separations, cancelled)
+    attribute_observed_rows_cancellable(
+        rows,
+        library,
+        opts,
+        &observed,
+        separations,
+        voices,
+        cancelled,
+    )
 }
 
 #[cfg(test)]
@@ -938,6 +1019,18 @@ fn attribute_observed_rows_with_separations(
     observed: &[Observed],
     separations: &[(usize, usize)],
 ) -> Vec<RowVerdict> {
+    attribute_observed_rows_with_evidence(rows, library, opts, observed, separations, &[])
+}
+
+#[cfg(test)]
+fn attribute_observed_rows_with_evidence(
+    rows: &[AttributionRow],
+    library: &[LibraryProfile],
+    opts: Opts,
+    observed: &[Observed],
+    separations: &[(usize, usize)],
+    voices: &[VoiceCounts],
+) -> Vec<RowVerdict> {
     attribute_observed_rows_cancellable(
         rows,
         LibraryEvidence {
@@ -947,6 +1040,7 @@ fn attribute_observed_rows_with_separations(
         opts,
         observed,
         separations,
+        voices,
         &|| false,
     )
     .expect("uncancellable constraints cannot be cancelled")
@@ -958,6 +1052,7 @@ fn attribute_observed_rows_cancellable(
     opts: Opts,
     observed: &[Observed],
     separations: &[(usize, usize)],
+    voices: &[VoiceCounts],
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Vec<RowVerdict>, String> {
     let mut work = AttributionWork::new(cancelled);
@@ -1099,6 +1194,13 @@ fn attribute_observed_rows_cancellable(
     // Letting short rows found was the previous shape and it is what made a
     // five-person call render as twelve speakers: every brief row failed to
     // reach any bar tuned for long rows, so each one became its own person.
+    let two_voices = |k: usize| {
+        opts.two_voice_bar.is_some_and(|bar| {
+            voices
+                .get(observed[k].index)
+                .is_some_and(|counts| counts.reaches(bar))
+        })
+    };
     let founders: Vec<usize> = (0..n)
         .filter(|&k| {
             observed[k].voiced >= opts.min_voiced_to_found
@@ -1161,6 +1263,121 @@ fn attribute_observed_rows_cancellable(
         &mut work,
     )?;
     let mut cluster_count = founder_labels.iter().copied().max().map_or(0, |m| m + 1);
+
+    // A group every founder of which the segmentation model heard as two people talking
+    // at once ([`Opts::two_voice_bar`], LUM-0311) is no speaker. A line holding two voices
+    // resembles neither person enough to join them, so on its own it founds a group of its
+    // own: on three whole public meetings three quarters of the speech in extra groups was
+    // crosstalk, against a quarter in people's main groups. Such lines still take part
+    // here, so they join a person's group alongside that person's own lines; taken out of
+    // founding altogether they could only be recognised, which a line resembling two
+    // people rarely is decisively, and a person's own long lines fell to unnamed. Only a
+    // group made of them alone is dissolved; its rows go on to be recognised, like rows too
+    // short to found.
+    //
+    // Nor is a group the voice library's naming test approves when groups are founded
+    // ([`library_name_holds`], with the bars the naming step would pick for the group's
+    // founders). Dissolved, such a group's lines lost an enrolled person's name — with one
+    // speaker enrolled, four AMI cuts lost 1.3–1.8 points of accuracy. A group that only
+    // resembles a profile is not exempt. Later steps can still leave a kept group unnamed: on
+    // the library bench, 5 of the 8 kept with one speaker enrolled and all 8 with everyone
+    // enrolled (LUM-0315 follows that up). In two narrow cases this is stricter than the
+    // naming step: the cohort bar comes from the founders, where a group that grows to ten
+    // rows would be named at the settled bar, and the best fit counts groups this step goes
+    // on to dissolve.
+    let mut stays = vec![false; cluster_count];
+    let mut founded_voice: Vec<Vec<f32>> = vec![Vec::new(); cluster_count];
+    for (slot, &k) in founder_set.iter().enumerate() {
+        let c = founder_labels[slot];
+        if !two_voices(k) {
+            stays[c] = true;
+        }
+        if !library.is_empty() && opts.two_voice_bar.is_some() {
+            let w = observed[k].voiced as f32;
+            let acc = &mut founded_voice[c];
+            if acc.is_empty() {
+                *acc = vec![0.0; observed[k].embedding.len()];
+            }
+            for (a, x) in acc.iter_mut().zip(observed[k].embedding.iter()) {
+                *a += x * w;
+            }
+        }
+    }
+    if stays.iter().any(|stays| !stays) && !library.is_empty() {
+        founded_voice.iter_mut().for_each(|voice| normalise(voice));
+        let mut founded_best_fit = vec![f32::NEG_INFINITY; library.len()];
+        for voice in founded_voice.iter().filter(|voice| !voice.is_empty()) {
+            work.spend(library.len())?;
+            if let Some((p, score)) = library
+                .iter()
+                .enumerate()
+                .map(|(p, (_, profile))| (p, cosine(voice, profile)))
+                .max_by(|a, b| a.1.total_cmp(&b.1))
+            {
+                founded_best_fit[person[p]] = founded_best_fit[person[p]].max(score);
+            }
+        }
+        for c in 0..cluster_count {
+            if stays[c] || founded_voice[c].is_empty() {
+                continue;
+            }
+            work.spend(library.len() + cohort.len())?;
+            let voice = &founded_voice[c];
+            let Some(winner) = decisive_profile(voice, library, opts) else {
+                continue;
+            };
+            let rejection = positive_rejection_indices[winner];
+            let refused = rejected_by_library(
+                voice,
+                rejection_examples[rejection],
+                opts.library_similarity,
+            ) || founder_set
+                .iter()
+                .zip(&founder_labels)
+                .any(|(&k, &group)| group == c && row_rejected[observed[k].index][rejection]);
+            if refused {
+                continue;
+            }
+            let founders = founder_labels.iter().filter(|&&group| group == c).count();
+            let share = if founders >= LIBRARY_SHARE_SETTLED_ROWS {
+                opts.library_share_of_best
+            } else {
+                opts.library_share_of_best_brief
+            };
+            let z_bar = if founders >= super::gates::MIN_OBSERVATIONS_FOR_RELAXED_COHORT_Z as usize
+            {
+                opts.library_cohort_z_settled
+            } else {
+                opts.library_cohort_z
+            };
+            let (_, stands_out, fits_share) = library_name_holds(
+                voice,
+                winner,
+                cosine(voice, &library[winner].1),
+                library,
+                &person,
+                cohort,
+                &founded_best_fit,
+                share,
+                z_bar,
+                opts,
+            );
+            stays[c] = stands_out && fits_share;
+        }
+    }
+    let mut kept = vec![None; cluster_count];
+    cluster_count = 0;
+    for (c, stays) in stays.iter().enumerate() {
+        if *stays {
+            kept[c] = Some(cluster_count);
+            cluster_count += 1;
+        }
+    }
+    let (founder_set, founder_labels): (Vec<usize>, Vec<usize>) = founder_set
+        .iter()
+        .zip(&founder_labels)
+        .filter_map(|(&k, &c)| kept[c].map(|c| (k, c)))
+        .unzip();
 
     // Cluster centroids, weighted by voiced audio: a cluster's identity should
     // be dominated by the audio that carries the most of it, not by however
@@ -1285,24 +1502,35 @@ fn attribute_observed_rows_cancellable(
     // meeting has not met yet. Offline this is honest in a way the online path
     // could never manage — every sighting is already in hand, so a first
     // sighting can be judged against its own later ones.
+    //
+    // A row heard as two voices at once takes no part (see stage 1). Two such rows of the
+    // same pair of people agree with each other, and the rows of a founded group dissolved
+    // there would gather again here around any one-voice line they resemble: on one AMI cut a
+    // dissolved group of eleven such rows came back this way and took three short lines of
+    // another person with it.
     let first_corroborated = cluster_count;
-    if residual.len() >= 2 {
-        let residual_sim: Vec<Vec<f32>> = residual
+    let corroborating: Vec<usize> = residual
+        .iter()
+        .copied()
+        .filter(|&k| !two_voices(k))
+        .collect();
+    if corroborating.len() >= 2 {
+        let residual_sim: Vec<Vec<f32>> = corroborating
             .iter()
-            .map(|&a| residual.iter().map(|&b| sim[a][b]).collect())
+            .map(|&a| corroborating.iter().map(|&b| sim[a][b]).collect())
             .collect();
         let labels = average_linkage_matrix_cancellable(
             &residual_sim,
             opts.corroborate_z,
-            |i, j| cannot_link(residual[i], residual[j]),
+            |i, j| cannot_link(corroborating[i], corroborating[j]),
             &mut work,
         )?;
         let groups = labels.iter().copied().max().map_or(0, |m| m + 1);
         for g in 0..groups {
             work.spend(0)?;
-            let members: Vec<usize> = (0..residual.len())
+            let members: Vec<usize> = (0..corroborating.len())
                 .filter(|&slot| labels[slot] == g)
-                .map(|slot| residual[slot])
+                .map(|slot| corroborating[slot])
                 .collect();
             if members.len() < opts.min_rows_to_corroborate {
                 continue;
@@ -1573,39 +1801,16 @@ fn attribute_observed_rows_cancellable(
             if centroid.is_empty() {
                 continue;
             }
-            let mut scored: Vec<(f32, usize)> = library
-                .iter()
-                .enumerate()
-                .map(|(p, (_, profile))| (cosine(centroid, profile), p))
-                .collect();
-            scored.sort_by(|a, b| b.0.total_cmp(&a.0));
-            let Some(&(score, winner)) = scored.first() else {
+            // Similar enough, and clear of the runner-up *person* by the library margin
+            // ([`decisive_profile`]). Two enrolments of one voice sit close to each other,
+            // so a runner-up that is the winner's own voice is not a rival: two profiles of
+            // one voice (cosine 0.972) once made both unnameable, and a speaker with 472.9 s
+            // of speech had to be named by hand.
+            let Some(winner) = decisive_profile(centroid, library, opts) else {
                 continue;
             };
-            if score < opts.library_similarity || cluster_rejects(c, centroid, winner, &verdicts) {
-                continue;
-            }
-            // The runner-up only counts as a rival if it is a rival *person*.
-            //
-            // Two enrolments of one voice sit close to each other, so a cluster
-            // that genuinely belongs to them scores nearly the same against
-            // both — and a plain margin test reads that as ambiguity and
-            // refuses. The status board records exactly this costing a real
-            // meeting: two profiles that were the same voice (cosine 0.972)
-            // made **both** permanently unnameable, and a speaker with 472.9 s
-            // of speech had to be named by hand.
-            //
-            // So a runner-up that is itself the winner's voice is skipped. The
-            // choice between two enrolments of one person is not a choice the
-            // reader cares about.
-            let rival = scored
-                .iter()
-                .skip(1)
-                .find(|&&(_, p)| {
-                    cosine(&library[winner].1, &library[p].1) < DUPLICATE_PROFILE_COSINE
-                })
-                .map_or(-1.0, |&(s, _)| s);
-            if score - rival < opts.library_margin {
+            let score = cosine(centroid, &library[winner].1);
+            if cluster_rejects(c, centroid, winner, &verdicts) {
                 continue;
             }
             // Another group in this meeting is this person far more clearly: this
@@ -1626,9 +1831,9 @@ fn attribute_observed_rows_cancellable(
             } else {
                 opts.library_cohort_z
             };
-            let z = library_match_z(centroid, score, winner, library, &person, cohort);
-            let stands_out = score >= opts.library_cohort_floor && z.is_none_or(|z| z >= bar);
-            let fits_share = score >= share * best_fit[person[winner]];
+            let (z, stands_out, fits_share) = library_name_holds(
+                centroid, winner, score, library, &person, cohort, &best_fit, share, bar, opts,
+            );
             if !fits_share || !stands_out {
                 // Kept on the rows as a refusal — a veto a later re-derivation of the saved
                 // meeting respects — only when the name is refuted: another group is this
@@ -1947,8 +2152,8 @@ fn row_can_join_cluster(
     })
 }
 
-/// The enrolled profile an embedding decisively matches, by the same test the
-/// naming step applies to a cluster: similar enough on its own, and clear of
+/// The enrolled profile an embedding decisively matches, by the first of the
+/// naming step's tests for a cluster: similar enough on its own, and clear of
 /// the runner-up by the library margin (a runner-up that is the winner's own
 /// voice is not a rival).
 ///
@@ -1974,6 +2179,31 @@ fn decisive_profile(embedding: &[f32], library: &[LibraryProfile], opts: Opts) -
         .find(|&&(_, p)| cosine(&library[winner].1, &library[p].1) < DUPLICATE_PROFILE_COSINE)
         .map_or(-1.0, |&(s, _)| s);
     (score - rival >= opts.library_margin).then_some(winner)
+}
+
+/// Whether a group whose voice decisively matches `winner` at raw cosine `score` earns the name
+/// (LUM-0300): it must stand out from the people it is not — the raw floor and the cohort z at
+/// `z_bar` ([`library_match_z`]) — and fit at least `share` of `best_fit`, the best fit any
+/// group of the meeting has for the same person. Returns the z and both verdicts. The naming
+/// step and the two-voice rule ([`Opts::two_voice_bar`]) share it: the rule keeps a group only
+/// when this test passes on what is known when groups are founded, and a later step can still
+/// leave that group unnamed (LUM-0315).
+#[allow(clippy::too_many_arguments)]
+fn library_name_holds(
+    centroid: &[f32],
+    winner: usize,
+    score: f32,
+    library: &[LibraryProfile],
+    person: &[usize],
+    cohort: &[&[f32]],
+    best_fit: &[f32],
+    share: f32,
+    z_bar: f32,
+    opts: Opts,
+) -> (Option<f32>, bool, bool) {
+    let z = library_match_z(centroid, score, winner, library, person, cohort);
+    let stands_out = score >= opts.library_cohort_floor && z.is_none_or(|z| z >= z_bar);
+    (z, stands_out, score >= share * best_fit[person[winner]])
 }
 
 /// How far a library match stands above what the same voice scores against
@@ -2226,6 +2456,10 @@ mod reliability_tests;
 #[cfg(test)]
 #[path = "row_attribution/leftover_tests.rs"]
 pub(crate) mod leftover_tests;
+
+#[cfg(test)]
+#[path = "row_attribution/two_voice_tests.rs"]
+mod two_voice_tests;
 
 #[cfg(test)]
 #[path = "row_attribution/saved_safety_tests.rs"]
