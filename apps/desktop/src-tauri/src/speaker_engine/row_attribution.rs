@@ -200,7 +200,9 @@ pub const FOUND_GROUP_RAW_FLOOR: f32 = 0.55;
 /// and from 27.0% to 25.6%, and unnamed speech rose from 7.6% to 13.5% and from 8.2% to 9.3%.
 /// At 0.3 and at 0.5 one whole meeting lost a little accuracy. One AMI cut gains 0.6 points of
 /// wrong names at 0.4 (about 0.7 s): short one-voice lines once recognised into a dissolved
-/// group corroborate with another person's lines.
+/// group corroborate with another person's lines. With a voice library (one speaker enrolled,
+/// or everyone), and a group the library names kept, no run gained wrong names; with one
+/// speaker enrolled, one 1.1 s look-alike line went from its speaker to unnamed.
 pub const TWO_VOICE_BAR: f32 = 0.4;
 
 /// How well a row too short to found must match an established centroid before

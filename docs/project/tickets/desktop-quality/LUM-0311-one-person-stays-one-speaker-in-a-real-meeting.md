@@ -355,3 +355,33 @@ of the saved pass. Undo checks: 17 for the rule (16 caught by the unit tests; th
 wiring caught by the model-backed check). Capabilities: the replay bench and run-local tools; the
 plain-language writing skill for owner-facing text; an independent reviewer (a separate agent)
 and a native app check before merge.
+
+2026-10-06 — Independent review, and the rule with a voice library.
+
+The independent review (a separate agent, the reviewer role) approved with nits and found no
+defect in the code. Its one medium finding was a gap in the evidence: every replay ran with nobody
+enrolled. Measured with a voice library — everyone enrolled, and only the most talkative person
+enrolled (the usual case: the owner) — the rule as first built cost accuracy with one person
+enrolled: four AMI cuts and one look-alike leg lost 1.3–1.8 points, because a crosstalk group the
+library named as that person was dissolved and its lines lost the name. Such a group is an
+enrolled person, not a phantom "Speaker N", so it now stays (the library's decisive match, the test
+the naming step applies). Measured again:
+
+| Library | Accuracy lost | Wrong names gained | Groups shown per whole meeting (own turns; stamped) |
+| --- | --- | --- | --- |
+| Nobody enrolled (72 runs) | none | one AMI cut, 0.6 points | 28.2 → 19.4; 19.8 → 17.4 |
+| One person enrolled (54 runs) | one look-alike run, 1.5 points (one 1.1 s line goes from its speaker to unnamed); two whole meetings, 0.03–0.04 points | none | 27.7 → 22.1; 18.3 → 16.6 |
+| Everyone enrolled (48 runs) | one whole meeting, 0.03 points | none | 26.8 → 23.5; 17.0 → 17.2 |
+
+With nobody enrolled the change is identical to the version measured before (all 72 runs). The
+whole-meeting enrolment clips were cut from inside the scored meetings, which flatters absolute
+accuracy but not the comparison with the rule off; one meeting (TS3004a) could not enrol a speaker
+whose speech sits under the embedder's silence floor, so "everyone" leaves it out. The owner
+accepted these exceptions on 2026-10-06 ("Accept, continue").
+
+The review's other findings are fixed: the group counts are all groups shown for four people (not
+extra groups; extra groups go from about 24 to 15 with nobody enrolled); the replay no longer reads
+past the end of the audio; the runbook says a group's long lines must each be at least 40% two
+voices; and a unit test now drives the saved pass with made-up readings, so CI guards its wiring.
+Undo checks: 19 for the rule, 18 caught by tests; the trim of frames past the audio cannot be told
+apart because the turn cutter already stops at the audio's end.
