@@ -1320,7 +1320,8 @@ Open the saved meeting's **Recap** tab.
    now left out instead of failing the recap (LUM-0317), so the log may say
    "left out N key timestamp(s)".
 2. Check meeting title/context, overview, decisions, action items, owners,
-   uncertainty, and key timestamps against human-labelled truth.
+   and uncertainty against human-labelled truth. (Key timestamps are not shown
+   in the tab, so they cannot be checked here.)
 3. Turn evidence timestamps on and click every consequential claim. Verify the
    selected transcript span actually supports the claim, including negation,
    modality, speaker, time, and value.
