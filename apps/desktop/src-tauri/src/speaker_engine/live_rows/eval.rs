@@ -44,6 +44,9 @@
 //! LUMEN_LRA_CORROBORATE_Z=…, LUMEN_LRA_CORROBORATE_ROWS=… override the matching Opts field
 //! LUMEN_LRA_RETURN_PASSES=… agreeing passes before going back to a speaker
 //! LUMEN_LRA_TWO_VOICE_BAR=…|off override Opts::two_voice_bar (needs LUMEN_LRA_SEPARATIONS=1)
+//! LUMEN_LRA_SHOW_FLOOR_MS=…  lab (LUM-0318): score an anonymous group as shown only once its
+//!                         lines hold this much line time, live and at Stop (once reached it
+//!                         stays shown; named groups are unaffected)
 //! ```
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -172,6 +175,45 @@ impl UnitBuilder {
             }
         }
     }
+}
+
+/// The LUM-0318 lab: what a talk-time floor before a new anonymous speaker is shown would change.
+/// In every pass, an id with no library name counts as shown only once the rows showing it hold
+/// `floor_ms` of line time; until then those rows count as showing nobody. An id that reached the
+/// floor stays shown, as the roster remembers a promotion. Named ids are untouched.
+pub(super) fn apply_show_floor(replay: &mut Replay, rows: &[ReplayRow], floor_ms: i64) {
+    let line_ms = |row: usize| rows.get(row).map_or(0, |r| (r.end_ms - r.start_ms).max(0));
+    let mut promoted: HashSet<String> = HashSet::new();
+    let mut gate = |shown: &mut dyn Iterator<Item = (usize, &mut Option<String>)>,
+                    names: &HashMap<String, String>| {
+        let shown: Vec<(usize, &mut Option<String>)> = shown.collect();
+        let mut held: HashMap<String, i64> = HashMap::new();
+        for (row, id) in &shown {
+            if let Some(id) = id.as_ref() {
+                *held.entry(id.clone()).or_default() += line_ms(*row);
+            }
+        }
+        promoted.extend(
+            held.into_iter()
+                .filter(|(_, ms)| *ms >= floor_ms)
+                .map(|(id, _)| id),
+        );
+        for (_, id) in shown {
+            if id
+                .as_ref()
+                .is_some_and(|id| !names.contains_key(id) && !promoted.contains(id))
+            {
+                *id = None;
+            }
+        }
+    };
+    for ((_, snap), names) in replay.snapshots.iter_mut().zip(&replay.names) {
+        gate(&mut snap.iter_mut().map(|(row, id)| (*row, id)), names);
+    }
+    gate(
+        &mut replay.final_display.iter_mut().enumerate(),
+        &replay.final_names,
+    );
 }
 
 fn env(key: &str) -> Option<String> {
@@ -876,6 +918,79 @@ fn embedding_cost_per_turn() {
 }
 
 #[test]
+fn a_group_shows_only_once_it_holds_the_floor_and_stays_shown() {
+    let row = |start_ms: i64, end_ms: i64| ReplayRow {
+        start_ms,
+        end_ms,
+        arrival_ms: end_ms,
+        turn: None,
+    };
+    // id1 holds 6 s from the first pass; id2 holds 2 s, then 6 s once a second row joins, then
+    // loses that row again; id3 holds 1 s; id4 holds 1 s but carries a library name.
+    let rows = [
+        row(0, 6_000),
+        row(6_000, 8_000),
+        row(8_000, 12_000),
+        row(12_000, 13_000),
+        row(13_000, 14_000),
+    ];
+    let shown = |ids: &[(usize, &str)]| -> HashMap<usize, Option<String>> {
+        ids.iter()
+            .map(|&(row, id)| (row, Some(id.to_owned())))
+            .collect()
+    };
+    let named = HashMap::from([("id4".to_owned(), "Ana".to_owned())]);
+    let mut replay = Replay {
+        snapshots: vec![
+            (8_000, shown(&[(0, "id1"), (1, "id2")])),
+            (12_000, shown(&[(0, "id1"), (1, "id2"), (2, "id2")])),
+            (
+                14_000,
+                shown(&[(0, "id1"), (1, "id2"), (2, "id1"), (3, "id3"), (4, "id4")]),
+            ),
+        ],
+        verdicts: Vec::new(),
+        names: vec![HashMap::new(), HashMap::new(), named.clone()],
+        arrival: rows.iter().map(|r| r.arrival_ms).collect(),
+        final_display: vec![
+            Some("id1".into()),
+            Some("id2".into()),
+            Some("id1".into()),
+            Some("id3".into()),
+            Some("id4".into()),
+        ],
+        final_names: named,
+        flips: 0,
+        passes: 3,
+        refused: 0,
+        absorbed: Vec::new(),
+        units: Vec::new(),
+    };
+    apply_show_floor(&mut replay, &rows, 5_000);
+    let pass = |i: usize, row: usize| replay.snapshots[i].1[&row].clone();
+    // First pass: id1 is over the floor, id2 is not yet.
+    assert_eq!(pass(0, 0), Some("id1".into()));
+    assert_eq!(pass(0, 1), None);
+    // Second pass: id2 reaches 6 s and shows.
+    assert_eq!(pass(1, 1), Some("id2".into()));
+    // Third pass: id2 is back to 2 s but stays shown; id3 never reaches the floor; a named id
+    // shows whatever it holds.
+    assert_eq!(pass(2, 1), Some("id2".into()));
+    assert_eq!(pass(2, 3), None);
+    assert_eq!(pass(2, 4), Some("id4".into()));
+    assert_eq!(
+        replay.final_display,
+        vec![
+            Some("id1".into()),
+            Some("id2".into()),
+            Some("id1".into()),
+            None,
+            Some("id4".into()),
+        ]
+    );
+}
+
+#[test]
 fn jittered_rows_are_repeatable_and_bounded() {
     let rows = || {
         (0..50)
@@ -1109,6 +1224,14 @@ fn live_row_attribution_replay() {
     );
     let elapsed = started.elapsed();
     let enrolled: Vec<String> = library.iter().map(|(id, _)| id.clone()).collect();
+    let mut result = result;
+    if let Some(floor) = env("LUMEN_LRA_SHOW_FLOOR_MS") {
+        apply_show_floor(
+            &mut result,
+            &rows,
+            floor.parse().expect("LUMEN_LRA_SHOW_FLOOR_MS"),
+        );
+    }
     let s = score(&rows, &truth, &result, &enrolled);
     let label = env("LUMEN_LRA_LABEL").unwrap_or_default();
     println!(
