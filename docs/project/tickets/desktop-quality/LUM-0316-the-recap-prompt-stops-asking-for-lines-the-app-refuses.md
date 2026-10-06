@@ -94,7 +94,8 @@ a prompt-text change.
   Neither wording meets the condition the owner set: fewer refused first answers, and quality that
   holds.
 - **Found instead:** every lost real-meeting recap (7 of 7) had key timestamps pointing past the end
-  of the meeting, which the repair rarely fixes. That is LUM-0317 (#491).
+  of the meeting, which the repair often does not fix (2 of 7 on the real meeting, 4 of 9 overall).
+  That is LUM-0317 (#491).
 - **Decision (owner, 2026-10-06): close with the evidence, no prompt change.** Status Deferred.
   Reconsider if another recap model or template follows a cite-everything rule without losing facts.
   The two measurement tests move to LUM-0317's branch.
