@@ -1008,6 +1008,25 @@ mod tests {
 mod strict_support_tests {
     use super::*;
     #[test]
+    fn a_reading_ignores_the_frames_past_the_audio() {
+        // A context shorter than the model's window: the frames over its zero padding must
+        // not become turns or voice runs, whatever the model said there.
+        let mut masks = vec![0b001u8; 100];
+        masks.extend([0b100u8; 489]);
+        let samples = 100 * FRAME_SHIFT;
+        let reading = context_reading_from_masks(&masks, samples);
+        assert!(reading
+            .turns
+            .iter()
+            .all(|t| t.origin.local_speaker != 0b100 && t.turn.end <= samples));
+        assert!(reading
+            .voices
+            .iter()
+            .all(|r| r.mask != 0b100 && r.end <= samples));
+        assert!(!reading.turns.is_empty());
+    }
+
+    #[test]
     fn one_reading_keeps_the_turns_and_every_frames_voice_count() {
         // LUM-0311: 80 frames of one voice, 20 of two at once, 80 of another.
         let mut masks = vec![0b001u8; 80];
