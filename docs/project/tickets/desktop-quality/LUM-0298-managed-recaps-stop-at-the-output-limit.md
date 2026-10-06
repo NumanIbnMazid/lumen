@@ -224,12 +224,13 @@ above: 3 of 22 replayed recaps are refused for an uncited framing sentence.
   (`prompts/summarize/json_contract.md`) tell the model to omit the citation on a high-level summary
   line, a header gloss or a meta observation ("A bullet without a citation is correct and
   expected"), while the built-in templates ask for evidence on every factual claim and their
-  validator refuses every uncited point. The measured refusals are exactly such lines. Aligning the
-  instructions would probably remove most of these refusals and the extra call; that is a separate
-  decision.
+  validator refuses every uncited point. Two of the measured refusals are exactly such lines, and
+  the two uncited Discussion sections read as summaries. Aligning the instructions would probably
+  remove most of these refusals and the extra call; that is a separate decision.
 - **Known limit:** a long meeting recapped in chunks carries only the first chunk's banner into the
   final recap (the existing mechanism), so the banner can name fewer sections than lost a point.
 - Branch `fix/lum-0298-keep-recap-without-uncited-point`: seven new tests in
   `assemblyai_gateway_recap.rs` (54 recap tests pass); undo checks, each caught by a test; an
-  independent review (approve with fixes, all made). Capabilities: writing-for-humans for the banner
-  the reader sees; a fresh reviewer agent.
+  independent review (approve with fixes; all made except the long-meeting banner limit, recorded
+  above) and a delta review (approve). Capabilities: writing-for-humans for the banner the reader
+  sees; a fresh reviewer agent.
