@@ -105,7 +105,7 @@ fn a_group_made_only_of_two_voice_rows_is_no_speaker() {
 }
 
 #[test]
-fn a_group_the_library_decisively_names_is_kept() {
+fn a_group_the_library_names_is_kept() {
     // An enrolled person is no phantom: with one speaker enrolled, dissolving such groups
     // took the person's name away from their lines on the replay legs.
     let c = voice(&[(2, 1.0)]);
@@ -115,8 +115,74 @@ fn a_group_the_library_decisively_names_is_kept() {
     // Kept, it is a founder; dissolved, the library could still vouch for the lone line,
     // which is closed when the person already has a group, as in a real meeting.
     assert_eq!(named[3].reason, Reason::Founded);
+    assert_eq!(named[3].speaker.as_deref(), Some("pc"));
     assert_ne!(named[3].cluster, named[0].cluster);
     assert_eq!(decide(&rows, &voices, Some(0.5))[3].cluster, None);
+}
+
+#[test]
+fn a_group_the_library_only_resembles_is_dissolved() {
+    // The profile is the group's best match and has no rival, but at a plain cosine of 0.27
+    // it is under the floor the naming step names from: kept, the group would stay an
+    // anonymous "Speaker N" — the phantom the rule removes.
+    let c = voice(&[(2, 1.0)]);
+    let profile = voice(&[(2, 0.27), (8, (1.0f32 - 0.27 * 0.27).sqrt())]);
+    assert!(cosine(&c, &profile) < Opts::default().library_cohort_floor);
+    assert!(cosine(&c, &profile) >= Opts::default().library_similarity);
+    let rows = after_a((c, LONG));
+    let on = decide_with(
+        &rows,
+        &[SOLO, SOLO, SOLO, MIXED],
+        Some(0.5),
+        &[("pc".to_string(), profile)],
+    );
+    assert_ne!(on[3].reason, Reason::Founded);
+    assert_ne!(on[3].speaker.as_deref(), Some("pc"));
+}
+
+#[test]
+fn a_group_whose_match_was_rejected_is_not_kept_for_the_library() {
+    // A negative example for the profile refuses the name in the naming step, so it must
+    // not keep the group here either.
+    let c = voice(&[(2, 1.0)]);
+    let rows = after_a((c.clone(), LONG));
+    let attribution_rows: Vec<AttributionRow> = (0..rows.len())
+        .map(|i| AttributionRow {
+            id: format!("row-{i}"),
+            start_ms: i as i64 * 4_000,
+            end_ms: i as i64 * 4_000 + 3_000,
+            locked_speaker: None,
+        })
+        .collect();
+    let observed: Vec<Observed> = rows
+        .iter()
+        .enumerate()
+        .map(|(index, (embedding, voiced))| Observed {
+            index,
+            embedding: embedding.clone(),
+            voiced: *voiced,
+        })
+        .collect();
+    let profile = [("pc".to_string(), c.clone())];
+    let rejected = [("pc".to_string(), c)];
+    let on = attribute_observed_rows_cancellable(
+        &attribution_rows,
+        LibraryEvidence {
+            profiles: &profile,
+            negatives: &rejected,
+        },
+        Opts {
+            two_voice_bar: Some(0.5),
+            ..Opts::default()
+        },
+        &observed,
+        &[],
+        &[SOLO, SOLO, SOLO, MIXED],
+        &|| false,
+    )
+    .expect("pass");
+    assert_ne!(on[3].reason, Reason::Founded);
+    assert_ne!(on[3].speaker.as_deref(), Some("pc"));
 }
 
 #[test]

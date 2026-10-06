@@ -1273,17 +1273,21 @@ fn attribute_observed_rows_cancellable(
     // group made of them alone is dissolved; its rows go on to be recognised, like rows too
     // short to found.
     //
-    // Nor is a group the voice library decisively names, by the test the naming step
-    // applies to a cluster ([`decisive_profile`]): that is an enrolled person, not a
-    // phantom "Speaker N". Dissolved, its lines lost the person's name — with one speaker
-    // enrolled, four AMI cuts and one look-alike leg lost 1.3–1.8 points of accuracy.
+    // Nor is a group the voice library names, by the naming step's own test
+    // ([`library_name_holds`]), taken leniently because recognised rows and corroborated
+    // groups are not known yet: the brief share and the settled cohort bar. That is an
+    // enrolled person, not a phantom "Speaker N". Dissolved, its lines lost the person's
+    // name — with one speaker enrolled, four AMI cuts lost 1.3–1.8 points of accuracy. A
+    // group that only resembles a profile is not exempt: kept, it stayed an anonymous
+    // "Speaker N" and claimed the person for the steps that compare groups.
     let mut stays = vec![false; cluster_count];
     let mut founded_voice: Vec<Vec<f32>> = vec![Vec::new(); cluster_count];
     for (slot, &k) in founder_set.iter().enumerate() {
         let c = founder_labels[slot];
         if !two_voices(k) {
             stays[c] = true;
-        } else if !library.is_empty() {
+        }
+        if !library.is_empty() {
             let w = observed[k].voiced as f32;
             let acc = &mut founded_voice[c];
             if acc.is_empty() {
@@ -1294,13 +1298,55 @@ fn attribute_observed_rows_cancellable(
             }
         }
     }
-    for c in 0..cluster_count {
-        if stays[c] || founded_voice[c].is_empty() {
-            continue;
+    if stays.iter().any(|stays| !stays) && !library.is_empty() {
+        founded_voice.iter_mut().for_each(|voice| normalise(voice));
+        let mut founded_best_fit = vec![f32::NEG_INFINITY; library.len()];
+        for voice in founded_voice.iter().filter(|voice| !voice.is_empty()) {
+            work.spend(library.len())?;
+            if let Some((p, score)) = library
+                .iter()
+                .enumerate()
+                .map(|(p, (_, profile))| (p, cosine(voice, profile)))
+                .max_by(|a, b| a.1.total_cmp(&b.1))
+            {
+                founded_best_fit[person[p]] = founded_best_fit[person[p]].max(score);
+            }
         }
-        work.spend(library.len())?;
-        normalise(&mut founded_voice[c]);
-        stays[c] = decisive_profile(&founded_voice[c], library, opts).is_some();
+        for c in 0..cluster_count {
+            if stays[c] || founded_voice[c].is_empty() {
+                continue;
+            }
+            work.spend(library.len() + cohort.len())?;
+            let voice = &founded_voice[c];
+            let Some(winner) = decisive_profile(voice, library, opts) else {
+                continue;
+            };
+            let rejection = positive_rejection_indices[winner];
+            let refused = rejected_by_library(
+                voice,
+                rejection_examples[rejection],
+                opts.library_similarity,
+            ) || founder_set
+                .iter()
+                .zip(&founder_labels)
+                .any(|(&k, &group)| group == c && row_rejected[observed[k].index][rejection]);
+            if refused {
+                continue;
+            }
+            let (_, stands_out, fits_share) = library_name_holds(
+                voice,
+                winner,
+                cosine(voice, &library[winner].1),
+                library,
+                &person,
+                cohort,
+                &founded_best_fit,
+                opts.library_share_of_best_brief,
+                opts.library_cohort_z_settled,
+                opts,
+            );
+            stays[c] = stands_out && fits_share;
+        }
     }
     let mut kept = vec![None; cluster_count];
     cluster_count = 0;
@@ -1738,39 +1784,16 @@ fn attribute_observed_rows_cancellable(
             if centroid.is_empty() {
                 continue;
             }
-            let mut scored: Vec<(f32, usize)> = library
-                .iter()
-                .enumerate()
-                .map(|(p, (_, profile))| (cosine(centroid, profile), p))
-                .collect();
-            scored.sort_by(|a, b| b.0.total_cmp(&a.0));
-            let Some(&(score, winner)) = scored.first() else {
+            // Similar enough, and clear of the runner-up *person* by the library margin
+            // ([`decisive_profile`]). Two enrolments of one voice sit close to each other,
+            // so a runner-up that is the winner's own voice is not a rival: two profiles of
+            // one voice (cosine 0.972) once made both unnameable, and a speaker with 472.9 s
+            // of speech had to be named by hand.
+            let Some(winner) = decisive_profile(centroid, library, opts) else {
                 continue;
             };
-            if score < opts.library_similarity || cluster_rejects(c, centroid, winner, &verdicts) {
-                continue;
-            }
-            // The runner-up only counts as a rival if it is a rival *person*.
-            //
-            // Two enrolments of one voice sit close to each other, so a cluster
-            // that genuinely belongs to them scores nearly the same against
-            // both — and a plain margin test reads that as ambiguity and
-            // refuses. The status board records exactly this costing a real
-            // meeting: two profiles that were the same voice (cosine 0.972)
-            // made **both** permanently unnameable, and a speaker with 472.9 s
-            // of speech had to be named by hand.
-            //
-            // So a runner-up that is itself the winner's voice is skipped. The
-            // choice between two enrolments of one person is not a choice the
-            // reader cares about.
-            let rival = scored
-                .iter()
-                .skip(1)
-                .find(|&&(_, p)| {
-                    cosine(&library[winner].1, &library[p].1) < DUPLICATE_PROFILE_COSINE
-                })
-                .map_or(-1.0, |&(s, _)| s);
-            if score - rival < opts.library_margin {
+            let score = cosine(centroid, &library[winner].1);
+            if cluster_rejects(c, centroid, winner, &verdicts) {
                 continue;
             }
             // Another group in this meeting is this person far more clearly: this
@@ -1791,9 +1814,9 @@ fn attribute_observed_rows_cancellable(
             } else {
                 opts.library_cohort_z
             };
-            let z = library_match_z(centroid, score, winner, library, &person, cohort);
-            let stands_out = score >= opts.library_cohort_floor && z.is_none_or(|z| z >= bar);
-            let fits_share = score >= share * best_fit[person[winner]];
+            let (z, stands_out, fits_share) = library_name_holds(
+                centroid, winner, score, library, &person, cohort, &best_fit, share, bar, opts,
+            );
             if !fits_share || !stands_out {
                 // Kept on the rows as a refusal — a veto a later re-derivation of the saved
                 // meeting respects — only when the name is refuted: another group is this
@@ -2139,6 +2162,30 @@ fn decisive_profile(embedding: &[f32], library: &[LibraryProfile], opts: Opts) -
         .find(|&&(_, p)| cosine(&library[winner].1, &library[p].1) < DUPLICATE_PROFILE_COSINE)
         .map_or(-1.0, |&(s, _)| s);
     (score - rival >= opts.library_margin).then_some(winner)
+}
+
+/// Whether a group whose voice decisively matches `winner` at raw cosine `score` earns the name
+/// (LUM-0300): it must stand out from the people it is not — the raw floor and the cohort z at
+/// `z_bar` ([`library_match_z`]) — and fit at least `share` of `best_fit`, the best fit any
+/// group of the meeting has for the same person. Returns the z and both verdicts. The naming
+/// step and the two-voice rule ([`Opts::two_voice_bar`]) share it, so a group the rule keeps
+/// for the library is a group the library would name.
+#[allow(clippy::too_many_arguments)]
+fn library_name_holds(
+    centroid: &[f32],
+    winner: usize,
+    score: f32,
+    library: &[LibraryProfile],
+    person: &[usize],
+    cohort: &[&[f32]],
+    best_fit: &[f32],
+    share: f32,
+    z_bar: f32,
+    opts: Opts,
+) -> (Option<f32>, bool, bool) {
+    let z = library_match_z(centroid, score, winner, library, person, cohort);
+    let stands_out = score >= opts.library_cohort_floor && z.is_none_or(|z| z >= z_bar);
+    (z, stands_out, score >= share * best_fit[person[winner]])
 }
 
 /// How far a library match stands above what the same voice scores against
