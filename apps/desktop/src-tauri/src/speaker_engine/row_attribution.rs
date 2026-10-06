@@ -437,10 +437,10 @@ pub struct Opts {
     /// The two-voice rule (LUM-0311). A row counts as two voices when at least this share of
     /// the speech heard in it was two people talking at once ([`VoiceCounts::reaches`]). Such
     /// rows cannot make a speaker by themselves: a founded group made only of them is
-    /// dissolved, unless the voice library decisively names it, and they take no part in
-    /// corroboration. They still join a founded group that
-    /// also holds a one-voice row, and can be recognised into an existing speaker. `None` turns
-    /// the rule off. The live engine applies it only in its final pass.
+    /// dissolved unless the voice library would name it, and they take no part in
+    /// corroboration. They still join a founded group that also holds a one-voice row, and can
+    /// be recognised into an existing speaker. `None` turns the rule off. The live engine
+    /// applies it only in its final pass.
     pub two_voice_bar: Option<f32>,
 }
 
@@ -793,7 +793,7 @@ pub fn attribute_rows_with_library_evidence(
 }
 
 /// [`attribute_rows_with_library_evidence`] after the models: `read` gives each context's
-/// reading and `observe` the rows' voices, in that order.
+/// reading and `observe` each row's own embedding, in that order.
 fn attribute_saved_rows(
     rows: &[AttributionRow],
     library: LibraryEvidence<'_>,

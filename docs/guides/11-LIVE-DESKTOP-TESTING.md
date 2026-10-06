@@ -810,8 +810,9 @@ heard so far is re-grouped about once a second. What an operator should see:
   says so.
 - The final pass at Stop can also take a `Speaker N` away: a group whose long
   lines each had at least 40% of their speech heard as two people talking at
-  once is not kept as a speaker (LUM-0311). Its lines move to a person they
-  clearly match or read `Unknown speaker`. The live view never does this while
+  once is not kept as a speaker (LUM-0311), unless the voice library would name
+  it as an enrolled person. Its lines move to a person they clearly match or
+  read `Unknown speaker`. The live view never does this while
   the meeting runs, so a few lines changing at Stop on a real meeting is
   expected. The synthetic five-voice fixture has no overlapping speech: there
   this rule should take no speaker away, and a speaker disappearing at Stop is
