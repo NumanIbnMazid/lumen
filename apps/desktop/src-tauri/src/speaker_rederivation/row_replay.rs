@@ -14,8 +14,8 @@
 //! This prevents moderate similarity between two voices from merging them,
 //! without treating every noisy segmenter change as a new person. The same
 //! readings say how much of each row was two people talking at once, and a
-//! group founded only from such rows is no speaker unless the library would
-//! name it (LUM-0311). The enrolled library names the resulting clusters.
+//! group founded only from such rows is no speaker unless the library's naming
+//! test approves it (LUM-0311). The enrolled library names the resulting clusters.
 //!
 //! # What it deliberately does not decide
 //!

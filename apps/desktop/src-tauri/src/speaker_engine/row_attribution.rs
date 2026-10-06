@@ -200,9 +200,10 @@ pub const FOUND_GROUP_RAW_FLOOR: f32 = 0.55;
 /// and from 27.0% to 25.6%, and unnamed speech rose from 7.6% to 13.5% and from 8.2% to 9.3%.
 /// At 0.3 and at 0.5 one whole meeting lost a little accuracy. One AMI cut gains 0.6 points of
 /// wrong names at 0.4 (about 0.7 s): short one-voice lines once recognised into a dissolved
-/// group corroborate with another person's lines. With a voice library (one speaker enrolled,
-/// or everyone), and a group the library names kept, no run gained wrong names; with one
-/// speaker enrolled, one 1.1 s look-alike line went from its speaker to unnamed.
+/// group corroborate with another person's lines. With a voice library, keeping a group the
+/// library's naming test approves, no run gained wrong names; with one speaker enrolled, one
+/// 1.1 s look-alike line went from its speaker to unnamed (it takes no part in corroboration)
+/// and two whole meetings lost 0.03-0.04 points; with everyone enrolled, one lost 0.03.
 pub const TWO_VOICE_BAR: f32 = 0.4;
 
 /// How well a row too short to found must match an established centroid before
@@ -437,7 +438,8 @@ pub struct Opts {
     /// The two-voice rule (LUM-0311). A row counts as two voices when at least this share of
     /// the speech heard in it was two people talking at once ([`VoiceCounts::reaches`]). Such
     /// rows cannot make a speaker by themselves: a founded group made only of them is
-    /// dissolved unless the voice library would name it, and they take no part in
+    /// dissolved unless the voice library's naming test approves it when groups are founded
+    /// (a later step can still leave it unnamed), and they take no part in
     /// corroboration. They still join a founded group that also holds a one-voice row, and can
     /// be recognised into an existing speaker. `None` turns the rule off. The live engine
     /// applies it only in its final pass.
@@ -1273,13 +1275,13 @@ fn attribute_observed_rows_cancellable(
     // group made of them alone is dissolved; its rows go on to be recognised, like rows too
     // short to found.
     //
-    // Nor is a group the voice library names, by the naming step's own test
-    // ([`library_name_holds`]) with its bars chosen for the group's founders, as the naming
-    // step chooses them for the rows a group holds. That is an enrolled person, not a
-    // phantom "Speaker N". Dissolved, its lines lost the person's
-    // name — with one speaker enrolled, four AMI cuts lost 1.3–1.8 points of accuracy. A
-    // group that only resembles a profile is not exempt: kept, it stayed an anonymous
-    // "Speaker N" and claimed the person for the steps that compare groups.
+    // Nor is a group the voice library's naming test approves when groups are founded
+    // ([`library_name_holds`], with the bars the naming step would pick for the group's
+    // founders): most likely an enrolled person, not a phantom "Speaker N". Dissolved, such a
+    // group's lines lost the person's name — with one speaker enrolled, four AMI cuts lost
+    // 1.3–1.8 points of accuracy. A group that only resembles a profile is not exempt. Later
+    // steps can still leave a kept group unnamed: on the library bench, 5 of the 8 kept with
+    // one speaker enrolled and all 8 with everyone enrolled (LUM-0315 follows that up).
     let mut stays = vec![false; cluster_count];
     let mut founded_voice: Vec<Vec<f32>> = vec![Vec::new(); cluster_count];
     for (slot, &k) in founder_set.iter().enumerate() {
