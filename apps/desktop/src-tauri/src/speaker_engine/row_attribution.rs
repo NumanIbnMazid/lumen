@@ -1277,11 +1277,14 @@ fn attribute_observed_rows_cancellable(
     //
     // Nor is a group the voice library's naming test approves when groups are founded
     // ([`library_name_holds`], with the bars the naming step would pick for the group's
-    // founders): most likely an enrolled person, not a phantom "Speaker N". Dissolved, such a
-    // group's lines lost the person's name — with one speaker enrolled, four AMI cuts lost
-    // 1.3–1.8 points of accuracy. A group that only resembles a profile is not exempt. Later
-    // steps can still leave a kept group unnamed: on the library bench, 5 of the 8 kept with
-    // one speaker enrolled and all 8 with everyone enrolled (LUM-0315 follows that up).
+    // founders). Dissolved, such a group's lines lost an enrolled person's name — with one
+    // speaker enrolled, four AMI cuts lost 1.3–1.8 points of accuracy. A group that only
+    // resembles a profile is not exempt. Later steps can still leave a kept group unnamed: on
+    // the library bench, 5 of the 8 kept with one speaker enrolled and all 8 with everyone
+    // enrolled (LUM-0315 follows that up). In two narrow cases this is stricter than the
+    // naming step: the cohort bar comes from the founders, where a group that grows to ten
+    // rows would be named at the settled bar, and the best fit counts groups this step goes
+    // on to dissolve.
     let mut stays = vec![false; cluster_count];
     let mut founded_voice: Vec<Vec<f32>> = vec![Vec::new(); cluster_count];
     for (slot, &k) in founder_set.iter().enumerate() {
@@ -1289,7 +1292,7 @@ fn attribute_observed_rows_cancellable(
         if !two_voices(k) {
             stays[c] = true;
         }
-        if !library.is_empty() {
+        if !library.is_empty() && opts.two_voice_bar.is_some() {
             let w = observed[k].voiced as f32;
             let acc = &mut founded_voice[c];
             if acc.is_empty() {
@@ -2149,8 +2152,8 @@ fn row_can_join_cluster(
     })
 }
 
-/// The enrolled profile an embedding decisively matches, by the same test the
-/// naming step applies to a cluster: similar enough on its own, and clear of
+/// The enrolled profile an embedding decisively matches, by the first of the
+/// naming step's tests for a cluster: similar enough on its own, and clear of
 /// the runner-up by the library margin (a runner-up that is the winner's own
 /// voice is not a rival).
 ///
@@ -2182,8 +2185,9 @@ fn decisive_profile(embedding: &[f32], library: &[LibraryProfile], opts: Opts) -
 /// (LUM-0300): it must stand out from the people it is not — the raw floor and the cohort z at
 /// `z_bar` ([`library_match_z`]) — and fit at least `share` of `best_fit`, the best fit any
 /// group of the meeting has for the same person. Returns the z and both verdicts. The naming
-/// step and the two-voice rule ([`Opts::two_voice_bar`]) share it, so a group the rule keeps
-/// for the library is a group the library would name.
+/// step and the two-voice rule ([`Opts::two_voice_bar`]) share it: the rule keeps a group only
+/// when this test passes on what is known when groups are founded, and a later step can still
+/// leave that group unnamed (LUM-0315).
 #[allow(clippy::too_many_arguments)]
 fn library_name_holds(
     centroid: &[f32],

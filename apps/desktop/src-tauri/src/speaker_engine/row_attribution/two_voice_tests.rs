@@ -141,6 +141,28 @@ fn a_group_the_library_only_resembles_is_dissolved() {
 }
 
 #[test]
+fn a_group_of_four_founders_needs_the_settled_share_of_the_best_fit() {
+    // Four crosstalk founders fit the enrolled person half as well as their main group does.
+    // The naming step asks a group of four or more rows for 0.6 of the best fit, so the group
+    // is not kept for the library, though the brief share (0.4) would have kept it.
+    let p = voice(&[(0, 1.0)]);
+    let x = voice(&[(0, 0.5), (9, 0.75f32.sqrt())]);
+    let rows = vec![
+        (p.clone(), LONG),
+        (p.clone(), LONG),
+        (p.clone(), LONG),
+        (x.clone(), LONG),
+        (x.clone(), LONG),
+        (x.clone(), LONG),
+        (x, LONG),
+    ];
+    let voices = [SOLO, SOLO, SOLO, MIXED, MIXED, MIXED, MIXED];
+    let on = decide_with(&rows, &voices, Some(0.5), &[("pp".to_string(), p)]);
+    assert!(on[..3].iter().all(|v| v.reason == Reason::Founded));
+    assert!(on[3..].iter().all(|v| v.reason != Reason::Founded));
+}
+
+#[test]
 fn a_group_whose_match_was_rejected_is_not_kept_for_the_library() {
     // A negative example for the profile refuses the name in the naming step, so it must
     // not keep the group here either.
