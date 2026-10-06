@@ -1315,9 +1315,13 @@ Open the saved meeting's **Recap** tab.
    could not shorten it); that a section had a point Lumen couldn't link to a
    moment in the meeting and it was left out (the retry did not fix it); or
    that an action item named a speaker label such as "S1" and its owner now
-   reads "Unassigned".
+   reads "Unassigned". Key timestamps are saved with a recap but not shown in
+   the tab; one that pointed past the end of the meeting, or had no label, is
+   now left out instead of failing the recap (LUM-0317), so the log may say
+   "left out N key timestamp(s)".
 2. Check meeting title/context, overview, decisions, action items, owners,
-   uncertainty, and key timestamps against human-labelled truth.
+   and uncertainty against human-labelled truth. (Key timestamps are not shown
+   in the tab, so they cannot be checked here.)
 3. Turn evidence timestamps on and click every consequential claim. Verify the
    selected transcript span actually supports the claim, including negation,
    modality, speaker, time, and value.
