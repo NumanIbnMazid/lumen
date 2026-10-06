@@ -201,21 +201,35 @@ above: 3 of 22 replayed recaps are refused for an uncited framing sentence.
 
 - **Measured on 2026-09-29, recorded here now.** 16 fresh `gpt-5-nano` recaps of the registered
   fixture at `low` effort, through the run-local probe that sends the desktop's request and, for the
-  repair, its exact repair block: 1 of 8 first answers was refused for a sentence without a
-  citation, and 0 of 8 answers to the repair request were. With the 3 of 22 replayed recaps above,
-  about 13% of first answers are refused this way and cost one extra call (about 20 s at `low`); in
-  that sample the repair cleared every one.
-- **What could still happen:** when the repair failed too (the call failed, stopped at its limit, or
-  came back with the point still uncited), the whole recap was lost, though every other point was
-  traceable.
+  repair, its exact repair block: 1 of 8 first answers was refused by the evidence rule (its whole
+  Discussion section had no citation), and 0 of 8 answers to the repair request were. With the 3 of
+  22 replayed recaps above, about 13% of first answers (4 of 30) are refused for missing citations
+  and cost one extra call (about 20 s at `low`).
+- **What those refused answers held** (the 38 saved probe recaps, 190 sections, replayed with the
+  branch's own functions by the independent review): in two, a framing sentence beside cited points
+  (a trailing "Note: ..." line; an intro line and "... no assumptions added beyond what was
+  stated"); in two, a whole section without any citation. The repair re-asks from scratch and came
+  back clean 8 times of 8, but 8 is too few to rule out it failing as often as about one time in
+  three, and when it failed the whole recap was lost.
 - **Decision (owner, 2026-10-06): keep the recap.** As for a long section since PR #442: when the
-  repaired answer still has a point without a valid timestamp citation, or the repair cannot replace
-  the first answer, the recap is kept with each uncited point left out (a heading left with nothing
-  under it goes too), and a banner names the section: "The “Discussion” section had a point with no
-  timestamp linking it to the meeting, so it was left out." A section with no cited point left still
-  fails, the first answer is still refused so the model keeps its repair, and action items are
-  judged as before.
-- Branch `fix/lum-0298-keep-recap-without-uncited-point`: six new tests in
-  `assemblyai_gateway_recap.rs` (53 recap tests pass) and seven undo checks, each caught by a test.
-  Capabilities: writing-for-humans for the banner the reader sees; a fresh reviewer agent before
-  merge.
+  repaired answer still has a point without valid evidence, or the repair cannot replace the first
+  answer, the recap is kept with each such point left out (a heading left with nothing under it goes
+  too), and a banner names the section: "The “Discussion” section had a point Lumen couldn't link to
+  a moment in the meeting, so it was left out." That keeps the two framing-sentence recaps. It still
+  fails closed, and the recap still depends on the repair, when a section would keep no point ending
+  in a citation (a whole uncited section, or one that would keep only a "not discussed" line beside
+  the removed claim) and when an uncited bullet runs on into the next line. The first answer is
+  still refused, so the model keeps its repair, and action items are judged as before.
+- **The remaining cause** (found by the review): the shared recap instructions
+  (`prompts/summarize/json_contract.md`) tell the model to omit the citation on a high-level summary
+  line, a header gloss or a meta observation ("A bullet without a citation is correct and
+  expected"), while the built-in templates ask for evidence on every factual claim and their
+  validator refuses every uncited point. The measured refusals are exactly such lines. Aligning the
+  instructions would probably remove most of these refusals and the extra call; that is a separate
+  decision.
+- **Known limit:** a long meeting recapped in chunks carries only the first chunk's banner into the
+  final recap (the existing mechanism), so the banner can name fewer sections than lost a point.
+- Branch `fix/lum-0298-keep-recap-without-uncited-point`: seven new tests in
+  `assemblyai_gateway_recap.rs` (54 recap tests pass); undo checks, each caught by a test; an
+  independent review (approve with fixes, all made). Capabilities: writing-for-humans for the banner
+  the reader sees; a fresh reviewer agent.
