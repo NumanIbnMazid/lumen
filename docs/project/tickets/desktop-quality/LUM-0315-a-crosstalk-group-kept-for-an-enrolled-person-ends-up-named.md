@@ -25,6 +25,20 @@ are 20.3 against 18.7 without the exemption (one person enrolled), and 23.2 agai
 enrolled). A kept group that resembles a person also marks that person as taken, which stops the
 library vouching for their lone lines.
 
+With everyone enrolled the kept groups change the names of far more speech than they hold — the
+clearest lead to the later step. Speech under the right person per run (each speaker's own turns):
+
+| Run | Rule off | Rule alone | Rule with the exemption |
+| --- | --- | --- | --- |
+| ES2004a, as built | 6.70% | 17.52% | 6.70% |
+| ES2004a, edges moved (seed 1) | 1.41% | 11.73% | 1.47% |
+| ES2004a, edges moved (seed 2) | 0.34% | 11.52% | 0.34% |
+| ES2002a, as built | 8.40% | 8.03% | 36.48% |
+
+On ES2004a, as built, about 25 s sits in kept groups while about 130 s of other lines lose the
+name of one enrolled person; on ES2002a, as built, about 304 s of other lines gain the name of
+another. No run falls below the rule off.
+
 The naming test itself is shared with the naming step (`library_name_holds`) and run with the bars
 the naming step would pick for the group's founders, so the refusal comes from a later step: the
 overlap rule, a better fit found later among corroborated groups, refusals through recognised

@@ -384,13 +384,18 @@ exemption (accuracy / wrong speech / groups shown for four people):
 | Library | Line shape | Rule off | Rule alone | Rule with the exemption |
 | --- | --- | --- | --- | --- |
 | One person | Own turns | 29.8% / 62.7% / 27.7 | 30.6% / 55.7% / 18.7 | 30.5% / 56.6% / 20.3 |
-| One person | Stamped | 38.6% / 53.2% / 18.3 | 39.0% / 51.8% / 15.9 | 38.9% / 52.1% / 16.6 |
-| Everyone | Own turns | 3.7% / 94.1% / 26.8 | 9.0% / 84.3% / 19.5 | 8.4% / 86.2% / 23.2 |
-| Everyone | Stamped | 18.8% / 78.4% / 17.0 | 19.2% / 77.4% / 15.0 | 19.1% / 77.9% / 16.3 |
+| One person | Stamped | 38.5% / 53.2% / 18.3 | 39.0% / 51.8% / 15.9 | 38.9% / 52.1% / 16.6 |
+| Everyone | Own turns | 3.7% / 94.1% / 26.8 | 9.0% / 84.3% / 19.5 | 8.4% / 86.1% / 23.2 |
+| Everyone | Stamped | 18.8% / 78.4% / 17.0 | 19.2% / 77.4% / 15.0 | 19.0% / 77.9% / 16.3 |
 
 On the AMI two-minute legs with one person enrolled, accuracy is 64.5% with the rule off, 64.0%
 with the rule alone and 64.5% with the exemption. With everyone enrolled the scorer credits only
 library names, so absolute accuracy is low in every column; the comparison between columns holds.
+The averages hide large swings there: kept groups change the names of far more speech than they
+hold. On ES2004a (own turns) the rule alone named 17.5%, 11.7% and 11.5% of the speech right on the
+three cuts and the exemption brings it back to the rule-off 6.7%, 1.5% and 0.3% (about 130 s of
+other lines lose a name at one cut); on ES2002a one cut goes from 8.0% to 36.5% (304 s of other
+lines gain one). No run falls below the rule off.
 
 Per run against the rule off, with the exemption:
 
@@ -406,12 +411,13 @@ accuracy but not the comparison; one meeting (TS3004a) could not enrol a speaker
 under the embedder's silence floor, so "everyone" leaves it out.
 
 The owner decided on 2026-10-06: first "Accept, continue" for the exceptions above, then, shown the
-rule-alone column, "Keep the exemption" — no line the library named as an enrolled person is lost,
-at the cost of fewer phantom groups removed — with LUM-0315 as the follow-up.
+rule-alone column, "Keep the exemption" — on the bench no line the library named as an enrolled
+person is lost, at the cost of fewer phantom groups removed — with LUM-0315 as the follow-up.
 
 The reviews' other findings are fixed: the group counts are all groups shown for four people (not
 extra groups; extra groups go from about 24 to 15 with nobody enrolled); the replay no longer reads
 past the end of the audio; the runbook says what share of two voices takes a speaker away and that
 a library-approved group can stay; and a unit test drives the saved pass with made-up readings, so
-CI guards its wiring. Undo checks: 24 for the rule, 23 caught by tests; the trim of frames past the
-audio cannot be told apart because the turn cutter already stops at the audio's end.
+CI guards its wiring; a test pins the share bar chosen for a crosstalk group's founders. Undo
+checks: 25 for the rule, 24 caught by tests; the trim of frames past the audio cannot be told apart
+because the turn cutter already stops at the audio's end.
