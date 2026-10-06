@@ -68,3 +68,23 @@ directory) with the setting at each floor.
 owner chose "Lab the floor next": measure a talk-time floor before a new Speaker N appears, live and
 at Stop, bench first, numbers before anything ships. Capabilities: none loaded for the lab (an
 eval-only change and bench runs); an independent reviewer before anything ships.
+
+2026-10-06 — Lab measured.
+
+- **Fixed floors** (replay bench, 72 runs per floor, nobody enrolled; 2 s is today's rule). On three
+  whole public meetings of four people, a floor hides most phantom speakers and no real person:
+  speakers shown at Stop fall from 16-19 to 6-8 at 10 s and to 4-5 at 20 s; speakers ever shown live
+  fall from 23-32 to 6-10 and to 4-5. Right speech is unchanged there (every hidden group was
+  wrong), so wrong speech becomes "Unknown speaker". But a fixed floor hides everyone who talks less
+  than it in total: at 10 s, every person in 16 short test meetings (4-8 s each); at 20 s, 28 of 30
+  people in the held-out legs; from 5 s up, the 6.8 s speaker in the 2-minute meeting slices.
+- **A floor that grows with the meeting** (replayed offline from the same runs; the replay
+  reproduces the bench's fixed-floor results exactly): a group shows once it holds 5% of the talk so
+  far, at least 3 s and at most 20 s, and the saved transcript is judged again at Stop over the
+  whole meeting. On the whole meetings it matches the 20 s floor at Stop (4.3 and 4.7 speakers for 4
+  people, right speech unchanged), with 7.7 speakers ever shown live (today 23 and 32). It hides
+  nobody in the short meetings, 1 of 30 held-out people, 7 brief people in the shape legs and the
+  6.8 s speaker in 3 of 4 slices. Nearby settings give the same picture; a 30 s cap starts hiding a
+  real person.
+- **Not yet measured:** the growing floor in the real scorer over every jittered run, and the app
+  itself. Details: run directory findings/lum0318-floor-lab-20261006.md.
