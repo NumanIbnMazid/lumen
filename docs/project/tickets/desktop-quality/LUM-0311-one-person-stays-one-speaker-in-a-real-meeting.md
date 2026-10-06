@@ -3,13 +3,13 @@
 **Status:** In Progress
 **Issue:** #473
 **Created:** 2026-09-30
-**Updated:** 2026-10-05
+**Updated:** 2026-10-06
 **Landed:** commit 91c95d55 (#474; part of the work, the ticket stays open)
 **Owner:** Numan Ibn Mazid
 **Track:** desktop-quality
 **Priority:** P1
 **Type:** bug
-**Related:** LUM-0103, LUM-0292, LUM-0133, LUM-0303, LUM-0305
+**Related:** LUM-0103, LUM-0292, LUM-0133, LUM-0284, LUM-0303, LUM-0305
 
 ## Problem
 
@@ -288,3 +288,70 @@ Plan, in order:
 Capabilities, re-checked at the resume: the replay bench and run-local tools for the measurement;
 the plain-language writing skill for owner-facing text; the independent reviewer (a separate agent
 in the reviewer role) before any merge; no paid vendor sessions.
+
+2026-10-06 — Lines where two people talk at once: built, measured in three forms, accepted for
+review.
+
+The offline check passed first, with no change to the app. The segmentation model's marks for
+overlapping voices, read over the same ten-second windows the live passes already read, pick out
+the fragment lines. On the three whole meetings, 45% of the speech in extra groups is in lines at
+least 30% two voices, against 11% in people's main groups; at 50%, 34% against 3%. Judged from each
+line's own audio instead, the noisy look-alike legs read as two voices for 37–80% of their speech,
+so the rule uses the windows.
+
+Three forms, each measured on every replay leg (72 runs):
+
+1. Keep such lines out of founding altogether: fails at 0.3, at 0.5 and at Stop only. A person's
+   own long lines heard as partly two voices could then only be recognised, which a line
+   resembling two people rarely is decisively; 3–6 such lines per whole meeting (25–40 s) fell to
+   Unknown and accuracy dropped.
+2. Let them take part in founding and dissolve only a group made of them alone, in every pass: no
+   run loses accuracy, but a new voice waited longer on the noisy look-alike legs (3.2 s → 4.7 s on
+   average at 0.3; a live pass judges the newest lines from a window cut at the last 5-second
+   step), and lines changed speaker more often while the meeting ran.
+3. The same at Stop only, with such lines kept out of corroboration. This is the shipped form, at
+   0.4 (`TWO_VOICE_BAR`). No run loses accuracy, and nothing changes while a meeting runs: new-voice
+   wait, name latency and lines never named are identical on every run. After Stop, on the whole
+   meetings (each speaker's own turns; lines as managed Soniox stamps them):
+
+   | Measure (average per run) | Before | After |
+   | --- | --- | --- |
+   | Speech under the right person | 56.4%; 64.8% | 57.2%; 65.1% |
+   | Wrong speech | 36.0%; 27.0% | 29.3%; 25.6% |
+   | Speech shown as Unknown speaker | 7.6%; 8.2% | 13.5%; 9.3% |
+   | Groups per meeting (four people) | 28.2; 19.8 | 19.4; 17.4 |
+   | Name changes per meeting (the extra ones at Stop) | 271; 112 | 318; 121 |
+
+   AMI two minutes on four services: accuracy unchanged, wrong 24.4% → 23.0%, groups 7.17 → 6.67,
+   name changes 16.9 → 19.0. The look-alike legs, the composed meetings and the LibriSpeech shapes
+   are unchanged. At 0.3 and at 0.5 one whole meeting (ES2002a, own turns, one cut) lost 0.1 and
+   0.3 points of accuracy.
+
+The exception, accepted by the owner on 2026-10-06 ("Accept, take to review"): one AMI Speechmatics
+cut (line edges moved by up to 100 ms, seed 1) gains 0.6 points of wrong names, about 0.7 s. Short
+one-voice lines once recognised into the dissolved group corroborate with three short lines of
+another person into a mixed group. A first version also let the dissolved group's own two-voice
+lines gather again in corroboration (0.9 points); keeping them out of corroboration fixed that.
+
+Criterion 2 is therefore not fully met: groups fall everywhere, but name changes rise (all at Stop)
+and the one cut above gains wrong names.
+
+The saved pass applies the rule too. A saved meeting attributed again with the speaker models
+(the whole ES2004a meeting, each speaker's own turns): groups 32 → 22, unnamed lines 31 → 53.
+
+How it works: one run of the segmentation model per window now gives both the turns that keep two
+lines apart and each frame's voice count (`ContextReading`); each line carries its one-voice and
+two-voice speech (`VoiceCounts`); founding dissolves a group with no one-voice founder; such lines
+take no part in corroboration; the live attributor passes the rule to its final pass only. The
+replay harness now reads those windows on the live runtime's timing (finals identical on all 72
+runs; one run's live numbers moved slightly).
+
+Tests: row-attribution cases (a group of two-voice lines alone is no speaker; a two-voice line
+joins its person through founding; corroboration takes none; a two-voice line may join a group
+others corroborate; a dissolved group does not gather again around another line; no gap in group
+numbers; the default; the share), voice counting per window, the runtime's per-unit counts, the
+final-pass-only rule, a final pass over a meeting longer than the window, and a model-backed check
+of the saved pass. Undo checks: 17 for the rule (16 caught by the unit tests; the saved pass's
+wiring caught by the model-backed check). Capabilities: the replay bench and run-local tools; the
+plain-language writing skill for owner-facing text; an independent reviewer (a separate agent)
+and a native app check before merge.
