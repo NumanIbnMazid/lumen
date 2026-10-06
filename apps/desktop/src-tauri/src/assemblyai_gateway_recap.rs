@@ -1598,7 +1598,7 @@ fn validate_builtin_recap_output(
         );
     }
     // LUM-0317: unreachable while the parser leaves such entries out; kept as a backstop so that
-    // weakening that filter cannot silently store an entry the reader cannot follow.
+    // weakening that filter cannot silently store an entry nobody could follow if it were shown.
     if let Some(max_s) = source_max_s {
         if out.key_timestamps.iter().any(|(label, time_s)| {
             label.trim().is_empty() || *time_s < 0.0 || *time_s > max_s as f64
@@ -2675,8 +2675,9 @@ mod tests {
         assert!(!notice.contains("ran past its length"), "{notice}");
     }
 
-    /// LUM-0316 measurement: judges saved model answers (`LUMEN_RECAP_JUDGE_DIR`, one raw JSON
-    /// answer per file) the way the desktop judges a first answer for the smart recap template,
+    /// LUM-0316 measurement: judges saved model answers (`LUMEN_RECAP_JUDGE_DIR`: each `<name>.txt`
+    /// holds one raw JSON first answer; `.repair.txt` and `.instruction.txt` files are skipped) the
+    /// way the desktop judges a first answer for the smart recap template,
     /// with `LUMEN_RECAP_JUDGE_MAX_S` as the meeting's length in seconds. Prints one line per
     /// answer: passed, or refused with the class of the first rule it broke — and, since that
     /// first fault can hide a later one, every section point and action item without evidence.
@@ -2871,7 +2872,12 @@ mod tests {
                 }
                 Err(error) => {
                     lost += 1;
-                    println!("PIPE {stem}: lost ({path}): {error}");
+                    let when = if asked.is_some() {
+                        "after the repair"
+                    } else {
+                        "on the first answer"
+                    };
+                    println!("PIPE {stem}: lost {when}: {error}");
                 }
             }
         }
