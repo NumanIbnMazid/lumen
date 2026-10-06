@@ -1315,9 +1315,10 @@ Open the saved meeting's **Recap** tab.
    could not shorten it); that a section had a point Lumen couldn't link to a
    moment in the meeting and it was left out (the retry did not fix it); or
    that an action item named a speaker label such as "S1" and its owner now
-   reads "Unassigned". A key timestamp that pointed past the end of the
-   meeting, or had no label, is left out without a banner (LUM-0317): a recap
-   with fewer key timestamps than expected is not a failure.
+   reads "Unassigned". Key timestamps are saved with a recap but not shown in
+   the tab; one that pointed past the end of the meeting, or had no label, is
+   now left out instead of failing the recap (LUM-0317), so the log may say
+   "left out N key timestamp(s)".
 2. Check meeting title/context, overview, decisions, action items, owners,
    uncertainty, and key timestamps against human-labelled truth.
 3. Turn evidence timestamps on and click every consequential claim. Verify the

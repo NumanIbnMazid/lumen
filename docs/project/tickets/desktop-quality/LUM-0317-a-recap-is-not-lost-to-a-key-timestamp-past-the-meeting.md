@@ -12,12 +12,14 @@
 
 ## Problem
 
-A recap lists key timestamps: moments a reader can jump to. The desktop
-(`apps/desktop/src-tauri/src/assemblyai_gateway_recap.rs`) refuses the whole recap when any of them
-is empty or points past the end of the captured meeting ("a key timestamp is empty or outside the
-captured meeting"), and gives the model one repair. On a real meeting the model often writes key
-timestamps past the end (for example 1260 or 1580 s in a 1050 s meeting, from writing minutes and
-seconds as digits), and the repair rarely fixes them.
+A recap carries key timestamps, meant as moments to jump to; the app saves them but does not show
+them yet (the Recap tab reads them only to tell an empty recap). The desktop
+(`apps/desktop/src-tauri/src/assemblyai_gateway_recap.rs`) refused the whole recap when any of them
+was empty or pointed past the end of the captured meeting ("a key timestamp is empty or outside the
+captured meeting"), and gave the model one repair. On a real meeting the model often places its last
+key timestamps after the meeting ends (for example 1260 or 1580 s in a 1050 s meeting), and the
+repair often does not fix them: asked to, it fixed them in 2 of 7 cases on the real meeting and 4 of
+9 overall.
 
 Measured for LUM-0316 on the public AMI ES2004a meeting (17 min) at the managed setting, through
 the desktop's whole repair pipeline: 3 of 10 recaps lost with today's prompt, and every lost recap
@@ -35,9 +37,10 @@ A recap is never lost to a bad key timestamp: the bad entry goes, the recap stay
 
 ### In scope
 
-- Leave out a key timestamp that is empty, not a number, before the start, or past the captured
-  meeting, instead of refusing the recap, for every template, with a log line that names no meeting
-  content.
+- Leave out a key timestamp that is empty, before the start, or past the captured meeting, instead
+  of refusing the recap, for every template, with a log line that names no meeting content. (A time
+  that is not a number still fails the whole answer as malformed; none of the measured answers did
+  that.)
 - Tests at the parser; a replay of the LUM-0316 measurement's lost recaps; a native check.
 
 ### Out of scope
@@ -77,15 +80,28 @@ reader sees; a fresh reviewer agent before merge.
 2026-10-06 — Built and measured.
 
 - **The change** (branch `fix/lum-0317-keep-recap-without-bad-key-timestamp`): the parser leaves out
-  a key timestamp that is empty, not a number, before the start, or past the captured meeting when
-  its length is known, for every template, and logs only how many went and the meeting's length. The
-  validator's check stays as a documented backstop. In-range entries keep their order, and a recap
-  that only a bogus key timestamp tied to the recording is still refused.
-- **Replay** of the LUM-0316 measurement (40 recaps: today's prompt and a candidate, the registered
-  fixture and the public AMI meeting, with their saved repair answers) through the whole-pipeline
-  measurement test: all 40 are kept, including the 7 that were lost; on the real meeting with
-  today's prompt, 4 of 10 first answers are now stored without a repair call (2 before).
-- **Evidence:** two new tests; 56 recap tests pass; the full suite passes (2119); both clippy forms
-  clean; four undo checks (entries past the meeting kept, an empty label kept, a time before the
-  start kept, an unknown length dropping everything), each caught by a test. The runbook notes that
-  a recap may carry fewer key timestamps.
+  a key timestamp that is empty, before the start, or past the captured meeting when its length is
+  known, for every template, and logs only how many went and the meeting's length; it does so on the
+  first check (no repair call is spent on it) and on the second (a repair, or a first answer kept
+  after a failed repair). The validator's check stays as a documented backstop; in-range entries
+  keep their order. A recap that only a bogus key timestamp tied to the recording is refused: as
+  before for built-in templates, and newly for custom templates, whose key timestamps were never
+  checked.
+- **Why on the first check:** key timestamps are not shown anywhere yet, and a repair costs a paid
+  call and about 20 s and often does not fix them. Revisit if key timestamps are ever displayed.
+- **Replay** of the LUM-0316 measurement (the same 40 recaps that exposed the problem: today's
+  prompt and a candidate, the registered fixture and the public AMI meeting, each with its one saved
+  repair answer) through the whole-pipeline measurement test: all 40 are kept, including the 7 that
+  were lost; with today's prompt on the real meeting, 4 of 10 first answers are now stored without a
+  repair call (2 before). 11 of the 40 still go through a repair, each resting on one saved repair
+  answer.
+- **What was traded:** 7 recaps that were already saved now store a different answer. 4 keep the
+  first answer instead of the repair, and in 3 of those the repair had more valid key timestamps (5
+  to 3, 5 to 3, and 7 to 0 on the short fixture, whose first answer had all three past its 81 s
+  end). 3 keep the repair instead of the first answer trimmed in place, and one of them loses its
+  "left out" banner. A recap with no key timestamps was already valid everywhere.
+- **Evidence:** four new tests (the first check with both edges of the range, the second check on a
+  repair and on a kept first answer, and a recap tied only by a bogus key timestamp); 58 recap tests
+  pass; seven undo checks, each caught by a test; an independent review (approve once the
+  second-check test was added, which it now is). The runbook notes that key timestamps are saved but
+  not shown, and that one may be left out.
