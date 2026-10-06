@@ -356,32 +356,62 @@ wiring caught by the model-backed check). Capabilities: the replay bench and run
 plain-language writing skill for owner-facing text; an independent reviewer (a separate agent)
 and a native app check before merge.
 
-2026-10-06 — Independent review, and the rule with a voice library.
+2026-10-06 — Two independent reviews, and the rule with a voice library.
 
-The independent review (a separate agent, the reviewer role) approved with nits and found no
-defect in the code. Its one medium finding was a gap in the evidence: every replay ran with nobody
+The first independent review (a separate agent, the reviewer role) approved with nits and found no
+defect in the code. Its medium finding was a gap in the evidence: every replay ran with nobody
 enrolled. Measured with a voice library — everyone enrolled, and only the most talkative person
-enrolled (the usual case: the owner) — the rule as first built cost accuracy with one person
-enrolled: four AMI cuts and one look-alike leg lost 1.3–1.8 points, because a crosstalk group the
-library named as that person was dissolved and its lines lost the name. Such a group is an
-enrolled person, not a phantom "Speaker N", so it now stays (the library's decisive match, the test
-the naming step applies). Measured again:
+enrolled (the usual case: the owner) — the rule cost accuracy with one person enrolled: four AMI
+cuts lost 1.3–1.8 points, because a crosstalk group the library named as that person was dissolved
+and its lines lost the name. A look-alike run also lost 1.5 points with one person enrolled, for a
+different reason: one 1.1 s line heard as two voices takes no part in corroboration and goes from
+its speaker to unnamed. The exemption below does not change that run.
 
-| Library | Accuracy lost | Wrong names gained | Groups shown per whole meeting (own turns; stamped) |
-| --- | --- | --- | --- |
-| Nobody enrolled (72 runs) | none | one AMI cut, 0.6 points | 28.2 → 19.4; 19.8 → 17.4 |
-| One person enrolled (54 runs) | one look-alike run, 1.5 points (one 1.1 s line goes from its speaker to unnamed); two whole meetings, 0.03–0.04 points | none | 27.7 → 22.1; 18.3 → 16.6 |
-| Everyone enrolled (48 runs) | one whole meeting, 0.03 points | none | 26.8 → 23.5; 17.0 → 17.2 |
+The fix keeps a founded group made only of two-voice lines when the library's naming test approves
+it at the moment groups are founded. A first version asked only that a profile be the group's clear
+best match. The second review found that too loose: with one person enrolled there is no rival
+profile, so nearly any crosstalk group resembling them was kept, and most kept groups stayed
+anonymous "Speaker N" groups. The naming step's test — standing out from the reference voices above
+the raw floor, a fair share of the best fit, and no rejection — is now one function shared with the
+naming step, run with the bars the naming step would pick for the group's founders. Later steps
+still leave some kept groups unnamed: on the library bench, with one person enrolled 3 of the 8
+groups kept at one cut per leg end named and 5 stay anonymous; with everyone enrolled none of 8.
+Which later step refuses them is not known; LUM-0315 follows it up.
+
+Family averages on the whole meetings, with the rule off, the rule alone, and the rule with the
+exemption (accuracy / wrong speech / groups shown for four people):
+
+| Library | Line shape | Rule off | Rule alone | Rule with the exemption |
+| --- | --- | --- | --- | --- |
+| One person | Own turns | 29.8% / 62.7% / 27.7 | 30.6% / 55.7% / 18.7 | 30.5% / 56.6% / 20.3 |
+| One person | Stamped | 38.6% / 53.2% / 18.3 | 39.0% / 51.8% / 15.9 | 38.9% / 52.1% / 16.6 |
+| Everyone | Own turns | 3.7% / 94.1% / 26.8 | 9.0% / 84.3% / 19.5 | 8.4% / 86.2% / 23.2 |
+| Everyone | Stamped | 18.8% / 78.4% / 17.0 | 19.2% / 77.4% / 15.0 | 19.1% / 77.9% / 16.3 |
+
+On the AMI two-minute legs with one person enrolled, accuracy is 64.5% with the rule off, 64.0%
+with the rule alone and 64.5% with the exemption. With everyone enrolled the scorer credits only
+library names, so absolute accuracy is low in every column; the comparison between columns holds.
+
+Per run against the rule off, with the exemption:
+
+| Library | Accuracy lost | Wrong names gained |
+| --- | --- | --- |
+| Nobody enrolled (72 runs) | none | one AMI cut, 0.6 points |
+| One person enrolled (54 runs) | the look-alike run above, 1.5 points; two whole meetings, 0.03–0.04 points | none |
+| Everyone enrolled (48 runs) | one whole meeting, 0.03 points | none |
 
 With nobody enrolled the change is identical to the version measured before (all 72 runs). The
 whole-meeting enrolment clips were cut from inside the scored meetings, which flatters absolute
-accuracy but not the comparison with the rule off; one meeting (TS3004a) could not enrol a speaker
-whose speech sits under the embedder's silence floor, so "everyone" leaves it out. The owner
-accepted these exceptions on 2026-10-06 ("Accept, continue").
+accuracy but not the comparison; one meeting (TS3004a) could not enrol a speaker whose speech sits
+under the embedder's silence floor, so "everyone" leaves it out.
 
-The review's other findings are fixed: the group counts are all groups shown for four people (not
+The owner decided on 2026-10-06: first "Accept, continue" for the exceptions above, then, shown the
+rule-alone column, "Keep the exemption" — no line the library named as an enrolled person is lost,
+at the cost of fewer phantom groups removed — with LUM-0315 as the follow-up.
+
+The reviews' other findings are fixed: the group counts are all groups shown for four people (not
 extra groups; extra groups go from about 24 to 15 with nobody enrolled); the replay no longer reads
-past the end of the audio; the runbook says a group's long lines must each be at least 40% two
-voices; and a unit test now drives the saved pass with made-up readings, so CI guards its wiring.
-Undo checks: 19 for the rule, 18 caught by tests; the trim of frames past the audio cannot be told
-apart because the turn cutter already stops at the audio's end.
+past the end of the audio; the runbook says what share of two voices takes a speaker away and that
+a library-approved group can stay; and a unit test drives the saved pass with made-up readings, so
+CI guards its wiring. Undo checks: 24 for the rule, 23 caught by tests; the trim of frames past the
+audio cannot be told apart because the turn cutter already stops at the audio's end.
