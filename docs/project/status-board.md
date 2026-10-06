@@ -407,6 +407,7 @@ this queue true at once.
 
 | Ticket | Title | Track | Priority | Issue |
 | --- | --- | --- | --- | --- |
+| [LUM-0314](./tickets/operations/LUM-0314-the-ci-gate-fails-when-a-check-never-ran.md) | The CI gate fails when a check never ran (opened 2026-10-06: `CI Pass` stayed green while six jobs never got a runner during GitHub's Actions outage) | operations | P2 | #481 |
 | [LUM-0301](./tickets/desktop-quality/LUM-0301-recaps-on-the-eu-gateway-fail-with-the-default-model.md) | Recaps on the EU gateway fail with the default model (the EU host answers "model gpt-5-nano is not supported"; found while measuring LUM-0298) | desktop-quality | P2 | #441 |
 | [LUM-0230](./tickets/desktop-quality/LUM-0230-live-meeting-findings-2026-08-19.md) | The eight live-meeting findings, and where each one lives (index only — no scope of its own) | desktop-quality | P1 | #292 |
 | [LUM-0103](./tickets/desktop-quality/LUM-0103-sparse-observation-speaker-overdetection.md) | Sparse-observation speaker over-detection | desktop-quality | P0 | #138 |
