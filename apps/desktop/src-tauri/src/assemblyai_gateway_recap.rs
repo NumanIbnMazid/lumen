@@ -2733,6 +2733,110 @@ mod tests {
         );
     }
 
+    /// LUM-0316 measurement: the whole pipeline on saved answers. For each first answer
+    /// `<name>.txt` in `LUMEN_RECAP_JUDGE_DIR` it runs the desktop's one-repair flow with the
+    /// saved repair answer `<name>.repair.txt`. When that answer is missing, it writes the
+    /// instruction the desktop would send to `<name>.instruction.txt`, for a probe call to answer.
+    /// Otherwise it writes the recap that would be stored to `<name>.stored.json`, or says it was
+    /// lost.
+    #[test]
+    #[ignore = "measurement: needs saved gateway answers"]
+    fn judge_saved_recap_pipeline() {
+        let dir = std::path::PathBuf::from(
+            std::env::var("LUMEN_RECAP_JUDGE_DIR").expect("LUMEN_RECAP_JUDGE_DIR"),
+        );
+        let max_s: u64 = std::env::var("LUMEN_RECAP_JUDGE_MAX_S")
+            .expect("LUMEN_RECAP_JUDGE_MAX_S")
+            .parse()
+            .expect("LUMEN_RECAP_JUDGE_MAX_S is whole seconds");
+        let contract = crate::ipc::recap_summary::builtin_template_section_contract("smart_recap")
+            .expect("the smart recap contract");
+        let source = RecapSourceContext {
+            all_speakers_unidentified: false,
+            source_word_count: MIN_SUBSTANTIVE_RECAP_SOURCE_WORDS * 10,
+        };
+        let mut firsts: Vec<_> = std::fs::read_dir(&dir)
+            .expect("judge dir")
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| {
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                name.ends_with(".txt")
+                    && !name.ends_with(".repair.txt")
+                    && !name.ends_with(".instruction.txt")
+            })
+            .collect();
+        firsts.sort();
+        let (mut stored, mut lost, mut pending) = (0usize, 0usize, 0usize);
+        for first in &firsts {
+            let stem = first
+                .file_stem()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+            let raw = std::fs::read_to_string(first).expect("first answer");
+            let repair_path = dir.join(format!("{stem}.repair.txt"));
+            let mut asked: Option<String> = None;
+            let result = parse_recap_json_with_single_repair(
+                raw,
+                Some(&contract),
+                Some(max_s),
+                source,
+                |instruction| {
+                    asked = Some(instruction.to_string());
+                    std::fs::read_to_string(&repair_path)
+                        .map_err(|_| "no saved repair answer".to_string())
+                },
+            );
+            if let (Some(instruction), false) = (&asked, repair_path.exists()) {
+                pending += 1;
+                std::fs::write(dir.join(format!("{stem}.instruction.txt")), instruction)
+                    .expect("instruction");
+                println!("PIPE {stem}: needs its repair answer");
+                continue;
+            }
+            let path = if asked.is_some() {
+                "after repair"
+            } else {
+                "first answer"
+            };
+            match result {
+                Ok(out) => {
+                    stored += 1;
+                    let recap = serde_json::json!({
+                        "sections": out
+                            .sections
+                            .iter()
+                            .map(|section| serde_json::json!({
+                                "title": section.title,
+                                "content": section.content,
+                            }))
+                            .collect::<Vec<_>>(),
+                        "action_items": out.action_items,
+                        "notice": out.degradation_notice,
+                    });
+                    std::fs::write(dir.join(format!("{stem}.stored.json")), recap.to_string())
+                        .expect("stored recap");
+                    println!(
+                        "PIPE {stem}: stored ({path}){}",
+                        out.degradation_notice
+                            .as_deref()
+                            .map(|notice| format!("; banner: {notice}"))
+                            .unwrap_or_default()
+                    );
+                }
+                Err(error) => {
+                    lost += 1;
+                    println!("PIPE {stem}: lost ({path}): {error}");
+                }
+            }
+        }
+        println!(
+            "PIPE total: {} first answers, {stored} stored, {lost} lost, {pending} awaiting a repair answer",
+            firsts.len()
+        );
+    }
+
     #[test]
     fn recap_validation_classes_are_specific_and_content_free() {
         assert_eq!(
