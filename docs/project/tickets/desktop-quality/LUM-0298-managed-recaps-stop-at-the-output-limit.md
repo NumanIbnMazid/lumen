@@ -3,7 +3,7 @@
 **Status:** In Progress
 **Issue:** #436
 **Created:** 2026-09-27
-**Updated:** 2026-09-30
+**Updated:** 2026-10-06
 **Landed:** commit 505677368462fa051b78b7e52165b34e548ba40a (PR #439), commit ee9f39954d0abb1150ac6b7914bcc3731ef70a29 (PR #442)
 **Owner:** Numan Ibn Mazid
 **Track:** desktop-quality
@@ -196,3 +196,26 @@ the squash commit matches; the owner's written authorization is quoted on the PR
 check of every open fix (a local build including it, the synthetic five-voice fixture, managed
 Soniox) the recap was saved on its own about 41 s after Stop. Stays In Progress for the second cause
 above: 3 of 22 replayed recaps are refused for an uncited framing sentence.
+
+2026-10-06 — The repair rate, and keeping a recap whose only fault is an uncited point.
+
+- **Measured on 2026-09-29, recorded here now.** 16 fresh `gpt-5-nano` recaps of the registered
+  fixture at `low` effort, through the run-local probe that sends the desktop's request and, for the
+  repair, its exact repair block: 1 of 8 first answers was refused for a sentence without a
+  citation, and 0 of 8 answers to the repair request were. With the 3 of 22 replayed recaps above,
+  about 13% of first answers are refused this way and cost one extra call (about 20 s at `low`); in
+  that sample the repair cleared every one.
+- **What could still happen:** when the repair failed too (the call failed, stopped at its limit, or
+  came back with the point still uncited), the whole recap was lost, though every other point was
+  traceable.
+- **Decision (owner, 2026-10-06): keep the recap.** As for a long section since PR #442: when the
+  repaired answer still has a point without a valid timestamp citation, or the repair cannot replace
+  the first answer, the recap is kept with each uncited point left out (a heading left with nothing
+  under it goes too), and a banner names the section: "The “Discussion” section had a point with no
+  timestamp linking it to the meeting, so it was left out." A section with no cited point left still
+  fails, the first answer is still refused so the model keeps its repair, and action items are
+  judged as before.
+- Branch `fix/lum-0298-keep-recap-without-uncited-point`: six new tests in
+  `assemblyai_gateway_recap.rs` (53 recap tests pass) and seven undo checks, each caught by a test.
+  Capabilities: writing-for-humans for the banner the reader sees; a fresh reviewer agent before
+  merge.
