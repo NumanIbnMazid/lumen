@@ -1,6 +1,6 @@
 # LUM-0316 — The recap prompt stops asking for lines the app refuses
 
-**Status:** In Progress
+**Status:** Deferred
 **Issue:** #489
 **Created:** 2026-10-06
 **Updated:** 2026-10-06
@@ -78,3 +78,23 @@ and measure it on about 20 real gateway recaps first (a few cents); no prompt ch
 refusals drop and quality holds. Capabilities: writing-for-humans for the instruction text the model
 and the reader see; an independent reviewer agent before anything merges; no other skill applies to
 a prompt-text change.
+
+2026-10-06 — Measured, not shipped: two wordings; decision: Deferred.
+
+- **How it was measured.** Real gateway recaps (`gpt-5-nano`, `low` effort, the managed request) of
+  the registered five-voice fixture and the public AMI ES2004a meeting, judged by the desktop's own
+  validation through two ignored measurement tests (one first answer at a time, and the whole repair
+  pipeline), plus a fact check against what each source says. 80 gateway calls in all, a few cents.
+- **Variant 1, "leave out a point no span supports":** answers with an uncited point did not drop
+  (23% to 20%), and real-meeting recaps stated fewer of the meeting's checkable facts (3.5 to 1.4 of
+  5; one came back empty).
+- **Variant 2, "cite the moments a summary line sums up":** uncited points on the real meeting fell
+  from 3 of 6 to 0 of 10 and the short fixture kept its facts, but through the whole pipeline (first
+  answer, the app's repair, the trim) it lost 4 of 10 real-meeting recaps against 3 of 10 today.
+  Neither wording meets the condition the owner set: fewer refused first answers, and quality that
+  holds.
+- **Found instead:** every lost real-meeting recap (7 of 7) had key timestamps pointing past the end
+  of the meeting, which the repair rarely fixes. That is LUM-0317 (#491).
+- **Decision (owner, 2026-10-06): close with the evidence, no prompt change.** Status Deferred.
+  Reconsider if another recap model or template follows a cite-everything rule without losing facts.
+  The two measurement tests move to LUM-0317's branch.
