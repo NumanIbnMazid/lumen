@@ -73,3 +73,19 @@ the saved answers; the full suite and clippy; CI; a native check (driven native 
 first": leave out key moments that point past the meeting instead of losing the recap, built now
 with tests, a review, CI and a native check. Capabilities: writing-for-humans for anything the
 reader sees; a fresh reviewer agent before merge.
+
+2026-10-06 — Built and measured.
+
+- **The change** (branch `fix/lum-0317-keep-recap-without-bad-key-timestamp`): the parser leaves out
+  a key timestamp that is empty, not a number, before the start, or past the captured meeting when
+  its length is known, for every template, and logs only how many went and the meeting's length. The
+  validator's check stays as a documented backstop. In-range entries keep their order, and a recap
+  that only a bogus key timestamp tied to the recording is still refused.
+- **Replay** of the LUM-0316 measurement (40 recaps: today's prompt and a candidate, the registered
+  fixture and the public AMI meeting, with their saved repair answers) through the whole-pipeline
+  measurement test: all 40 are kept, including the 7 that were lost; on the real meeting with
+  today's prompt, 4 of 10 first answers are now stored without a repair call (2 before).
+- **Evidence:** two new tests; 56 recap tests pass; the full suite passes (2119); both clippy forms
+  clean; four undo checks (entries past the meeting kept, an empty label kept, a time before the
+  start kept, an unknown length dropping everything), each caught by a test. The runbook notes that
+  a recap may carry fewer key timestamps.
