@@ -1,10 +1,10 @@
 # LUM-0311 — One person stays one speaker through a real meeting
 
-**Status:** In Progress
+**Status:** Deferred
 **Issue:** #473
 **Created:** 2026-09-30
 **Updated:** 2026-10-06
-**Landed:** commit 91c95d55 (#474), commit 94215686 (#483); parts of the work, the ticket stays open
+**Landed:** commit 91c95d55 (#474), commit 94215686 (#483); parts of the work, the rest deferred
 **Owner:** Numan Ibn Mazid
 **Track:** desktop-quality
 **Priority:** P1
@@ -460,3 +460,23 @@ accuracy or gains wrong names, so it is not shipped and the lab code stays off m
 Found along the way: the 40% rule from #483 counts every window, so noise heard by one window can
 mark a solo line as two voices (2 of 41 and 1 of 43 lines in the noisy look-alike legs). Next, the
 owner's choice: measure the rule counting only the moments every covering window agrees on.
+
+2026-10-06 — Measured, not shipped: the 40% rule counting only agreed moments; and the decision:
+Deferred.
+
+- **The change tried** (in the replay only, not merged): the rule counts a moment as two voices only
+  where every window covering it hears two voices, and as one voice elsewhere. The rule judges
+  voices only at Stop, when every window has been read, so the replay sees what the app would. With
+  it off, the result equals today's on every field.
+- **Result.** It recovers the one look-alike run accepted for #483 (one person enrolled, noisy
+  ElevenLabs rows: 66.1% back to 67.6% right, as with the rule off). But real crosstalk is often
+  heard by only one window, so the rule misses it and phantom groups return on real meetings: 14 of
+  72 replay runs gain wrong names with nobody enrolled, 13 of 54 with one person enrolled and 12 of
+  48 with everyone enrolled (for example whole ES2004a, own turns, one cut: 23 to 28 groups for four
+  people and 40.8% to 42.9% wrong). Today's rule stays.
+- **Decision (owner, 2026-10-06): Deferred.** Every measured way to shrink the remaining fragments
+  (about 9% of the speech on the whole public meetings) makes some replay runs worse while improving
+  the average: hiding small look-alike groups, judging each line by its main voice, and this rule.
+  Reconsider with a new approach, such as a voice model that keeps one person's voice together more
+  reliably across a meeting, or if the owner decides that a better average is worth a few worse
+  runs. LUM-0315 stays open as a separate follow-up.
