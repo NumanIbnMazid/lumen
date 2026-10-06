@@ -250,10 +250,17 @@ jobs:
     runs-on: ubuntu-latest
     if: always()
     steps:
-      - name: Check all jobs passed
+      - name: Check every job ran and passed
+        env:
+          NEEDS: ${{ toJSON(needs) }}
         run: |
-          if [[ "${{ contains(needs.*.result, 'failure') }}" == "true" ]]; then
-            echo "One or more CI jobs failed."
+          # LUM-0314: only "success" counts as passed. A cancelled or skipped job
+          # never ran, and this summary used to turn green over it (PR #480, during
+          # GitHub's Actions outage, had six of eleven jobs cancelled).
+          not_passed=$(jq -r 'to_entries[] | select(.value.result != "success") | "\(.key): \(.value.result)"' <<<"$NEEDS")
+          if [[ -n "$not_passed" ]]; then
+            echo "These CI jobs did not pass:"
+            echo "$not_passed"
             exit 1
           fi
           echo "All CI jobs passed."
