@@ -174,3 +174,222 @@ fn a_dissolved_kept_group_leaves_no_gap_in_the_group_numbers() {
     assert_eq!(groups, [0, 1].into_iter().collect());
     assert!(verdicts[10..].iter().all(|v| v.cluster == Some(1)));
 }
+
+#[test]
+fn a_kept_crosstalk_group_gives_up_the_name_alone_whichever_line_comes_first() {
+    // The same meeting with the crosstalk line first in every pair: the rule must not depend on
+    // which of the two groups the overlap check meets first.
+    let (library, others) = six_people();
+    let x = against_five(&axis(0), &others, 0.18 + 4.0 * 0.0927, 10);
+    let y = against_five(&axis(0), &others, 0.18 + 4.0 * 0.0927, 11);
+    let (rows, observed, voices) = overlapping(&y, &x, MIXED, SOLO);
+    let verdicts = decide(&rows, &observed, &voices, &library);
+    let own: Vec<&RowVerdict> = verdicts.iter().skip(1).step_by(2).collect();
+    assert!(own
+        .iter()
+        .all(|v| v.speaker.as_deref() == Some("profile-p") && v.cluster == own[0].cluster));
+    assert!(verdicts
+        .iter()
+        .step_by(2)
+        .all(|v| v.speaker.is_none() && v.cluster.is_none() && v.reason == Reason::Ambiguous));
+}
+
+#[test]
+fn a_kept_group_holding_a_line_a_reader_decided_is_left_alone() {
+    // A line the reader corrected folds into the group it sounds like. Dissolving that group
+    // would take the correction's group away, so the group stays (unnamed), and the corrected
+    // line keeps the reader's speaker and its reason.
+    let (library, others) = six_people();
+    let x = against_five(&axis(0), &others, 0.18 + 4.0 * 0.0927, 10);
+    let y = against_five(&axis(0), &others, 0.18 + 4.0 * 0.0927, 11);
+    let (mut rows, mut observed, mut voices) = overlapping(&x, &y, SOLO, MIXED);
+    let index = rows.len();
+    rows.push(AttributionRow {
+        id: format!("row-{index}"),
+        start_ms: 40_000,
+        end_ms: 43_000,
+        locked_speaker: Some("reader-choice".into()),
+    });
+    observed.push(Observed {
+        index,
+        embedding: y.clone(),
+        voiced: 48_000,
+    });
+    voices.push(SOLO);
+    let verdicts = decide(&rows, &observed, &voices, &library);
+    let locked = &verdicts[index];
+    assert_eq!(locked.reason, Reason::Locked);
+    assert_eq!(locked.speaker.as_deref(), Some("reader-choice"));
+    assert!(
+        locked.cluster.is_some(),
+        "the correction folded into the kept group"
+    );
+    let crosstalk: Vec<&RowVerdict> = verdicts[..index].iter().skip(1).step_by(2).collect();
+    assert!(crosstalk
+        .iter()
+        .all(|v| v.cluster == locked.cluster && v.speaker.is_none()));
+    assert!(verdicts[..index]
+        .iter()
+        .step_by(2)
+        .all(|v| v.speaker.as_deref() == Some("profile-p")));
+}
+
+#[test]
+fn a_refused_group_is_renumbered_with_the_rest() {
+    // A short line in the stranger's voice overlaps the stranger's own line, so it cannot join
+    // that group: the group is recorded as refused. With the kept group dissolved, the stranger's
+    // group is renumbered from 2 to 1, and the refusal must follow it.
+    let (library, others) = six_people();
+    let x = against_five(&axis(0), &others, 0.18 + 4.0 * 0.0927, 10);
+    let y = against_five(&axis(0), &others, 0.18 + 4.0 * 0.0927, 11);
+    let (mut rows, mut observed, mut voices) = overlapping(&x, &y, SOLO, MIXED);
+    let stranger = axis(40);
+    let mut push = |start_ms: i64, end_ms: i64, voiced: usize| {
+        let index = rows.len();
+        rows.push(AttributionRow {
+            id: format!("row-{index}"),
+            start_ms,
+            end_ms,
+            locked_speaker: None,
+        });
+        observed.push(Observed {
+            index,
+            embedding: stranger.clone(),
+            voiced,
+        });
+        voices.push(SOLO);
+        index
+    };
+    for i in 0..3 {
+        let t = 40_000 + i as i64 * 4_000;
+        push(t, t + 3_000, 48_000);
+    }
+    let short = push(41_000, 42_000, 16_000);
+    let verdicts = decide(&rows, &observed, &voices, &library);
+    assert!(verdicts[10..13].iter().all(|v| v.cluster == Some(1)));
+    assert_eq!(verdicts[short].cluster, None);
+    assert_eq!(verdicts[short].refused_clusters, vec![1]);
+}
+
+#[test]
+fn a_group_dissolved_when_groups_form_does_not_shift_which_group_was_kept() {
+    // A crosstalk group nobody enrolled resembles comes first and is dissolved when groups form,
+    // so the kept group's number moves down by one; the kept mark must move with it.
+    let (library, others) = six_people();
+    let x = against_five(&axis(0), &others, 0.18 + 4.0 * 0.0927, 10);
+    let y = against_five(&axis(0), &others, 0.18 + 4.0 * 0.0927, 11);
+    let z = axis(50);
+    let (mut rows, mut observed, mut voices) = (Vec::new(), Vec::new(), Vec::new());
+    for i in 0..3 {
+        let index = rows.len();
+        let t = i as i64 * 4_000;
+        rows.push(AttributionRow {
+            id: format!("row-{index}"),
+            start_ms: t,
+            end_ms: t + 3_000,
+            locked_speaker: None,
+        });
+        observed.push(Observed {
+            index,
+            embedding: z.clone(),
+            voiced: 48_000,
+        });
+        voices.push(MIXED);
+    }
+    let (later_rows, later_observed, later_voices) = overlapping(&x, &y, SOLO, MIXED);
+    let offset = rows.len();
+    for (mut r, mut o) in later_rows.into_iter().zip(later_observed) {
+        r.id = format!("row-{}", o.index + offset);
+        r.start_ms += 20_000;
+        r.end_ms += 20_000;
+        o.index += offset;
+        rows.push(r);
+        observed.push(o);
+    }
+    voices.extend(later_voices);
+    let verdicts = decide(&rows, &observed, &voices, &library);
+    assert!(verdicts[..3].iter().all(|v| v.cluster.is_none()));
+    assert!(verdicts[3..]
+        .iter()
+        .step_by(2)
+        .all(|v| v.speaker.as_deref() == Some("profile-p")));
+    assert!(verdicts[4..]
+        .iter()
+        .step_by(2)
+        .all(|v| v.speaker.is_none() && v.cluster.is_none()));
+}
+
+#[test]
+fn a_saved_meeting_does_not_hand_a_dissolved_line_the_person_its_group_gave_up() {
+    // Every line was saved under P. The re-derivation keeps P on P's own lines, and the crosstalk
+    // lines carry the name their group gave up, so the planner moves them off P instead of
+    // leaving them under the person the pass refused them.
+    use crate::db::TranscriptSegmentRow;
+    use crate::speaker_rederivation::{
+        plan_rederivation, row_replay::project_verdicts, ReplayRequest,
+    };
+    let (library, others) = six_people();
+    let x = against_five(&axis(0), &others, 0.18 + 4.0 * 0.0927, 10);
+    let y = against_five(&axis(0), &others, 0.18 + 4.0 * 0.0927, 11);
+    let (rows, observed, voices) = overlapping(&x, &y, SOLO, MIXED);
+    let stored: Vec<TranscriptSegmentRow> = rows
+        .iter()
+        .enumerate()
+        .map(|(i, row)| TranscriptSegmentRow {
+            id: row.id.clone(),
+            meeting_id: "synthetic-planner".into(),
+            start_ms: row.start_ms,
+            end_ms: row.end_ms,
+            text: "line".into(),
+            language: None,
+            confidence: None,
+            speaker_id: Some("speaker-p".into()),
+            turn_key: Some(format!("turn-{:032x}", i + 1)),
+            presentation: None,
+            speaker_updated_at: None,
+            speaker_update_reason: None,
+            created_at: 0,
+        })
+        .collect();
+    let speakers = vec![crate::db::SpeakerRow {
+        id: "speaker-p".into(),
+        meeting_id: "synthetic-planner".into(),
+        label: "S1".into(),
+        name: Some("Synthetic P".into()),
+        voice_profile_id: Some("profile-p".into()),
+        match_source: "acoustic".into(),
+        created_at: 0,
+        updated_at: None,
+    }];
+    let request = ReplayRequest {
+        meeting_id: "synthetic-planner",
+        audio_path: std::path::PathBuf::new(),
+        finals: &stored,
+        profile_embeddings: library.clone(),
+        profile_negatives: Vec::new(),
+        profile_names: library
+            .iter()
+            .map(|(id, _)| (id.clone(), format!("Synthetic {id}")))
+            .collect(),
+    };
+    let verdicts = decide(&rows, &observed, &voices, &library);
+    assert!(verdicts
+        .iter()
+        .skip(1)
+        .step_by(2)
+        .all(|v| v.rejected_profile_ids.iter().any(|p| p == "profile-p")));
+    let replay = project_verdicts(&request, &rows, &verdicts);
+    let plan = plan_rederivation(&stored, &replay, &speakers);
+    for (i, row) in rows.iter().enumerate() {
+        let rewritten = plan.rewrites.iter().find(|r| r.segment_id == row.id);
+        if i % 2 == 0 {
+            assert!(
+                rewritten.is_none_or(|r| r.speaker_id.as_deref() == Some("speaker-p")),
+                "P's own line keeps P"
+            );
+        } else {
+            let r = rewritten.expect("a dissolved crosstalk line must leave P");
+            assert_ne!(r.speaker_id.as_deref(), Some("speaker-p"));
+        }
+    }
+}
