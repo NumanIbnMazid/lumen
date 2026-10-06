@@ -435,7 +435,8 @@ pub struct Opts {
     /// The two-voice rule (LUM-0311). A row counts as two voices when at least this share of
     /// the speech heard in it was two people talking at once ([`VoiceCounts::reaches`]). Such
     /// rows cannot make a speaker by themselves: a founded group made only of them is
-    /// dissolved, and they take no part in corroboration. They still join a founded group that
+    /// dissolved, unless the voice library decisively names it, and they take no part in
+    /// corroboration. They still join a founded group that
     /// also holds a one-voice row, and can be recognised into an existing speaker. `None` turns
     /// the rule off. The live engine applies it only in its final pass.
     pub two_voice_bar: Option<f32>,
@@ -1269,16 +1270,40 @@ fn attribute_observed_rows_cancellable(
     // people rarely is decisively, and a person's own long lines fell to unnamed. Only a
     // group made of them alone is dissolved; its rows go on to be recognised, like rows too
     // short to found.
-    let mut one_voice = vec![false; cluster_count];
+    //
+    // Nor is a group the voice library decisively names, by the test the naming step
+    // applies to a cluster ([`decisive_profile`]): that is an enrolled person, not a
+    // phantom "Speaker N". Dissolved, its lines lost the person's name — with one speaker
+    // enrolled, four AMI cuts and one look-alike leg lost 1.3–1.8 points of accuracy.
+    let mut stays = vec![false; cluster_count];
+    let mut founded_voice: Vec<Vec<f32>> = vec![Vec::new(); cluster_count];
     for (slot, &k) in founder_set.iter().enumerate() {
+        let c = founder_labels[slot];
         if !two_voices(k) {
-            one_voice[founder_labels[slot]] = true;
+            stays[c] = true;
+        } else if !library.is_empty() {
+            let w = observed[k].voiced as f32;
+            let acc = &mut founded_voice[c];
+            if acc.is_empty() {
+                *acc = vec![0.0; observed[k].embedding.len()];
+            }
+            for (a, x) in acc.iter_mut().zip(observed[k].embedding.iter()) {
+                *a += x * w;
+            }
         }
+    }
+    for c in 0..cluster_count {
+        if stays[c] || founded_voice[c].is_empty() {
+            continue;
+        }
+        work.spend(library.len())?;
+        normalise(&mut founded_voice[c]);
+        stays[c] = decisive_profile(&founded_voice[c], library, opts).is_some();
     }
     let mut kept = vec![None; cluster_count];
     cluster_count = 0;
-    for (c, alone) in one_voice.iter().enumerate() {
-        if *alone {
+    for (c, stays) in stays.iter().enumerate() {
+        if *stays {
             kept[c] = Some(cluster_count);
             cluster_count += 1;
         }

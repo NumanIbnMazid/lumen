@@ -34,6 +34,16 @@ const MIXED: VoiceCounts = VoiceCounts {
 
 /// One row per voice, in time order, each a second after the last ends.
 fn decide(rows: &[(Vec<f32>, usize)], voices: &[VoiceCounts], bar: Option<f32>) -> Vec<RowVerdict> {
+    decide_with(rows, voices, bar, &[])
+}
+
+/// [`decide`] with an enrolled library.
+fn decide_with(
+    rows: &[(Vec<f32>, usize)],
+    voices: &[VoiceCounts],
+    bar: Option<f32>,
+    library: &[LibraryProfile],
+) -> Vec<RowVerdict> {
     let attribution_rows: Vec<AttributionRow> = (0..rows.len())
         .map(|i| AttributionRow {
             id: format!("row-{i}"),
@@ -55,7 +65,7 @@ fn decide(rows: &[(Vec<f32>, usize)], voices: &[VoiceCounts], bar: Option<f32>) 
         two_voice_bar: bar,
         ..Opts::default()
     };
-    attribute_observed_rows_with_evidence(&attribution_rows, &[], opts, &observed, &[], voices)
+    attribute_observed_rows_with_evidence(&attribution_rows, library, opts, &observed, &[], voices)
 }
 
 fn a() -> Vec<f32> {
@@ -92,6 +102,21 @@ fn a_group_made_only_of_two_voice_rows_is_no_speaker() {
     assert!(on[..3]
         .iter()
         .all(|v| v.cluster == on[0].cluster && v.cluster.is_some()));
+}
+
+#[test]
+fn a_group_the_library_decisively_names_is_kept() {
+    // An enrolled person is no phantom: with one speaker enrolled, dissolving such groups
+    // took the person's name away from their lines on the replay legs.
+    let c = voice(&[(2, 1.0)]);
+    let rows = after_a((c.clone(), LONG));
+    let voices = [SOLO, SOLO, SOLO, MIXED];
+    let named = decide_with(&rows, &voices, Some(0.5), &[("pc".to_string(), c)]);
+    // Kept, it is a founder; dissolved, the library could still vouch for the lone line,
+    // which is closed when the person already has a group, as in a real meeting.
+    assert_eq!(named[3].reason, Reason::Founded);
+    assert_ne!(named[3].cluster, named[0].cluster);
+    assert_eq!(decide(&rows, &voices, Some(0.5))[3].cluster, None);
 }
 
 #[test]
