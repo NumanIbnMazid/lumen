@@ -1597,6 +1597,8 @@ fn validate_builtin_recap_output(
                 .to_string(),
         );
     }
+    // LUM-0317: unreachable while the parser leaves such entries out; kept as a backstop so that
+    // weakening that filter cannot silently store an entry nobody could follow if it were shown.
     if let Some(max_s) = source_max_s {
         if out.key_timestamps.iter().any(|(label, time_s)| {
             label.trim().is_empty() || *time_s < 0.0 || *time_s > max_s as f64
@@ -1819,10 +1821,32 @@ fn parse_recap_json_response_with_contract_and_source(
         })
         .collect();
 
+    // LUM-0317: key timestamps are saved with the recap but not shown anywhere yet (the Recap tab
+    // reads them only to tell an empty recap). An entry that is empty, before the start or past the
+    // captured meeting used to refuse the whole recap: a paid repair call of about 20 s that often
+    // did not fix it, and on a real meeting whole recaps lost. Leave such an entry out instead,
+    // whatever the template; revisit if key timestamps are ever displayed. A time that is not a
+    // number never gets here: it fails the whole answer as malformed.
+    let before = key_timestamps.len();
     let key_timestamps_mapped: Vec<(String, f64)> = key_timestamps
         .into_iter()
+        .filter(|t| {
+            !t.label.trim().is_empty()
+                && t.time_s >= 0.0
+                && source_max_s.is_none_or(|max_s| t.time_s <= max_s as f64)
+        })
         .map(|t| (t.label, t.time_s))
         .collect();
+    if key_timestamps_mapped.len() < before {
+        log::warn!(
+            "Recap auto-repair: left out {} key timestamp(s) that were empty or outside the \
+             captured meeting{}",
+            before - key_timestamps_mapped.len(),
+            source_max_s
+                .map(|max_s| format!(" ({max_s} s)"))
+                .unwrap_or_default()
+        );
+    }
 
     let mut out = GatewayRecapOut {
         title,
@@ -2649,6 +2673,359 @@ mod tests {
         );
         let notice = recap.degradation_notice.expect("banner");
         assert!(!notice.contains("ran past its length"), "{notice}");
+    }
+
+    /// LUM-0316 measurement: judges saved model answers (`LUMEN_RECAP_JUDGE_DIR`: each `<name>.txt`
+    /// holds one raw JSON first answer; `.repair.txt` and `.instruction.txt` files are skipped) the
+    /// way the desktop judges a first answer for the smart recap template,
+    /// with `LUMEN_RECAP_JUDGE_MAX_S` as the meeting's length in seconds. Prints one line per
+    /// answer: passed, or refused with the class of the first rule it broke — and, since that
+    /// first fault can hide a later one, every section point and action item without evidence.
+    #[test]
+    #[ignore = "measurement: needs saved gateway answers"]
+    fn judge_saved_recap_answers() {
+        let dir = std::env::var("LUMEN_RECAP_JUDGE_DIR").expect("LUMEN_RECAP_JUDGE_DIR");
+        let max_s: u64 = std::env::var("LUMEN_RECAP_JUDGE_MAX_S")
+            .expect("LUMEN_RECAP_JUDGE_MAX_S")
+            .parse()
+            .expect("LUMEN_RECAP_JUDGE_MAX_S is whole seconds");
+        let contract = crate::ipc::recap_summary::builtin_template_section_contract("smart_recap")
+            .expect("the smart recap contract");
+        let source = RecapSourceContext {
+            all_speakers_unidentified: false,
+            source_word_count: MIN_SUBSTANTIVE_RECAP_SOURCE_WORDS * 10,
+        };
+        let mut answers: Vec<_> = std::fs::read_dir(&dir)
+            .expect("judge dir")
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| {
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                path.is_file()
+                    && name.ends_with(".txt")
+                    && !name.ends_with(".repair.txt")
+                    && !name.ends_with(".instruction.txt")
+            })
+            .collect();
+        answers.sort();
+        let (mut refused, mut uncited_answers) = (0usize, 0usize);
+        for path in &answers {
+            let raw = std::fs::read_to_string(path).expect("answer");
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            let verdict = match parse_recap_json_response_with_contract_and_source(
+                &raw,
+                Some(&contract),
+                Some(max_s),
+                source,
+                LocalFaultPolicy::Reject,
+            ) {
+                Ok(_) => "passed".to_string(),
+                Err(error) => {
+                    refused += 1;
+                    format!("refused ({})", recap_validation_class(&error).as_str())
+                }
+            };
+            let Ok(payload) =
+                super::parse_summary_json_payload(super::strip_json_fence(&raw).trim())
+            else {
+                println!("JUDGE {name}: {verdict}; does not parse");
+                continue;
+            };
+            let mut uncited_points = Vec::new();
+            for section in &payload.sections {
+                let lines: Vec<&str> = section.content.lines().collect();
+                let missing = recap_section_units(&lines)
+                    .into_iter()
+                    .filter(|range| !super::unit_has_evidence(&lines, range.clone(), Some(max_s)))
+                    .count();
+                if missing > 0 {
+                    uncited_points.push(format!("{} x{missing}", section.title));
+                }
+            }
+            let uncited_actions = payload
+                .action_items
+                .iter()
+                .filter(|item| {
+                    !super::safe_empty_evidence_statement(item)
+                        && !super::unit_ends_with_recap_citation(item, Some(max_s))
+                })
+                .count();
+            if !uncited_points.is_empty() || uncited_actions > 0 {
+                uncited_answers += 1;
+            }
+            println!(
+                "JUDGE {name}: {verdict}; uncited points: [{}]; uncited action items: {uncited_actions}",
+                uncited_points.join(", ")
+            );
+        }
+        println!(
+            "JUDGE total: {} answers, {refused} refused, {uncited_answers} with an uncited point or action item",
+            answers.len()
+        );
+    }
+
+    /// LUM-0316 measurement: the whole pipeline on saved answers. For each first answer
+    /// `<name>.txt` in `LUMEN_RECAP_JUDGE_DIR` it runs the desktop's one-repair flow with the
+    /// saved repair answer `<name>.repair.txt`. When that answer is missing, it writes the
+    /// instruction the desktop would send to `<name>.instruction.txt`, for a probe call to answer.
+    /// Otherwise it writes the recap that would be stored to `<name>.stored.json`, or says it was
+    /// lost.
+    #[test]
+    #[ignore = "measurement: needs saved gateway answers"]
+    fn judge_saved_recap_pipeline() {
+        let dir = std::path::PathBuf::from(
+            std::env::var("LUMEN_RECAP_JUDGE_DIR").expect("LUMEN_RECAP_JUDGE_DIR"),
+        );
+        let max_s: u64 = std::env::var("LUMEN_RECAP_JUDGE_MAX_S")
+            .expect("LUMEN_RECAP_JUDGE_MAX_S")
+            .parse()
+            .expect("LUMEN_RECAP_JUDGE_MAX_S is whole seconds");
+        let contract = crate::ipc::recap_summary::builtin_template_section_contract("smart_recap")
+            .expect("the smart recap contract");
+        let source = RecapSourceContext {
+            all_speakers_unidentified: false,
+            source_word_count: MIN_SUBSTANTIVE_RECAP_SOURCE_WORDS * 10,
+        };
+        let mut firsts: Vec<_> = std::fs::read_dir(&dir)
+            .expect("judge dir")
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| {
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                name.ends_with(".txt")
+                    && !name.ends_with(".repair.txt")
+                    && !name.ends_with(".instruction.txt")
+            })
+            .collect();
+        firsts.sort();
+        let (mut stored, mut lost, mut pending) = (0usize, 0usize, 0usize);
+        for first in &firsts {
+            let stem = first
+                .file_stem()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+            let raw = std::fs::read_to_string(first).expect("first answer");
+            let repair_path = dir.join(format!("{stem}.repair.txt"));
+            let mut asked: Option<String> = None;
+            let result = parse_recap_json_with_single_repair(
+                raw,
+                Some(&contract),
+                Some(max_s),
+                source,
+                |instruction| {
+                    asked = Some(instruction.to_string());
+                    std::fs::read_to_string(&repair_path)
+                        .map_err(|_| "no saved repair answer".to_string())
+                },
+            );
+            if let (Some(instruction), false) = (&asked, repair_path.exists()) {
+                pending += 1;
+                std::fs::write(dir.join(format!("{stem}.instruction.txt")), instruction)
+                    .expect("instruction");
+                println!("PIPE {stem}: needs its repair answer");
+                continue;
+            }
+            // The flow stores the repair when it passes the second check, else the first answer
+            // kept and trimmed in place; say which.
+            let repair_passes = asked.is_some()
+                && std::fs::read_to_string(&repair_path).is_ok_and(|repair| {
+                    parse_recap_json_response_with_contract_and_source(
+                        &repair,
+                        Some(&contract),
+                        Some(max_s),
+                        source,
+                        LocalFaultPolicy::Degrade,
+                    )
+                    .is_ok()
+                });
+            let path = match (asked.is_some(), repair_passes) {
+                (false, _) => "first answer",
+                (true, true) => "repair answer",
+                (true, false) => "first answer kept after the repair",
+            };
+            match result {
+                Ok(out) => {
+                    stored += 1;
+                    let recap = serde_json::json!({
+                        "sections": out
+                            .sections
+                            .iter()
+                            .map(|section| serde_json::json!({
+                                "title": section.title,
+                                "content": section.content,
+                            }))
+                            .collect::<Vec<_>>(),
+                        "action_items": out.action_items,
+                        "key_timestamps": out.key_timestamps,
+                        "notice": out.degradation_notice,
+                    });
+                    std::fs::write(dir.join(format!("{stem}.stored.json")), recap.to_string())
+                        .expect("stored recap");
+                    println!(
+                        "PIPE {stem}: stored ({path}){}",
+                        out.degradation_notice
+                            .as_deref()
+                            .map(|notice| format!("; banner: {notice}"))
+                            .unwrap_or_default()
+                    );
+                }
+                Err(error) => {
+                    lost += 1;
+                    let when = if asked.is_some() {
+                        "after the repair"
+                    } else {
+                        "on the first answer"
+                    };
+                    println!("PIPE {stem}: lost {when}: {error}");
+                }
+            }
+        }
+        println!(
+            "PIPE total: {} first answers, {stored} stored, {lost} lost, {pending} awaiting a repair answer",
+            firsts.len()
+        );
+    }
+
+    #[test]
+    fn a_key_timestamp_outside_the_meeting_is_left_out_not_the_recap() {
+        let raw = serde_json::json!({
+            "title": "Review",
+            "sections": [{"title": "Decisions", "content": "- Ship Tuesday. [00:12]"}],
+            "action_items": [],
+            "key_timestamps": [
+                {"label": "Kickoff", "time_s": 0},
+                {"label": "Decision", "time_s": 12},
+                {"label": "Past the end", "time_s": 1410},
+                {"label": "  ", "time_s": 20},
+                {"label": "Before the start", "time_s": -3},
+                {"label": "Close", "time_s": 60}
+            ]
+        })
+        .to_string();
+        let recap = parse_recap_json_with_single_repair(
+            raw.clone(),
+            Some(&decisions_contract(40)),
+            Some(60),
+            RecapSourceContext::default(),
+            |_| panic!("a bad key timestamp needs no repair call"),
+        )
+        .expect("the recap is kept");
+        assert_eq!(
+            recap.key_timestamps,
+            vec![
+                ("Kickoff".to_string(), 0.0),
+                ("Decision".to_string(), 12.0),
+                ("Close".to_string(), 60.0),
+            ]
+        );
+        // With no known meeting length only what can never be followed goes.
+        let unknown_length = parse_recap_json_response_with_contract(&raw, None, None)
+            .expect("parses without a contract");
+        assert_eq!(
+            unknown_length.key_timestamps,
+            vec![
+                ("Kickoff".to_string(), 0.0),
+                ("Decision".to_string(), 12.0),
+                ("Past the end".to_string(), 1410.0),
+                ("Close".to_string(), 60.0),
+            ]
+        );
+    }
+
+    fn long_first_answer_with(key_timestamps: serde_json::Value) -> String {
+        serde_json::json!({
+            "title": "Review",
+            "sections": [{
+                "title": "Decisions",
+                "content": "- Ship Tuesday after the review. [00:12]\n- Mina owns the QA plan. [00:20]"
+            }],
+            "action_items": [],
+            "key_timestamps": key_timestamps
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn a_repair_with_a_key_timestamp_past_the_meeting_is_stored_without_it() {
+        // Refused for its length, the first answer gets its repair; the repair is valid but for one
+        // key timestamp past the meeting, which goes on the second check.
+        let first = long_first_answer_with(serde_json::json!([]));
+        let repair = serde_json::json!({
+            "title": "Review",
+            "sections": [{"title": "Decisions", "content": "- Ship Tuesday. [00:12]"}],
+            "action_items": [],
+            "key_timestamps": [
+                {"label": "Decision", "time_s": 12},
+                {"label": "Past the end", "time_s": 90}
+            ]
+        })
+        .to_string();
+        let recap = parse_recap_json_with_single_repair(
+            first,
+            Some(&decisions_contract(6)),
+            Some(60),
+            RecapSourceContext::default(),
+            |_| Ok(repair.clone()),
+        )
+        .expect("the repair is stored");
+        assert_eq!(recap.sections[0].content, "- Ship Tuesday. [00:12]");
+        assert_eq!(recap.key_timestamps, vec![("Decision".to_string(), 12.0)]);
+    }
+
+    #[test]
+    fn a_kept_first_answer_loses_its_key_timestamp_past_the_meeting() {
+        // When the repair cannot replace the first answer, the first answer is kept and trimmed,
+        // and its key timestamp past the meeting goes on that second check too.
+        let first = long_first_answer_with(serde_json::json!([
+            {"label": "Decision", "time_s": 12},
+            {"label": "Past the end", "time_s": 90}
+        ]));
+        for repair in [
+            Err("llm gateway timed out after 120s".to_string()),
+            Ok(r#"{"title":"Review","sections":[]}"#.to_string()),
+        ] {
+            let recap = parse_recap_json_with_single_repair(
+                first.clone(),
+                Some(&decisions_contract(6)),
+                Some(60),
+                RecapSourceContext::default(),
+                |_| repair.clone(),
+            )
+            .expect("the first answer is kept");
+            assert_eq!(
+                recap.sections[0].content,
+                "- Ship Tuesday after the review. [00:12]"
+            );
+            assert_eq!(recap.key_timestamps, vec![("Decision".to_string(), 12.0)]);
+            assert!(recap
+                .degradation_notice
+                .is_some_and(|notice| notice.contains("ran past its length")));
+        }
+    }
+
+    #[test]
+    fn a_key_timestamp_outside_the_meeting_does_not_tie_a_recap_to_it() {
+        let substantive = RecapSourceContext {
+            all_speakers_unidentified: false,
+            source_word_count: MIN_SUBSTANTIVE_RECAP_SOURCE_WORDS,
+        };
+        let raw = serde_json::json!({
+            "title": "Review",
+            "sections": [{"title": "Notes", "content": "The team reviewed the delivery plan in detail."}],
+            "action_items": [],
+            "key_timestamps": [{"label": "Past the end", "time_s": 1410}]
+        })
+        .to_string();
+        let error = parse_recap_json_response_with_contract_and_source(
+            &raw,
+            None,
+            Some(60),
+            substantive,
+            LocalFaultPolicy::Reject,
+        )
+        .expect_err("nothing left ties this recap to the recording");
+        assert!(error.contains("no supported content anchor"), "{error}");
     }
 
     #[test]
