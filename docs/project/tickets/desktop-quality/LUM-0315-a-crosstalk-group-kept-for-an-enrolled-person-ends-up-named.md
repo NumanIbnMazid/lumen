@@ -1,6 +1,6 @@
 # LUM-0315 — A crosstalk group kept for an enrolled person ends up named
 
-**Status:** Todo
+**Status:** In Progress
 **Issue:** #484
 **Created:** 2026-10-06
 **Updated:** 2026-10-06
@@ -89,3 +89,22 @@ independent review before merge.
 exemption"), as the follow-up the second independent review of PR #483 pointed to. Capabilities:
 the replay bench with enrolled libraries and run-local diagnostics; an independent reviewer before
 any merge.
+
+2026-10-06 — Started: diagnosed and built.
+
+- **Diagnosis** (per-group diagnostics on the library bench, run-local, never committed; one cut per
+  leg and every cut, rule at its default): with everyone enrolled, 30 groups were kept for the
+  library: 4 ended named, 6 were refused for fitting the person far worse than their own group, and
+  20 lost the name in the overlap rule. With one person enrolled, 25 were kept: 7 named, 4 refused
+  for the share, 14 lost to the overlap rule. In almost every overlap conflict the other group was
+  the person's own main group, holding 100-390 s, and it lost the name too: two groups heard at the
+  same moment that both fit one person lose the name together, and a crosstalk group overlaps the
+  person it resembles by nature. That is the "far more speech than they hold" in the problem above.
+- **The change** (branch `fix/lum-0315-kept-groups-end-named`): a group kept only because the
+  library approved it gives up a contested name alone when the other group is an ordinary one (two
+  kept groups, or two ordinary groups, still both lose it); and a kept group that ends without the
+  name is dissolved after naming (its rows left unowned, open to neighbour fill; a group holding a
+  row a reader decided is left alone), with no gap left in the group numbers. Nobody enrolled: no
+  group is kept this way, so nothing changes. Tests in
+  `apps/desktop/src-tauri/src/speaker_engine/row_attribution/kept_group_tests.rs`; four undo checks,
+  each caught.
