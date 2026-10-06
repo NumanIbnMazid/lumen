@@ -3,13 +3,13 @@
 **Status:** In Progress
 **Issue:** #473
 **Created:** 2026-09-30
-**Updated:** 2026-10-05
+**Updated:** 2026-10-06
 **Landed:** commit 91c95d55 (#474; part of the work, the ticket stays open)
 **Owner:** Numan Ibn Mazid
 **Track:** desktop-quality
 **Priority:** P1
 **Type:** bug
-**Related:** LUM-0103, LUM-0292, LUM-0133, LUM-0303, LUM-0305
+**Related:** LUM-0103, LUM-0292, LUM-0133, LUM-0284, LUM-0303, LUM-0305
 
 ## Problem
 
@@ -288,3 +288,136 @@ Plan, in order:
 Capabilities, re-checked at the resume: the replay bench and run-local tools for the measurement;
 the plain-language writing skill for owner-facing text; the independent reviewer (a separate agent
 in the reviewer role) before any merge; no paid vendor sessions.
+
+2026-10-06 — Lines where two people talk at once: built, measured in three forms, accepted for
+review.
+
+The offline check passed first, with no change to the app. The segmentation model's marks for
+overlapping voices, read over the same ten-second windows the live passes already read, pick out
+the fragment lines. On the three whole meetings, 45% of the speech in extra groups is in lines at
+least 30% two voices, against 11% in people's main groups; at 50%, 34% against 3%. Judged from each
+line's own audio instead, the noisy look-alike legs read as two voices for 37–80% of their speech,
+so the rule uses the windows.
+
+Three forms, each measured on every replay leg (72 runs):
+
+1. Keep such lines out of founding altogether: fails at 0.3, at 0.5 and at Stop only. A person's
+   own long lines heard as partly two voices could then only be recognised, which a line
+   resembling two people rarely is decisively; 3–6 such lines per whole meeting (25–40 s) fell to
+   Unknown and accuracy dropped.
+2. Let them take part in founding and dissolve only a group made of them alone, in every pass: no
+   run loses accuracy, but a new voice waited longer on the noisy look-alike legs (3.2 s → 4.7 s on
+   average at 0.3; a live pass judges the newest lines from a window cut at the last 5-second
+   step), and lines changed speaker more often while the meeting ran.
+3. The same at Stop only, with such lines kept out of corroboration. This is the shipped form, at
+   0.4 (`TWO_VOICE_BAR`). No run loses accuracy, and nothing changes while a meeting runs: new-voice
+   wait, name latency and lines never named are identical on every run. After Stop, on the whole
+   meetings (each speaker's own turns; lines as managed Soniox stamps them):
+
+   | Measure (average per run) | Before | After |
+   | --- | --- | --- |
+   | Speech under the right person | 56.4%; 64.8% | 57.2%; 65.1% |
+   | Wrong speech | 36.0%; 27.0% | 29.3%; 25.6% |
+   | Speech shown as Unknown speaker | 7.6%; 8.2% | 13.5%; 9.3% |
+   | Groups per meeting (four people) | 28.2; 19.8 | 19.4; 17.4 |
+   | Name changes per meeting (the extra ones at Stop) | 271; 112 | 318; 121 |
+
+   AMI two minutes on four services: accuracy unchanged, wrong 24.4% → 23.0%, groups 7.17 → 6.67,
+   name changes 16.9 → 19.0. The look-alike legs, the composed meetings and the LibriSpeech shapes
+   are unchanged. At 0.3 and at 0.5 one whole meeting (ES2002a, own turns, one cut) lost 0.1 and
+   0.3 points of accuracy.
+
+The exception, accepted by the owner on 2026-10-06 ("Accept, take to review"): one AMI Speechmatics
+cut (line edges moved by up to 100 ms, seed 1) gains 0.6 points of wrong names, about 0.7 s. Short
+one-voice lines once recognised into the dissolved group corroborate with three short lines of
+another person into a mixed group. A first version also let the dissolved group's own two-voice
+lines gather again in corroboration (0.9 points); keeping them out of corroboration fixed that.
+
+Criterion 2 is therefore not fully met: groups fall everywhere, but name changes rise (all at Stop)
+and the one cut above gains wrong names.
+
+The saved pass applies the rule too. A saved meeting attributed again with the speaker models
+(the whole ES2004a meeting, each speaker's own turns): groups 32 → 22, unnamed lines 31 → 53.
+
+How it works: one run of the segmentation model per window now gives both the turns that keep two
+lines apart and each frame's voice count (`ContextReading`); each line carries its one-voice and
+two-voice speech (`VoiceCounts`); founding dissolves a group with no one-voice founder; such lines
+take no part in corroboration; the live attributor passes the rule to its final pass only. The
+replay harness now reads those windows on the live runtime's timing (finals identical on all 72
+runs; one run's live numbers moved slightly).
+
+Tests: row-attribution cases (a group of two-voice lines alone is no speaker; a two-voice line
+joins its person through founding; corroboration takes none; a two-voice line may join a group
+others corroborate; a dissolved group does not gather again around another line; no gap in group
+numbers; the default; the share), voice counting per window, the runtime's per-unit counts, the
+final-pass-only rule, a final pass over a meeting longer than the window, and a model-backed check
+of the saved pass. Undo checks: 17 for the rule (16 caught by the unit tests; the saved pass's
+wiring caught by the model-backed check). Capabilities: the replay bench and run-local tools; the
+plain-language writing skill for owner-facing text; an independent reviewer (a separate agent)
+and a native app check before merge.
+
+2026-10-06 — Two independent reviews, and the rule with a voice library.
+
+The first independent review (a separate agent, the reviewer role) approved with nits and found no
+defect in the code. Its medium finding was a gap in the evidence: every replay ran with nobody
+enrolled. Measured with a voice library — everyone enrolled, and only the most talkative person
+enrolled (the usual case: the owner) — the rule cost accuracy with one person enrolled: four AMI
+cuts lost 1.3–1.8 points, because a crosstalk group the library named as that person was dissolved
+and its lines lost the name. A look-alike run also lost 1.5 points with one person enrolled, for a
+different reason: one 1.1 s line heard as two voices takes no part in corroboration and goes from
+its speaker to unnamed. The exemption below does not change that run.
+
+The fix keeps a founded group made only of two-voice lines when the library's naming test approves
+it at the moment groups are founded. A first version asked only that a profile be the group's clear
+best match. The second review found that too loose: with one person enrolled there is no rival
+profile, so nearly any crosstalk group resembling them was kept, and most kept groups stayed
+anonymous "Speaker N" groups. The naming step's test — standing out from the reference voices above
+the raw floor, a fair share of the best fit, and no rejection — is now one function shared with the
+naming step, run with the bars the naming step would pick for the group's founders. Later steps
+still leave some kept groups unnamed: on the library bench, with one person enrolled 3 of the 8
+groups kept at one cut per leg end named and 5 stay anonymous; with everyone enrolled none of 8.
+Which later step refuses them is not known; LUM-0315 follows it up.
+
+Family averages on the whole meetings, with the rule off, the rule alone, and the rule with the
+exemption (accuracy / wrong speech / groups shown for four people):
+
+| Library | Line shape | Rule off | Rule alone | Rule with the exemption |
+| --- | --- | --- | --- | --- |
+| One person | Own turns | 29.8% / 62.7% / 27.7 | 30.6% / 55.7% / 18.7 | 30.5% / 56.6% / 20.3 |
+| One person | Stamped | 38.5% / 53.2% / 18.3 | 39.0% / 51.8% / 15.9 | 38.9% / 52.1% / 16.6 |
+| Everyone | Own turns | 3.7% / 94.1% / 26.8 | 9.0% / 84.3% / 19.5 | 8.4% / 86.1% / 23.2 |
+| Everyone | Stamped | 18.8% / 78.4% / 17.0 | 19.2% / 77.4% / 15.0 | 19.0% / 77.9% / 16.3 |
+
+On the AMI two-minute legs with one person enrolled, accuracy is 64.5% with the rule off, 64.0%
+with the rule alone and 64.5% with the exemption. With everyone enrolled the scorer credits only
+library names, so absolute accuracy is low in every column; the comparison between columns holds.
+The averages hide large swings there: kept groups change the names of far more speech than they
+hold. On ES2004a (own turns) the rule alone named 17.5%, 11.7% and 11.5% of the speech right on the
+three cuts and the exemption brings it back to the rule-off 6.7%, 1.5% and 0.3% (about 130 s of
+other lines lose a name at one cut); on ES2002a one cut goes from 8.0% to 36.5% (304 s of other
+lines gain one). No run falls below the rule off.
+
+Per run against the rule off, with the exemption:
+
+| Library | Accuracy lost | Wrong names gained |
+| --- | --- | --- |
+| Nobody enrolled (72 runs) | none | one AMI cut, 0.6 points |
+| One person enrolled (54 runs) | the look-alike run above, 1.5 points; two whole meetings, 0.03–0.04 points | none |
+| Everyone enrolled (48 runs) | one whole meeting, 0.03 points | none |
+
+With nobody enrolled the change is identical to the version measured before (all 72 runs). The
+whole-meeting enrolment clips were cut from inside the scored meetings, which flatters absolute
+accuracy but not the comparison; one meeting (TS3004a) could not enrol a speaker whose speech sits
+under the embedder's silence floor, so "everyone" leaves it out.
+
+The owner decided on 2026-10-06: first "Accept, continue" for the exceptions above, then, shown the
+rule-alone column, "Keep the exemption" — on the bench no line the library named as an enrolled
+person is lost, at the cost of fewer phantom groups removed — with LUM-0315 as the follow-up.
+
+The reviews' other findings are fixed: the group counts are all groups shown for four people (not
+extra groups; extra groups go from about 24 to 15 with nobody enrolled); the replay no longer reads
+past the end of the audio; the runbook says what share of two voices takes a speaker away and that
+a library-approved group can stay; and a unit test drives the saved pass with made-up readings, so
+CI guards its wiring; a test pins the share bar chosen for a crosstalk group's founders. Undo
+checks: 25 for the rule, 24 caught by tests; the trim of frames past the audio cannot be told apart
+because the turn cutter already stops at the audio's end.

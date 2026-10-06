@@ -43,6 +43,7 @@
 //! LUMEN_LRA_FOUND_Z=…, LUMEN_LRA_FOUND_RAW_FLOOR=…, LUMEN_LRA_FOUND_GROUP_RAW=…|off, LUMEN_LRA_ASSIGN_Z=…, LUMEN_LRA_ASSIGN_MARGIN=…,
 //! LUMEN_LRA_CORROBORATE_Z=…, LUMEN_LRA_CORROBORATE_ROWS=… override the matching Opts field
 //! LUMEN_LRA_RETURN_PASSES=… agreeing passes before going back to a speaker
+//! LUMEN_LRA_TWO_VOICE_BAR=…|off override Opts::two_voice_bar (needs LUMEN_LRA_SEPARATIONS=1)
 //! ```
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -388,10 +389,7 @@ pub(super) fn replay(
     cadence_ms: i64,
     opts: Opts,
 ) -> Replay {
-    let mut segment_cache: HashMap<
-        (usize, usize),
-        Vec<crate::speaker_engine::segmentation::SegmentedTurn>,
-    > = HashMap::new();
+    let mut windows = super::runtime::WindowCache::default();
     let mut a = LiveRowAttributor::new(opts);
     a.set_display_rules(display_rules_from_env());
     let mut builder = UnitBuilder::new(policy);
@@ -410,7 +408,7 @@ pub(super) fn replay(
     let mut absorbed = Vec::new();
     let first = rows.first().map_or(0, |r| r.arrival_ms);
     let last = rows.last().map_or(0, |r| r.arrival_ms);
-    let evidence = LibraryEvidence {
+    let library_evidence = LibraryEvidence {
         profiles: library,
         negatives: &[],
     };
@@ -442,45 +440,43 @@ pub(super) fn replay(
             a.observe_unit(u, obs);
             observed_ends.insert(u, e);
         }
-        let separations = match segmenter {
+        // Read as the runtime reads them: up to the newest unit's end within the audio
+        // streamed so far, and in a live pass only to the last hop boundary.
+        let evidence = match segmenter {
             Some(seg) => {
-                let available = if stop {
-                    pcm.len()
+                let stream_end_ms = if stop {
+                    i64::try_from(pcm.len() * 1000 / SAMPLE_RATE).unwrap_or(i64::MAX)
                 } else {
-                    ((t.max(0) as usize).saturating_mul(SAMPLE_RATE) / 1000).min(pcm.len())
+                    t
                 };
-                let unit_rows: Vec<row_attribution::AttributionRow> = a
-                    .units()
-                    .iter()
-                    .enumerate()
-                    .map(|(i, u)| row_attribution::AttributionRow {
-                        id: i.to_string(),
-                        start_ms: u.start_ms,
-                        end_ms: u.end_ms,
-                        locked_speaker: None,
-                    })
-                    .collect();
-                row_attribution::local_separations(
-                    &unit_rows,
-                    available,
-                    |start, end| {
-                        if let Some(hit) = segment_cache.get(&(start, end)) {
-                            return Ok(hit.clone());
-                        }
-                        let turns = seg.speaker_turn_spans_with_origin(&pcm[start..end])?;
-                        segment_cache.insert((start, end), turns.clone());
-                        Ok(turns)
-                    },
-                    &|| false,
+                let heard = super::runtime::heard_samples(a.units(), stream_end_ms);
+                super::runtime::read_local_evidence(
+                    a.units(),
+                    heard,
+                    stop,
+                    &mut windows,
+                    |start, end| pcm.get(start..end).map(|pcm| seg.read_context(pcm)),
                 )
-                .unwrap_or_default()
             }
-            None => Vec::new(),
+            None => row_attribution::LocalEvidence::default(),
         };
         let outcome = if stop {
-            a.finish(evidence, &separations, &|| false, &mut mint)
+            a.finish(
+                library_evidence,
+                &evidence.separations,
+                &evidence.voices,
+                &|| false,
+                &mut mint,
+            )
         } else {
-            a.pass(t, evidence, &separations, &|| false, &mut mint)
+            a.pass(
+                t,
+                library_evidence,
+                &evidence.separations,
+                &evidence.voices,
+                &|| false,
+                &mut mint,
+            )
         };
         match outcome {
             Ok(outcome) => {
@@ -1093,6 +1089,11 @@ fn live_row_attribution_replay() {
             .map_or(Opts::default().min_rows_to_corroborate, |v| {
                 v.parse().expect("LUMEN_LRA_CORROBORATE_ROWS")
             }),
+        two_voice_bar: match env("LUMEN_LRA_TWO_VOICE_BAR").as_deref() {
+            Some("off") => None,
+            Some(v) => Some(v.parse().expect("LUMEN_LRA_TWO_VOICE_BAR")),
+            None => Opts::default().two_voice_bar,
+        },
         ..Opts::default()
     };
     let started = std::time::Instant::now();

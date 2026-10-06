@@ -1,5 +1,5 @@
 use super::*;
-use crate::speaker_engine::segmentation::{SpeakerTurn, TurnOrigin};
+use crate::speaker_engine::segmentation::{SegmentedTurn, SpeakerTurn, StrictMaskRun, TurnOrigin};
 use std::cell::Cell;
 
 fn row(start_ms: i64, end_ms: i64) -> AttributionRow {
@@ -27,33 +27,48 @@ fn span(start: usize, end: usize, local_speaker: u8) -> SegmentedTurn {
     }
 }
 
+/// A reading with these turns and no voice runs.
+fn turns(spans: Vec<SegmentedTurn>) -> ContextReading {
+    ContextReading {
+        turns: spans,
+        voices: Vec::new(),
+    }
+}
+
+/// A reading whose model heard `mask` over each `[start, end)`, in samples from the
+/// context's start, and no turns.
+fn heard(runs: &[(usize, usize, u8)]) -> ContextReading {
+    ContextReading {
+        turns: Vec::new(),
+        voices: runs
+            .iter()
+            .map(|&(start, end, mask)| StrictMaskRun { start, end, mask })
+            .collect(),
+    }
+}
+
 #[test]
 fn only_single_voice_support_in_one_context_can_exclude_rows() {
     let rows = [row(0, 1500), row(2000, 3500)];
     let distinct = || vec![span(0, 24000, 1), span(32000, 56000, 2)];
-    assert_eq!(
-        collect(&rows, 64000, |_, _| Ok(distinct()), &|| false).unwrap(),
-        vec![(0, 1)]
-    );
-    let same = vec![span(0, 24000, 1), span(32000, 56000, 1)];
-    assert!(collect(&rows, 64000, |_, _| Ok(same.clone()), &|| false)
-        .unwrap()
-        .is_empty());
+    let pairs = |spans: Vec<SegmentedTurn>| {
+        collect(&rows, 64000, |_, _| Ok(turns(spans.clone())), &|| false)
+            .unwrap()
+            .separations
+    };
+    assert_eq!(pairs(distinct()), vec![(0, 1)]);
+    assert!(pairs(vec![span(0, 24000, 1), span(32000, 56000, 1)]).is_empty());
     let mut mixed = distinct();
     mixed.push(span(23000, 24000, 2));
-    assert!(collect(&rows, 64000, |_, _| Ok(mixed.clone()), &|| false)
-        .unwrap()
-        .is_empty());
-    let short = vec![span(0, 19000, 1), span(32000, 56000, 2)];
-    assert!(collect(&rows, 64000, |_, _| Ok(short.clone()), &|| false)
-        .unwrap()
-        .is_empty());
+    assert!(pairs(mixed).is_empty());
+    assert!(pairs(vec![span(0, 19000, 1), span(32000, 56000, 2)]).is_empty());
 }
 
 #[test]
 fn contexts_before_the_first_row_are_not_visited() {
     // Rows from 100 s on: the scan starts at the context beginning at 95 s, the
-    // first that can hold one, instead of walking the 19 before it.
+    // first that can hold one, instead of walking the 19 before it. The context
+    // from 105 s holds only the second row and is read for its voices (LUM-0311).
     let rows = [row(100_000, 103_000), row(104_000, 107_000)];
     let visited = Cell::new(0);
     let mut starts = Vec::new();
@@ -62,7 +77,7 @@ fn contexts_before_the_first_row_are_not_visited() {
         110 * 16_000,
         |start, _| {
             starts.push(start);
-            Ok(Vec::new())
+            Ok(ContextReading::default())
         },
         &|| {
             visited.set(visited.get() + 1);
@@ -70,7 +85,7 @@ fn contexts_before_the_first_row_are_not_visited() {
         },
     )
     .unwrap();
-    assert_eq!(starts, vec![95 * 16_000, 100 * 16_000]);
+    assert_eq!(starts, vec![95 * 16_000, 100 * 16_000, 105 * 16_000]);
     assert!(visited.get() <= 8, "visited {} polls", visited.get());
 }
 
@@ -90,11 +105,12 @@ fn local_indices_do_not_cross_contexts() {
             assert!(end - start <= 160000);
             calls.set(calls.get() + 1);
             let speaker = if start == 0 { 1 } else { 2 };
-            Ok(vec![span(0, end - start, speaker)])
+            Ok(turns(vec![span(0, end - start, speaker)]))
         },
         &|| false,
     )
-    .unwrap();
+    .unwrap()
+    .separations;
     assert!(pairs.is_empty());
     assert!(calls.get() > 1);
 }
@@ -113,7 +129,7 @@ fn cancellation_prevents_more_model_work_and_discards_partial_evidence() {
         240000,
         |_, _| {
             calls.set(calls.get() + 1);
-            Ok(vec![span(0, 24000, 1), span(32000, 56000, 2)])
+            Ok(turns(vec![span(0, 24000, 1), span(32000, 56000, 2)]))
         },
         &|| calls.get() > 0,
     )
@@ -137,11 +153,11 @@ fn evidence_budget_refuses_partial_constraints() {
         &rows,
         96000,
         |_, _| {
-            Ok(vec![
+            Ok(turns(vec![
                 span(0, 24000, 1),
                 span(32000, 56000, 2),
                 span(64000, 88000, 4),
-            ])
+            ]))
         },
         &|| false,
         1,
@@ -165,7 +181,7 @@ fn model_failure_does_not_publish_partial_constraints() {
             if start > 0 {
                 Err("model inference failed".into())
             } else {
-                Ok(vec![span(0, 24000, 1), span(32000, 56000, 2)])
+                Ok(turns(vec![span(0, 24000, 1), span(32000, 56000, 2)]))
             }
         },
         &|| false,
@@ -183,12 +199,78 @@ fn dense_same_voice_rows_are_rejected_before_unbounded_candidate_work() {
         24000,
         |_, _| {
             calls.set(calls.get() + 1);
-            Ok(vec![span(0, 24000, 1)])
+            Ok(turns(vec![span(0, 24000, 1)]))
         },
         &|| false,
     );
     assert_eq!(result.unwrap_err(), "too_many_context_rows");
     assert_eq!(calls.get(), 0);
+}
+
+#[test]
+fn each_row_counts_the_speech_heard_as_one_voice_and_as_two() {
+    // LUM-0311. Six seconds, two rows of three. The first context hears one voice for
+    // 1.5 s, two voices for 1.5 s, half a second of silence, then one voice to the
+    // end; the context from 5 s hears its second as one voice, so it counts again.
+    let rows = [row(0, 3000), row(3000, 6000)];
+    let evidence = collect(
+        &rows,
+        96_000,
+        |start, end| {
+            Ok(if start == 0 {
+                heard(&[
+                    (0, 24_000, 0b001),
+                    (24_000, 48_000, 0b011),
+                    (48_000, 56_000, 0),
+                    (56_000, 96_000, 0b010),
+                ])
+            } else {
+                heard(&[(0, end - start, 0b100)])
+            })
+        },
+        &|| false,
+    )
+    .unwrap();
+    assert!(evidence.separations.is_empty());
+    assert_eq!(
+        evidence.voices,
+        vec![
+            VoiceCounts {
+                one: 24_000,
+                two: 24_000
+            },
+            VoiceCounts {
+                one: 40_000 + 16_000,
+                two: 0
+            },
+        ]
+    );
+}
+
+#[test]
+fn a_context_holding_one_row_is_read_for_its_voices() {
+    // Separations need two rows in a context; voices need only the row.
+    let rows = [row(0, 3000)];
+    let mut reads = 0;
+    let evidence = collect(
+        &rows,
+        48_000,
+        |_, end| {
+            reads += 1;
+            Ok(heard(&[(0, end, 0b110)]))
+        },
+        &|| false,
+    )
+    .unwrap();
+    assert_eq!(reads, 1);
+    assert!(evidence.separations.is_empty());
+    assert_eq!(
+        evidence.voices,
+        vec![VoiceCounts {
+            one: 0,
+            two: 48_000
+        }]
+    );
 }
 
 #[test]
