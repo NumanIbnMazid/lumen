@@ -1274,9 +1274,9 @@ fn attribute_observed_rows_cancellable(
     // short to found.
     //
     // Nor is a group the voice library names, by the naming step's own test
-    // ([`library_name_holds`]), taken leniently because recognised rows and corroborated
-    // groups are not known yet: the brief share and the settled cohort bar. That is an
-    // enrolled person, not a phantom "Speaker N". Dissolved, its lines lost the person's
+    // ([`library_name_holds`]) with its bars chosen for the group's founders, as the naming
+    // step chooses them for the rows a group holds. That is an enrolled person, not a
+    // phantom "Speaker N". Dissolved, its lines lost the person's
     // name — with one speaker enrolled, four AMI cuts lost 1.3–1.8 points of accuracy. A
     // group that only resembles a profile is not exempt: kept, it stayed an anonymous
     // "Speaker N" and claimed the person for the steps that compare groups.
@@ -1333,6 +1333,18 @@ fn attribute_observed_rows_cancellable(
             if refused {
                 continue;
             }
+            let founders = founder_labels.iter().filter(|&&group| group == c).count();
+            let share = if founders >= LIBRARY_SHARE_SETTLED_ROWS {
+                opts.library_share_of_best
+            } else {
+                opts.library_share_of_best_brief
+            };
+            let z_bar = if founders >= super::gates::MIN_OBSERVATIONS_FOR_RELAXED_COHORT_Z as usize
+            {
+                opts.library_cohort_z_settled
+            } else {
+                opts.library_cohort_z
+            };
             let (_, stands_out, fits_share) = library_name_holds(
                 voice,
                 winner,
@@ -1341,8 +1353,8 @@ fn attribute_observed_rows_cancellable(
                 &person,
                 cohort,
                 &founded_best_fit,
-                opts.library_share_of_best_brief,
-                opts.library_cohort_z_settled,
+                share,
+                z_bar,
                 opts,
             );
             stays[c] = stands_out && fits_share;
