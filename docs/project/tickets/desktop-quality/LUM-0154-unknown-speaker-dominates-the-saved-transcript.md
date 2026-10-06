@@ -93,5 +93,7 @@ In Review: Saved-view fix landed (0% unnamed on all six synthetic shapes); real-
 LUM-0318 (#494) saves a speaker the live engine founded only once it holds a share of the meeting's
 talk (3%, from 2 s to 20 s). On whole public meetings that removes most phantom "Speaker N" groups
 and turns their wrong labels into "Unknown speaker": the unnamed share at Stop rises from 9.3% to
-17.4% and from 13.5% to 25.8% of the talk on the replay bench, with right speech unchanged. That is
-this ticket's own rule (unknown over a wrong name), not a regression of its saved-view fix.
+17.4% and from 13.5% to 25.8% of the talk on the replay bench, with right speech unchanged. By lines,
+which is what a reader sees, the share reading "Unknown speaker" rose from 20-55% to 44-63% on six
+headless runs of whole meetings, because the hidden groups are mostly short replies. That is this
+ticket's own rule (unknown over a wrong name), not a regression of its saved-view fix.

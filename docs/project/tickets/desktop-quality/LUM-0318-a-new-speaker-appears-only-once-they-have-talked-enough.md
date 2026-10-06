@@ -145,18 +145,22 @@ eval-only change and bench runs); an independent reviewer before anything ships.
   explore agent for the code map; writing-for-humans for what the owner reads; a fresh reviewer
   agent before merge.
 
-2026-10-06 — Measured in the app, reviewed and fixed.
+2026-10-06 — Measured in the headless native core (fast mode), reviewed and fixed.
 
 - **The cost in "Unknown speaker"** (the real scorer, every cut): on the whole meetings the unnamed
   share at Stop goes from 9.3% to 17.4% and from 13.5% to 25.8% of the talk, and while recording
   from 9.0% to 16.4% and from 8.4% to 21.8%. That is the wrong speech above turning into honest
   "Unknown speaker"; LUM-0154 records the trade.
-- **The app itself, headless** (the captured-replay harness running the real buffer, attributor,
-  roster gate and Stop drain; three whole public meetings, turn and stamped lines, before and after
-  the change): saved speakers 15-24 become 4-5 for 4 people, every person keeps a saved speaker in
-  all six runs, and what remains extra is one group above the 20 s cap in three runs. The talk under
-  no saved speaker rises by 5.5 to 12.4 points, and by line count more, because the hidden groups
-  are mostly replies of about a second.
+- **The headless native core, fast mode** (the captured-replay harness running the real live buffer,
+  attributor, roster gate and Stop drain, not the desktop UI; three whole public meetings, turn and
+  stamped lines, before and after the change): saved speakers 15-24 become 4-5 for 4 people, every
+  person keeps a saved speaker in all six runs, and what remains extra is one group above the 20 s
+  cap in three runs. The harness's own gate of no extra speaker at all failed all six runs before
+  (11-20 extra) and passes three of six after; its no-one-missing count passes in every run. The
+  talk under no saved speaker rises by 5.3 to 12.4 points, and the share of lines reading "Unknown
+  speaker" goes from 20-55% to 44-63% (in one run from 20% to 62%, 55 to 171 of 276 lines), because
+  the hidden groups are mostly short replies of 1-2 s. The native interactive check is still
+  pending.
 - **Independent review** (request changes, small): two of the switched-off routes were not pinned by
   a test (more than 5 s across three lines; two lines of 5 s), the check at Stop is skipped when
   Stop's speaker drain times out (now stated in criterion 4 and the runbook), and a speaker whose

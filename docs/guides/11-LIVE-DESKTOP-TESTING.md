@@ -833,7 +833,7 @@ heard so far is re-grouped about once a second. What an operator should see:
   speakers disappearing at Stop is expected. On the synthetic five-voice
   fixture (81 s, every voice well over the bar) no speaker should disappear.
   Named speakers, and a speaker a reader moved a line onto, are never removed
-  this way. The check runs only when Stop's speaker drain finishes in time:
+  this way; a speaker whose library name was withdrawn counts as unnamed. The check runs only when Stop's speaker drain finishes in time:
   after a timeout the speakers numbered while recording are saved as they
   were, and the older post-stop pass runs, which does not apply this check
   either.
