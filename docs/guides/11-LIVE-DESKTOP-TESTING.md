@@ -767,20 +767,26 @@ heard so far is re-grouped about once a second. What an operator should see:
   that appear in bursts, many lines at once long after they were spoken, are the
   LUM-0295 defect returning (names used to wait for an unrelated relabel to force
   a full refresh — 25 s at the start of a meeting). A new speaker's `Speaker N`
-  label appears once the attributor has given them lines holding about 2 s of
-  speech: the speaker list no longer holds a group the attributor found back as
-  provisional (LUM-0299). Someone who has only said something short ("yeah",
-  "right") waits until they reach 2 s, and speakers the older grid engine named
-  before the attributor took over keep the older, slower rule. Measured in the
+  label appears once the attributor has given them lines holding enough
+  speech: 2 s early in a meeting, rising as the meeting goes on to 3% of all
+  line time so far, never more than 20 s (LUM-0318; before it, 2 s all meeting
+  long, LUM-0299). For example, after about 7 minutes of talk a newcomer needs
+  about 12 s before their number appears, and after about 11 minutes, 20 s;
+  until then their lines read `Unknown speaker` with a letter tag. This is what
+  keeps the short fragments a long meeting collects from showing as extra
+  "Speaker 5", "Speaker 6". Someone who has only said something short ("yeah",
+  "right") waits until they reach the bar, and speakers the older grid engine
+  named before the attributor took over keep the older, slower rule. Measured in the
   real binary before the 2 s floor was added (driven lane, synthetic five-voice
   fixture, whose turns are all longer than 2 s; the speaker list read by a
   temporary diagnostic at every pass rather than on screen): a median of 4.4 s
   from a speaker's first line to their label (2.6–8.7 s, four speakers, one
   run), against a median of 8.8 s (up to 10.1 s) without the change, read
   whenever the app computed the list — so the comparison is indicative. The
-  screen adds the recording window's 0.4 s poll. A speaker with 2 s or more of
-  speech still reading `Unknown speaker` well past the two-pass wait below is
-  LUM-0299 returning. Record the time to the first name in the evidence.
+  screen adds the recording window's 0.4 s poll. A speaker holding more than
+  the bar still reading `Unknown speaker` well past the two-pass wait below is
+  LUM-0299 or LUM-0318 returning. Record the time to the first name in the
+  evidence.
 - A line shows its first speaker only after two passes in a row agree on it
   (about a second; at Stop, at once), so a new person's opening words wait
   as `Unknown speaker` rather than appear under the voice they sound most like
@@ -818,6 +824,19 @@ heard so far is re-grouped about once a second. What an operator should see:
   runs, so a few lines changing at Stop on a real meeting is expected. The
   synthetic five-voice fixture has no overlapping speech: there this rule
   should take no speaker away, and a speaker disappearing at Stop is a defect.
+- At Stop, the bar is checked again over the whole meeting (LUM-0318): a
+  `Speaker N` numbered early, while the bar was low, that holds less than the
+  whole meeting's bar (3% of its line time, at most 20 s) is saved as `Unknown
+  speaker`. Its lines keep that speaker underneath, so naming them still works,
+  and the open meeting re-reads its speakers once; the later numbers close up,
+  so "Speaker 6" can become "Speaker 5". On a long real meeting a few small
+  speakers disappearing at Stop is expected. On the synthetic five-voice
+  fixture (81 s, every voice well over the bar) no speaker should disappear.
+  Named speakers, and a speaker a reader moved a line onto, are never removed
+  this way; a speaker whose library name was withdrawn counts as unnamed. The check runs only when Stop's speaker drain finishes in time:
+  after a timeout the speakers numbered while recording are saved as they
+  were, and the older post-stop pass runs, which does not apply this check
+  either.
 - A saved transcript never shows the green `Live` badge or a blinking typing
   cursor, including on the line under the playback head.
 
