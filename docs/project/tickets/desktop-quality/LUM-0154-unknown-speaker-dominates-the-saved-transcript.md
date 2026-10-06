@@ -6,7 +6,7 @@
 **Priority:** P0
 **Owner:** Unassigned
 **Created:** 2026-07-29
-**Updated:** 2026-09-26
+**Updated:** 2026-10-06
 **Issue:** #195
 **Related:** LUM-0103, LUM-0128, LUM-0129, LUM-0134, LUM-0146, LUM-0161
 
@@ -87,3 +87,11 @@ or splitting one person into multiple labels.
 ## Board sync — 2026-09-26
 
 In Review: Saved-view fix landed (0% unnamed on all six synthetic shapes); real-vendor unnamed share is reduced but not zero, which the redesign treats as a deliberate unknown-over-wrong-name trade, not a bug
+
+## 2026-10-06 — LUM-0318 raises the unknown share on purpose
+
+LUM-0318 (#494) saves a speaker the live engine founded only once it holds a share of the meeting's
+talk (3%, from 2 s to 20 s). On whole public meetings that removes most phantom "Speaker N" groups
+and turns their wrong labels into "Unknown speaker": the unnamed share at Stop rises from 9.3% to
+17.4% and from 13.5% to 25.8% of the talk on the replay bench, with right speech unchanged. That is
+this ticket's own rule (unknown over a wrong name), not a regression of its saved-view fix.
