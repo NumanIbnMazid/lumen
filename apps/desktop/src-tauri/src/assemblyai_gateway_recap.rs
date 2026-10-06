@@ -1821,16 +1821,17 @@ fn parse_recap_json_response_with_contract_and_source(
         })
         .collect();
 
-    // LUM-0317: a key timestamp is a place to jump to. One that is empty, not a number, before
-    // the start or past the captured meeting cannot be followed, and refusing the recap for it lost
-    // whole recaps on real meetings (the model often writes minutes and seconds as digits, and the
-    // repair rarely fixes it). Leave such an entry out instead, whatever the template.
+    // LUM-0317: key timestamps are saved with the recap but not shown anywhere yet (the Recap tab
+    // reads them only to tell an empty recap). An entry that is empty, before the start or past the
+    // captured meeting used to refuse the whole recap: a paid repair call of about 20 s that often
+    // did not fix it, and on a real meeting whole recaps lost. Leave such an entry out instead,
+    // whatever the template; revisit if key timestamps are ever displayed. A time that is not a
+    // number never gets here: it fails the whole answer as malformed.
     let before = key_timestamps.len();
     let key_timestamps_mapped: Vec<(String, f64)> = key_timestamps
         .into_iter()
         .filter(|t| {
             !t.label.trim().is_empty()
-                && t.time_s.is_finite()
                 && t.time_s >= 0.0
                 && source_max_s.is_none_or(|max_s| t.time_s <= max_s as f64)
         })
@@ -2697,7 +2698,13 @@ mod tests {
             .expect("judge dir")
             .filter_map(Result::ok)
             .map(|entry| entry.path())
-            .filter(|path| path.is_file())
+            .filter(|path| {
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                path.is_file()
+                    && name.ends_with(".txt")
+                    && !name.ends_with(".repair.txt")
+                    && !name.ends_with(".instruction.txt")
+            })
             .collect();
         answers.sort();
         let (mut refused, mut uncited_answers) = (0usize, 0usize);
@@ -2818,10 +2825,23 @@ mod tests {
                 println!("PIPE {stem}: needs its repair answer");
                 continue;
             }
-            let path = if asked.is_some() {
-                "after repair"
-            } else {
-                "first answer"
+            // The flow stores the repair when it passes the second check, else the first answer
+            // kept and trimmed in place; say which.
+            let repair_passes = asked.is_some()
+                && std::fs::read_to_string(&repair_path).is_ok_and(|repair| {
+                    parse_recap_json_response_with_contract_and_source(
+                        &repair,
+                        Some(&contract),
+                        Some(max_s),
+                        source,
+                        LocalFaultPolicy::Degrade,
+                    )
+                    .is_ok()
+                });
+            let path = match (asked.is_some(), repair_passes) {
+                (false, _) => "first answer",
+                (true, true) => "repair answer",
+                (true, false) => "first answer kept after the repair",
             };
             match result {
                 Ok(out) => {
@@ -2836,6 +2856,7 @@ mod tests {
                             }))
                             .collect::<Vec<_>>(),
                         "action_items": out.action_items,
+                        "key_timestamps": out.key_timestamps,
                         "notice": out.degradation_notice,
                     });
                     std::fs::write(dir.join(format!("{stem}.stored.json")), recap.to_string())
@@ -2867,11 +2888,12 @@ mod tests {
             "sections": [{"title": "Decisions", "content": "- Ship Tuesday. [00:12]"}],
             "action_items": [],
             "key_timestamps": [
+                {"label": "Kickoff", "time_s": 0},
                 {"label": "Decision", "time_s": 12},
                 {"label": "Past the end", "time_s": 1410},
                 {"label": "  ", "time_s": 20},
                 {"label": "Before the start", "time_s": -3},
-                {"label": "Follow-up", "time_s": 40}
+                {"label": "Close", "time_s": 60}
             ]
         })
         .to_string();
@@ -2886,8 +2908,9 @@ mod tests {
         assert_eq!(
             recap.key_timestamps,
             vec![
+                ("Kickoff".to_string(), 0.0),
                 ("Decision".to_string(), 12.0),
-                ("Follow-up".to_string(), 40.0)
+                ("Close".to_string(), 60.0),
             ]
         );
         // With no known meeting length only what can never be followed goes.
@@ -2896,11 +2919,83 @@ mod tests {
         assert_eq!(
             unknown_length.key_timestamps,
             vec![
+                ("Kickoff".to_string(), 0.0),
                 ("Decision".to_string(), 12.0),
                 ("Past the end".to_string(), 1410.0),
-                ("Follow-up".to_string(), 40.0),
+                ("Close".to_string(), 60.0),
             ]
         );
+    }
+
+    fn long_first_answer_with(key_timestamps: serde_json::Value) -> String {
+        serde_json::json!({
+            "title": "Review",
+            "sections": [{
+                "title": "Decisions",
+                "content": "- Ship Tuesday after the review. [00:12]\n- Mina owns the QA plan. [00:20]"
+            }],
+            "action_items": [],
+            "key_timestamps": key_timestamps
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn a_repair_with_a_key_timestamp_past_the_meeting_is_stored_without_it() {
+        // Refused for its length, the first answer gets its repair; the repair is valid but for one
+        // key timestamp past the meeting, which goes on the second check.
+        let first = long_first_answer_with(serde_json::json!([]));
+        let repair = serde_json::json!({
+            "title": "Review",
+            "sections": [{"title": "Decisions", "content": "- Ship Tuesday. [00:12]"}],
+            "action_items": [],
+            "key_timestamps": [
+                {"label": "Decision", "time_s": 12},
+                {"label": "Past the end", "time_s": 90}
+            ]
+        })
+        .to_string();
+        let recap = parse_recap_json_with_single_repair(
+            first,
+            Some(&decisions_contract(6)),
+            Some(60),
+            RecapSourceContext::default(),
+            |_| Ok(repair.clone()),
+        )
+        .expect("the repair is stored");
+        assert_eq!(recap.sections[0].content, "- Ship Tuesday. [00:12]");
+        assert_eq!(recap.key_timestamps, vec![("Decision".to_string(), 12.0)]);
+    }
+
+    #[test]
+    fn a_kept_first_answer_loses_its_key_timestamp_past_the_meeting() {
+        // When the repair cannot replace the first answer, the first answer is kept and trimmed,
+        // and its key timestamp past the meeting goes on that second check too.
+        let first = long_first_answer_with(serde_json::json!([
+            {"label": "Decision", "time_s": 12},
+            {"label": "Past the end", "time_s": 90}
+        ]));
+        for repair in [
+            Err("llm gateway timed out after 120s".to_string()),
+            Ok(r#"{"title":"Review","sections":[]}"#.to_string()),
+        ] {
+            let recap = parse_recap_json_with_single_repair(
+                first.clone(),
+                Some(&decisions_contract(6)),
+                Some(60),
+                RecapSourceContext::default(),
+                |_| repair.clone(),
+            )
+            .expect("the first answer is kept");
+            assert_eq!(
+                recap.sections[0].content,
+                "- Ship Tuesday after the review. [00:12]"
+            );
+            assert_eq!(recap.key_timestamps, vec![("Decision".to_string(), 12.0)]);
+            assert!(recap
+                .degradation_notice
+                .is_some_and(|notice| notice.contains("ran past its length")));
+        }
     }
 
     #[test]
