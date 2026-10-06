@@ -1597,6 +1597,8 @@ fn validate_builtin_recap_output(
                 .to_string(),
         );
     }
+    // LUM-0317: unreachable while the parser leaves such entries out; kept as a backstop so that
+    // weakening that filter cannot silently store an entry the reader cannot follow.
     if let Some(max_s) = source_max_s {
         if out.key_timestamps.iter().any(|(label, time_s)| {
             label.trim().is_empty() || *time_s < 0.0 || *time_s > max_s as f64
@@ -1819,10 +1821,31 @@ fn parse_recap_json_response_with_contract_and_source(
         })
         .collect();
 
+    // LUM-0317: a key timestamp is a place to jump to. One that is empty, not a number, before
+    // the start or past the captured meeting cannot be followed, and refusing the recap for it lost
+    // whole recaps on real meetings (the model often writes minutes and seconds as digits, and the
+    // repair rarely fixes it). Leave such an entry out instead, whatever the template.
+    let before = key_timestamps.len();
     let key_timestamps_mapped: Vec<(String, f64)> = key_timestamps
         .into_iter()
+        .filter(|t| {
+            !t.label.trim().is_empty()
+                && t.time_s.is_finite()
+                && t.time_s >= 0.0
+                && source_max_s.is_none_or(|max_s| t.time_s <= max_s as f64)
+        })
         .map(|t| (t.label, t.time_s))
         .collect();
+    if key_timestamps_mapped.len() < before {
+        log::warn!(
+            "Recap auto-repair: left out {} key timestamp(s) that were empty or outside the \
+             captured meeting{}",
+            before - key_timestamps_mapped.len(),
+            source_max_s
+                .map(|max_s| format!(" ({max_s} s)"))
+                .unwrap_or_default()
+        );
+    }
 
     let mut out = GatewayRecapOut {
         title,
@@ -2835,6 +2858,73 @@ mod tests {
             "PIPE total: {} first answers, {stored} stored, {lost} lost, {pending} awaiting a repair answer",
             firsts.len()
         );
+    }
+
+    #[test]
+    fn a_key_timestamp_outside_the_meeting_is_left_out_not_the_recap() {
+        let raw = serde_json::json!({
+            "title": "Review",
+            "sections": [{"title": "Decisions", "content": "- Ship Tuesday. [00:12]"}],
+            "action_items": [],
+            "key_timestamps": [
+                {"label": "Decision", "time_s": 12},
+                {"label": "Past the end", "time_s": 1410},
+                {"label": "  ", "time_s": 20},
+                {"label": "Before the start", "time_s": -3},
+                {"label": "Follow-up", "time_s": 40}
+            ]
+        })
+        .to_string();
+        let recap = parse_recap_json_with_single_repair(
+            raw.clone(),
+            Some(&decisions_contract(40)),
+            Some(60),
+            RecapSourceContext::default(),
+            |_| panic!("a bad key timestamp needs no repair call"),
+        )
+        .expect("the recap is kept");
+        assert_eq!(
+            recap.key_timestamps,
+            vec![
+                ("Decision".to_string(), 12.0),
+                ("Follow-up".to_string(), 40.0)
+            ]
+        );
+        // With no known meeting length only what can never be followed goes.
+        let unknown_length = parse_recap_json_response_with_contract(&raw, None, None)
+            .expect("parses without a contract");
+        assert_eq!(
+            unknown_length.key_timestamps,
+            vec![
+                ("Decision".to_string(), 12.0),
+                ("Past the end".to_string(), 1410.0),
+                ("Follow-up".to_string(), 40.0),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_key_timestamp_outside_the_meeting_does_not_tie_a_recap_to_it() {
+        let substantive = RecapSourceContext {
+            all_speakers_unidentified: false,
+            source_word_count: MIN_SUBSTANTIVE_RECAP_SOURCE_WORDS,
+        };
+        let raw = serde_json::json!({
+            "title": "Review",
+            "sections": [{"title": "Notes", "content": "The team reviewed the delivery plan in detail."}],
+            "action_items": [],
+            "key_timestamps": [{"label": "Past the end", "time_s": 1410}]
+        })
+        .to_string();
+        let error = parse_recap_json_response_with_contract_and_source(
+            &raw,
+            None,
+            Some(60),
+            substantive,
+            LocalFaultPolicy::Reject,
+        )
+        .expect_err("nothing left ties this recap to the recording");
+        assert!(error.contains("no supported content anchor"), "{error}");
     }
 
     #[test]
