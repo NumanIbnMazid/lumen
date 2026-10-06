@@ -1286,8 +1286,8 @@ fn attribute_observed_rows_cancellable(
     //
     // A group kept only this way claims a name more weakly than a person's own group, and is
     // dissolved after naming if it ends without one (LUM-0315; see the naming step): later
-    // steps left most kept groups unnamed, and the overlap rule let them take the name off the
-    // person's own group.
+    // steps left most kept groups unnamed, and in the overlap rule they clashed with the
+    // person's own group, so both lost the name.
     let mut stays = vec![false; cluster_count];
     let mut kept_by_library = vec![false; cluster_count];
     let mut founded_voice: Vec<Vec<f32>> = vec![Vec::new(); cluster_count];
