@@ -47,6 +47,9 @@
 //! LUMEN_LRA_SHOW_FLOOR_MS=…  lab (LUM-0318): score an anonymous group as shown only once its
 //!                         lines hold this much line time, live and at Stop (once reached it
 //!                         stays shown; named groups are unaffected)
+//! LUMEN_LRA_SHOW_FLOOR_SHARE=<pct>:<min_ms>:<max_ms>  lab (LUM-0318): the same with a floor of pct%
+//!                         of all line time so far, kept between min_ms and max_ms; the final
+//!                         display is judged afresh over the whole meeting
 //! ```
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -177,42 +180,77 @@ impl UnitBuilder {
     }
 }
 
+/// How much line time the LUM-0318 lab asks of an anonymous group before it is shown.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum ShowFloor {
+    /// The same amount all meeting long.
+    Fixed(i64),
+    /// `pct`% of all line time so far, kept between `min_ms` and `max_ms`; the final display is
+    /// judged afresh over the whole meeting, so a group shown live but under the floor at Stop is
+    /// saved without a speaker.
+    Growing { pct: f64, min_ms: i64, max_ms: i64 },
+}
+
+impl ShowFloor {
+    fn needed_ms(self, total_ms: i64) -> f64 {
+        match self {
+            Self::Fixed(ms) => ms as f64,
+            Self::Growing {
+                pct,
+                min_ms,
+                max_ms,
+            } => (pct / 100.0 * total_ms as f64).clamp(min_ms as f64, max_ms as f64),
+        }
+    }
+}
+
 /// The LUM-0318 lab: what a talk-time floor before a new anonymous speaker is shown would change.
 /// In every pass, an id with no library name counts as shown only once the rows showing it hold
-/// `floor_ms` of line time; until then those rows count as showing nobody. An id that reached the
+/// the floor's line time; until then those rows count as showing nobody. An id that reached the
 /// floor stays shown, as the roster remembers a promotion. Named ids are untouched.
-pub(super) fn apply_show_floor(replay: &mut Replay, rows: &[ReplayRow], floor_ms: i64) {
+pub(super) fn apply_show_floor(replay: &mut Replay, rows: &[ReplayRow], floor: ShowFloor) {
     let line_ms = |row: usize| rows.get(row).map_or(0, |r| (r.end_ms - r.start_ms).max(0));
     let mut promoted: HashSet<String> = HashSet::new();
     let mut gate = |shown: &mut dyn Iterator<Item = (usize, &mut Option<String>)>,
-                    names: &HashMap<String, String>| {
+                    names: &HashMap<String, String>,
+                    afresh: bool| {
         let shown: Vec<(usize, &mut Option<String>)> = shown.collect();
+        let needed = floor.needed_ms(shown.iter().map(|(row, _)| line_ms(*row)).sum());
         let mut held: HashMap<String, i64> = HashMap::new();
         for (row, id) in &shown {
             if let Some(id) = id.as_ref() {
                 *held.entry(id.clone()).or_default() += line_ms(*row);
             }
         }
-        promoted.extend(
-            held.into_iter()
-                .filter(|(_, ms)| *ms >= floor_ms)
-                .map(|(id, _)| id),
-        );
+        let reached: HashSet<String> = held
+            .into_iter()
+            .filter(|(_, ms)| *ms as f64 >= needed)
+            .map(|(id, _)| id)
+            .collect();
+        if !afresh {
+            promoted.extend(reached.iter().cloned());
+        }
+        let keep = if afresh { &reached } else { &promoted };
         for (_, id) in shown {
             if id
                 .as_ref()
-                .is_some_and(|id| !names.contains_key(id) && !promoted.contains(id))
+                .is_some_and(|id| !names.contains_key(id) && !keep.contains(id))
             {
                 *id = None;
             }
         }
     };
     for ((_, snap), names) in replay.snapshots.iter_mut().zip(&replay.names) {
-        gate(&mut snap.iter_mut().map(|(row, id)| (*row, id)), names);
+        gate(
+            &mut snap.iter_mut().map(|(row, id)| (*row, id)),
+            names,
+            false,
+        );
     }
     gate(
         &mut replay.final_display.iter_mut().enumerate(),
         &replay.final_names,
+        matches!(floor, ShowFloor::Growing { .. }),
     );
 }
 
@@ -966,7 +1004,7 @@ fn a_group_shows_only_once_it_holds_the_floor_and_stays_shown() {
         absorbed: Vec::new(),
         units: Vec::new(),
     };
-    apply_show_floor(&mut replay, &rows, 5_000);
+    apply_show_floor(&mut replay, &rows, ShowFloor::Fixed(5_000));
     let pass = |i: usize, row: usize| replay.snapshots[i].1[&row].clone();
     // First pass: id1 is over the floor, id2 is not yet.
     assert_eq!(pass(0, 0), Some("id1".into()));
@@ -986,6 +1024,78 @@ fn a_group_shows_only_once_it_holds_the_floor_and_stays_shown() {
             Some("id1".into()),
             None,
             Some("id4".into()),
+        ]
+    );
+}
+
+#[test]
+fn a_growing_floor_rises_with_the_meeting_and_judges_the_saved_transcript_afresh() {
+    let row = |start_ms: i64, end_ms: i64| ReplayRow {
+        start_ms,
+        end_ms,
+        arrival_ms: end_ms,
+        turn: None,
+    };
+    // A 25% floor between 3 s and 10 s. First pass: 7 s of lines, so the floor is its 3 s minimum.
+    // Second pass and Stop: 51 s of lines, so 25% would be 12.75 s and the floor is its 10 s cap.
+    let rows = [
+        row(0, 4_000),
+        row(4_000, 7_000),
+        row(7_000, 47_000),
+        row(47_000, 50_000),
+        row(50_000, 51_000),
+    ];
+    let shown = |ids: &[(usize, &str)]| -> HashMap<usize, Option<String>> {
+        ids.iter()
+            .map(|&(row, id)| (row, Some(id.to_owned())))
+            .collect()
+    };
+    let named = HashMap::from([("id4".to_owned(), "Ana".to_owned())]);
+    let everyone = [(0, "id1"), (1, "id2"), (2, "id1"), (3, "id3"), (4, "id4")];
+    let mut replay = Replay {
+        snapshots: vec![
+            (7_000, shown(&[(0, "id1"), (1, "id2")])),
+            (51_000, shown(&everyone)),
+        ],
+        verdicts: Vec::new(),
+        names: vec![HashMap::new(), named.clone()],
+        arrival: rows.iter().map(|r| r.arrival_ms).collect(),
+        final_display: everyone
+            .iter()
+            .map(|&(_, id)| Some(id.to_owned()))
+            .collect(),
+        final_names: named,
+        flips: 0,
+        passes: 2,
+        refused: 0,
+        absorbed: Vec::new(),
+        units: Vec::new(),
+    };
+    let floor = ShowFloor::Growing {
+        pct: 25.0,
+        min_ms: 3_000,
+        max_ms: 10_000,
+    };
+    apply_show_floor(&mut replay, &rows, floor);
+    let pass = |i: usize, row: usize| replay.snapshots[i].1[&row].clone();
+    // Early, 3 s is enough: id1 (4 s) and id2 (3 s) both show.
+    assert_eq!(pass(0, 0), Some("id1".into()));
+    assert_eq!(pass(0, 1), Some("id2".into()));
+    // Later the floor is 10 s: id2 stays shown live, but a new group with the same 3 s (id3)
+    // does not; a named group shows whatever it holds.
+    assert_eq!(pass(1, 1), Some("id2".into()));
+    assert_eq!(pass(1, 3), None);
+    assert_eq!(pass(1, 4), Some("id4".into()));
+    // At Stop the saved transcript is judged over the whole meeting: id2 is under 10 s and is
+    // saved without a speaker, although it was shown live.
+    assert_eq!(
+        replay.final_display,
+        vec![
+            Some("id1".into()),
+            None,
+            Some("id1".into()),
+            None,
+            Some("id4".into())
         ]
     );
 }
@@ -1225,12 +1335,20 @@ fn live_row_attribution_replay() {
     let elapsed = started.elapsed();
     let enrolled: Vec<String> = library.iter().map(|(id, _)| id.clone()).collect();
     let mut result = result;
-    if let Some(floor) = env("LUMEN_LRA_SHOW_FLOOR_MS") {
-        apply_show_floor(
-            &mut result,
-            &rows,
-            floor.parse().expect("LUMEN_LRA_SHOW_FLOOR_MS"),
-        );
+    let floor = env("LUMEN_LRA_SHOW_FLOOR_MS")
+        .map(|v| ShowFloor::Fixed(v.parse().expect("LUMEN_LRA_SHOW_FLOOR_MS")))
+        .or_else(|| {
+            env("LUMEN_LRA_SHOW_FLOOR_SHARE").map(|v| {
+                let part = |i: usize| v.split(':').nth(i).expect("LUMEN_LRA_SHOW_FLOOR_SHARE");
+                ShowFloor::Growing {
+                    pct: part(0).parse().expect("LUMEN_LRA_SHOW_FLOOR_SHARE pct"),
+                    min_ms: part(1).parse().expect("LUMEN_LRA_SHOW_FLOOR_SHARE min_ms"),
+                    max_ms: part(2).parse().expect("LUMEN_LRA_SHOW_FLOOR_SHARE max_ms"),
+                }
+            })
+        });
+    if let Some(floor) = floor {
+        apply_show_floor(&mut result, &rows, floor);
     }
     let s = score(&rows, &truth, &result, &enrolled);
     let label = env("LUMEN_LRA_LABEL").unwrap_or_default();
