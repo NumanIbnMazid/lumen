@@ -802,6 +802,41 @@ const MIN_SUSTAINED_LOCAL_SPEECH_MS: i64 = 8_000;
 const MIN_ATTRIBUTOR_SPEECH_MS: i64 =
     (crate::speaker_engine::row_attribution::MIN_VOICED_SAMPLES_TO_FOUND * 1_000
         / crate::speaker_engine::row_attribution::SAMPLE_RATE) as i64;
+/// Share of all line time so far that an anonymous speaker the attributor founded must hold
+/// before it is numbered (LUM-0318), kept between [`MIN_ATTRIBUTOR_SPEECH_MS`] and
+/// [`MAX_ATTRIBUTOR_SPEECH_MS`]. Early in a meeting that is the founding amount; as the meeting
+/// grows, so does the floor, and the short fragments a long meeting accumulates stay
+/// "Unknown speaker" instead of becoming "Speaker 5", "Speaker 6". On three whole public meetings,
+/// 71 of 81 extra speakers held under 10 s and every real person over 20 s; on the replay bench
+/// this floor saved about 5 speakers for those meetings' 4 people, against 17-19, losing no one,
+/// and left the short test meetings exactly as they were.
+const ATTRIBUTOR_SPEECH_SHARE_PERCENT: i64 = 3;
+/// The most line time an anonymous speaker the attributor founded needs, however long the
+/// meeting (LUM-0318).
+const MAX_ATTRIBUTOR_SPEECH_MS: i64 = 20_000;
+
+/// Line time an anonymous speaker the attributor founded needs before it is numbered, in a
+/// meeting whose lines cover `meeting_line_ms` (LUM-0318).
+fn attributor_speech_floor_ms(meeting_line_ms: i64) -> i64 {
+    (meeting_line_ms.saturating_mul(ATTRIBUTOR_SPEECH_SHARE_PERCENT) / 100)
+        .clamp(MIN_ATTRIBUTOR_SPEECH_MS, MAX_ATTRIBUTOR_SPEECH_MS)
+}
+
+/// Time covered by `spans`, counting overlaps once.
+fn covered_ms(mut spans: Vec<(i64, i64)>) -> i64 {
+    spans.sort_unstable();
+    let mut total = 0_i64;
+    let mut covered_until: Option<i64> = None;
+    for (start_ms, end_ms) in spans {
+        if end_ms <= start_ms {
+            continue;
+        }
+        let from = covered_until.map_or(start_ms, |last_end| last_end.max(start_ms));
+        total = total.saturating_add(end_ms.saturating_sub(from).max(0));
+        covered_until = Some(covered_until.map_or(end_ms, |last_end| last_end.max(end_ms)));
+    }
+    total
+}
 /// A local owner can still be rewritten by the next two rolling contexts.
 /// Only older spans contribute to live numbering; stop-time drain removes the
 /// delay after all queued correction evidence has completed.
@@ -2697,6 +2732,10 @@ pub struct LiveTranscriptBuffer {
     /// promotion uses a correction watermark; the durable snapshot can use all
     /// final ownership once no later local context can rewrite it.
     acoustic_finalized: AtomicBool,
+    /// A speaker numbered during the meeting was saved as "Unknown speaker" once the meeting
+    /// finished, for holding less than the whole meeting's floor (LUM-0318), so Stop tells the
+    /// views to read the speakers again.
+    speakers_dropped_at_stop: AtomicBool,
     /// Session-frozen advance between rolling acoustic contexts, resolved from
     /// signed managed config at recording start. Freezing it avoids a dashboard
     /// edit changing evidence scheduling in the middle of a meeting.
@@ -2805,6 +2844,7 @@ impl LiveTranscriptBuffer {
             local_context_seed_end_ms: AtomicI64::new(i64::MIN),
             audio_clock_contexts_active: AtomicBool::new(false),
             acoustic_finalized: AtomicBool::new(false),
+            speakers_dropped_at_stop: AtomicBool::new(false),
             local_context_advance_ms: local_context_advance_ms
                 .clamp(MIN_LOCAL_CONTEXT_ADVANCE_MS, MAX_LOCAL_CONTEXT_ADVANCE_MS),
             uplink_backlog_ms: AtomicI64::new(-1),
@@ -6279,6 +6319,12 @@ impl LiveTranscriptBuffer {
         complete
     }
 
+    /// Whether the finished meeting saved as "Unknown speaker" a speaker it had numbered while
+    /// recording (LUM-0318), so the views must read the speakers again.
+    pub fn speakers_dropped_at_stop(&self) -> bool {
+        self.speakers_dropped_at_stop.load(Ordering::Relaxed)
+    }
+
     pub fn meeting_id(&self) -> &str {
         &self.meeting_id
     }
@@ -8514,9 +8560,13 @@ impl LiveTranscriptBuffer {
         // and settle window below, built for the grid's weak hypotheses, kept such a person
         // under "Unknown speaker" for about ten seconds more. See [`MIN_ATTRIBUTOR_SPEECH_MS`].
         let mut written_by_attributor: HashMap<String, bool> = HashMap::new();
+        // Every committed line, with or without a speaker: what the attributor's floor is a
+        // share of (LUM-0318).
+        let mut meeting_spans: Vec<(i64, i64)> = Vec::new();
         {
             let g = self.segments.read().unwrap_or_else(|e| e.into_inner());
             for seg in g.iter() {
+                meeting_spans.push((seg.start_ms, seg.end_ms));
                 let Some(sid) = seg.speaker_id.as_ref() else {
                     continue;
                 };
@@ -8598,6 +8648,9 @@ impl LiveTranscriptBuffer {
         // embeddings remain available for recognition/heal, but no durable
         // person is created from one acknowledgement or boundary run.
         let row_ids: Vec<String> = rows.iter().map(|row| row.id.clone()).collect();
+        let attributor_floor_ms = attributor_speech_floor_ms(covered_ms(meeting_spans));
+        let meeting_finished = self.acoustic_finalized.load(Ordering::Relaxed);
+        let mut dropped_at_stop = false;
         for row in &mut rows {
             let stat = stats.get(&row.id).copied().unwrap_or_default();
             let unattributed = row.name.as_ref().is_none_or(|n| n.trim().is_empty())
@@ -8705,13 +8758,26 @@ impl LiveTranscriptBuffer {
             // the attributor's founding amount of speech (LUM-0299). Numbered this
             // way, it is remembered as promoted below like any other, so a line
             // another writer moves onto it later cannot take its number away.
-            let confirmed_by_attributor =
-                written_only_by_attributor && stat.duration_ms >= MIN_ATTRIBUTOR_SPEECH_MS;
-            let insufficient_evidence = !confirmed_by_repeated_finals
-                && !confirmed_by_repeated_substantial_finals
-                && !confirmed_by_sustained_speech
-                && !confirmed_as_sole_voice
-                && !confirmed_by_attributor;
+            //
+            // An anonymous speaker the attributor founded is numbered on the growing
+            // floor alone (LUM-0318). The other routes were built for the grid's weak
+            // hypotheses; on the attributor's speakers they numbered the short fragments
+            // a long meeting accumulates: 5 s across three lines, 8 s at once, or, below,
+            // a voice unlike the others with no minimum at all.
+            let floor_alone = written_only_by_attributor && unattributed;
+            let confirmed_by_attributor = written_only_by_attributor
+                && stat.duration_ms
+                    >= if floor_alone {
+                        attributor_floor_ms
+                    } else {
+                        MIN_ATTRIBUTOR_SPEECH_MS
+                    };
+            let insufficient_evidence = !confirmed_by_attributor
+                && (floor_alone
+                    || (!confirmed_by_repeated_finals
+                        && !confirmed_by_repeated_substantial_finals
+                        && !confirmed_by_sustained_speech
+                        && !confirmed_as_sole_voice));
             // Duration is a proxy for "is this a real person", and it is the
             // wrong proxy for somebody who only ever says short things
             // (LUM-0193). Acoustic distinctness answers the question directly:
@@ -8729,6 +8795,7 @@ impl LiveTranscriptBuffer {
             // shortcut around it.
             let acoustically_distinct = insufficient_evidence
                 && unattributed
+                && !floor_alone
                 && embedding_count > 0
                 && self.cluster_is_acoustically_distinct(&row.id, &row_ids);
             let would_be_provisional =
@@ -8748,9 +8815,18 @@ impl LiveTranscriptBuffer {
             if local_hypothesis && !would_be_provisional {
                 self.mark_cluster_promoted(&row.id);
             }
-            if would_be_provisional && !self.cluster_was_promoted(&row.id) {
+            // Once the meeting has finished, a speaker the attributor founded is judged
+            // afresh over the whole meeting (LUM-0318): one numbered early, while the floor
+            // was low, that holds less than the whole meeting's floor is saved as "Unknown
+            // speaker". Its lines keep their speaker (LUM-0146); the saved views hide it.
+            let judged_afresh = floor_alone && meeting_finished;
+            if would_be_provisional && (judged_afresh || !self.cluster_was_promoted(&row.id)) {
+                dropped_at_stop |= judged_afresh && self.cluster_was_promoted(&row.id);
                 row.match_source = "provisional".to_string();
             }
+        }
+        if dropped_at_stop {
+            self.speakers_dropped_at_stop.store(true, Ordering::Relaxed);
         }
 
         if rows.len() <= max_visible {

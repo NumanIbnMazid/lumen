@@ -607,6 +607,167 @@ mod tests {
         assert_eq!(speaker.match_source, "unknown", "saved as a participant");
     }
 
+    /// `seconds` of committed lines, ten seconds each from `from_ms`, every one shown by one
+    /// attributor speaker: the long meeting a new speaker joins.
+    fn long_meeting(b: &LiveTranscriptBuffer, from_ms: i64, seconds: i64) -> String {
+        let rows: Vec<String> = (0..seconds / 10)
+            .map(|i| {
+                let start = from_ms + i * 10_000;
+                b.push_final_segment(start, start + 10_000, format!("talk {i}"), None, None, None)
+                    .0
+                    .id
+            })
+            .collect();
+        attributor_speaker_on(b, &rows)
+    }
+
+    /// Show `rows` under `sid` as the attributor would. A row committed inside a turn that
+    /// already shows `sid` shows it from commit, so only the outcome is checked.
+    fn show(b: &LiveTranscriptBuffer, sid: &str, rows: &[&str]) {
+        let changes: Vec<_> = rows
+            .iter()
+            .map(|id| ((*id).to_owned(), Some(sid.to_owned())))
+            .collect();
+        b.apply_row_attribution(&changes);
+        let owners = b.row_owners();
+        for id in rows {
+            let owner = owners.iter().find(|o| o.id == *id).expect("row");
+            assert_eq!(owner.speaker_id.as_deref(), Some(sid));
+        }
+    }
+
+    fn line(b: &LiveTranscriptBuffer, start_ms: i64, end_ms: i64) -> String {
+        b.push_final_segment(
+            start_ms,
+            end_ms,
+            format!("line {start_ms}"),
+            None,
+            None,
+            None,
+        )
+        .0
+        .id
+    }
+
+    #[test]
+    fn a_new_speaker_in_a_long_meeting_waits_for_the_growing_floor() {
+        // LUM-0318: 400 s of lines make the floor 3% of 408 s, about 12 s. A newcomer with 8 s
+        // (two 4 s lines) is not numbered yet; at 14 s they are.
+        let b = LiveTranscriptBuffer::new("m".into());
+        b.set_local_first(true);
+        b.enable_row_attribution();
+        let host = long_meeting(&b, 0, 400);
+        let first = line(&b, 400_000, 404_000);
+        let second = line(&b, 404_000, 408_000);
+        let newcomer = attributor_speaker_on(&b, &[first]);
+        show(&b, &newcomer, &[&second]);
+        assert_eq!(roster_source(&b, &host), "unknown");
+        assert_eq!(roster_source(&b, &newcomer), "provisional");
+
+        let third = line(&b, 410_000, 416_000);
+        show(&b, &newcomer, &[&third]);
+        assert_eq!(roster_source(&b, &newcomer), "unknown");
+    }
+
+    #[test]
+    fn the_growing_floor_stops_at_twenty_seconds() {
+        // 3% of 1000 s would be 30 s; no speaker needs more than 20 s.
+        let b = LiveTranscriptBuffer::new("m".into());
+        b.set_local_first(true);
+        b.enable_row_attribution();
+        long_meeting(&b, 0, 980);
+        let lines: Vec<String> = (0..2)
+            .map(|i| line(&b, 980_000 + i * 10_000, 990_000 + i * 10_000))
+            .collect();
+        let newcomer = attributor_speaker_on(&b, &[lines[0].clone()]);
+        assert_eq!(roster_source(&b, &newcomer), "provisional");
+        show(&b, &newcomer, &[&lines[1]]);
+        assert_eq!(roster_source(&b, &newcomer), "unknown");
+    }
+
+    #[test]
+    fn a_long_line_or_an_unlike_voice_no_longer_numbers_an_attributor_fragment() {
+        // The grid's routes numbered a 9 s line at once (8 s unbroken), and a voice unlike every
+        // other with no minimum. In a long meeting the floor (about 12 s here) decides alone.
+        let b = LiveTranscriptBuffer::new("m".into());
+        b.set_local_first(true);
+        b.enable_row_attribution();
+        long_meeting(&b, 0, 400);
+        let long_line = line(&b, 400_000, 409_000);
+        let newcomer = b
+            .create_row_attribution_speaker()
+            .expect("attributor speaker");
+        b.record_row_attribution_evidence(&newcomer, &[0.0, 1.0, 0.0, 0.0], 3);
+        show(&b, &newcomer, &[&long_line]);
+        assert!(b.cluster_is_acoustically_distinct(
+            &newcomer,
+            &b.snapshot_speakers_for_ui()
+                .into_iter()
+                .map(|speaker| speaker.id)
+                .collect::<Vec<_>>()
+        ));
+        assert_eq!(roster_source(&b, &newcomer), "provisional");
+    }
+
+    #[test]
+    fn a_speaker_numbered_early_keeps_its_number_while_the_meeting_runs() {
+        // Early on the floor is 2 s, so a 3 s speaker is numbered; the floor rising later does
+        // not take the number away while the meeting runs.
+        let b = LiveTranscriptBuffer::new("m".into());
+        b.set_local_first(true);
+        b.enable_row_attribution();
+        let early = line(&b, 0, 3_000);
+        let brief = attributor_speaker_on(&b, &[early]);
+        assert_eq!(roster_source(&b, &brief), "unknown");
+        long_meeting(&b, 10_000, 400);
+        assert_eq!(roster_source(&b, &brief), "unknown");
+        assert!(!b.speakers_dropped_at_stop());
+    }
+
+    #[test]
+    fn at_stop_a_speaker_under_the_whole_meetings_floor_is_saved_as_unknown() {
+        // The same brief speaker, judged afresh once the meeting has finished: 3 s against a
+        // floor of about 12 s. Saved as "Unknown speaker", with its line still pointing at it
+        // (LUM-0146); the host, a speaker a reader moved a line onto, and a named speaker keep
+        // theirs.
+        let b = LiveTranscriptBuffer::new("m".into());
+        b.set_local_first(true);
+        b.enable_row_attribution();
+        // The views read the speakers after every change, so each speaker is judged as it
+        // appears, while the meeting is still short.
+        let early = line(&b, 0, 3_000);
+        let brief = attributor_speaker_on(&b, std::slice::from_ref(&early));
+        assert_eq!(roster_source(&b, &brief), "unknown");
+        let touched_line = line(&b, 4_000, 7_000);
+        let touched = attributor_speaker_on(&b, &[touched_line]);
+        assert_eq!(roster_source(&b, &touched), "unknown");
+        let host = long_meeting(&b, 10_000, 400);
+        let moved = line(&b, 420_000, 421_000);
+        assert!(b.assign_segment_speaker(&moved, &touched, "manual_sentence_assign"));
+        assert_eq!(roster_source(&b, &brief), "unknown");
+        assert_eq!(roster_source(&b, &touched), "unknown");
+
+        assert!(b.drain_embedding_pipeline(std::time::Duration::from_millis(50)));
+        assert_eq!(roster_source(&b, &brief), "provisional");
+        assert_eq!(roster_source(&b, &touched), "unknown");
+        assert_eq!(roster_source(&b, &host), "unknown");
+        assert!(b.speakers_dropped_at_stop());
+
+        let saved = crate::db::transcript_document::transcript_json_from_live_buffer_with_budget(
+            &b, "test", 20,
+        )
+        .unwrap()
+        .expect("a document");
+        let speaker = saved
+            .speakers
+            .iter()
+            .find(|s| s.id == brief)
+            .expect("saved");
+        assert_eq!(speaker.match_source, "provisional");
+        let row = saved.segments.iter().find(|r| r.id == early).expect("line");
+        assert_eq!(row.speaker_id.as_deref(), Some(brief.as_str()));
+    }
+
     #[test]
     fn committed_rows_reach_the_attributor_without_a_grid_speaker() {
         let (b, ids) = buffer_with_rows();
