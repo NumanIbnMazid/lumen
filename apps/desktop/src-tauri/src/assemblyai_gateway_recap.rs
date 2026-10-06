@@ -1337,7 +1337,7 @@ fn markdown_units_have_evidence(content: &str, source_max_s: Option<u64>) -> boo
 /// trace to the meeting is not worth losing the whole recap over. The content comes back
 /// unchanged, so validation still refuses it, when no point ending in a citation would remain (a
 /// safe "not discussed" line left alone would contradict the claim removed beside it) and when an
-/// uncited list item runs on into the next line (removing it would keep half a sentence). Returns
+/// uncited list item runs on into the next line (removing it could keep half a sentence). Returns
 /// the kept content and how many units went.
 fn drop_uncited_units(content: &str, source_max_s: Option<u64>) -> (String, usize) {
     let lines: Vec<&str> = content.lines().collect();
@@ -1358,7 +1358,7 @@ fn drop_uncited_units(content: &str, source_max_s: Option<u64>) -> (String, usiz
         is_recap_list_line(lines[range.start].trim())
             && lines.get(range.end).is_some_and(|next| {
                 let next = next.trim();
-                !next.is_empty() && !next.starts_with('#') && !is_recap_list_line(next)
+                !next.is_empty() && !is_markdown_heading(next) && !is_recap_list_line(next)
             })
     });
     if uncited.is_empty() || !cited_remains || runs_on {
@@ -2484,6 +2484,21 @@ mod tests {
         );
         assert_eq!(kept, "## Product\n### Launch\n- Ship Tuesday. [00:12]");
         assert_eq!(dropped, 2);
+        // A parent whose only sub-section emptied goes with it.
+        let (kept, dropped) = drop_uncited_units(
+            "## Product\n### Risks\n- Nobody raised any.\n## Next\n- Ship Tuesday. [00:12]",
+            Some(60),
+        );
+        assert_eq!(
+            (kept.as_str(), dropped),
+            ("## Next\n- Ship Tuesday. [00:12]", 1)
+        );
+        // A line that only looks like a heading still runs on from the bullet above it.
+        let numbered = "- Ship after the\n#2 review round. [00:12]\n- Mina owns QA. [00:20]";
+        assert_eq!(
+            drop_uncited_units(numbered, Some(60)),
+            (numbered.to_string(), 0)
+        );
         // Nothing with evidence would remain: unchanged, so validation still refuses it.
         let (kept, dropped) = drop_uncited_units("Ship Tuesday.\n- Mina owns QA.", Some(60));
         assert_eq!(
