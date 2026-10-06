@@ -2651,6 +2651,88 @@ mod tests {
         assert!(!notice.contains("ran past its length"), "{notice}");
     }
 
+    /// LUM-0316 measurement: judges saved model answers (`LUMEN_RECAP_JUDGE_DIR`, one raw JSON
+    /// answer per file) the way the desktop judges a first answer for the smart recap template,
+    /// with `LUMEN_RECAP_JUDGE_MAX_S` as the meeting's length in seconds. Prints one line per
+    /// answer: passed, or refused with the class of the first rule it broke — and, since that
+    /// first fault can hide a later one, every section point and action item without evidence.
+    #[test]
+    #[ignore = "measurement: needs saved gateway answers"]
+    fn judge_saved_recap_answers() {
+        let dir = std::env::var("LUMEN_RECAP_JUDGE_DIR").expect("LUMEN_RECAP_JUDGE_DIR");
+        let max_s: u64 = std::env::var("LUMEN_RECAP_JUDGE_MAX_S")
+            .expect("LUMEN_RECAP_JUDGE_MAX_S")
+            .parse()
+            .expect("LUMEN_RECAP_JUDGE_MAX_S is whole seconds");
+        let contract = crate::ipc::recap_summary::builtin_template_section_contract("smart_recap")
+            .expect("the smart recap contract");
+        let source = RecapSourceContext {
+            all_speakers_unidentified: false,
+            source_word_count: MIN_SUBSTANTIVE_RECAP_SOURCE_WORDS * 10,
+        };
+        let mut answers: Vec<_> = std::fs::read_dir(&dir)
+            .expect("judge dir")
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| path.is_file())
+            .collect();
+        answers.sort();
+        let (mut refused, mut uncited_answers) = (0usize, 0usize);
+        for path in &answers {
+            let raw = std::fs::read_to_string(path).expect("answer");
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            let verdict = match parse_recap_json_response_with_contract_and_source(
+                &raw,
+                Some(&contract),
+                Some(max_s),
+                source,
+                LocalFaultPolicy::Reject,
+            ) {
+                Ok(_) => "passed".to_string(),
+                Err(error) => {
+                    refused += 1;
+                    format!("refused ({})", recap_validation_class(&error).as_str())
+                }
+            };
+            let Ok(payload) =
+                super::parse_summary_json_payload(super::strip_json_fence(&raw).trim())
+            else {
+                println!("JUDGE {name}: {verdict}; does not parse");
+                continue;
+            };
+            let mut uncited_points = Vec::new();
+            for section in &payload.sections {
+                let lines: Vec<&str> = section.content.lines().collect();
+                let missing = recap_section_units(&lines)
+                    .into_iter()
+                    .filter(|range| !super::unit_has_evidence(&lines, range.clone(), Some(max_s)))
+                    .count();
+                if missing > 0 {
+                    uncited_points.push(format!("{} x{missing}", section.title));
+                }
+            }
+            let uncited_actions = payload
+                .action_items
+                .iter()
+                .filter(|item| {
+                    !super::safe_empty_evidence_statement(item)
+                        && !super::unit_ends_with_recap_citation(item, Some(max_s))
+                })
+                .count();
+            if !uncited_points.is_empty() || uncited_actions > 0 {
+                uncited_answers += 1;
+            }
+            println!(
+                "JUDGE {name}: {verdict}; uncited points: [{}]; uncited action items: {uncited_actions}",
+                uncited_points.join(", ")
+            );
+        }
+        println!(
+            "JUDGE total: {} answers, {refused} refused, {uncited_answers} with an uncited point or action item",
+            answers.len()
+        );
+    }
+
     #[test]
     fn recap_validation_classes_are_specific_and_content_free() {
         assert_eq!(
