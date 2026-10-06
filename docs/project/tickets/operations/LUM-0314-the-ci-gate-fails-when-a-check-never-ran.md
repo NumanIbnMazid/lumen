@@ -1,0 +1,71 @@
+# LUM-0314 — The CI gate fails when a check never ran
+
+**Status:** Todo
+**Issue:** #481
+**Created:** 2026-10-06
+**Updated:** 2026-10-06
+**Owner:** Numan Ibn Mazid
+**Track:** operations
+**Priority:** P2
+**Type:** bug
+**Related:** LUM-0282, LUM-0308
+
+## Problem
+
+The `CI Pass` job in `.github/workflows/pr.yml` is the one line that says "every check passed".
+It fails only when a job it waits for *failed*:
+
+```
+if [[ "${{ contains(needs.*.result, 'failure') }}" == "true" ]]; then
+```
+
+A job that was cancelled or skipped never ran, and `CI Pass` still turns green. On 2026-10-05,
+during GitHub's Actions outage, PR #480's first run had six of its eleven jobs cancelled with zero
+steps ("The job was not acquired by Runner of type hosted even after multiple attempts"), and
+`CI Pass` reported success. The PR was merged only after a fifth attempt ran every job.
+
+`main` has no branch protection or ruleset (checked 2026-10-06: GitHub answers "Branch not
+protected"), so the merge gate is the person or agent reading the checks. A green summary that
+hides checks which never ran misleads exactly them.
+
+## Goals
+
+`CI Pass` is green only when every check it stands for actually ran and passed.
+
+## Scope
+
+### In scope
+
+- `.github/workflows/pr.yml`: `CI Pass` fails unless every job it waits for succeeded — a
+  cancelled, skipped or failed job fails it — and names the jobs that did not succeed. No job in
+  `pr.yml` is meant to be skipped as a whole (the Python jobs skip steps when there is no sidecar,
+  not the job).
+- The same check for any other summary job in `.github/workflows/`, if one exists.
+
+### Out of scope
+
+- Which jobs run, what they run, and which runners they use.
+- Branch protection itself (the owner's decision).
+
+## Plan
+
+1. Replace the `contains(needs.*.result, 'failure')` test with a check that every entry of
+   `needs` has result `success`, printing each job and result that is not.
+2. Verify on a PR run that passes, and on one where a job is cancelled by hand.
+
+## Acceptance criteria
+
+1. A run in which any needed job is cancelled, skipped or failed shows `CI Pass` red, naming the
+   job.
+2. A run in which every job succeeded shows `CI Pass` green, as today.
+
+## Verification
+
+A passing PR run; one run with a job cancelled by hand showing `CI Pass` red; `pnpm rules:check`
+if the rules mention the gate; an independent review.
+
+## Notes
+
+2026-10-06 — Opened on the owner's decision ("Yes, open a ticket"), found while PR #480 waited out
+GitHub's Actions outage (LUM-0311 run). To be fixed in its own PR. Capabilities: none beyond the
+repository's own CI and checks; the independent reviewer before merge.
