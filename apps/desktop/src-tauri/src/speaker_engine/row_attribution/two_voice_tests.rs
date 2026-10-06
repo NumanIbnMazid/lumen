@@ -211,8 +211,9 @@ fn a_dissolved_group_leaves_no_gap_in_the_speaker_numbers() {
 }
 
 #[test]
-fn the_rule_is_off_by_default_and_a_row_with_no_counts_is_not_judged() {
-    assert_eq!(Opts::default().two_voice_bar, None);
+fn the_rule_is_on_at_its_measured_bar_and_a_row_with_no_counts_is_not_judged() {
+    assert_eq!(Opts::default().two_voice_bar, Some(TWO_VOICE_BAR));
+    assert_eq!(TWO_VOICE_BAR, 0.4);
     let rows = after_a((voice(&[(2, 1.0)]), LONG));
     let without = decide(&rows, &[], None);
     let mixed_off = decide(&rows, &[SOLO, SOLO, SOLO, MIXED], None);
@@ -243,4 +244,75 @@ fn the_share_reaches_the_bar_inclusively_and_only_for_heard_speech() {
     assert!(!VoiceCounts { one: 0, two: 10 }.mostly_two(f32::NAN));
     assert!(VoiceCounts { one: 0, two: 10 }.mostly_two(1.0));
     assert!(!VoiceCounts { one: 1, two: 10 }.mostly_two(1.0));
+}
+
+/// The saved pass — a saved meeting attributed again — reads the counts from the same model run
+/// as its separations and applies the rule. Needs the speaker models and a registered
+/// whole-meeting leg: `LUMEN_TWO_VOICE_WAV` (16 kHz mono) and `LUMEN_TWO_VOICE_ROWS`
+/// (`[{start_ms, end_ms}]`), for example a whole AMI meeting and its turns from the evaluation
+/// cache.
+#[test]
+#[ignore = "needs the speaker models and a whole-meeting fixture; see the doc comment"]
+fn the_saved_pass_applies_the_rule() {
+    let wav = std::env::var("LUMEN_TWO_VOICE_WAV").expect("LUMEN_TWO_VOICE_WAV");
+    let rows_path = std::env::var("LUMEN_TWO_VOICE_ROWS").expect("LUMEN_TWO_VOICE_ROWS");
+    let pcm = crate::speaker_engine::der_eval::load_16k(std::path::Path::new(&wav)).expect("wav");
+    let spans: Vec<serde_json::Value> =
+        serde_json::from_slice(&std::fs::read(&rows_path).expect("rows")).expect("rows json");
+    let rows: Vec<AttributionRow> = spans
+        .iter()
+        .enumerate()
+        .map(|(i, r)| AttributionRow {
+            id: i.to_string(),
+            start_ms: r["start_ms"].as_i64().expect("start_ms"),
+            end_ms: r["end_ms"].as_i64().expect("end_ms"),
+            locked_speaker: None,
+        })
+        .collect();
+    let embedder = SpeakerEmbedder::load(
+        &crate::speaker_engine::embedder::embedding_model_path().expect("embedding model"),
+    )
+    .expect("load embedder");
+    let segmenter = crate::speaker_engine::segmentation::PyannoteSegmenter::load(
+        &crate::speaker_engine::segmentation::segmentation_model_path()
+            .expect("segmentation model"),
+    )
+    .expect("load segmenter");
+    let run = |bar: Option<f32>| {
+        attribute_rows_with_library_evidence(
+            &pcm,
+            &rows,
+            LibraryEvidence {
+                profiles: &[],
+                negatives: &[],
+            },
+            &embedder,
+            &segmenter,
+            Opts {
+                two_voice_bar: bar,
+                ..Opts::default()
+            },
+            &|| false,
+        )
+        .expect("saved pass")
+    };
+    let groups = |v: &[RowVerdict]| {
+        v.iter()
+            .filter_map(|v| v.cluster)
+            .collect::<std::collections::BTreeSet<_>>()
+            .len()
+    };
+    let (off, on) = (run(None), run(Some(TWO_VOICE_BAR)));
+    println!(
+        "two-voice saved pass: groups {} -> {}, unnamed rows {} -> {}",
+        groups(&off),
+        groups(&on),
+        off.iter().filter(|v| v.cluster.is_none()).count(),
+        on.iter().filter(|v| v.cluster.is_none()).count()
+    );
+    assert!(groups(&on) < groups(&off));
+    assert!(off
+        .iter()
+        .zip(&on)
+        .any(|(a, b)| a.cluster.is_some() && b.cluster.is_none()));
 }

@@ -43,7 +43,7 @@
 //! LUMEN_LRA_FOUND_Z=…, LUMEN_LRA_FOUND_RAW_FLOOR=…, LUMEN_LRA_FOUND_GROUP_RAW=…|off, LUMEN_LRA_ASSIGN_Z=…, LUMEN_LRA_ASSIGN_MARGIN=…,
 //! LUMEN_LRA_CORROBORATE_Z=…, LUMEN_LRA_CORROBORATE_ROWS=… override the matching Opts field
 //! LUMEN_LRA_RETURN_PASSES=… agreeing passes before going back to a speaker
-//! LUMEN_LRA_TWO_VOICE_BAR=… override Opts::two_voice_bar (needs LUMEN_LRA_SEPARATIONS=1)
+//! LUMEN_LRA_TWO_VOICE_BAR=…|off override Opts::two_voice_bar (needs LUMEN_LRA_SEPARATIONS=1)
 //! ```
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -1089,8 +1089,11 @@ fn live_row_attribution_replay() {
             .map_or(Opts::default().min_rows_to_corroborate, |v| {
                 v.parse().expect("LUMEN_LRA_CORROBORATE_ROWS")
             }),
-        two_voice_bar: env("LUMEN_LRA_TWO_VOICE_BAR")
-            .map(|v| v.parse().expect("LUMEN_LRA_TWO_VOICE_BAR")),
+        two_voice_bar: match env("LUMEN_LRA_TWO_VOICE_BAR").as_deref() {
+            Some("off") => None,
+            Some(v) => Some(v.parse().expect("LUMEN_LRA_TWO_VOICE_BAR")),
+            None => Opts::default().two_voice_bar,
+        },
         ..Opts::default()
     };
     let started = std::time::Instant::now();

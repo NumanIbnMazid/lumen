@@ -189,6 +189,20 @@ pub const FOUND_RAW_FLOOR: f32 = 0.45;
 /// its person can stand alone.
 pub const FOUND_GROUP_RAW_FLOOR: f32 = 0.55;
 
+/// Share of a row's heard speech the segmentation model must hear as two voices at once for
+/// the row to found no speaker on its own ([`Opts::two_voice_bar`], LUM-0311).
+///
+/// Measured on every replay leg (72 runs), with the rule in the final pass only: at 0.4 no run
+/// lost accuracy, and nothing changed while a meeting ran (new-voice wait, name latency and
+/// lines never named identical everywhere). On three whole public meetings, extra groups fell
+/// from 28.2 to 19.4 and from 19.8 to 17.4 per meeting (each speaker's own turns; lines as
+/// managed Soniox stamps them), wrong speech from 36.0% to 29.3% and from 27.0% to 25.6%, and
+/// unnamed speech rose from 7.6% to 13.5% and from 8.2% to 9.3%. At 0.3 and at 0.5 one whole
+/// meeting lost a little accuracy. One AMI cut gains 0.6 points of wrong names at 0.4 (about
+/// 0.7 s): short one-voice lines once recognised into a dissolved group corroborate with
+/// another person's lines. The owner accepted that exception on 2026-10-06.
+pub const TWO_VOICE_BAR: f32 = 0.4;
+
 /// How well a row too short to found must match an established centroid before
 /// it is recognised as that speaker.
 ///
@@ -450,7 +464,7 @@ impl Default for Opts {
             heard_fill: HeardFill::MarginOnly,
             library_separates: true,
             join_leftover_groups: true,
-            two_voice_bar: None,
+            two_voice_bar: Some(TWO_VOICE_BAR),
         }
     }
 }
