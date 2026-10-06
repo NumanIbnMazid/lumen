@@ -455,7 +455,7 @@ pub(super) fn replay(
                     heard,
                     stop,
                     &mut windows,
-                    |start, end| Some(seg.read_context(&pcm[start..end])),
+                    |start, end| pcm.get(start..end).map(|pcm| seg.read_context(pcm)),
                 )
             }
             None => row_attribution::LocalEvidence::default(),
