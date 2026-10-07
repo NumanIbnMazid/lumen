@@ -529,7 +529,8 @@ impl LiveRowAttributor {
         // `live_min_turn_agreements` of them (LUM-0322). With any majority in every pass, one
         // long talker also showed as one speaker while the meeting ran, but on the replay legs
         // 7 of 72 runs got slightly worse (live wrong names up by at most 0.23 points, name
-        // changes up): a live pass sees fewer readings. With the minimum, no replay run changed,
+        // changes up), probably because a live pass sees fewer readings: a minimum number of
+        // them removed every change, a ratio did not. With the minimum, no replay run changed,
         // and the live view kept that gain on the app's own recording of a whole public meeting.
         // At Stop any majority counts, as in the saved speakers.
         let live_min_turn_agreements = self.opts.live_min_turn_agreements.filter(|_| !final_pass);

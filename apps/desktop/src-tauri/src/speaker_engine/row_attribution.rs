@@ -232,14 +232,14 @@ pub const OVERLAP_DOMINANCE: f32 = 10.0;
 /// How many same-speaker readings between two neighbourhoods a live pass needs before they can
 /// outvote the turn model's separations there ([`Opts::live_min_turn_agreements`], LUM-0322).
 ///
-/// At Stop and in saved meetings any majority of readings outvotes the separations (LUM-0320). A
-/// live pass sees fewer readings, and with any majority in every pass 7 of 72 replay runs got
-/// slightly worse (live wrong names up by at most 0.23 points, name changes up). Four of them
-/// stayed worse when the readings had to be at least twice the separations and at least three;
-/// asking for at least five removed every change there. At ten, no replay run changed at all, and
-/// on the app's own recording of the whole public meeting behind LUM-0320 the live view put 79.1%
-/// of speech under the right speaker instead of 74.9% and 15.5% under a wrong one instead of
-/// 19.6%, with 189 name changes on screen instead of 427.
+/// At Stop and in saved meetings any majority of readings outvotes the separations (LUM-0320).
+/// With any majority in every pass, 7 of 72 replay runs got slightly worse (live wrong names up
+/// by at most 0.23 points, name changes up), probably because a live pass sees fewer readings.
+/// Four of them stayed worse when the readings had to be at least twice the separations and at
+/// least three; asking for at least five removed every change there. At ten, no replay or library
+/// run changed at all, and on the app's own recording of the whole public meeting behind LUM-0320
+/// the live view put 79.1% of speech under the right speaker instead of 74.9% and 15.5% under a
+/// wrong one instead of 19.6%, with 189 name changes on screen instead of 427.
 pub const LIVE_MIN_TURN_AGREEMENTS: usize = 10;
 
 /// How well a row too short to found must match an established centroid before
