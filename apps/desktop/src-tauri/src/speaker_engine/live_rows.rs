@@ -1764,6 +1764,68 @@ mod tests {
     }
 
     #[test]
+    fn same_speaker_readings_count_only_in_the_final_pass() {
+        // LUM-0320: one person's six lines fall in two tight neighbourhoods, with one
+        // separation between them and three same-speaker readings. Live passes keep the
+        // one-call rule; the pass at Stop lets the readings outvote it.
+        let mut a = LiveRowAttributor::new(Opts::default());
+        a.set_display_rules(immediate_rules());
+        let mut state = 0x0320_u64;
+        let near = embedding(&mut state, None);
+        let push = embedding(&mut state, None);
+        let mut far: Vec<f32> = near.iter().zip(&push).map(|(n, p)| n + 0.48 * p).collect();
+        let norm = far.iter().map(|x| x * x).sum::<f32>().sqrt();
+        far.iter_mut().for_each(|x| *x /= norm);
+        for i in 0..6 {
+            let (s, e) = (i as i64 * 4_000, i as i64 * 4_000 + 3_000);
+            let u = a.push_unit(s, e);
+            a.commit_row(&format!("r{i}"), s, e, vec![(u, e - s)], e, None);
+            let person = if i < 3 { &near } else { &far };
+            a.observe_unit(
+                u,
+                Some(RowObservation {
+                    embedding: embedding(&mut state, Some(person)),
+                    voiced: 48_000,
+                }),
+            );
+        }
+        let (separations, agreements) = ([(2, 3)], [(0, 4), (1, 5), (2, 4)]);
+        a.pass(
+            30_000,
+            nobody(),
+            &separations,
+            &agreements,
+            &[],
+            &|| false,
+            minter(),
+        )
+        .expect("live pass");
+        let live = shown(&a);
+        assert!(live[0].is_some() && live[3].is_some());
+        assert_eq!(live[0], live[2]);
+        assert_eq!(live[3], live[5]);
+        assert_ne!(
+            live[0], live[3],
+            "while the meeting runs, the one call keeps them apart"
+        );
+        a.finish(
+            nobody(),
+            &separations,
+            &agreements,
+            &[],
+            &|| false,
+            minter(),
+        )
+        .expect("final pass");
+        let saved = shown(&a);
+        assert!(saved[0].is_some());
+        assert!(
+            saved.iter().all(|s| *s == saved[0]),
+            "at Stop they are one speaker"
+        );
+    }
+
+    #[test]
     fn a_final_pass_over_a_long_meeting_reads_each_units_own_counts() {
         // Counts come by unit index. A meeting longer than the window leaves its oldest
         // units out even at Stop, so the window's units must be judged by their own counts.
