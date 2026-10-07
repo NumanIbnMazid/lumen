@@ -530,9 +530,9 @@ impl LiveRowAttributor {
         // long talker also showed as one speaker while the meeting ran, but on the replay legs
         // 7 of 72 runs got slightly worse (live wrong names up by at most 0.23 points, name
         // changes up), probably because a live pass sees fewer readings: a minimum number of
-        // them removed every change, a ratio did not. With the minimum, no replay run changed,
-        // and the live view kept that gain on the app's own recording of a whole public meeting.
-        // At Stop any majority counts, as in the saved speakers.
+        // them removed every change, a ratio of two or three did not. With the minimum, no
+        // replay run changed, and the live view kept that gain on the app's own recording of a
+        // whole public meeting. At Stop any majority counts, as in the saved speakers.
         let live_min_turn_agreements = self.opts.live_min_turn_agreements.filter(|_| !final_pass);
         let opts = Opts {
             join_leftover_groups: self.opts.join_leftover_groups && final_pass,
@@ -1805,7 +1805,7 @@ mod tests {
     }
 
     /// `count` same-speaker readings between distinct pairs of a long talker's two halves. The
-    /// pair the tests separate is left out: the model does not hear one pair both ways.
+    /// pair the tests separate is left out, so no pair counts on both sides.
     fn readings_across(half: usize, count: usize) -> Vec<(usize, usize)> {
         let pairs: Vec<_> = (0..half)
             .flat_map(|i| (half..2 * half).map(move |j| (i, j)))
