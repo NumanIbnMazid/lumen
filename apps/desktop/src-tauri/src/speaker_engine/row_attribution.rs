@@ -439,8 +439,9 @@ pub struct Opts {
     /// the speech heard in it was two people talking at once ([`VoiceCounts::reaches`]). Such
     /// rows cannot make a speaker by themselves: a founded group made only of them is
     /// dissolved unless the voice library's naming test approves it when groups are founded
-    /// (a later step can still leave it unnamed), and they take no part in
-    /// corroboration. They still join a founded group that also holds a one-voice row, and can
+    /// (a later step can still leave it unnamed, and it is then dissolved after naming), and
+    /// they take no part in corroboration. They still join a founded group that also holds a
+    /// one-voice row, and can
     /// be recognised into an existing speaker. `None` turns the rule off. The live engine
     /// applies it only in its final pass.
     pub two_voice_bar: Option<f32>,
@@ -1279,13 +1280,16 @@ fn attribute_observed_rows_cancellable(
     // ([`library_name_holds`], with the bars the naming step would pick for the group's
     // founders). Dissolved, such a group's lines lost an enrolled person's name — with one
     // speaker enrolled, four AMI cuts lost 1.3–1.8 points of accuracy. A group that only
-    // resembles a profile is not exempt. Later steps can still leave a kept group unnamed: on
-    // the library bench, 5 of the 8 kept with one speaker enrolled and all 8 with everyone
-    // enrolled (LUM-0315 follows that up). In two narrow cases this is stricter than the
-    // naming step: the cohort bar comes from the founders, where a group that grows to ten
-    // rows would be named at the settled bar, and the best fit counts groups this step goes
-    // on to dissolve.
+    // resembles a profile is not exempt. In two narrow cases this is stricter than the naming
+    // step: the cohort bar comes from the founders, where a group that grows to ten rows would
+    // be named at the settled bar, and the best fit counts groups this step goes on to dissolve.
+    //
+    // A group kept only this way claims a name more weakly than a person's own group, and is
+    // dissolved after naming if it ends without one (LUM-0315; see the naming step): later
+    // steps left most kept groups unnamed, and in the overlap rule they clashed with the
+    // person's own group, so both lost the name.
     let mut stays = vec![false; cluster_count];
+    let mut kept_by_library = vec![false; cluster_count];
     let mut founded_voice: Vec<Vec<f32>> = vec![Vec::new(); cluster_count];
     for (slot, &k) in founder_set.iter().enumerate() {
         let c = founder_labels[slot];
@@ -1363,6 +1367,7 @@ fn attribute_observed_rows_cancellable(
                 opts,
             );
             stays[c] = stands_out && fits_share;
+            kept_by_library[c] = stays[c];
         }
     }
     let mut kept = vec![None; cluster_count];
@@ -1378,6 +1383,17 @@ fn attribute_observed_rows_cancellable(
         .zip(&founder_labels)
         .filter_map(|(&k, &c)| kept[c].map(|c| (k, c)))
         .unzip();
+    let mut kept_for_library = vec![false; cluster_count];
+    for (old, new) in kept.iter().enumerate() {
+        if let Some(new) = new {
+            kept_for_library[*new] = kept_by_library[old];
+        }
+    }
+    let kept_for_library = |c: usize| kept_for_library.get(c).copied().unwrap_or(false);
+    let mut dissolved_after_naming: std::collections::BTreeSet<usize> =
+        std::collections::BTreeSet::new();
+    // The group each dissolved row came from, so its refusals still reach the row.
+    let mut dissolved_from: Vec<Option<usize>> = vec![None; rows.len()];
 
     // Cluster centroids, weighted by voiced audio: a cluster's identity should
     // be dominated by the audio that carries the most of it, not by however
@@ -1906,14 +1922,24 @@ fn attribute_observed_rows_cancellable(
                     .or_else(|| contested.get(&other))
                     .is_some_and(|name| name == profile)
                 {
-                    cluster_name_conflicts
-                        .entry(c)
-                        .or_default()
-                        .insert(profile.clone());
-                    cluster_name_conflicts
-                        .entry(other)
-                        .or_default()
-                        .insert(profile.clone());
+                    // A group kept only because the library approved its crosstalk founders
+                    // overlaps the person it resembles by nature, so it is no evidence that the
+                    // person's own group is somebody else: it gives the name up alone (LUM-0315).
+                    // On the library bench 20 of 30 such groups (everyone enrolled) clashed this
+                    // way with the enrolled person's own group, of 100-390 s, and both lost it.
+                    let (c_kept, other_kept) = (kept_for_library(c), kept_for_library(other));
+                    if c_kept || !other_kept {
+                        cluster_name_conflicts
+                            .entry(c)
+                            .or_default()
+                            .insert(profile.clone());
+                    }
+                    if other_kept || !c_kept {
+                        cluster_name_conflicts
+                            .entry(other)
+                            .or_default()
+                            .insert(profile.clone());
+                    }
                 }
             }
         }
@@ -1927,6 +1953,30 @@ fn attribute_observed_rows_cancellable(
                     v.speaker = Some(name.clone());
                     v.score = *score;
                 }
+            }
+        }
+        // A group kept only because the library approved it, that ends without the name, is
+        // crosstalk after all and is dissolved (LUM-0315); kept, it showed as an extra anonymous
+        // speaker. Its rows stay unowned and read "Unknown speaker" at Stop (at the default fill
+        // rule the neighbour fill below does not place them), and they keep the group's refusals,
+        // so a later saved-meeting pass cannot hand them the person the group gave up or was
+        // refused as. A group holding a row a reader decided is left alone.
+        dissolved_after_naming = (0..cluster_count)
+            .filter(|&c| kept_for_library(c) && !cluster_named.contains_key(&c))
+            .filter(|&c| {
+                !verdicts
+                    .iter()
+                    .any(|v| v.cluster == Some(c) && v.reason == Reason::Locked)
+            })
+            .collect();
+        for (v, from) in verdicts.iter_mut().zip(dissolved_from.iter_mut()) {
+            if v.reason != Reason::Locked
+                && v.cluster
+                    .is_some_and(|c| dissolved_after_naming.contains(&c))
+            {
+                *from = v.cluster.take();
+                v.speaker = None;
+                v.reason = Reason::Ambiguous;
             }
         }
     }
@@ -2079,24 +2129,47 @@ fn attribute_observed_rows_cancellable(
             continue;
         }
         v.refused_clusters = membership_refusals[index].iter().copied().collect();
+        // A row of a group dissolved after naming answers for that group's refusals too.
+        let group = v.cluster.or(dissolved_from[index]);
         v.rejected_profile_ids = rejection_ids
             .iter()
             .enumerate()
             .filter(|(p, _)| {
-                row_rejected[index][*p] || v.cluster.is_some_and(|c| cluster_rejected[c][*p])
+                row_rejected[index][*p] || group.is_some_and(|c| cluster_rejected[c][*p])
             })
             .map(|(_, id)| (*id).to_string())
             .collect();
         v.rejected_profile_ids
             .extend(refused_profiles[index].iter().cloned());
-        if let Some(conflicts) = v.cluster.and_then(|c| cluster_name_conflicts.get(&c)) {
+        if let Some(conflicts) = group.and_then(|c| cluster_name_conflicts.get(&c)) {
             v.rejected_profile_ids.extend(conflicts.iter().cloned());
         }
-        if let Some(profiles) = v.cluster.and_then(|c| refused_names.get(&c)) {
+        if let Some(profiles) = group.and_then(|c| refused_names.get(&c)) {
             v.rejected_profile_ids.extend(profiles.iter().cloned());
         }
         v.rejected_profile_ids.sort();
         v.rejected_profile_ids.dedup();
+    }
+
+    // Groups dissolved after naming leave no gap in the group numbers, as at founding.
+    if !dissolved_after_naming.is_empty() {
+        let mut renumber = vec![None; cluster_count];
+        let mut next = 0;
+        for (c, slot) in renumber.iter_mut().enumerate() {
+            if !dissolved_after_naming.contains(&c) {
+                *slot = Some(next);
+                next += 1;
+            }
+        }
+        let renumbered = |c: usize| renumber.get(c).copied().flatten();
+        for v in verdicts.iter_mut() {
+            v.cluster = v.cluster.and_then(renumbered);
+            v.refused_clusters = v
+                .refused_clusters
+                .iter()
+                .filter_map(|&c| renumbered(c))
+                .collect();
+        }
     }
 
     if cancelled() {
@@ -2186,8 +2259,8 @@ fn decisive_profile(embedding: &[f32], library: &[LibraryProfile], opts: Opts) -
 /// `z_bar` ([`library_match_z`]) — and fit at least `share` of `best_fit`, the best fit any
 /// group of the meeting has for the same person. Returns the z and both verdicts. The naming
 /// step and the two-voice rule ([`Opts::two_voice_bar`]) share it: the rule keeps a group only
-/// when this test passes on what is known when groups are founded, and a later step can still
-/// leave that group unnamed (LUM-0315).
+/// when this test passes on what is known when groups are founded; a later step can still
+/// leave that group unnamed, and it is then dissolved after naming (LUM-0315).
 #[allow(clippy::too_many_arguments)]
 fn library_name_holds(
     centroid: &[f32],
@@ -2484,3 +2557,7 @@ mod linkage_tests;
 #[cfg(test)]
 #[path = "row_attribution/founding_floor_tests.rs"]
 mod founding_floor_tests;
+
+#[cfg(test)]
+#[path = "row_attribution/kept_group_tests.rs"]
+mod kept_group_tests;

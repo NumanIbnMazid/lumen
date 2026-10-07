@@ -819,9 +819,11 @@ heard so far is re-grouped about once a second. What an operator should see:
   once is not kept as a speaker (LUM-0311). The lines of a group taken away
   move to a person they clearly match or read `Unknown speaker`. With a voice
   library, such a group stays when the library's naming test approves it as an
-  enrolled person when groups form, and it can still end up an unnamed
-  `Speaker N` (LUM-0315). The live view never does this while the meeting
-  runs, so a few lines changing at Stop on a real meeting is expected. The
+  enrolled person when groups form. If it still ends without that person's
+  name, it is taken away at Stop as well and its lines read `Unknown speaker`;
+  the enrolled person's own lines keep their name (LUM-0315). The live view
+  never does this while the meeting runs, so a few lines changing at Stop on a
+  real meeting is expected. The
   synthetic five-voice fixture has no overlapping speech: there this rule
   should take no speaker away, and a speaker disappearing at Stop is a defect.
 - At Stop, the bar is checked again over the whole meeting (LUM-0318): a
