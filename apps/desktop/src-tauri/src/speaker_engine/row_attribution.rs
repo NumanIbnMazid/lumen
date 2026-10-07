@@ -473,6 +473,11 @@ pub struct Opts {
     /// only the smaller group loses it (LUM-0319). `None` takes the name off both. See
     /// [`OVERLAP_DOMINANCE`].
     pub overlap_dominance: Option<f32>,
+    /// Let the turn model's same-speaker readings outvote its separations between two
+    /// neighbourhoods of similar rows (LUM-0320). See [`local_separation::corroborate`]. Off,
+    /// one separation keeps two neighbourhoods apart however often the model heard them as
+    /// one speaker.
+    pub turn_agreements: bool,
 }
 
 impl Default for Opts {
@@ -500,6 +505,7 @@ impl Default for Opts {
             join_leftover_groups: true,
             two_voice_bar: Some(TWO_VOICE_BAR),
             overlap_dominance: Some(OVERLAP_DOMINANCE),
+            turn_agreements: true,
         }
     }
 }
@@ -847,6 +853,7 @@ fn attribute_saved_rows(
         opts,
         &observed,
         &evidence.separations,
+        &evidence.agreements,
         &evidence.voices,
         cancelled,
     )?;
@@ -927,6 +934,8 @@ impl VoiceCounts {
 pub struct LocalEvidence {
     /// Row pairs heard as two different local speakers inside one context (LUM-0303).
     pub separations: Vec<(usize, usize)>,
+    /// Row pairs heard as the same local speaker inside one context (LUM-0320).
+    pub agreements: Vec<(usize, usize)>,
     /// Each row's speech heard as one voice and as two, in the rows' order (LUM-0311).
     pub voices: Vec<VoiceCounts>,
 }
@@ -949,6 +958,7 @@ pub fn attribute_observations(
     observations: &[Option<RowObservation>],
     library: LibraryEvidence<'_>,
     separations: &[(usize, usize)],
+    agreements: &[(usize, usize)],
     voices: &[VoiceCounts],
     opts: Opts,
     cancelled: &dyn Fn() -> bool,
@@ -973,6 +983,7 @@ pub fn attribute_observations(
         opts,
         &observed,
         separations,
+        agreements,
         voices,
         cancelled,
     )
@@ -1070,6 +1081,7 @@ fn attribute_observed_rows_with_evidence(
         opts,
         observed,
         separations,
+        &[],
         voices,
         &|| false,
     )
@@ -1082,6 +1094,7 @@ fn attribute_observed_rows_cancellable(
     opts: Opts,
     observed: &[Observed],
     separations: &[(usize, usize)],
+    agreements: &[(usize, usize)],
     voices: &[VoiceCounts],
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Vec<RowVerdict>, String> {
@@ -1185,6 +1198,7 @@ fn attribute_observed_rows_cancellable(
         &stats,
         opts,
         separations,
+        agreements,
         cancelled,
     )?;
     let cannot_link = |a: usize, b: usize| {

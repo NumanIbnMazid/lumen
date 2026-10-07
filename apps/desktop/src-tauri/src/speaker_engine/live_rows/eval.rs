@@ -45,6 +45,8 @@
 //! LUMEN_LRA_RETURN_PASSES=… agreeing passes before going back to a speaker
 //! LUMEN_LRA_TWO_VOICE_BAR=…|off override Opts::two_voice_bar (needs LUMEN_LRA_SEPARATIONS=1)
 //! LUMEN_LRA_OVERLAP_DOMINANCE=<ratio>|off override Opts::overlap_dominance (LUM-0319)
+//! LUMEN_LRA_TURN_AGREEMENTS=off  one separation keeps two neighbourhoods apart again, however
+//!                         often the model heard them as one speaker (Opts::turn_agreements, LUM-0320)
 //! LUMEN_LRA_SHOW_FLOOR_MS=…  lab (LUM-0318): score an anonymous group as shown only once its
 //!                         lines hold this much line time, live and at Stop (once reached it
 //!                         stays shown; named groups are unaffected)
@@ -545,6 +547,7 @@ pub(super) fn replay(
             a.finish(
                 library_evidence,
                 &evidence.separations,
+                &evidence.agreements,
                 &evidence.voices,
                 &|| false,
                 &mut mint,
@@ -554,6 +557,7 @@ pub(super) fn replay(
                 t,
                 library_evidence,
                 &evidence.separations,
+                &evidence.agreements,
                 &evidence.voices,
                 &|| false,
                 &mut mint,
@@ -1332,6 +1336,7 @@ fn live_row_attribution_replay() {
             }
             None => Opts::default().overlap_dominance,
         },
+        turn_agreements: env("LUMEN_LRA_TURN_AGREEMENTS").as_deref() != Some("off"),
         ..Opts::default()
     };
     let started = std::time::Instant::now();

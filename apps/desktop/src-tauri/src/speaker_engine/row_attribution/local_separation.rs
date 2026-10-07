@@ -26,6 +26,7 @@ fn collect_bounded(
     max_pairs: usize,
 ) -> Result<LocalEvidence, String> {
     let mut pairs = BTreeSet::new();
+    let mut agreements = BTreeSet::new();
     let mut voices = vec![VoiceCounts::default(); rows.len()];
     // A context ending before the first row starts holds no row, so the scan
     // begins at the first one that can: a caller that passes only its newest
@@ -119,6 +120,10 @@ fn collect_bounded(
                     if pairs.len() > max_pairs {
                         return Err("too_many_local_separations".into());
                     }
+                } else if agreements.len() < max_pairs {
+                    // Past the budget the rest are left out, which can only keep more
+                    // neighbourhoods apart, never fewer ([`corroborate`]).
+                    agreements.insert((a.min(b), a.max(b)));
                 }
             }
         }
@@ -128,6 +133,7 @@ fn collect_bounded(
     }
     Ok(LocalEvidence {
         separations: pairs.into_iter().collect(),
+        agreements: agreements.into_iter().collect(),
         voices,
     })
 }
@@ -158,6 +164,15 @@ impl CorroboratedSeparations {
 /// global linkage. These groups never assign final owners or force a merge.
 /// `raw` holds the observations' plain cosines and `sim` their normalised
 /// scores, both as the pass computed them.
+///
+/// The separations between two groups (neighbourhoods) count unless the model heard
+/// them as one speaker more often than it separated them (`agreements`,
+/// [`Opts::turn_agreements`], LUM-0320); then each keeps its own two rows apart and
+/// the two neighbourhoods apart as a whole. One wrong call used to keep a person's two
+/// neighbourhoods apart for the rest of the meeting: on a whole public meeting through
+/// the app's own audio path, the person who talked most stayed two speakers because of
+/// one call between two of their lines, which the model contradicted 23 times; every
+/// pair of different people there had 2-5 separations and no agreement.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn corroborate(
     rows: &[AttributionRow],
@@ -167,6 +182,7 @@ pub(super) fn corroborate(
     stats: &[(f32, f32)],
     opts: Opts,
     pairs: &[(usize, usize)],
+    agreements: &[(usize, usize)],
     cancelled: &dyn Fn() -> bool,
 ) -> Result<CorroboratedSeparations, String> {
     if cancelled() {
@@ -270,22 +286,43 @@ pub(super) fn corroborate(
         }
     }
     result.anchor_components = component_for_row.clone();
+    let neighbourhoods =
+        |a: usize, b: usize| match (component_for_row.get(a), component_for_row.get(b)) {
+            (Some(Some(left)), Some(Some(right))) if left != right => {
+                Some(((*left).min(*right), (*left).max(*right)))
+            }
+            _ => None,
+        };
+    let mut agreed: BTreeMap<(usize, usize), usize> = BTreeMap::new();
+    if opts.turn_agreements {
+        for &(a, b) in agreements {
+            if cancelled() {
+                return Err("cancelled".into());
+            }
+            if let Some(pair) = neighbourhoods(a, b) {
+                *agreed.entry(pair).or_default() += 1;
+            }
+        }
+    }
+    let mut separated: BTreeMap<(usize, usize), Vec<(usize, usize)>> = BTreeMap::new();
     for &(a, b) in pairs {
         if cancelled() {
             return Err("cancelled".into());
         }
-        let (Some(Some(left)), Some(Some(right))) =
-            (component_for_row.get(a), component_for_row.get(b))
-        else {
-            continue;
-        };
-        if left == right {
-            continue;
+        if let Some(pair) = neighbourhoods(a, b) {
+            separated
+                .entry(pair)
+                .or_default()
+                .push((a.min(b), a.max(b)));
         }
-        result.direct.insert((a.min(b), a.max(b)));
-        result
-            .component_pairs
-            .insert(((*left).min(*right), (*left).max(*right)));
+    }
+    // Outvoted separations count for nothing, not even for their own two rows: the model
+    // heard those neighbourhoods as one speaker more often than as two. A tie still counts.
+    for (pair, rows_apart) in separated {
+        if rows_apart.len() >= agreed.get(&pair).copied().unwrap_or(0) {
+            result.direct.extend(rows_apart);
+            result.component_pairs.insert(pair);
+        }
     }
     if cancelled() {
         return Err("cancelled".into());

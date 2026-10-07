@@ -168,6 +168,11 @@ pub(crate) fn read_local_evidence(
                 .into_iter()
                 .map(|(a, b)| (first + a, first + b))
                 .collect(),
+            agreements: found
+                .agreements
+                .into_iter()
+                .map(|(a, b)| (first + a, first + b))
+                .collect(),
             voices: std::iter::repeat_n(Default::default(), first)
                 .chain(found.voices)
                 .collect(),
@@ -269,6 +274,7 @@ impl Session {
             self.attributor.finish(
                 library,
                 &evidence.separations,
+                &evidence.agreements,
                 &evidence.voices,
                 &|| false,
                 mint,
@@ -278,6 +284,7 @@ impl Session {
                 now_ms,
                 library,
                 &evidence.separations,
+                &evidence.agreements,
                 &evidence.voices,
                 &|| false,
                 mint,
