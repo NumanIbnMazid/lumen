@@ -88,4 +88,3 @@ before any merge.
   `apps/desktop/src-tauri/src/speaker_engine/row_attribution.rs`; LUM-0315's rule still comes first
   (a group kept only for the library gives the name up alone). Tests in
   `apps/desktop/src-tauri/src/speaker_engine/row_attribution/overlap_dominance_tests.rs`.
-
