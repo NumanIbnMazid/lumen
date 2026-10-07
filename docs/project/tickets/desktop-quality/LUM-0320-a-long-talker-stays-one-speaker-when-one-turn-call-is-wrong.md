@@ -98,8 +98,8 @@ library benches; an independent reviewer before any merge.
   the owner, so the change applies only in the final pass, like the two-voice rule. Applying it in
   every pass is a follow-up choice for the owner.
 - **Measured (final pass only):** replay bench, nobody enrolled, 72 runs: none differs at all.
-  Library bench (one person and everyone enrolled, 102 runs): one run differs (ami-speechmatics,
-  cut j100s1). With everyone enrolled its final share under the right speaker rose 4.1% -> 14.2%
+  Library bench (one person and everyone enrolled, 102 runs): one leg differs, in both library
+  conditions (ami-speechmatics, cut j100s1). With everyone enrolled its final share under the right speaker rose 4.1% -> 14.2%
   and wrong fell 94.2% -> 83.9%, with unlabelled speech up 1.68% -> 1.84% and name changes 49 -> 57;
   with one person enrolled, right unchanged at 38.3%, wrong 60.05% -> 59.89%, unlabelled +0.16
   points, name changes 36 -> 39. No run gained wrong names or lost accuracy.

@@ -527,8 +527,8 @@ impl LiveRowAttributor {
         // The turn model's same-speaker readings (LUM-0320) also count only in the final pass.
         // In every pass they let one long talker show as one speaker while the meeting ran too,
         // but on the replay legs live wrong names rose slightly in six runs (by at most 0.23
-        // points); at Stop alone no replay run changed (one library-bench run did, for the
-        // better), and the saved speakers keep the gain.
+        // points); at Stop alone no replay run changed (one library-bench leg did: more speech
+        // under the right speaker, slightly more unlabelled), and the saved speakers keep the gain.
         let opts = Opts {
             join_leftover_groups: self.opts.join_leftover_groups && final_pass,
             two_voice_bar: self.opts.two_voice_bar.filter(|_| final_pass),
