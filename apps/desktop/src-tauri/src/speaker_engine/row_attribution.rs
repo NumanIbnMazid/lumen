@@ -476,7 +476,7 @@ pub struct Opts {
     /// Let the turn model's same-speaker readings outvote its separations between two
     /// neighbourhoods of similar rows (LUM-0320). See [`local_separation::corroborate`]. Off,
     /// one separation keeps two neighbourhoods apart however often the model heard them as
-    /// one speaker.
+    /// one speaker. The live engine applies it only in its final pass.
     pub turn_agreements: bool,
 }
 

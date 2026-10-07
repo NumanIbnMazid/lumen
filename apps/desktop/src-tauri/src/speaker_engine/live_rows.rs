@@ -523,9 +523,15 @@ impl LiveRowAttributor {
         // cut at the last hop, and in noisy audio that flags more of them as two voices. Lines
         // also changed speaker more often while the meeting ran. At Stop alone none of that
         // happened, and the whole meetings kept their gain.
+        //
+        // The turn model's same-speaker readings (LUM-0320) also count only in the final pass.
+        // In every pass they let one long talker show as one speaker while the meeting ran too,
+        // but on the replay legs live wrong names rose slightly in five runs (by at most 0.23
+        // points); at Stop alone no run changed, and the saved speakers keep the gain.
         let opts = Opts {
             join_leftover_groups: self.opts.join_leftover_groups && final_pass,
             two_voice_bar: self.opts.two_voice_bar.filter(|_| final_pass),
+            turn_agreements: self.opts.turn_agreements && final_pass,
             ..self.opts
         };
         let mut windowed = row_attribution::attribute_observations(
