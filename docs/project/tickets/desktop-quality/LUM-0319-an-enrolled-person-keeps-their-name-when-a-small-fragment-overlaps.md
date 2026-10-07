@@ -1,6 +1,7 @@
 # LUM-0319: An enrolled person keeps their name when a small fragment overlaps their lines
 
-**Status:** In Progress
+**Status:** Done
+**Landed:** commit 1f9c2c5a41dead29631b393ec81741d9993315f1 (PR #505)
 **Issue:** #500
 **Created:** 2026-10-06
 **Updated:** 2026-10-07
@@ -104,7 +105,27 @@ before any merge.
   cautious reading, so its lines keep the refusal as before; nothing the bench measures changes);
   the size test is pinned to line time, not line count; each group's fit is computed once inside
   the work budget; the replay knob refuses ratios below 1.
-- **This branch's own build** on the full library bench reproduced the lab build exactly (0 of 102
-  runs differ).
+- **This branch's build at commit b2197955** on the full library bench reproduced the lab build
+  exactly (0 of 102 runs differ); the later review fixes change refusals only, not the names any
+  pass shows.
 - **Follow-up to consider:** a look-alike leg in which an enrolled person speaks briefly over a
   talkative look-alike, measured with and without the rule and with and without the fit condition.
+
+2026-10-07: Landed and closed.
+
+- PR #505 merged on main as commit 1f9c2c5a, a squash of the reviewed and checked head, after an
+  independent review (request changes, all addressed) and an approving delta review, CI 14 of 14
+  including the DER regression gate, undo checks each caught (seven, then eight on the reworked
+  code), a library bench run of its build at commit b2197955 that reproduced the lab build's
+  results (the later fixes change refusals only), and native checks of the builds at
+  commit b2197955 and commit d335db60 (driven native core lane, background variant, the registered
+  five-voice fixture, managed Soniox): five saved speakers for five voices, none taken away at Stop,
+  and the recap saved both times.
+- **Acceptance criteria met.** (1) On the library bench the whole meetings' main groups keep their
+  enrolled names where only small overlapping groups that fit the person no better competed
+  (accuracy with everyone enrolled 19.3% to 43.5% and 13.8% to 37.0%; with one person enrolled
+  39.0% to 54.5% and 30.6% to 47.4%). (2) No run lost accuracy or gained wrong names with one person
+  or everyone enrolled; nobody enrolled is unchanged because the rule only concerns library names.
+  (3) The LUM-0300 identity tests pass: two similar-sized groups heard at once still both lose the
+  name.
+- **Status: Done.** Follow-up to consider: the look-alike leg in the note above.
