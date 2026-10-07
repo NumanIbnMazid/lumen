@@ -3,7 +3,7 @@
 **Status:** Deferred
 **Issue:** #473
 **Created:** 2026-09-30
-**Updated:** 2026-10-06
+**Updated:** 2026-10-07
 **Landed:** commit 91c95d55 (#474), commit 94215686 (#483); parts of the work, the rest deferred
 **Owner:** Numan Ibn Mazid
 **Track:** desktop-quality
@@ -480,3 +480,32 @@ Deferred.
   Reconsider with a new approach, such as a voice model that keeps one person's voice together more
   reliably across a meeting, or if the owner decides that a better average is worth a few worse
   runs. LUM-0315 stays open as a separate follow-up.
+
+2026-10-07: A new approach measured, not shipped: let two very similar groups join below the plain
+floor. The ticket stays Deferred.
+
+- **Why it was tried:** on the app's own recording of the public meeting ES2002a, one person's lines
+  (77 s of talk) sat in four small groups under the speaker floor, so that person never showed as
+  a speaker. Their two largest pieces scored 6.05 on the normalised similarity (joining needs 1.8)
+  but 0.502 on average plain similarity, under the 0.55 floor. The B fragments there looked the
+  same (6.5 to 7.5, and 0.50 to 0.51).
+- **The rule tried** (lab branch `spike/lum-0311-z-relax`, not pushed): after groups form, two of
+  them join when their average normalised score reaches a high bar (5 or 6) and their plain
+  similarity a lower floor (0.50 or 0.45), and no pair of their lines is held apart.
+- **On the app's own recordings** it looked strong: ES2004a 78.3% to 84.8% of speech under the
+  right speaker and 15.7% to 9.4% under a wrong one, 13 groups to 8, and wrong names while the
+  meeting ran nearly halved; TS3004a 83.5% to 86.7%, 8 groups to 5. The joined groups were each one
+  person's.
+- **On the replay bench** (72 runs) it failed: 28 to 37 runs got worse depending on the setting.
+  The look-alike recordings, two different people with similar voices, were joined into one
+  speaker: on one run 92.2% to 66.0% of speech under the right speaker, and wrong names while the
+  meeting ran rose from under 1% to about 18% on the clean look-alike runs. Several whole meetings
+  also gained name changes.
+- **Guards tried, none enough:** asking the turn model to have heard the two groups as one person
+  at least once still joined the look-alikes (8 of 18 look-alike runs worse); at least three times
+  protected them but then changed nothing anywhere; no separation at all between the groups still
+  let them join (15 of 18 worse).
+- **So** neither the similarity scores nor the turn model can tell a person's own fragment from a
+  stranger who sounds alike. Joining two people under one name is the error the owner ranks worst,
+  so this is not offered as a trade. The reconsideration condition above stands: a voice model
+  that keeps one person's voice together more reliably.
