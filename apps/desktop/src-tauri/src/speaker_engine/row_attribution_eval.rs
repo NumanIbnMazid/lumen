@@ -444,6 +444,8 @@ fn row_anchored_attribution_replay() {
         two_voice_bar: d.two_voice_bar,
         overlap_dominance: d.overlap_dominance,
         turn_agreements: d.turn_agreements,
+        min_turn_agreements: d.min_turn_agreements,
+        live_min_turn_agreements: d.live_min_turn_agreements,
     };
     let verdicts = attribute_rows(&pcm, &rows, &library, &emb, opts);
     assert_eq!(verdicts.len(), rows.len());

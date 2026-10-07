@@ -443,6 +443,34 @@ fn separations_that_are_not_outvoted_keep_the_neighbourhoods_apart() {
 }
 
 #[test]
+fn a_majority_of_fewer_readings_than_the_pass_asks_for_leaves_the_separations_counting() {
+    // LUM-0322: a live pass asks for a minimum number of same-speaker readings. Two against
+    // one separation are a majority, but not enough when the pass asks for three.
+    let opts = Opts {
+        min_turn_agreements: 3,
+        ..Opts::default()
+    };
+    let apart = two_neighbourhoods(&[(0, 2)], &[(0, 3), (1, 2)], opts);
+    assert!(apart.conflicts(1, 3));
+    assert!(apart.conflicts(0, 2));
+    let together = two_neighbourhoods(&[(0, 2)], &[(0, 3), (1, 2), (1, 3)], opts);
+    assert!(!together.conflicts(1, 3));
+    assert!(!together.conflicts(0, 2));
+}
+
+#[test]
+fn enough_readings_still_need_to_outnumber_the_separations() {
+    // Two readings meet a minimum of two, but tie with two separations, and a tie counts.
+    let opts = Opts {
+        min_turn_agreements: 2,
+        ..Opts::default()
+    };
+    let tie = two_neighbourhoods(&[(0, 2), (1, 3)], &[(0, 3), (1, 2)], opts);
+    assert!(tie.conflicts(0, 3));
+    assert!(tie.conflicts(1, 2));
+}
+
+#[test]
 fn without_turn_agreements_one_separation_keeps_neighbourhoods_apart_however_often_they_agree() {
     let opts = Opts {
         turn_agreements: false,

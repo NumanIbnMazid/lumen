@@ -167,8 +167,10 @@ impl CorroboratedSeparations {
 ///
 /// The separations between two groups (neighbourhoods) count unless the model heard
 /// more pairs of their rows as one speaker than as two (`agreements`,
-/// [`Opts::turn_agreements`], LUM-0320). When they count, each keeps its own two rows
-/// apart and the two neighbourhoods apart as a whole; when outvoted, none of them does.
+/// [`Opts::turn_agreements`], LUM-0320), and at least [`Opts::min_turn_agreements`] of
+/// them (LUM-0322: the live engine's passes before Stop ask for more). When they count,
+/// each keeps its own two rows apart and the two neighbourhoods apart as a whole; when
+/// outvoted, none of them does.
 /// Both are counted as distinct pairs of rows, so a pair heard in two overlapping
 /// stretches counts once. One wrong call used to keep a person's two neighbourhoods
 /// apart for the rest of the meeting: on a whole public meeting through the app's own
@@ -319,9 +321,11 @@ pub(super) fn corroborate(
         }
     }
     // Outvoted separations count for nothing, not even for their own two rows: the model
-    // heard those neighbourhoods as one speaker more often than as two. A tie still counts.
+    // heard those neighbourhoods as one speaker more often than as two. A tie still counts,
+    // and so does a majority of fewer readings than the pass asks for.
     for (pair, rows_apart) in separated {
-        if rows_apart.len() >= agreed.get(&pair).copied().unwrap_or(0) {
+        let readings = agreed.get(&pair).copied().unwrap_or(0);
+        if readings <= rows_apart.len() || readings < opts.min_turn_agreements {
             result.direct.extend(rows_apart);
             result.component_pairs.insert(pair);
         }
