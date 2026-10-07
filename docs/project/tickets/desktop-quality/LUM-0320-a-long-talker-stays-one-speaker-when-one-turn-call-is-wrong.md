@@ -1,4 +1,4 @@
-# LUM-0320 — A long talker stays one speaker when one turn call is wrong
+# LUM-0320: A long talker stays one speaker when one turn call is wrong
 
 **Status:** In Progress
 **Issue:** #501
@@ -67,13 +67,13 @@ undo checks, an independent review, CI, a native check.
 
 ## Notes
 
-2026-10-06 — Opened under the owner's unattended delegation (decide by evidence) after the live AMI
+2026-10-06: Opened under the owner's unattended delegation (decide by evidence) after the live AMI
 test on main showed the main talker split in three and the cause was reproduced offline.
 Capabilities: the LRA replay harness with a run-local founding diagnostic, the app's own captured
 recording (decrypted in-process by the harness's production path, never copied), the replay and
 library benches; an independent reviewer before any merge.
 
-2026-10-07 — Diagnosed, labbed and built.
+2026-10-07: Diagnosed, labbed and built.
 
 - **Diagnosis** (run-local founding diagnostic on the app's captured audio): the final pass had 5
   neighbourhoods and 30 separations. 29 separations were between different people; one was between
