@@ -379,6 +379,59 @@ fn local_change_corroborated_by_separate_anchor_groups_prevents_founder_merge() 
 }
 
 #[test]
+fn a_talker_the_model_mostly_hears_as_one_is_not_split_by_one_wrong_call() {
+    // LUM-0320. One person's six long lines fall in two tight neighbourhoods (0-2 and 3-5)
+    // that still sound alike enough to found one speaker. The turn model separated two of
+    // the lines once and heard the neighbourhoods as one speaker three times.
+    let rows: Vec<_> = (0..6)
+        .map(|i| AttributionRow {
+            id: format!("row-{i}"),
+            start_ms: i * 4000,
+            end_ms: i * 4000 + 3000,
+            locked_speaker: None,
+        })
+        .collect();
+    let observed: Vec<_> = [1.0, 1.0, 1.0, 0.9, 0.9, 0.9]
+        .into_iter()
+        .enumerate()
+        .map(|(index, c)| Observed {
+            index,
+            embedding: voice(c),
+            voiced: 48_000,
+        })
+        .collect();
+    let decide = |opts: Opts| {
+        attribute_observed_rows_cancellable(
+            &rows,
+            LibraryEvidence {
+                profiles: &[],
+                negatives: &[],
+            },
+            opts,
+            &observed,
+            &[(2, 3)],
+            &[(0, 4), (1, 5), (2, 4)],
+            &[],
+            &|| false,
+        )
+        .unwrap()
+    };
+    let together = decide(Opts::default());
+    assert!(together[0].cluster.is_some());
+    assert!(together.iter().all(|v| v.cluster == together[0].cluster));
+    let split = decide(Opts {
+        turn_agreements: false,
+        ..Opts::default()
+    });
+    assert_eq!(split[0].cluster, split[2].cluster);
+    assert_eq!(split[3].cluster, split[5].cluster);
+    assert_ne!(
+        split[0].cluster, split[3].cluster,
+        "without the model's same-speaker readings the one call splits the person"
+    );
+}
+
+#[test]
 fn independent_boundaries_do_not_override_same_voice_acoustic_agreement() {
     let rows: Vec<_> = (0..4)
         .map(|i| AttributionRow {
@@ -651,6 +704,7 @@ fn separated_anchor_components_also_exclude_decisively_matched_residual_candidat
         &stats,
         Opts::default(),
         &[(0, 2)],
+        &[],
         &|| false,
     )
     .unwrap();

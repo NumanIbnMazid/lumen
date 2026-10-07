@@ -199,6 +199,7 @@ fn a_group_whose_match_was_rejected_is_not_kept_for_the_library() {
         },
         &observed,
         &[],
+        &[],
         &[SOLO, SOLO, SOLO, MIXED],
         &|| false,
     )
