@@ -146,3 +146,39 @@ fn without_the_size_test_both_groups_lose_the_name() {
     );
     assert!(verdicts.iter().all(|v| v.speaker.is_none()));
 }
+
+#[test]
+fn a_group_kept_only_for_the_library_gives_up_the_name_however_large_it_is() {
+    // LUM-0315's rule comes first: twelve crosstalk lines the library approved as P, against one
+    // line of P's own voice heard at the same moment. The crosstalk group holds twelve times the
+    // speech but is no evidence that P's own line is somebody else, so it gives the name up and,
+    // left without it, is dissolved.
+    let (library, others) = six_people();
+    let own = against_five(&axis(0), &others, FIT, 10);
+    let crosstalk = against_five(&axis(0), &others, FIT, 11);
+    let (rows, observed) = main_and_fragment(&crosstalk, &own, 12);
+    let mut voices = vec![
+        VoiceCounts {
+            one: 16_000,
+            two: 32_000,
+        };
+        12
+    ];
+    voices.push(VoiceCounts {
+        one: 48_000,
+        two: 0,
+    });
+    let verdicts = attribute_observed_rows_with_evidence(
+        &rows,
+        &library,
+        Opts::default(),
+        &observed,
+        &[],
+        &voices,
+    );
+    let (own_line, crosstalk_lines) = verdicts.split_last().unwrap();
+    assert_eq!(own_line.speaker.as_deref(), Some("profile-p"));
+    assert!(crosstalk_lines
+        .iter()
+        .all(|v| v.speaker.is_none() && v.cluster.is_none()));
+}
