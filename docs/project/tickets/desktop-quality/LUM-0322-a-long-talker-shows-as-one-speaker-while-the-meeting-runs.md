@@ -93,7 +93,7 @@ text.
 - **Captured audio** (live rows, the app's own recordings): ES2004a live 74.9% right and 19.6%
   wrong today; 79.1% and 15.5% with any of the passing variants, first shown right 81.6% to 86.3%,
   name changes 427 to 189. At Stop: 78.25% to 78.27% under the right speaker, 15.70% to 15.72%
-  under a wrong one, 6.05% to 6.00% unlabelled. Only two lines differ at Stop, both 60 ms
+  under a wrong one, 6.05% to 6.01% unlabelled. Only two lines differ at Stop, both 60 ms
   fragments with no voice to judge. With the change, a live pass names them from their neighbours
   (the main talker's lines on both sides) and the pass at Stop keeps that; today they stay
   unlabelled. The main talker is speaking in both; in one, two other people talk at the same
