@@ -37,6 +37,7 @@ fn decide(
         observed,
         &[],
         &[],
+        &[],
         &|| false,
     )
     .unwrap()
