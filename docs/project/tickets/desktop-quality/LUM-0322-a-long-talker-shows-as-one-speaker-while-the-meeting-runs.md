@@ -1,6 +1,7 @@
 # LUM-0322: A long talker shows as one speaker while the meeting runs
 
-**Status:** In Progress
+**Status:** Done
+**Landed:** commit aa2f62ef2b55f601ac8e0809d61a2df79f13de2f (PR #510)
 **Issue:** #509
 **Created:** 2026-10-07
 **Updated:** 2026-10-07
@@ -129,3 +130,25 @@ text.
     pair is left out of the readings, a test pins that `turn_agreements: false` keeps the readings
     out of every pass, and "a live pass sees fewer readings" is now marked as the likely reason,
     not a measured one.
+
+2026-10-07: Landed and closed.
+
+- PR #510 merged on main as commit aa2f62ef, a squash of the reviewed and checked head (its tree
+  is the head's tree), after an independent review (request changes, all small, all addressed),
+  an approving delta review whose three wording fixes are in, CI 14 of 14 green including the DER
+  regression gate, and a native check.
+- **Native check** (driven native core lane, background variant, a build of commit dc9f4c4f, whose
+  app code is the merged code; the two later commits changed comments and this ticket only): the
+  registered five-voice fixture as the microphone, managed Soniox, nobody enrolled, a fresh
+  disposable data root, launched after the Mac had been idle for 609 s. 5 saved speakers for 5
+  voices, each speaker one voice (5 of 32 lines unnamed); the final pass decided every row; the
+  recap saved 30 s after Stop with no banner. The single-instance check listed a second process id
+  that was gone a minute later; every count came from this run's own database and log.
+- **Gates** on commit dc9f4c4f: the first full test run on a busy machine failed one unrelated
+  timing test (`persisted_timing_identifies_runtime_head_of_line_starvation`, drain 0.68x against a
+  0.6 bar); it passed 3 of 3 alone and the full rerun passed 2168 of 2168. Follow-up: LUM-0323.
+- **Acceptance criteria met.** (1) On the captured ES2004a meeting the live view puts 79.1% of
+  speech under the right speaker instead of 74.9%, and 15.5% under a wrong one instead of 19.6%.
+  (2) No replay or library run changed at all. (3) ES2002a and TS3004a are identical to before.
+  (4) The final pass and saved meetings use the same rule as before; tests pin it.
+- **Status: Done.**
