@@ -229,6 +229,19 @@ pub const TWO_VOICE_BAR: f32 = 0.4;
 /// worse. The bench has no such meeting.
 pub const OVERLAP_DOMINANCE: f32 = 10.0;
 
+/// How many same-speaker readings between two neighbourhoods a live pass needs before they can
+/// outvote the turn model's separations there ([`Opts::live_min_turn_agreements`], LUM-0322).
+///
+/// At Stop and in saved meetings any majority of readings outvotes the separations (LUM-0320).
+/// With any majority in every pass, 7 of 72 replay runs got slightly worse (live wrong names up
+/// by at most 0.23 points, name changes up), probably because a live pass sees fewer readings.
+/// Four of them stayed worse when the readings had to be at least twice the separations and at
+/// least three; asking for at least five removed every change there. At ten, no replay or library
+/// run changed at all, and on the app's own recording of the whole public meeting behind LUM-0320
+/// the live view put 79.1% of speech under the right speaker instead of 74.9% and 15.5% under a
+/// wrong one instead of 19.6%, with 189 name changes on screen instead of 427.
+pub const LIVE_MIN_TURN_AGREEMENTS: usize = 10;
+
 /// How well a row too short to found must match an established centroid before
 /// it is recognised as that speaker.
 ///
@@ -476,9 +489,20 @@ pub struct Opts {
     /// Let the turn model's same-speaker readings outvote its separations between two
     /// neighbourhoods of similar rows (LUM-0320). See [`local_separation::corroborate`]. Off,
     /// one separation keeps two neighbourhoods apart however often the model heard them as
-    /// one speaker. The live engine applies it only in its final pass; the saved-meeting
-    /// re-derivation (the safety net after Stop and the manual action) applies it too.
+    /// one speaker. The live engine applies it in every pass, before Stop only from
+    /// [`Opts::live_min_turn_agreements`] readings on; the saved-meeting re-derivation (the
+    /// safety net after Stop and the manual action) applies it too.
     pub turn_agreements: bool,
+    /// The fewest same-speaker readings between two neighbourhoods that can outvote their
+    /// separations; the readings must also outnumber them. 0, the default, lets any majority
+    /// count, as at Stop and in saved meetings. The live engine raises it in its passes before
+    /// Stop ([`Opts::live_min_turn_agreements`]).
+    pub min_turn_agreements: usize,
+    /// In the live engine's passes before Stop, the same-speaker readings between two
+    /// neighbourhoods outvote their separations only when there are at least this many of them
+    /// (LUM-0322, [`LIVE_MIN_TURN_AGREEMENTS`]). `None` keeps the readings for the final pass,
+    /// which lets any majority count.
+    pub live_min_turn_agreements: Option<usize>,
 }
 
 impl Default for Opts {
@@ -507,6 +531,8 @@ impl Default for Opts {
             two_voice_bar: Some(TWO_VOICE_BAR),
             overlap_dominance: Some(OVERLAP_DOMINANCE),
             turn_agreements: true,
+            min_turn_agreements: 0,
+            live_min_turn_agreements: Some(LIVE_MIN_TURN_AGREEMENTS),
         }
     }
 }
