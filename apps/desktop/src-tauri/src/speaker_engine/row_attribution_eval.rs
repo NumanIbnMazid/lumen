@@ -442,6 +442,7 @@ fn row_anchored_attribution_replay() {
         }),
         // This evaluator reads no segmentation, so the rule would have nothing to judge.
         two_voice_bar: d.two_voice_bar,
+        overlap_dominance: d.overlap_dominance,
     };
     let verdicts = attribute_rows(&pcm, &rows, &library, &emb, opts);
     assert_eq!(verdicts.len(), rows.len());
