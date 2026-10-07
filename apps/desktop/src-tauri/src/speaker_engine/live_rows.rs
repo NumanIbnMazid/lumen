@@ -1774,11 +1774,14 @@ mod tests {
     }
 
     /// One person's `2 * half` lines, 3 s each and 4 s apart, in two tight neighbourhoods: the
-    /// first `half` lines around one voice, the rest around a nearby one (LUM-0320).
-    fn long_talker(opts: Opts, half: usize, seed: u64) -> LiveRowAttributor {
+    /// first `half` lines around one voice, the rest around a nearby one (LUM-0320). One
+    /// separation keeps the two halves apart only in some of these synthetic voices: with this
+    /// seed at three or four lines a side, not at five. Each test checks that they are apart
+    /// before it lets the readings join them.
+    fn long_talker(opts: Opts, half: usize) -> LiveRowAttributor {
         let mut a = LiveRowAttributor::new(opts);
         a.set_display_rules(immediate_rules());
-        let mut state = seed;
+        let mut state = 0x0320_u64;
         let near = embedding(&mut state, None);
         let push = embedding(&mut state, None);
         let mut far: Vec<f32> = near.iter().zip(&push).map(|(n, p)| n + 0.48 * p).collect();
@@ -1800,7 +1803,8 @@ mod tests {
         a
     }
 
-    /// `count` same-speaker readings between distinct pairs of a long talker's two halves.
+    /// `count` same-speaker readings between distinct pairs of a long talker's two halves. The
+    /// pair the tests separate is left out: the model does not hear one pair both ways.
     fn readings_across(half: usize, count: usize) -> Vec<(usize, usize)> {
         let pairs: Vec<_> = (0..half)
             .flat_map(|i| (half..2 * half).map(move |j| (i, j)))
@@ -1817,7 +1821,7 @@ mod tests {
         // separation between them and three same-speaker readings. A live pass asks for more
         // readings than that, so the one call keeps them apart while the meeting runs; the pass
         // at Stop lets any majority outvote it.
-        let mut a = long_talker(Opts::default(), 3, 0x0320);
+        let mut a = long_talker(Opts::default(), 3);
         let (separations, agreements) = ([(2, 3)], [(0, 4), (1, 5), (2, 4)]);
         a.pass(
             30_000,
@@ -1860,7 +1864,7 @@ mod tests {
         // of the live minimum, the call keeps the two sides apart while the meeting runs; at the
         // minimum, the live pass already shows one speaker.
         let live = |readings: usize| {
-            let mut a = long_talker(Opts::default(), 4, 0x0320);
+            let mut a = long_talker(Opts::default(), 4);
             a.pass(
                 40_000,
                 nobody(),
@@ -1895,7 +1899,7 @@ mod tests {
             live_min_turn_agreements: None,
             ..Opts::default()
         };
-        let mut a = long_talker(opts, 4, 0x0320);
+        let mut a = long_talker(opts, 4);
         let agreements = readings_across(4, row_attribution::LIVE_MIN_TURN_AGREEMENTS);
         a.pass(
             40_000,
@@ -1915,6 +1919,34 @@ mod tests {
         let saved = shown(&a);
         assert!(saved[0].is_some());
         assert!(saved.iter().all(|s| *s == saved[0]));
+    }
+
+    #[test]
+    fn without_turn_agreements_no_pass_counts_the_readings() {
+        let opts = Opts {
+            turn_agreements: false,
+            ..Opts::default()
+        };
+        let mut a = long_talker(opts, 4);
+        let agreements = readings_across(4, 15);
+        a.pass(
+            40_000,
+            nobody(),
+            &[(3, 4)],
+            &agreements,
+            &[],
+            &|| false,
+            minter(),
+        )
+        .expect("live pass");
+        let live = shown(&a);
+        assert!(live[0].is_some() && live[4].is_some());
+        assert_ne!(live[0], live[4]);
+        a.finish(nobody(), &[(3, 4)], &agreements, &[], &|| false, minter())
+            .expect("final pass");
+        let saved = shown(&a);
+        assert!(saved[0].is_some() && saved[4].is_some());
+        assert_ne!(saved[0], saved[4]);
     }
 
     #[test]

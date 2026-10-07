@@ -1193,6 +1193,58 @@ mod tests {
     }
 
     #[test]
+    fn a_live_pass_lets_enough_same_speaker_readings_outvote_a_lone_call() {
+        // LUM-0322: one person's sixteen lines alternate between two neighbourhoods. The window
+        // from 5 s hears one line as a second voice; every other window hears one voice, so the
+        // neighbourhoods' adjacent lines are heard as one speaker more than ten times. The app's
+        // own live pass must hand the readings on, or that call splits them while it runs.
+        let mut s = Session::default();
+        s.attributor
+            .set_display_rules(super::super::stable_ids::DisplayRules {
+                first_passes: 1,
+                ..Default::default()
+            });
+        let ids: Vec<String> = (0..16).map(|i| format!("l{i}")).collect();
+        for (i, id) in ids.iter().enumerate() {
+            let start = i as i64 * 4_000;
+            s.commit(&commit(id, start, start + 3_000, id), start + 3_100);
+        }
+        for unit in 0..16 {
+            s.attributor.observe_unit(
+                unit,
+                Some(row_attribution::RowObservation {
+                    embedding: voice(if unit % 2 == 0 { 1.0 } else { 0.9 }),
+                    voiced: 48_000,
+                }),
+            );
+        }
+        let mut read = |start: usize, end: usize| {
+            Some(Ok(if start == 80_000 {
+                turns_of(&[
+                    (0, 40_000, 1),
+                    (40_000, 104_000, 2),
+                    (104_000, end - start, 1),
+                ])
+            } else {
+                turns_of(&[(0, end - start, 1)])
+            }))
+        };
+        s.attribute(
+            68_000,
+            68_000,
+            false,
+            no_library(),
+            Some(&mut read),
+            minter(),
+        )
+        .unwrap();
+        assert!(shown(&s, "l0").is_some());
+        for id in &ids {
+            assert_eq!(shown(&s, id), shown(&s, "l0"), "line {id}");
+        }
+    }
+
+    #[test]
     fn the_final_pass_reads_audio_to_the_newest_line_end_but_not_past_the_stream() {
         // The last line ends at 15 s. Heard runs to its end, not its start (12 s)...
         let mut s = look_alike_lines();
