@@ -131,4 +131,3 @@ library benches; an independent reviewer before any merge.
   where counts are fewer and noisier.
 - **Acceptance criterion 1** is met in the offline replay of the app's captured ES2004a recording;
   a native run of ES2004a with the fix build is the check in the app itself.
-
