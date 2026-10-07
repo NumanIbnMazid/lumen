@@ -872,6 +872,17 @@ mod tests {
     }
 
     #[test]
+    fn a_window_that_hears_one_voice_reads_its_units_as_one_speaker() {
+        // LUM-0320: the same-speaker readings reach the attributor beside the separations.
+        let mut s = two_units();
+        let evidence = s.local_evidence(SIX_SECONDS, true, |start, end| {
+            Some(Ok(two_voices(end - start, end - start)))
+        });
+        assert_eq!(evidence.separations, Vec::<(usize, usize)>::new());
+        assert_eq!(evidence.agreements, vec![(0, 1)]);
+    }
+
+    #[test]
     fn each_window_is_read_once() {
         let mut s = two_units();
         let mut reads = Vec::new();
