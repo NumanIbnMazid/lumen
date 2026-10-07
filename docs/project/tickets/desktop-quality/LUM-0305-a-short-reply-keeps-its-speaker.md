@@ -1,6 +1,6 @@
 # LUM-0305 — A short reply like "Yes." is given to the person who said it
 
-**Status:** In Progress
+**Status:** Deferred
 **Issue:** #457
 **Created:** 2026-09-30
 **Updated:** 2026-10-07
@@ -152,3 +152,26 @@ lines under small groups the speaker floor holds back on purpose, LUM-0318).
 - **Next:** the remaining option is the speech service's own speaker label on the reply as
   corroboration (LUM-0232's path). The compact display of an unnamed short reply already ships
   (LUM-0307). Whether to keep this ticket open until then is the owner's call.
+
+2026-10-07: Third option measured: the speech service's own speaker label. Deferred.
+
+- **What the app has today:** it asks Soniox for speaker labels in every session. The labels reach
+  the live transcript's turn tracking (a new label starts a new turn) but not the speaker engine,
+  which is LUM-0232's ground. ElevenLabs sends no labels.
+- **Measured at no cost** on every recorded capture of the public AMI ES2004a stretch from 12:00 to
+  14:00 (four people: two talk about 54 s each, one 25 s, one 7 s). Each label was matched to the
+  person it covers most on lines of a second or more, and every line under half a second was then
+  scored by that match:
+  - Soniox (own key, managed, faster endpointing; 11 captures): always 2 labels for the 4 people,
+    each mixing several of them. Short lines were mostly wrong, for example 21 wrong and 2 right
+    (8 more right among people speaking at once) on a managed run.
+  - Speechmatics: 3 labels; short lines 112 wrong, 42 right, 26 right among people speaking at once.
+- **Limit:** these sessions are two minutes long. A service's labels might separate people better
+  over a whole meeting; that would need paid whole-meeting runs that record the labels, which were
+  not made.
+- **Deferred** (decided under the owner's unattended delegation, reversible). All three options this
+  ticket named are now measured, and none names short replies without adding wrong names, which
+  the owner ranks worse than no name. What already helps: an unnamed short reply is shown compactly
+  with a "?" mark (LUM-0307). Reconsider when a new source can tell who said a short reply, for
+  example a speech service whose labels separate the people over a whole meeting, or a change in
+  how replies are stamped.
