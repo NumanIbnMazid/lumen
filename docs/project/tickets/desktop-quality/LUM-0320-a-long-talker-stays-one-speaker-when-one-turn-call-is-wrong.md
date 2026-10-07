@@ -1,6 +1,7 @@
 # LUM-0320: A long talker stays one speaker when one turn call is wrong
 
-**Status:** In Progress
+**Status:** Done
+**Landed:** commit 07d9e85f1075e1c163f5b3ca4325e6ef011ddebd (PR #507)
 **Issue:** #501
 **Created:** 2026-10-06
 **Updated:** 2026-10-07
@@ -131,3 +132,20 @@ library benches; an independent reviewer before any merge.
   where counts are fewer and noisier.
 - **Acceptance criterion 1** is met in the offline replay of the app's captured ES2004a recording;
   a native run of ES2004a with the fix build is the check in the app itself.
+
+2026-10-07: Landed and closed.
+
+- PR #507 merged on main as commit 07d9e85f, a squash of the reviewed and checked head, after an
+  independent review (request changes, all small, all addressed) and an approving delta review,
+  CI green including the DER regression gate, undo checks each caught, and native checks: the
+  AMI ES2004a whole meeting through the app saved 4 speakers for 4 people with the main talker as
+  one speaker (79.7% of speech under the right speaker, 5.8% wrong), and the five-voice fixture kept
+  its five speakers.
+- **Acceptance criteria met.** (1) On the captured ES2004a meeting the main talker ends as one
+  speaker, offline and in the app. (2) No replay run gained wrong names or lost accuracy: none of
+  the 72 nobody-enrolled runs differs, and on the library bench one leg differs, with more speech
+  under the right speaker. (3) Captured legs improve (ES2004a) or stay the same (ES2002a, TS3004a).
+- **Status: Done.** Follow-up for the owner to decide: applying the rule in every pass would also
+  show the talker as one speaker while the meeting runs (captured ES2004a live share 66.3% to
+  79.1%), at the cost of slightly more live wrong names in 6 of 72 replay runs (at most 0.23
+  points). A margin (agreements at least twice the separations) would be worth adding first.
