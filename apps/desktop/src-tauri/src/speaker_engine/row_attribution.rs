@@ -476,7 +476,8 @@ pub struct Opts {
     /// Let the turn model's same-speaker readings outvote its separations between two
     /// neighbourhoods of similar rows (LUM-0320). See [`local_separation::corroborate`]. Off,
     /// one separation keeps two neighbourhoods apart however often the model heard them as
-    /// one speaker. The live engine applies it only in its final pass.
+    /// one speaker. The live engine applies it only in its final pass; the saved-meeting
+    /// re-derivation (the safety net after Stop and the manual action) applies it too.
     pub turn_agreements: bool,
 }
 
@@ -953,6 +954,7 @@ pub(crate) fn local_evidence(
 
 /// The pass over observations computed earlier — [`attribute_rows_with_library_evidence`]
 /// without the audio. `observations[i]` belongs to `rows[i]`.
+#[allow(clippy::too_many_arguments)]
 pub fn attribute_observations(
     rows: &[AttributionRow],
     observations: &[Option<RowObservation>],
@@ -1088,6 +1090,7 @@ fn attribute_observed_rows_with_evidence(
     .expect("uncancellable constraints cannot be cancelled")
 }
 
+#[allow(clippy::too_many_arguments)]
 fn attribute_observed_rows_cancellable(
     rows: &[AttributionRow],
     library: LibraryEvidence<'_>,

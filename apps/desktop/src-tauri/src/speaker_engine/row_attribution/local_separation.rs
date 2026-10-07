@@ -166,13 +166,15 @@ impl CorroboratedSeparations {
 /// scores, both as the pass computed them.
 ///
 /// The separations between two groups (neighbourhoods) count unless the model heard
-/// them as one speaker more often than it separated them (`agreements`,
-/// [`Opts::turn_agreements`], LUM-0320); then each keeps its own two rows apart and
-/// the two neighbourhoods apart as a whole. One wrong call used to keep a person's two
-/// neighbourhoods apart for the rest of the meeting: on a whole public meeting through
-/// the app's own audio path, the person who talked most stayed two speakers because of
-/// one call between two of their lines, which the model contradicted 23 times; every
-/// pair of different people there had 2-5 separations and no agreement.
+/// more pairs of their rows as one speaker than as two (`agreements`,
+/// [`Opts::turn_agreements`], LUM-0320). When they count, each keeps its own two rows
+/// apart and the two neighbourhoods apart as a whole; when outvoted, none of them does.
+/// Both are counted as distinct pairs of rows, so a pair heard in two overlapping
+/// stretches counts once. One wrong call used to keep a person's two neighbourhoods
+/// apart for the rest of the meeting: on a whole public meeting through the app's own
+/// audio path, the person who talked most stayed two speakers because of one separated
+/// pair of their lines, against 23 pairs heard as one speaker; every pair of different
+/// people there had 2-5 separated pairs and none heard as one.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn corroborate(
     rows: &[AttributionRow],

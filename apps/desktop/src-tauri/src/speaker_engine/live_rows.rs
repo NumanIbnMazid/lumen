@@ -526,8 +526,9 @@ impl LiveRowAttributor {
         //
         // The turn model's same-speaker readings (LUM-0320) also count only in the final pass.
         // In every pass they let one long talker show as one speaker while the meeting ran too,
-        // but on the replay legs live wrong names rose slightly in five runs (by at most 0.23
-        // points); at Stop alone no run changed, and the saved speakers keep the gain.
+        // but on the replay legs live wrong names rose slightly in six runs (by at most 0.23
+        // points); at Stop alone no replay run changed (one library-bench run did, for the
+        // better), and the saved speakers keep the gain.
         let opts = Opts {
             join_leftover_groups: self.opts.join_leftover_groups && final_pass,
             two_voice_bar: self.opts.two_voice_bar.filter(|_| final_pass),
@@ -1840,6 +1841,52 @@ mod tests {
         voices[units - 1] = MIXED;
         assert_eq!(last_shown(&voices), None);
         assert!(last_shown(&vec![SOLO; units]).is_some());
+    }
+
+    #[test]
+    fn a_final_pass_over_a_long_meeting_shifts_the_same_speaker_readings() {
+        // LUM-0320: readings come by unit index like separations. A meeting longer than the
+        // window leaves its oldest units out even at Stop, so both must move to the window's
+        // own indices. The talker's six lines are the newest units.
+        let units = MAX_WINDOW_UNITS + 3;
+        let mut a = LiveRowAttributor::new(Opts::default());
+        a.set_display_rules(immediate_rules());
+        let mut state = 0x0320_u64;
+        let near = embedding(&mut state, None);
+        let push = embedding(&mut state, None);
+        let mut far: Vec<f32> = near.iter().zip(&push).map(|(n, p)| n + 0.48 * p).collect();
+        let norm = far.iter().map(|x| x * x).sum::<f32>().sqrt();
+        far.iter_mut().for_each(|x| *x /= norm);
+        for i in 0..units {
+            let (s, e) = (i as i64 * 4_000, i as i64 * 4_000 + 3_000);
+            let u = a.push_unit(s, e);
+            a.commit_row(&format!("r{i}"), s, e, vec![(u, e - s)], e, None);
+            if i + 6 >= units {
+                let person = if i + 3 >= units { &far } else { &near };
+                a.observe_unit(
+                    u,
+                    Some(RowObservation {
+                        embedding: embedding(&mut state, Some(person)),
+                        voiced: 48_000,
+                    }),
+                );
+            }
+        }
+        let n = units;
+        let separations = [(n - 4, n - 3)];
+        let agreements = [(n - 6, n - 2), (n - 5, n - 1), (n - 4, n - 2)];
+        a.finish(
+            nobody(),
+            &separations,
+            &agreements,
+            &[],
+            &|| false,
+            minter(),
+        )
+        .expect("final pass");
+        let saved = shown(&a);
+        assert!(saved[n - 6].is_some());
+        assert!(saved[n - 6..].iter().all(|s| *s == saved[n - 6]));
     }
 
     #[test]

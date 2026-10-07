@@ -1131,6 +1131,67 @@ mod tests {
         assert_eq!(shown(&s, "a"), shown(&s, "c"));
     }
 
+    /// One window with each `(start, end, local voice)` turn, in samples from its start.
+    fn turns_of(spans: &[(usize, usize, u8)]) -> ContextReading {
+        let mut reading = two_voices(0, 0);
+        reading.turns = spans
+            .iter()
+            .map(|&(start, end, voice)| {
+                let mut turn = two_voices(end, end).turns.remove(0);
+                turn.turn.start = start;
+                turn.turn.embed_start = start;
+                turn.origin.local_speaker = voice;
+                turn
+            })
+            .collect();
+        reading
+    }
+
+    #[test]
+    fn the_final_pass_lets_same_speaker_readings_outvote_a_lone_call() {
+        // LUM-0320: one person's six lines alternate between two neighbourhoods. The window from
+        // 5 s hears the middle line as a second voice; every other window hears one voice. The
+        // app's own final pass must hand the same-speaker readings on, or that call splits them.
+        let mut s = Session::default();
+        for (i, id) in ["a", "b", "c", "d", "e", "f"].into_iter().enumerate() {
+            let start = i as i64 * 4_000;
+            s.commit(&commit(id, start, start + 3_000, id), start + 3_100);
+        }
+        for unit in 0..6 {
+            s.attributor.observe_unit(
+                unit,
+                Some(row_attribution::RowObservation {
+                    embedding: voice(if unit % 2 == 0 { 1.0 } else { 0.9 }),
+                    voiced: 48_000,
+                }),
+            );
+        }
+        let mut read = |start: usize, end: usize| {
+            Some(Ok(if start == 80_000 {
+                turns_of(&[
+                    (0, 40_000, 1),
+                    (40_000, 104_000, 2),
+                    (104_000, end - start, 1),
+                ])
+            } else {
+                turns_of(&[(0, end - start, 1)])
+            }))
+        };
+        s.attribute(
+            24_000,
+            24_000,
+            true,
+            no_library(),
+            Some(&mut read),
+            minter(),
+        )
+        .unwrap();
+        assert!(shown(&s, "a").is_some());
+        for id in ["b", "c", "d", "e", "f"] {
+            assert_eq!(shown(&s, id), shown(&s, "a"), "line {id}");
+        }
+    }
+
     #[test]
     fn the_final_pass_reads_audio_to_the_newest_line_end_but_not_past_the_stream() {
         // The last line ends at 15 s. Heard runs to its end, not its start (12 s)...
@@ -1258,6 +1319,11 @@ mod tests {
         assert!(earliest + 2 * row_attribution::LOCAL_SEPARATION_HOP_SAMPLES > first_kept);
         assert!(pairs.iter().all(|&(a, b)| a >= older && b >= older));
         assert!(!pairs.is_empty());
+        assert!(evidence
+            .agreements
+            .iter()
+            .all(|&(a, b)| a >= older && b >= older));
+        assert!(!evidence.agreements.is_empty());
     }
 
     /// A tap at the capture rate holding `seconds` of audio, every sample the

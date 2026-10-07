@@ -452,3 +452,113 @@ fn without_turn_agreements_one_separation_keeps_neighbourhoods_apart_however_oft
     assert!(apart.conflicts(1, 3));
     assert!(apart.conflicts(0, 2));
 }
+
+#[test]
+fn agreements_count_only_for_their_own_pair_of_neighbourhoods() {
+    // Three tight neighbourhoods: 0-1, 2-3 and 4-5. One separation between the first and the
+    // third; two same-speaker readings between the first and the second. The readings say
+    // nothing about the first and third, so that separation still counts.
+    let rows: Vec<AttributionRow> = (0..6).map(|i| row(i * 4000, i * 4000 + 3000)).collect();
+    let group = |index: usize| index / 2;
+    let observations: Vec<Observed> = (0..6)
+        .map(|index| Observed {
+            index,
+            embedding: (0..3)
+                .map(|g| if g == group(index) { 1.0 } else { 0.0 })
+                .collect(),
+            voiced: 48000,
+        })
+        .collect();
+    let matrix = |same: f32, other: f32| -> Vec<Vec<f32>> {
+        (0..6)
+            .map(|a| {
+                (0..6)
+                    .map(|b| if group(a) == group(b) { same } else { other })
+                    .collect()
+            })
+            .collect()
+    };
+    let result = corroborate(
+        &rows,
+        &observations,
+        &matrix(0.9, 0.1),
+        &matrix(10.0, 0.0),
+        &[(0.0, 1.0); 6],
+        Opts::default(),
+        &[(0, 4)],
+        &[(0, 2), (1, 3)],
+        &|| false,
+    )
+    .unwrap();
+    assert!(result.conflicts(0, 4));
+    assert!(result.conflicts(1, 5));
+}
+
+#[test]
+fn a_pair_heard_in_two_overlapping_stretches_counts_once() {
+    // Both lines sit in the stretch from 0 s and in the one from 5 s, heard as one voice in each.
+    let rows = [row(6000, 8000), row(8500, 10000)];
+    let evidence = collect(
+        &rows,
+        240000,
+        |start, end| Ok(turns(vec![span(0, end - start, 1)])),
+        &|| false,
+    )
+    .unwrap();
+    assert_eq!(evidence.agreements, vec![(0, 1)]);
+}
+
+#[test]
+fn the_saved_pass_lets_same_speaker_readings_outvote_a_lone_call() {
+    // One person's six lines alternate between two neighbourhoods. The stretch from 5 s hears the
+    // middle line as a second voice; every other stretch hears one voice. Between the two
+    // neighbourhoods that is two separated pairs against four pairs heard as one speaker.
+    let rows: Vec<AttributionRow> = (0..6).map(|i| row(i * 4000, i * 4000 + 3000)).collect();
+    let near = vec![1.0, 0.0];
+    let far = vec![0.9, (1.0f32 - 0.81).sqrt()];
+    let observed: Vec<Observed> = (0..6)
+        .map(|index| Observed {
+            index,
+            embedding: if index % 2 == 0 {
+                near.clone()
+            } else {
+                far.clone()
+            },
+            voiced: 48000,
+        })
+        .collect();
+    let read = |start: usize, end: usize| {
+        Ok(if start == 80000 {
+            turns(vec![
+                span(0, 40000, 1),
+                span(40000, 104000, 2),
+                span(104000, end - start, 1),
+            ])
+        } else {
+            turns(vec![span(0, end - start, 1)])
+        })
+    };
+    let saved = |turn_agreements: bool| {
+        attribute_saved_rows(
+            &rows,
+            LibraryEvidence {
+                profiles: &[],
+                negatives: &[],
+            },
+            Opts {
+                turn_agreements,
+                ..Opts::default()
+            },
+            23 * 16000,
+            read,
+            || Ok(observed.clone()),
+            &|| false,
+        )
+        .expect("saved pass")
+    };
+    let together = saved(true);
+    assert!(together[0].cluster.is_some());
+    assert!(together.iter().all(|v| v.cluster == together[0].cluster));
+    let apart = saved(false);
+    assert_ne!(apart[0].cluster, apart[1].cluster);
+}

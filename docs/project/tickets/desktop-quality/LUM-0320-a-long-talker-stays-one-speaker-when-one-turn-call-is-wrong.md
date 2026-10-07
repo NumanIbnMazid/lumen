@@ -43,9 +43,9 @@ different people apart still do.
 
 ### In scope
 
-- A lab first: keep two neighbourhoods apart only when more than one call supports it, or keep only
-  the called pairs apart; measured on the replay bench, the library bench and legs on app-captured
-  audio.
+- A lab first (keep two neighbourhoods apart only when more than one call supports it, keep only
+  the called pairs apart, or let same-speaker readings outvote the calls), measured on the replay
+  bench, the library bench and legs on app-captured audio. The last was chosen.
 - The chosen change in
   `apps/desktop/src-tauri/src/speaker_engine/row_attribution/local_separation.rs`, with tests.
 
@@ -93,12 +93,42 @@ library benches; an independent reviewer before any merge.
   `row_attribution/local_separation/tests.rs` and `row_attribution/reliability_tests.rs`.
 - **Every pass or only at Stop:** applied in every pass, the talker also showed as one speaker while
   the meeting ran (captured ES2004a: live share under the right speaker 66.3% -> 79.1%), but on the
-  replay bench live wrong names rose slightly in 5 of 72 runs (at most 0.23 points). The owner's
+  replay bench live wrong names rose slightly in 6 of 72 runs (at most 0.23 points). The owner's
   rule counts every run, and LUM-0311 left "a better average for a few slightly worse runs" to
   the owner, so the change applies only in the final pass, like the two-voice rule. Applying it in
   every pass is a follow-up choice for the owner.
 - **Measured (final pass only):** replay bench, nobody enrolled, 72 runs: none differs at all.
-  Captured audio (the app's own recordings of three whole public meetings, live rows): ES2004a final
-  share under the right speaker 61.5% -> 78.2%, wrong 32.6% -> 15.7%, the talker one speaker with
-  94% purity (live 66.3% -> 74.9%, the Stop snapshot counts); ES2002a and TS3004a unchanged.
+  Library bench (one person and everyone enrolled, 102 runs): one run differs (ami-speechmatics,
+  cut j100s1). With everyone enrolled its final share under the right speaker rose 4.1% -> 14.2%
+  and wrong fell 94.2% -> 83.9%, with unlabelled speech up 1.68% -> 1.84% and name changes 49 -> 57;
+  with one person enrolled, right unchanged at 38.3%, wrong 60.05% -> 59.89%, unlabelled +0.16
+  points, name changes 36 -> 39. No run gained wrong names or lost accuracy.
+- **Captured audio** (the app's own recordings of three whole public meetings, live rows): ES2004a
+  final share under the right speaker 61.5% -> 78.2%, wrong 32.6% -> 15.7%, the talker one speaker
+  with 94% purity instead of three; ES2002a and TS3004a unchanged. Costs on ES2004a: name changes
+  362 -> 427 and returns 131 -> 165, all at Stop as the talker's second group joins the first, and
+  unlabelled speech 5.88% -> 6.05%. Nothing changes on screen before Stop; the replay's live and
+  first-shown measures rise (live 66.3% -> 74.9%) only because its scorer credits lines shown under
+  a group the final pass later joins to the talker.
+- **Saved re-derivation** (the safety net after Stop, for example past about 700 turns, and the
+  manual action) applies the rule too, through the default options. Measured by the reviewer on six
+  meetings: no line changes group on five; on the captured ES2004a it gains as the final pass does
+  (61.4% -> 78.2% under the right speaker).
+
+2026-10-07: Reviewed.
+
+- **Independent review** (request changes, all small), all addressed: the strict clippy form failed
+  on two functions that gained an eighth argument (now allowed, as for the module's other long
+  argument lists); the runbook bullet promised a live behaviour (it now says the talker joins at Stop
+  and many lines changing then is expected); the library bench, the ES2004a costs, the saved path
+  and the correct count (6 of 72 runs in the every-pass variant) are recorded above; and tests now
+  pin per-pair counting (a reading between two neighbourhoods never cancels a separation between
+  another pair), the runtime's index shift, the app's own final pass handing the readings on, the
+  live window's shift on a long meeting, the saved re-derivation, and one count per pair across
+  overlapping stretches.
+- **Considered, not taken:** a margin (agreements at least twice the separations). On every recorded
+  per-pair count it decides the same; it is worth deciding before applying the rule in every pass,
+  where counts are fewer and noisier.
+- **Acceptance criterion 1** is met in the offline replay of the app's captured ES2004a recording;
+  a native run of ES2004a with the fix build is the check in the app itself.
 
