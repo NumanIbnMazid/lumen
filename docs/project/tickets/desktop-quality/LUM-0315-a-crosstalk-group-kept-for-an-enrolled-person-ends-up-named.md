@@ -1,9 +1,10 @@
 # LUM-0315 — A crosstalk group kept for an enrolled person ends up named
 
-**Status:** In Progress
+**Status:** Done
+**Landed:** commit 71de76c28137ca63880146e22c4ac029fd703202 (PR #502)
 **Issue:** #484
 **Created:** 2026-10-06
-**Updated:** 2026-10-06
+**Updated:** 2026-10-07
 **Owner:** Numan Ibn Mazid
 **Track:** desktop-quality
 **Priority:** P2
@@ -134,3 +135,18 @@ any merge.
   pass refused it; tests for the reversed line order, a reader-corrected line in a kept group (with
   a second guard in the dissolution itself), a refused group renumbered, a group dissolved at
   founding before a kept one, and the saved planner; the runbook's Stop bullet; comment wording.
+
+2026-10-07 — Landed and closed.
+
+- PR #502 merged on main as commit 71de76c2, a squash of the reviewed and checked head, after an
+  independent review (request changes, small, all fixed) and a delta review (approve, no
+  should-fix item), CI 14 of 14 including the DER regression gate, ten undo checks each caught,
+  and a native check of that build (driven native core lane, background variant, the registered
+  five-voice fixture, managed Soniox): five saved speakers for five voices, each one voice, none
+  taken away at Stop, and the recap saved with no banner.
+- **Acceptance criteria met.** (1) Every group the rule keeps for the library ends named or is
+  dissolved, so none stays as an anonymous speaker (reworded on review, as recorded above). (2)
+  Against the rule as merged in #483, no run lost accuracy or gained wrong names, with one person or
+  everyone enrolled. (3) Nobody enrolled: unchanged.
+- **Status: Done.** Follow-up: LUM-0319 (#500), main groups that lose their name to small ordinary
+  groups heard at the same moment.
