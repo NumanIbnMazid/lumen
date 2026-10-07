@@ -801,6 +801,12 @@ heard so far is re-grouped about once a second. What an operator should see:
   corrects carries the small auto-corrected mark.
 - One enrolled person appears once in the speaker list, even when their voice
   sounds different at times (for example over a poor connection).
+- With a voice library, an enrolled person keeps their name on their own lines
+  when a short fragment that also sounds like them is heard at the same moment
+  (LUM-0319): the group holding at least ten times the other's speech, and
+  fitting the person at least as well, keeps the name. Two groups of similar
+  size heard at once that both sound like the person still both read without
+  the name; that is the rule working.
 - Somebody who stays quiet for a long stretch (beyond the roughly 700 turns
   one pass re-groups — fewer with a large voice library or on a machine where
   passes run slow) comes back under the same speaker, recognised by their

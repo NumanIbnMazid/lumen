@@ -1,0 +1,91 @@
+# LUM-0319 — An enrolled person keeps their name when a small fragment overlaps their lines
+
+**Status:** In Progress
+**Issue:** #500
+**Created:** 2026-10-06
+**Updated:** 2026-10-07
+**Owner:** Numan Ibn Mazid
+**Track:** desktop-quality
+**Priority:** P1
+**Type:** bug
+**Related:** LUM-0300, LUM-0315, LUM-0311
+
+## Problem
+
+With a voice library, the naming step gives an enrolled person's name to their main group, and then
+the overlap rule (LUM-0300) can take it away again: when two groups heard at the same moment both
+fit one person, both lose the name. The rule exists so that two people who both resemble an
+enrolled voice cannot get that name. On whole public meetings, though, the competing group is
+usually a small fragment (2.9-16 s, often crosstalk) that overlaps the person's own lines, and it
+takes the name off hundreds of seconds of that person's speech.
+
+Measured on the library bench (per-group diagnostics, run-local, never committed): on AMI ES2004a
+with everyone enrolled, B (334 s), D (224 s) and C (127.5 s) were each named and then lost the name
+this way; on AMI ES2002a, B (386 s) and D (296 s). LUM-0315 fixes the part caused by crosstalk
+groups kept for the library; ordinary small groups remain.
+
+**User impact:** with enrolled voices, a meeting's main speakers often read as unnamed or
+"Speaker N" for nearly the whole meeting.
+
+## Goals
+
+A group that holds far more of a person's speech than a small overlapping group keeps that person's
+name; groups of similar size heard at the same moment still both lose it.
+
+## Scope
+
+### In scope
+
+- A lab first: a ratio of held line time above which the larger group keeps a contested name, with
+  and without a condition that the larger group also fits the person at least as well, measured on
+  the library bench with one person and everyone enrolled.
+- The chosen rule in `apps/desktop/src-tauri/src/speaker_engine/row_attribution.rs` (the overlap
+  rule), with tests at the row-attribution layer.
+
+### Out of scope
+
+- The naming bars and the two-voice rule.
+- Meetings with nobody enrolled: the overlap rule only concerns library names.
+
+## Acceptance criteria
+
+1. On the library bench, the whole meetings' main groups keep their enrolled names where only small
+   overlapping groups competed.
+2. No run gains wrong names or loses accuracy, with one person or everyone enrolled; nobody
+   enrolled is unchanged.
+3. The LUM-0300 identity tests keep passing: two similar-sized groups heard at once still both lose
+   the name.
+
+## Verification
+
+`tools/library-bench.py` and the replay bench (run-local); focused Rust tests with undo checks; an
+independent review; CI; a native check.
+
+## Notes
+
+2026-10-06 — Opened under the owner's unattended delegation (decide by evidence) after the LUM-0315
+diagnosis showed main groups losing their names in the overlap rule to small ordinary groups.
+Capabilities: the library bench with run-local per-group diagnostics; an independent reviewer
+before any merge.
+
+2026-10-07 — Labbed, decided and built.
+
+- **Lab** (library bench, on top of LUM-0315's fix; run-local): the larger group keeps a contested
+  name when it holds at least N times the other's line time, optionally only when it also fits the
+  person at least as well. Against the LUM-0315 fix, with everyone enrolled, accuracy on the whole
+  meetings (lines as Soniox stamps them / each speaker's own turns): N = 10, 48.3% / 41.3%; N = 20,
+  43.5% / 27.3%; N = 10 with the fit condition, 43.5% / 37.0% (from 19.3% / 13.8%). With one person
+  enrolled, N = 10 with or without the condition: 54.5% / 47.4% (from 39.0% / 30.6%). No variant
+  lost accuracy or gained wrong names in any run; the look-alike legs did not change; name changes
+  rose in five to seven runs (by 1 to 35).
+- **Decision** (owner's unattended delegation; the standing rule that unnamed beats wrong): N = 10
+  with the fit condition. Without the condition, a talkative stranger who sounds like an enrolled
+  person and talks over them would keep that person's name, a case the bench does not contain;
+  with it, size can confirm the closest fit but never override it. Cost: about 5 points of the
+  possible gain with everyone enrolled, none with one person enrolled.
+- **The change** (branch `fix/lum-0319-main-group-keeps-its-name`): `OVERLAP_DOMINANCE` (10) and
+  `Opts::overlap_dominance` in the overlap rule of
+  `apps/desktop/src-tauri/src/speaker_engine/row_attribution.rs`; LUM-0315's rule still comes first
+  (a group kept only for the library gives the name up alone). Tests in
+  `apps/desktop/src-tauri/src/speaker_engine/row_attribution/overlap_dominance_tests.rs`.
+
