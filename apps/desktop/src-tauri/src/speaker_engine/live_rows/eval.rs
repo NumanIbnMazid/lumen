@@ -47,6 +47,9 @@
 //! LUMEN_LRA_OVERLAP_DOMINANCE=<ratio>|off override Opts::overlap_dominance (LUM-0319)
 //! LUMEN_LRA_TURN_AGREEMENTS=off  one separation keeps two neighbourhoods apart again, however
 //!                         often the model heard them as one speaker (Opts::turn_agreements, LUM-0320)
+//! LUMEN_LRA_LIVE_TURN_AGREEMENTS=<n>|off  the fewest same-speaker readings that outvote the
+//!                         separations in a live pass; off counts them only at Stop
+//!                         (Opts::live_min_turn_agreements, LUM-0322)
 //! LUMEN_LRA_SHOW_FLOOR_MS=…  lab (LUM-0318): score an anonymous group as shown only once its
 //!                         lines hold this much line time, live and at Stop (once reached it
 //!                         stays shown; named groups are unaffected)
@@ -1337,6 +1340,11 @@ fn live_row_attribution_replay() {
             None => Opts::default().overlap_dominance,
         },
         turn_agreements: env("LUMEN_LRA_TURN_AGREEMENTS").as_deref() != Some("off"),
+        live_min_turn_agreements: match env("LUMEN_LRA_LIVE_TURN_AGREEMENTS").as_deref() {
+            Some("off") => None,
+            Some(v) => Some(v.parse().expect("LUMEN_LRA_LIVE_TURN_AGREEMENTS")),
+            None => Opts::default().live_min_turn_agreements,
+        },
         ..Opts::default()
     };
     let started = std::time::Instant::now();
