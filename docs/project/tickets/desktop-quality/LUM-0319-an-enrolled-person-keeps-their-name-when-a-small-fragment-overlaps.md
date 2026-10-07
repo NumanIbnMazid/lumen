@@ -50,7 +50,7 @@ name; groups of similar size heard at the same moment still both lose it.
 ## Acceptance criteria
 
 1. On the library bench, the whole meetings' main groups keep their enrolled names where only small
-   overlapping groups competed.
+   overlapping groups that fit the person no better competed.
 2. No run gains wrong names or loses accuracy, with one person or everyone enrolled; nobody
    enrolled is unchanged.
 3. The LUM-0300 identity tests keep passing: two similar-sized groups heard at once still both lose
@@ -76,15 +76,36 @@ before any merge.
   meetings (lines as Soniox stamps them / each speaker's own turns): N = 10, 48.3% / 41.3%; N = 20,
   43.5% / 27.3%; N = 10 with the fit condition, 43.5% / 37.0% (from 19.3% / 13.8%). With one person
   enrolled, N = 10 with or without the condition: 54.5% / 47.4% (from 39.0% / 30.6%). No variant
-  lost accuracy or gained wrong names in any run; the look-alike legs did not change; name changes
-  rose in five to seven runs (by 1 to 35).
+  lost accuracy or gained wrong names in any run; the look-alike legs did not change. Name changes
+  rose in four to seven runs per variant and library (by 1 to 35); for the chosen rule, five runs
+  with each library (by 5 to 25 with everyone enrolled, 1 to 20 with one person).
 - **Decision** (owner's unattended delegation; the standing rule that unnamed beats wrong): N = 10
-  with the fit condition. Without the condition, a talkative stranger who sounds like an enrolled
-  person and talks over them would keep that person's name, a case the bench does not contain;
-  with it, size can confirm the closest fit but never override it. Cost: about 5 points of the
-  possible gain with everyone enrolled, none with one person enrolled.
+  with the fit condition, the more cautious variant: the larger group keeps the name only when it
+  also fits the person at least as well as the smaller one. That stops a talkative sound-alike from
+  keeping an enrolled person's name when the person's own lines fit their enrolment better; it does
+  not when the person's group is short, or mixed with the sound-alike's voice, and fits worse. The
+  bench has no such meeting. Cost: in two ES2002a runs with everyone enrolled a small overlapping
+  group fits the person better than their own main group, so both still lose the name (39.2% and
+  33.8% without the condition against 10.5% and 7.8% with it); no cost with one person enrolled.
 - **The change** (branch `fix/lum-0319-main-group-keeps-its-name`): `OVERLAP_DOMINANCE` (10) and
   `Opts::overlap_dominance` in the overlap rule of
   `apps/desktop/src-tauri/src/speaker_engine/row_attribution.rs`; LUM-0315's rule still comes first
   (a group kept only for the library gives the name up alone). Tests in
   `apps/desktop/src-tauri/src/speaker_engine/row_attribution/overlap_dominance_tests.rs`.
+
+2026-10-07: Reviewed.
+
+- **Independent review** (request changes, small), all addressed: a test with the fragment's line
+  first (the second branch of the decision was untested); the comment and this ticket now say what
+  the fit condition does and does not protect against; acceptance criterion 1 reworded to match the
+  chosen rule (the main groups of the two ES2002a runs above still lose the name to a small group
+  that fits better); the name-change counts corrected. Also: the decision moved into a small
+  function with its own test; a group that only contests the name can no longer keep it (the more
+  cautious reading, so its lines keep the refusal as before; nothing the bench measures changes);
+  the size test is pinned to line time, not line count; each group's fit is computed once inside
+  the work budget; the replay knob refuses ratios below 1.
+- **This branch's own build** on the full library bench reproduced the lab build exactly (0 of 102
+  runs differ).
+- **Follow-up to consider:** a look-alike leg in which an enrolled person speaks briefly over a
+  talkative look-alike, measured with and without the rule and with and without the fit condition.
+

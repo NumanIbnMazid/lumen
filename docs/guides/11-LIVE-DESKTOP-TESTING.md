@@ -806,7 +806,8 @@ heard so far is re-grouped about once a second. What an operator should see:
   (LUM-0319): the group holding at least ten times the other's speech, and
   fitting the person at least as well, keeps the name. Two groups of similar
   size heard at once that both sound like the person still both read without
-  the name; that is the rule working.
+  the name, and so do both when the short fragment fits the person better;
+  that is the rule working.
 - Somebody who stays quiet for a long stretch (beyond the roughly 700 turns
   one pass re-groups — fewer with a large voice library or on a machine where
   passes run slow) comes back under the same speaker, recognised by their

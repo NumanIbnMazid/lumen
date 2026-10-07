@@ -182,3 +182,98 @@ fn a_group_kept_only_for_the_library_gives_up_the_name_however_large_it_is() {
         .iter()
         .all(|v| v.speaker.is_none() && v.cluster.is_none()));
 }
+
+#[test]
+fn the_persons_own_group_keeps_the_name_whichever_line_comes_first() {
+    // The fragment's line listed first, so the overlap check meets the fragment's group first.
+    let (library, others) = six_people();
+    let x = against_five(&axis(0), &others, FIT, 10);
+    let y = against_five(&axis(0), &others, FIT, 11);
+    let (mut rows, mut observed) = main_and_fragment(&x, &y, 10);
+    rows.rotate_right(1);
+    observed.rotate_right(1);
+    for (index, o) in observed.iter_mut().enumerate() {
+        o.index = index;
+    }
+    let verdicts = decide(&rows, &observed, &library, Opts::default());
+    let (fragment, own) = verdicts.split_first().unwrap();
+    assert!(own
+        .iter()
+        .all(|v| v.speaker.as_deref() == Some("profile-p") && v.cluster == own[0].cluster));
+    assert_eq!(fragment.speaker, None);
+    assert!(fragment
+        .rejected_profile_ids
+        .iter()
+        .any(|p| p == "profile-p"));
+}
+
+#[test]
+fn the_size_test_counts_line_time_not_lines() {
+    // Four 12 s lines against one 3 s line: sixteen times the speech in four times the lines.
+    let (library, others) = six_people();
+    let x = against_five(&axis(0), &others, FIT, 10);
+    let y = against_five(&axis(0), &others, FIT, 11);
+    let (mut rows, mut observed) = (Vec::new(), Vec::new());
+    for (i, (start_ms, end_ms, voice)) in [
+        (0, 12_000, &x),
+        (13_000, 25_000, &x),
+        (26_000, 38_000, &x),
+        (39_000, 51_000, &x),
+        (1_500, 4_500, &y),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        rows.push(AttributionRow {
+            id: format!("row-{i}"),
+            start_ms,
+            end_ms,
+            locked_speaker: None,
+        });
+        observed.push(Observed {
+            index: i,
+            embedding: voice.clone(),
+            voiced: 48_000,
+        });
+    }
+    let verdicts = decide(&rows, &observed, &library, Opts::default());
+    assert!(verdicts[..4]
+        .iter()
+        .all(|v| v.speaker.as_deref() == Some("profile-p")));
+    assert_eq!(verdicts[4].speaker, None);
+}
+
+fn claim(kept_for_library: bool, named: bool, held_ms: f64, fit: f32) -> NameClaim {
+    NameClaim {
+        kept_for_library,
+        named,
+        held_ms,
+        fit,
+    }
+}
+
+#[test]
+fn who_loses_a_contested_name() {
+    let ten = Some(OVERLAP_DOMINANCE);
+    let big = claim(false, true, 30_000.0, 0.55);
+    let small = claim(false, true, 3_000.0, 0.55);
+    // The larger named group keeps the name, whichever comes first.
+    assert_eq!(overlap_losers(big, small, ten), (false, true));
+    assert_eq!(overlap_losers(small, big, ten), (true, false));
+    // Under ten times, or fitting the person worse, both lose it.
+    let nine = claim(false, true, 27_000.0, 0.55);
+    assert_eq!(overlap_losers(nine, small, ten), (true, true));
+    let worse = claim(false, true, 30_000.0, 0.50);
+    assert_eq!(overlap_losers(worse, small, ten), (true, true));
+    // A group that only contests the name never keeps it, however large.
+    let contesting = claim(false, false, 300_000.0, 0.60);
+    assert_eq!(overlap_losers(contesting, small, ten), (true, true));
+    // Kept against ordinary: the kept group gives it up alone, whatever the sizes.
+    let kept_big = claim(true, true, 300_000.0, 0.60);
+    assert_eq!(overlap_losers(kept_big, small, ten), (true, false));
+    // Two kept groups follow the size test like two ordinary ones.
+    let kept_small = claim(true, true, 3_000.0, 0.55);
+    assert_eq!(overlap_losers(kept_big, kept_small, ten), (false, true));
+    // Switched off, both lose it.
+    assert_eq!(overlap_losers(big, small, None), (true, true));
+}

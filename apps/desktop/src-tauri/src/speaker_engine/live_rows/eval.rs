@@ -1322,7 +1322,14 @@ fn live_row_attribution_replay() {
         },
         overlap_dominance: match env("LUMEN_LRA_OVERLAP_DOMINANCE").as_deref() {
             Some("off") => None,
-            Some(v) => Some(v.parse().expect("LUMEN_LRA_OVERLAP_DOMINANCE")),
+            Some(v) => {
+                let ratio: f32 = v.parse().expect("LUMEN_LRA_OVERLAP_DOMINANCE");
+                assert!(
+                    ratio >= 1.0,
+                    "LUMEN_LRA_OVERLAP_DOMINANCE must be at least 1"
+                );
+                Some(ratio)
+            }
             None => Opts::default().overlap_dominance,
         },
         ..Opts::default()
