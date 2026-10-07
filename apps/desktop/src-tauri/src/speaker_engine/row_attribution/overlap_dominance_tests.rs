@@ -1,0 +1,148 @@
+//! LUM-0319: in the overlap rule, a group holding far more of the meeting than another group heard
+//! at the same moment keeps an enrolled person's name, when it also fits that person at least as
+//! well. On whole public meetings the person's own group, of hundreds of seconds, lost the name to
+//! fragments of a few seconds.
+use super::*;
+
+fn axis(dimension: usize) -> Vec<f32> {
+    let mut v = vec![0.0; 256];
+    v[dimension] = 1.0;
+    v
+}
+
+/// A voice fitting `p` at `fit` and five other enrolled people at fixed fits, so its cohort z
+/// against the library is `(fit - 0.18) / 0.0927` (as in the LUM-0300 tests).
+fn against_five(p: &[f32], others: &[Vec<f32>], fit: f32, spare: usize) -> Vec<f32> {
+    const FITS: [f32; 5] = [0.05, 0.10, 0.20, 0.25, 0.30];
+    let mut v: Vec<f32> = p.iter().map(|x| x * fit).collect();
+    for (other, f) in others.iter().zip(FITS) {
+        for (a, o) in v.iter_mut().zip(other) {
+            *a += f * o;
+        }
+    }
+    let used: f32 = fit * fit + FITS.iter().map(|f| f * f).sum::<f32>();
+    v[spare] = (1.0 - used).sqrt();
+    v
+}
+
+/// P plus five other enrolled people.
+fn six_people() -> (Vec<LibraryProfile>, Vec<Vec<f32>>) {
+    let others: Vec<Vec<f32>> = (1..=5).map(axis).collect();
+    let mut library = vec![("profile-p".to_string(), axis(0))];
+    library.extend(
+        others
+            .iter()
+            .enumerate()
+            .map(|(i, v)| (format!("profile-{i}"), v.clone())),
+    );
+    (library, others)
+}
+
+/// `main_lines` lines of 3 s in voice `x`, one every 4 s, and one 3 s line in voice `y` starting
+/// 1.5 s into the first of them, so the two are heard at the same moment.
+fn main_and_fragment(
+    x: &[f32],
+    y: &[f32],
+    main_lines: usize,
+) -> (Vec<AttributionRow>, Vec<Observed>) {
+    let (mut rows, mut observed) = (Vec::new(), Vec::new());
+    let mut push = |start_ms: i64, voice: &[f32]| {
+        let index = rows.len();
+        rows.push(AttributionRow {
+            id: format!("row-{index}"),
+            start_ms,
+            end_ms: start_ms + 3_000,
+            locked_speaker: None,
+        });
+        observed.push(Observed {
+            index,
+            embedding: voice.to_vec(),
+            voiced: 48_000,
+        });
+    };
+    for i in 0..main_lines {
+        push(i as i64 * 4_000, x);
+    }
+    push(1_500, y);
+    (rows, observed)
+}
+
+fn decide(
+    rows: &[AttributionRow],
+    observed: &[Observed],
+    library: &[LibraryProfile],
+    opts: Opts,
+) -> Vec<RowVerdict> {
+    attribute_observed_rows_with_evidence(rows, library, opts, observed, &[], &[])
+}
+
+const FIT: f32 = 0.18 + 4.0 * 0.0927;
+
+#[test]
+fn the_persons_own_group_keeps_the_name_against_a_small_overlapping_fragment() {
+    let (library, others) = six_people();
+    let x = against_five(&axis(0), &others, FIT, 10);
+    let y = against_five(&axis(0), &others, FIT, 11);
+    let (rows, observed) = main_and_fragment(&x, &y, 10);
+    let verdicts = decide(&rows, &observed, &library, Opts::default());
+    let (fragment, own) = verdicts.split_last().unwrap();
+    assert!(own
+        .iter()
+        .all(|v| v.speaker.as_deref() == Some("profile-p") && v.cluster == own[0].cluster));
+    assert_ne!(
+        fragment.cluster, own[0].cluster,
+        "the fragment is its own group"
+    );
+    assert_eq!(fragment.speaker, None);
+    assert!(
+        fragment
+            .rejected_profile_ids
+            .iter()
+            .any(|p| p == "profile-p"),
+        "a later saved-meeting pass cannot hand the fragment the name it lost"
+    );
+}
+
+#[test]
+fn a_group_needs_ten_times_the_others_speech_to_keep_the_name() {
+    let (library, others) = six_people();
+    let x = against_five(&axis(0), &others, FIT, 10);
+    let y = against_five(&axis(0), &others, FIT, 11);
+    // Nine lines against one: both lose the name, as before.
+    let (rows, observed) = main_and_fragment(&x, &y, 9);
+    let verdicts = decide(&rows, &observed, &library, Opts::default());
+    assert!(verdicts.iter().all(|v| v.speaker.is_none()));
+    // Ten against one: the larger group keeps it.
+    let (rows, observed) = main_and_fragment(&x, &y, 10);
+    let verdicts = decide(&rows, &observed, &library, Opts::default());
+    assert_eq!(verdicts[0].speaker.as_deref(), Some("profile-p"));
+}
+
+#[test]
+fn a_larger_group_that_fits_the_person_worse_does_not_keep_the_name() {
+    // The fragment is the closer fit to P, so size alone does not settle who P is.
+    let (library, others) = six_people();
+    let x = against_five(&axis(0), &others, 0.18 + 3.6 * 0.0927, 10);
+    let y = against_five(&axis(0), &others, 0.18 + 4.4 * 0.0927, 11);
+    let (rows, observed) = main_and_fragment(&x, &y, 12);
+    let verdicts = decide(&rows, &observed, &library, Opts::default());
+    assert!(verdicts.iter().all(|v| v.speaker.is_none()));
+}
+
+#[test]
+fn without_the_size_test_both_groups_lose_the_name() {
+    let (library, others) = six_people();
+    let x = against_five(&axis(0), &others, FIT, 10);
+    let y = against_five(&axis(0), &others, FIT, 11);
+    let (rows, observed) = main_and_fragment(&x, &y, 12);
+    let verdicts = decide(
+        &rows,
+        &observed,
+        &library,
+        Opts {
+            overlap_dominance: None,
+            ..Opts::default()
+        },
+    );
+    assert!(verdicts.iter().all(|v| v.speaker.is_none()));
+}

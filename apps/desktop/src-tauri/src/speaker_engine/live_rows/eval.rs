@@ -44,6 +44,7 @@
 //! LUMEN_LRA_CORROBORATE_Z=…, LUMEN_LRA_CORROBORATE_ROWS=… override the matching Opts field
 //! LUMEN_LRA_RETURN_PASSES=… agreeing passes before going back to a speaker
 //! LUMEN_LRA_TWO_VOICE_BAR=…|off override Opts::two_voice_bar (needs LUMEN_LRA_SEPARATIONS=1)
+//! LUMEN_LRA_OVERLAP_DOMINANCE=…|off override Opts::overlap_dominance (LUM-0319)
 //! LUMEN_LRA_SHOW_FLOOR_MS=…  lab (LUM-0318): score an anonymous group as shown only once its
 //!                         lines hold this much line time, live and at Stop (once reached it
 //!                         stays shown; named groups are unaffected)
@@ -1318,6 +1319,11 @@ fn live_row_attribution_replay() {
             Some("off") => None,
             Some(v) => Some(v.parse().expect("LUMEN_LRA_TWO_VOICE_BAR")),
             None => Opts::default().two_voice_bar,
+        },
+        overlap_dominance: match env("LUMEN_LRA_OVERLAP_DOMINANCE").as_deref() {
+            Some("off") => None,
+            Some(v) => Some(v.parse().expect("LUMEN_LRA_OVERLAP_DOMINANCE")),
+            None => Opts::default().overlap_dominance,
         },
         ..Opts::default()
     };

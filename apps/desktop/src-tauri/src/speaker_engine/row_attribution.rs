@@ -206,6 +206,24 @@ pub const FOUND_GROUP_RAW_FLOOR: f32 = 0.55;
 /// and two whole meetings lost 0.03-0.04 points; with everyone enrolled, one lost 0.03.
 pub const TWO_VOICE_BAR: f32 = 0.4;
 
+/// How many times the other group's line time a group must hold to keep an enrolled person's
+/// name when the two are heard at the same moment and both claim it ([`Opts::overlap_dominance`],
+/// LUM-0319).
+///
+/// The overlap rule takes such a name off both groups, so that two people who resemble one
+/// enrolled voice cannot both get it. On whole public meetings the second group was usually a
+/// fragment of 3-16 s against the person's own 100-390 s, and both lost the name. The larger group
+/// keeps it only when it also fits the person at least as well, so size can confirm the closest
+/// fit but never override it. Measured on the library bench (ratio 10 and 20, with and without
+/// that condition): at 10 with it, with everyone enrolled, accuracy on whole meetings rose from
+/// 19.3% to 43.5% (lines as Soniox stamps them) and from 13.8% to 37.0% (each speaker's own
+/// turns), and with one person enrolled from 39.0% to 54.5% and from 30.6% to 47.4%. No run lost
+/// accuracy or gained wrong names, the look-alike legs did not change, and name changes rose in
+/// five runs (by 1 to 25). Without the condition the gain was about 5 points larger with everyone
+/// enrolled, but a talkative stranger who sounds like an enrolled person and talks over them
+/// would then keep that person's name.
+pub const OVERLAP_DOMINANCE: f32 = 10.0;
+
 /// How well a row too short to found must match an established centroid before
 /// it is recognised as that speaker.
 ///
@@ -445,6 +463,11 @@ pub struct Opts {
     /// be recognised into an existing speaker. `None` turns the rule off. The live engine
     /// applies it only in its final pass.
     pub two_voice_bar: Option<f32>,
+    /// In the overlap rule, a group holding at least this many times the other group's line
+    /// time keeps a contested enrolled name, when it also fits that person at least as well;
+    /// only the smaller group loses it (LUM-0319). `None` takes the name off both. See
+    /// [`OVERLAP_DOMINANCE`].
+    pub overlap_dominance: Option<f32>,
 }
 
 impl Default for Opts {
@@ -471,6 +494,7 @@ impl Default for Opts {
             library_separates: true,
             join_leftover_groups: true,
             two_voice_bar: Some(TWO_VOICE_BAR),
+            overlap_dominance: Some(OVERLAP_DOMINANCE),
         }
     }
 }
@@ -1889,6 +1913,27 @@ fn attribute_observed_rows_cancellable(
                 }
             }
         }
+        // Line time each group holds and how well it fits a person, for the overlap rule's
+        // size test below (LUM-0319).
+        let mut held_ms: BTreeMap<usize, i64> = BTreeMap::new();
+        for (v, row) in verdicts.iter().zip(rows) {
+            if let Some(c) = v.cluster {
+                *held_ms.entry(c).or_default() += (row.end_ms - row.start_ms).max(0);
+            }
+        }
+        let held = |c: usize| held_ms.get(&c).copied().unwrap_or(0) as f64;
+        let fit = |c: usize, profile: &str| {
+            library
+                .iter()
+                .filter(|(id, _)| id == profile)
+                .map(|(_, v)| cosine(&centroids[c], v))
+                .fold(f32::NEG_INFINITY, f32::max)
+        };
+        let outweighs = |a: usize, b: usize, profile: &str| {
+            opts.overlap_dominance.is_some_and(|ratio| {
+                held(a) >= f64::from(ratio) * held(b) && fit(a, profile) >= fit(b, profile)
+            })
+        };
         // Naming is another identity join. Independently cannot-linked
         // automatic clusters cannot both regain one identity through the
         // library. Neither has priority merely because it was visited first.
@@ -1927,14 +1972,29 @@ fn attribute_observed_rows_cancellable(
                     // person's own group is somebody else: it gives the name up alone (LUM-0315).
                     // On the library bench 20 of 30 such groups (everyone enrolled) clashed this
                     // way with the enrolled person's own group, of 100-390 s, and both lost it.
+                    //
+                    // Between groups of the same standing, one that holds at least
+                    // [`OVERLAP_DOMINANCE`] times the other's line time and fits the person at
+                    // least as well keeps the name (LUM-0319): the other is usually a fragment
+                    // of the person's own speech, crosstalk or a stray line. Two groups of
+                    // similar size still both lose it.
                     let (c_kept, other_kept) = (kept_for_library(c), kept_for_library(other));
-                    if c_kept || !other_kept {
+                    let (c_loses, other_loses) = if c_kept != other_kept {
+                        (c_kept, other_kept)
+                    } else if outweighs(c, other, profile) {
+                        (false, true)
+                    } else if outweighs(other, c, profile) {
+                        (true, false)
+                    } else {
+                        (true, true)
+                    };
+                    if c_loses {
                         cluster_name_conflicts
                             .entry(c)
                             .or_default()
                             .insert(profile.clone());
                     }
-                    if other_kept || !c_kept {
+                    if other_loses {
                         cluster_name_conflicts
                             .entry(other)
                             .or_default()
@@ -2561,3 +2621,6 @@ mod founding_floor_tests;
 #[cfg(test)]
 #[path = "row_attribution/kept_group_tests.rs"]
 mod kept_group_tests;
+#[cfg(test)]
+#[path = "row_attribution/overlap_dominance_tests.rs"]
+mod overlap_dominance_tests;
