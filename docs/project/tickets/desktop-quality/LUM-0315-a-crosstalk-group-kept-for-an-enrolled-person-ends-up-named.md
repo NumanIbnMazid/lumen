@@ -92,7 +92,7 @@ exemption"), as the follow-up the second independent review of PR #483 pointed t
 the replay bench with enrolled libraries and run-local diagnostics; an independent reviewer before
 any merge.
 
-2026-10-06 — Started: diagnosed and built.
+2026-10-06: Started: diagnosed and built.
 
 - **Diagnosis** (per-group diagnostics on the library bench, run-local, never committed; one cut per
   leg and every cut, rule at its default): with everyone enrolled, 30 groups were kept for the
@@ -113,7 +113,7 @@ any merge.
   `apps/desktop/src-tauri/src/speaker_engine/row_attribution/kept_group_tests.rs`; four undo checks,
   each caught.
 
-2026-10-06 — Measured and reviewed.
+2026-10-06: Measured and reviewed.
 
 - **Bench** (library bench, rule as merged in #483 against the fix): with everyone enrolled 12 of
   48 runs differ and none is worse on accuracy, final wrong names, live wrong names or lines first
@@ -136,7 +136,7 @@ any merge.
   a second guard in the dissolution itself), a refused group renumbered, a group dissolved at
   founding before a kept one, and the saved planner; the runbook's Stop bullet; comment wording.
 
-2026-10-07 — Landed and closed.
+2026-10-07: Landed and closed.
 
 - PR #502 merged on main as commit 71de76c2, a squash of the reviewed and checked head, after an
   independent review (request changes, small, all fixed) and a delta review (approve, no
