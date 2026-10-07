@@ -1,4 +1,4 @@
-# LUM-0319 — An enrolled person keeps their name when a small fragment overlaps their lines
+# LUM-0319: An enrolled person keeps their name when a small fragment overlaps their lines
 
 **Status:** In Progress
 **Issue:** #500
@@ -63,12 +63,12 @@ independent review; CI; a native check.
 
 ## Notes
 
-2026-10-06 — Opened under the owner's unattended delegation (decide by evidence) after the LUM-0315
+2026-10-06: Opened under the owner's unattended delegation (decide by evidence) after the LUM-0315
 diagnosis showed main groups losing their names in the overlap rule to small ordinary groups.
 Capabilities: the library bench with run-local per-group diagnostics; an independent reviewer
 before any merge.
 
-2026-10-07 — Labbed, decided and built.
+2026-10-07: Labbed, decided and built.
 
 - **Lab** (library bench, on top of LUM-0315's fix; run-local): the larger group keeps a contested
   name when it holds at least N times the other's line time, optionally only when it also fits the
