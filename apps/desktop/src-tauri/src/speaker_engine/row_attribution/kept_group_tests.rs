@@ -1,8 +1,8 @@
-//! LUM-0315 — a group the two-voice rule keeps only because the voice library approved its
+//! LUM-0315: a group the two-voice rule keeps only because the voice library approved its
 //! crosstalk founders claims a name more weakly than a person's own group. It overlaps the person
 //! it resembles by nature, so in the overlap rule it gives the name up alone, and a kept group
-//! that ends without the name is dissolved. On the library bench such groups had taken the
-//! enrolled person's name off hundreds of seconds of that person's own lines.
+//! that ends without the name is dissolved. On the library bench such groups clashed with the
+//! enrolled person's own group, of hundreds of seconds, and both lost the name.
 use super::*;
 
 fn axis(dimension: usize) -> Vec<f32> {
