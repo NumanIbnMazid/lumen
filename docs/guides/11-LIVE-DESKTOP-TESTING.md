@@ -808,6 +808,12 @@ heard so far is re-grouped about once a second. What an operator should see:
   size heard at once that both sound like the person still both read without
   the name, and so do both when the short fragment fits the person better;
   that is the rule working.
+- Somebody who talks a lot should stay one speaker (LUM-0320). The
+  speaker-change model sometimes hears one person as two people inside a few
+  seconds; when it hears that person's lines as one speaker more often than as
+  two, that call no longer splits them for the rest of the meeting. A long
+  talker shown as two speakers that each hold minutes of their speech is worth
+  recording in the evidence, with the saved speakers' held times.
 - Somebody who stays quiet for a long stretch (beyond the roughly 700 turns
   one pass re-groups — fewer with a large voice library or on a machine where
   passes run slow) comes back under the same speaker, recognised by their
