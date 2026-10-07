@@ -1,10 +1,10 @@
 # LUM-0303 — Two voices that sound alike stay two speakers
 
-**Status:** In Progress
+**Status:** Done
 **Issue:** #448
 **Created:** 2026-09-30
-**Updated:** 2026-09-30
-**Landed:**
+**Updated:** 2026-10-07
+**Landed:** commit ebf7bdf5 (PR #455), confirmed on main through commit aa2f62ef
 **Owner:** Numan Ibn Mazid
 **Track:** desktop-quality
 **Priority:** P1
@@ -214,3 +214,22 @@ Evidence (run directory): bench/unit-shape-a and bench/model-b with their summar
 bench/model-b.embed-cost.txt. Capabilities: no skill loaded; the offline evaluator; an independent
 reviewer for the tooling change (its review corrected the split counts, the shape costs and the
 model sizes above, and asked for the threshold and jitter caveats).
+
+2026-10-07: Closed on evidence from the native runs since the partial fix.
+
+- **Acceptance criterion 1 is met.** In all 11 native runs of the registered five-voice fixture
+  since 2026-10-01 (driven native core lane, managed Soniox, nobody enrolled, a fresh data root each
+  time, builds from PR #474 to the current main code), A and C ended as two different saved
+  speakers, and every voice's lines sat under exactly one speaker: 5 saved speakers for 5 voices
+  each time. The 5-in-10 merge rate was measured before PR #455 gave the live engine the
+  speaker-change model's evidence; every run after it kept the pair apart.
+- **Criterion 2** holds: on the current main code the five-voice fixture saves 5 speakers for 5
+  voices and the whole public meeting ES2004a saves 4 speakers for 4 people (both 2026-10-07).
+  Earlier the same day, on main before LUM-0320, TS3004a saved 4 for 4 and ES2002a fewer than its
+  4 people (the speaker floor holds back two brief speakers on purpose); replaying those two
+  recordings with the later fixes leaves their saved result unchanged. The one over-split seen
+  since, the main talker of ES2004a saved as three speakers on 2026-10-06, was fixed by LUM-0320.
+- **Criterion 3** applied to PR #455, which kept every bench leg's final accuracy (recorded above).
+  The speaker changes that landed after it were each measured on the same benches in their own
+  tickets (LUM-0311 carries the exceptions the owner accepted).
+- **Status: Done.**
