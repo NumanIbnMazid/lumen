@@ -3,7 +3,7 @@
 **Status:** In Progress
 **Issue:** #457
 **Created:** 2026-09-30
-**Updated:** 2026-09-30
+**Updated:** 2026-10-07
 **Landed:**
 **Owner:** Numan Ibn Mazid
 **Track:** desktop-quality
@@ -121,3 +121,34 @@ Next options, each to be measured before choosing:
 - **The vendor's own label.** Use the vendor's speaker label on the reply as corroboration.
 - **Presentation (an owner decision).** Show a short unnamed reply compactly, instead of as its own
   "Unknown speaker" paragraph. This changes how uncertainty looks.
+
+2026-10-07: Second approach measured and not shipped: the local turn model's reading of the reply's
+own moment. In a live test of the real app on a whole public meeting (AMI ES2004a, current main), 6.3%
+of speech sat in 299 unnamed lines shorter than 0.5 s, the class this ticket covers (another 7.3% was
+lines under small groups the speaker floor holds back on purpose, LUM-0318).
+
+- **The idea:** the turn model already listens to every 10 s stretch (LUM-0303, LUM-0320). When it
+  hears a reply's own moment as one speaker, with no second voice, and that speaker also holds named
+  lines in the same stretch, the reply could take their name. It never founds a speaker, and any
+  disagreement leaves the reply unnamed. Lab branch `spike/lum-0305-turn-replies`, not pushed.
+- **Measured** on the app's own recordings of three whole public meetings (ES2004a twice, ES2002a,
+  TS3004a), share of speech under a wrong speaker at Stop, today to variant:
+
+| Variant | ES2004a | ES2004a (2nd capture) | ES2002a | TS3004a |
+|---|---|---|---|---|
+| Any reading | 15.72% to 16.60% | 14.29% to 15.28% | 13.61% to 14.15% | 9.35% to 10.08% |
+| At least two readings | 15.72% to 16.12% | 14.29% to 14.72% | 13.61% to 13.91% | 9.35% to 9.44% |
+| One voice 1 s on each side | 15.72% to 16.22% | 14.29% to 14.73% | 13.61% to 13.88% | 9.35% to 9.56% |
+| Differs from both neighbours, one voice 0.5 s each side | 15.72% to 15.72% | 14.29% to 14.30% | 13.61% to 13.65% | 9.35% to 9.35% |
+
+  The first variant cut unlabelled speech by a third or more (ES2004a 6.01% to 3.60%), but every
+  variant that names enough to matter adds wrong names on every meeting, and the strictest one names
+  almost nothing (under 0.1 points).
+- **Why:** of 140 replies the first variant newly named on ES2004a, 66 were right, 57 fell where the
+  named person and someone else spoke at once (the scorer counts the other person's share as wrong),
+  and 14 went to someone who was not speaking, most within a second of that person's own turn. A
+  short "yeah" from one person inside another's long turn sounds, to the turn model, like the long
+  talker, so the reply would take the talker's name.
+- **Next:** the remaining option is the speech service's own speaker label on the reply as
+  corroboration (LUM-0232's path). The compact display of an unnamed short reply already ships
+  (LUM-0307). Whether to keep this ticket open until then is the owner's call.
