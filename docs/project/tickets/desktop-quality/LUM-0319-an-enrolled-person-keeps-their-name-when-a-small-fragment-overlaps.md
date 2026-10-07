@@ -108,4 +108,3 @@ before any merge.
   runs differ).
 - **Follow-up to consider:** a look-alike leg in which an enrolled person speaks briefly over a
   talkative look-alike, measured with and without the rule and with and without the fit condition.
-
