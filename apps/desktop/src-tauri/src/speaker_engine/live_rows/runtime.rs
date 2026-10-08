@@ -793,6 +793,7 @@ fn publish(buffer: &LiveTranscriptBuffer, outcome: &PassOutcome) {
     for (id, centroid, count) in &outcome.evidence {
         buffer.record_row_attribution_evidence(id, centroid, *count);
     }
+    buffer.set_row_attribution_quiet_speakers(&outcome.quiet_speakers);
     let changes: Vec<(String, Option<String>)> = outcome
         .changed_rows
         .iter()
@@ -1588,5 +1589,20 @@ mod tests {
         s.mark_pass(10_000);
         assert!(!s.due(10_500));
         assert!(s.due(11_000));
+    }
+
+    #[test]
+    fn a_pass_hands_the_buffer_its_quiet_speakers() {
+        // LUM-0326: the final pass's quiet speakers reach the buffer, and a later pass that
+        // reports none clears them.
+        let buffer = LiveTranscriptBuffer::new("m".into());
+        let outcome = PassOutcome {
+            quiet_speakers: vec!["S9".to_string()],
+            ..PassOutcome::default()
+        };
+        publish(&buffer, &outcome);
+        assert!(buffer.is_row_attribution_quiet_speaker("S9"));
+        publish(&buffer, &PassOutcome::default());
+        assert!(!buffer.is_row_attribution_quiet_speaker("S9"));
     }
 }

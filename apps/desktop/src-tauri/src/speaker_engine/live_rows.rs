@@ -28,6 +28,7 @@
 //! speaker changes only after several more agree ([`stable_ids::DisplayRules`]).
 
 pub(crate) mod engine_ops;
+pub(crate) mod quiet_speakers;
 pub(crate) mod runtime;
 pub(crate) mod stable_ids;
 
@@ -108,6 +109,9 @@ pub(crate) struct PassOutcome {
     /// `(session id, centroid, observed units)` for every speaker this pass
     /// heard: the voice its rows were judged by.
     pub evidence: Vec<(String, Vec<f32>, u32)>,
+    /// Anonymous ids under the speaker floor whose voice is clearly their own, which the buffer
+    /// keeps at Stop (LUM-0326). Only the final pass fills it.
+    pub quiet_speakers: Vec<String>,
 }
 
 /// Why a pass could not run. Nothing is changed when it fails.
@@ -853,6 +857,24 @@ impl LiveRowAttributor {
             self.name_pending.remove(from);
             self.id_voices.remove(from);
             self.minted_ids.remove(from);
+        }
+        // A quiet person is judged on the whole meeting's display, like the speaker floor it is
+        // an exception to, so only at Stop (LUM-0326). A speaker with a name, or one a reader
+        // moved a line onto, is shown whatever it holds.
+        if final_pass && self.opts.show_quiet_speakers {
+            let named: std::collections::HashSet<&str> = self
+                .id_profiles
+                .keys()
+                .chain(self.manual_ids.keys())
+                .map(String::as_str)
+                .chain(
+                    self.rows
+                        .iter()
+                        .filter_map(|row| row.locked.as_ref()?.as_deref()),
+                )
+                .collect();
+            outcome.quiet_speakers =
+                quiet_speakers::quiet_speakers(&self.rows, &self.units, &named);
         }
         outcome
     }
@@ -2176,6 +2198,140 @@ mod tests {
             Some(third.as_str()),
             "named, it keeps its line"
         );
+    }
+
+    /// Two people on 200 lines of 3 s (a floor of about 18 s), then four 3 s lines in a voice
+    /// unlike either (LUM-0326).
+    fn two_people_and_a_quiet_one(opts: Opts) -> LiveRowAttributor {
+        let mut a = LiveRowAttributor::new(opts);
+        a.set_display_rules(immediate_rules());
+        let mut state = 0x0326_u64;
+        let people = [voice_of(&[(0, 1.0)]), voice_of(&[(1, 1.0)])];
+        let quiet_voice = voice_of(&[(5, 1.0)]);
+        for i in 0..204usize {
+            let (s, e) = (i as i64 * 3_500, i as i64 * 3_500 + 3_000);
+            let u = a.push_unit(s, e);
+            a.commit_row(&format!("r{i}"), s, e, vec![(u, e - s)], e, None);
+            let person = if i < 200 {
+                &people[i % 2]
+            } else {
+                &quiet_voice
+            };
+            a.observe_unit(
+                u,
+                Some(RowObservation {
+                    embedding: embedding(&mut state, Some(person)),
+                    voiced: 48_000,
+                }),
+            );
+        }
+        a
+    }
+
+    #[test]
+    fn only_the_final_pass_reports_a_quiet_speaker_with_a_voice_of_its_own() {
+        // The attributor groups the quiet lines; at 12 s they are under the floor, and the final
+        // pass reports them for the buffer to keep. A live pass reports nobody.
+        let mut a = two_people_and_a_quiet_one(Opts::default());
+        let mut mint = minter();
+        let live = a
+            .pass(720_000, nobody(), &[], &[], &[], &|| false, &mut mint)
+            .expect("live pass");
+        assert!(live.quiet_speakers.is_empty(), "a live pass reports nobody");
+        let quiet_id = shown(&a)[200]
+            .clone()
+            .expect("the quiet lines show a speaker");
+        assert_ne!(shown(&a)[0].as_deref(), Some(quiet_id.as_str()));
+        let last = a
+            .finish(nobody(), &[], &[], &[], &|| false, &mut mint)
+            .expect("final pass");
+        assert_eq!(last.quiet_speakers, vec![quiet_id]);
+
+        let mut off = two_people_and_a_quiet_one(Opts {
+            show_quiet_speakers: false,
+            ..Opts::default()
+        });
+        let last = off
+            .finish(nobody(), &[], &[], &[], &|| false, minter())
+            .expect("final pass");
+        assert!(
+            last.quiet_speakers.is_empty(),
+            "the option off reports nobody"
+        );
+    }
+
+    /// One more 3 s line, `r204`, after the quiet ones, in `voice` (LUM-0326).
+    fn a_line_after_the_quiet_ones(a: &mut LiveRowAttributor, voice: &[f32]) {
+        let (s, e) = (204 * 3_500, 204 * 3_500 + 3_000);
+        let u = a.push_unit(s, e);
+        a.commit_row("r204", s, e, vec![(u, e - s)], e, None);
+        let mut state = 0x0204_u64;
+        a.observe_unit(
+            u,
+            Some(RowObservation {
+                embedding: embedding(&mut state, Some(voice)),
+                voiced: 48_000,
+            }),
+        );
+    }
+
+    /// That line, moved by a reader onto `R9`, a speaker of their own that holds only it.
+    fn a_line_the_reader_moved(a: &mut LiveRowAttributor, voice: &[f32]) {
+        a_line_after_the_quiet_ones(a, voice);
+        assert!(a.lock_row("r204", Some("R9".to_string()), false));
+    }
+
+    #[test]
+    fn a_speaker_the_reader_named_or_moved_a_line_onto_counts_as_shown() {
+        // A renamed quiet speaker is shown anyway, so it is never reported.
+        let mut a = two_people_and_a_quiet_one(Opts::default());
+        let mut mint = minter();
+        a.pass(720_000, nobody(), &[], &[], &[], &|| false, &mut mint)
+            .expect("live pass");
+        let quiet_id = shown(&a)[200].clone().expect("a speaker");
+        a.set_manual_ids(HashMap::from([(quiet_id, None)]));
+        let last = a
+            .finish(nobody(), &[], &[], &[], &|| false, &mut mint)
+            .expect("final pass");
+        assert!(last.quiet_speakers.is_empty(), "renamed");
+
+        // A speaker holding one line a reader moved onto it is shown though it holds only 3 s,
+        // so a quiet voice that sounds like it is not unlike everyone shown.
+        let mut a = two_people_and_a_quiet_one(Opts::default());
+        a_line_the_reader_moved(&mut a, &voice_of(&[(5, 1.0)]));
+        let last = a
+            .finish(nobody(), &[], &[], &[], &|| false, minter())
+            .expect("final pass");
+        assert!(
+            last.quiet_speakers.is_empty(),
+            "sounds like the reader's speaker"
+        );
+
+        // The same line in a voice unlike the quiet one leaves it reported.
+        let mut a = two_people_and_a_quiet_one(Opts::default());
+        a_line_the_reader_moved(&mut a, &voice_of(&[(9, 1.0)]));
+        let last = a
+            .finish(nobody(), &[], &[], &[], &|| false, minter())
+            .expect("final pass");
+        assert_eq!(last.quiet_speakers.len(), 1, "unlike the reader's speaker");
+        assert_ne!(last.quiet_speakers[0], "R9");
+    }
+
+    #[test]
+    fn a_speaker_the_library_named_counts_as_shown() {
+        // That line in the quiet voice, named from the library, is shown though it holds only
+        // 3 s, so the quiet voice is not unlike everyone shown. Unnamed, the line's speaker is
+        // under the floor and the quiet speaker is reported.
+        for (profile, reported) in [(Some("prof-n"), 0), (None, 1)] {
+            let mut a = two_people_and_a_quiet_one(Opts::default());
+            a_line_after_the_quiet_ones(&mut a, &voice_of(&[(5, 1.0)]));
+            let mut verdicts: Vec<RowVerdict> = (0..204)
+                .map(|i| verdict(Some(if i < 200 { i % 2 } else { 2 }), None))
+                .collect();
+            verdicts.push(verdict(Some(3), profile));
+            let outcome = a.settle(720_000, true, 0, &verdicts, minter());
+            assert_eq!(outcome.quiet_speakers.len(), reported, "{profile:?}");
+        }
     }
 
     #[test]

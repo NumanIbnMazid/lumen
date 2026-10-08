@@ -49,6 +49,9 @@
 //!                         often the model heard them as one speaker (Opts::turn_agreements, LUM-0320)
 //! LUMEN_LRA_SMALL_GROUPS=off  a group under the speaker floor no longer joins the shown group
 //!                         it clearly matches at Stop (Opts::join_small_groups, LUM-0324)
+//! LUMEN_LRA_QUIET_SPEAKERS=off  the final pass no longer reports quiet speakers with a voice of
+//!                         their own, so the floor scoring hides them (Opts::show_quiet_speakers,
+//!                         LUM-0326)
 //! LUMEN_LRA_LIVE_TURN_AGREEMENTS=<n>|off  the fewest same-speaker readings that outvote the
 //!                         separations in a live pass; off counts them only at Stop
 //!                         (Opts::live_min_turn_agreements, LUM-0322)
@@ -217,6 +220,7 @@ impl ShowFloor {
 /// the floor's line time; until then those rows count as showing nobody. An id that reached the
 /// floor stays shown, as the roster remembers a promotion. Named ids are untouched.
 pub(super) fn apply_show_floor(replay: &mut Replay, rows: &[ReplayRow], floor: ShowFloor) {
+    let quiet: HashSet<String> = replay.quiet_speakers.iter().cloned().collect();
     let line_ms = |row: usize| rows.get(row).map_or(0, |r| (r.end_ms - r.start_ms).max(0));
     let mut promoted: HashSet<String> = HashSet::new();
     let mut gate = |shown: &mut dyn Iterator<Item = (usize, &mut Option<String>)>,
@@ -230,12 +234,15 @@ pub(super) fn apply_show_floor(replay: &mut Replay, rows: &[ReplayRow], floor: S
                 *held.entry(id.clone()).or_default() += line_ms(*row);
             }
         }
-        let reached: HashSet<String> = held
+        let mut reached: HashSet<String> = held
             .into_iter()
             .filter(|(_, ms)| *ms as f64 >= needed)
             .map(|(id, _)| id)
             .collect();
-        if !afresh {
+        // At Stop the app keeps the quiet speakers the final pass reported (LUM-0326).
+        if afresh {
+            reached.extend(quiet.iter().cloned());
+        } else {
             promoted.extend(reached.iter().cloned());
         }
         let keep = if afresh { &reached } else { &promoted };
@@ -464,6 +471,8 @@ pub(super) struct Replay {
     pub absorbed: Vec<(String, String)>,
     /// Every unit at the end: span and, when heard, its voice (LUMEN_LRA_EMBED_DUMP).
     pub units: Vec<super::Unit>,
+    /// The quiet speakers the final pass reported (LUM-0326): the floor scoring keeps them.
+    pub quiet_speakers: Vec<String>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -494,6 +503,7 @@ pub(super) fn replay(
     let mut name_log = Vec::new();
     let mut refused = 0usize;
     let mut absorbed = Vec::new();
+    let mut quiet_speakers: Vec<String> = Vec::new();
     let first = rows.first().map_or(0, |r| r.arrival_ms);
     let last = rows.last().map_or(0, |r| r.arrival_ms);
     let library_evidence = LibraryEvidence {
@@ -571,6 +581,9 @@ pub(super) fn replay(
         match outcome {
             Ok(outcome) => {
                 absorbed.extend(outcome.absorbed.iter().cloned());
+                if stop {
+                    quiet_speakers = outcome.quiet_speakers.clone();
+                }
                 for (id, profile) in outcome.names {
                     match profile {
                         Some(p) => {
@@ -621,6 +634,7 @@ pub(super) fn replay(
         refused,
         absorbed,
         units: a.units().to_vec(),
+        quiet_speakers,
     }
 }
 
@@ -1013,6 +1027,7 @@ fn a_group_shows_only_once_it_holds_the_floor_and_stays_shown() {
         refused: 0,
         absorbed: Vec::new(),
         units: Vec::new(),
+        quiet_speakers: Vec::new(),
     };
     apply_show_floor(&mut replay, &rows, ShowFloor::Fixed(5_000));
     let pass = |i: usize, row: usize| replay.snapshots[i].1[&row].clone();
@@ -1038,8 +1053,9 @@ fn a_group_shows_only_once_it_holds_the_floor_and_stays_shown() {
     );
 }
 
-#[test]
-fn a_growing_floor_rises_with_the_meeting_and_judges_the_saved_transcript_afresh() {
+/// Five lines and four ids under a growing floor (25%, 3 s to 10 s), with `quiet` reported by the
+/// final pass as quiet speakers (LUM-0326).
+fn floor_meeting(quiet: &[&str]) -> (Vec<ReplayRow>, Replay, ShowFloor) {
     let row = |start_ms: i64, end_ms: i64| ReplayRow {
         start_ms,
         end_ms,
@@ -1062,7 +1078,7 @@ fn a_growing_floor_rises_with_the_meeting_and_judges_the_saved_transcript_afresh
     };
     let named = HashMap::from([("id4".to_owned(), "Ana".to_owned())]);
     let everyone = [(0, "id1"), (1, "id2"), (2, "id1"), (3, "id3"), (4, "id4")];
-    let mut replay = Replay {
+    let replay = Replay {
         snapshots: vec![
             (7_000, shown(&[(0, "id1"), (1, "id2")])),
             (51_000, shown(&everyone)),
@@ -1080,12 +1096,19 @@ fn a_growing_floor_rises_with_the_meeting_and_judges_the_saved_transcript_afresh
         refused: 0,
         absorbed: Vec::new(),
         units: Vec::new(),
+        quiet_speakers: quiet.iter().map(|id| (*id).to_owned()).collect(),
     };
     let floor = ShowFloor::Growing {
         pct: 25.0,
         min_ms: 3_000,
         max_ms: 10_000,
     };
+    (rows.to_vec(), replay, floor)
+}
+
+#[test]
+fn a_growing_floor_rises_with_the_meeting_and_judges_the_saved_transcript_afresh() {
+    let (rows, mut replay, floor) = floor_meeting(&[]);
     apply_show_floor(&mut replay, &rows, floor);
     let pass = |i: usize, row: usize| replay.snapshots[i].1[&row].clone();
     // Early, 3 s is enough: id1 (4 s) and id2 (3 s) both show.
@@ -1105,6 +1128,25 @@ fn a_growing_floor_rises_with_the_meeting_and_judges_the_saved_transcript_afresh
             None,
             Some("id1".into()),
             None,
+            Some("id4".into())
+        ]
+    );
+}
+
+#[test]
+fn the_floor_scoring_keeps_the_quiet_speakers_the_final_pass_reported() {
+    // LUM-0326: id3 reported as a quiet speaker is kept at Stop, though not while the meeting
+    // runs; id2, not reported, is still saved without a speaker.
+    let (rows, mut replay, floor) = floor_meeting(&["id3"]);
+    apply_show_floor(&mut replay, &rows, floor);
+    assert_eq!(replay.snapshots[1].1[&3], None);
+    assert_eq!(
+        replay.final_display,
+        vec![
+            Some("id1".into()),
+            None,
+            Some("id1".into()),
+            Some("id3".into()),
             Some("id4".into())
         ]
     );
@@ -1197,6 +1239,7 @@ fn score_counts_returns_and_wrong_first_names() {
         refused: 0,
         absorbed: Vec::new(),
         units: Vec::new(),
+        quiet_speakers: Vec::new(),
     };
     let s = score(&rows, &truth, &replay, &[]);
     assert_eq!(s.returns, 1);
@@ -1343,6 +1386,7 @@ fn live_row_attribution_replay() {
         },
         turn_agreements: env("LUMEN_LRA_TURN_AGREEMENTS").as_deref() != Some("off"),
         join_small_groups: env("LUMEN_LRA_SMALL_GROUPS").as_deref() != Some("off"),
+        show_quiet_speakers: env("LUMEN_LRA_QUIET_SPEAKERS").as_deref() != Some("off"),
         live_min_turn_agreements: match env("LUMEN_LRA_LIVE_TURN_AGREEMENTS").as_deref() {
             Some("off") => None,
             Some(v) => Some(v.parse().expect("LUMEN_LRA_LIVE_TURN_AGREEMENTS")),

@@ -867,6 +867,18 @@ heard so far is re-grouped about once a second. What an operator should see:
   line the reader moved stay as they are, and the live view never does this
   while the meeting runs. On the synthetic five-voice fixture every voice is
   well over the bar, so nothing should change this way there.
+- At Stop, a quiet speaker under that bar is kept when their voice is clearly
+  their own (LUM-0326): they hold at least 10 s of lines, sound unlike every
+  shown speaker, and their own turns sound alike. So on a long real meeting a
+  person who said little can keep the number they were shown with while
+  recording, or gain one at Stop after reading `Unknown speaker` while
+  recording; the open meeting re-reads its speakers when that happens. In the
+  meetings measured, groups mixing several voices failed the last test and
+  stayed hidden. A speaker with a name, or one a reader moved a line onto,
+  counts as shown, so a quiet voice that sounds like them stays hidden. The
+  older post-stop pass and the manual re-derivation never hide a speaker under
+  the bar, so this rule changes nothing there. On the synthetic five-voice
+  fixture every voice is over the bar, so nothing should change this way.
 - A saved transcript never shows the green `Live` badge or a blinking typing
   cursor, including on the line under the playback head.
 
