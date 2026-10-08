@@ -47,6 +47,8 @@
 //! LUMEN_LRA_OVERLAP_DOMINANCE=<ratio>|off override Opts::overlap_dominance (LUM-0319)
 //! LUMEN_LRA_TURN_AGREEMENTS=off  one separation keeps two neighbourhoods apart again, however
 //!                         often the model heard them as one speaker (Opts::turn_agreements, LUM-0320)
+//! LUMEN_LRA_SMALL_GROUPS=off  a group under the speaker floor no longer joins the shown group
+//!                         it clearly matches at Stop (Opts::join_small_groups, LUM-0324)
 //! LUMEN_LRA_LIVE_TURN_AGREEMENTS=<n>|off  the fewest same-speaker readings that outvote the
 //!                         separations in a live pass; off counts them only at Stop
 //!                         (Opts::live_min_turn_agreements, LUM-0322)
@@ -1340,6 +1342,7 @@ fn live_row_attribution_replay() {
             None => Opts::default().overlap_dominance,
         },
         turn_agreements: env("LUMEN_LRA_TURN_AGREEMENTS").as_deref() != Some("off"),
+        join_small_groups: env("LUMEN_LRA_SMALL_GROUPS").as_deref() != Some("off"),
         live_min_turn_agreements: match env("LUMEN_LRA_LIVE_TURN_AGREEMENTS").as_deref() {
             Some("off") => None,
             Some(v) => Some(v.parse().expect("LUMEN_LRA_LIVE_TURN_AGREEMENTS")),

@@ -856,6 +856,17 @@ heard so far is re-grouped about once a second. What an operator should see:
   after a timeout the speakers numbered while recording are saved as they
   were, and the older post-stop pass runs, which does not apply this check
   either.
+- At Stop, a small group under that bar can join a shown speaker instead
+  (LUM-0324): when its voice is clearly closer to one shown speaker than to
+  any other, and none of its lines overlaps that speaker's, its lines take
+  that speaker's label. So some `Unknown speaker` lines, and the lines of a
+  small speaker numbered early, change to a shown speaker at Stop; on a long
+  real meeting that is expected. The older post-stop pass and the manual
+  re-derivation of a saved meeting do the same. Named speakers, a speaker the
+  reader renamed (during the meeting or afterwards), and a speaker holding a
+  line the reader moved stay as they are, and the live view never does this
+  while the meeting runs. On the synthetic five-voice fixture every voice is well over the bar,
+  so nothing should change this way there.
 - A saved transcript never shows the green `Live` badge or a blinking typing
   cursor, including on the line under the playback head.
 

@@ -145,6 +145,17 @@ pub(super) struct CorroboratedSeparations {
     component_pairs: BTreeSet<(usize, usize)>,
 }
 
+#[cfg(test)]
+impl CorroboratedSeparations {
+    /// Separations that keep each of `pairs` of rows apart, and nothing else.
+    pub(super) fn direct_for_tests(pairs: &[(usize, usize)]) -> Self {
+        Self {
+            direct: pairs.iter().map(|&(a, b)| (a.min(b), a.max(b))).collect(),
+            ..Self::default()
+        }
+    }
+}
+
 impl CorroboratedSeparations {
     pub(super) fn conflicts(&self, a: usize, b: usize) -> bool {
         if self.direct.contains(&(a.min(b), a.max(b))) {
