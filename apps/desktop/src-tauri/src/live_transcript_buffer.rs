@@ -799,44 +799,12 @@ const MIN_SUSTAINED_LOCAL_SPEECH_MS: i64 = 8_000;
 /// group corroborated from two sub-second fragments that merely agree has said
 /// nothing yet, and numbering it — or saving it as a participant — would invent
 /// one (LUM-0154).
-const MIN_ATTRIBUTOR_SPEECH_MS: i64 =
-    (crate::speaker_engine::row_attribution::MIN_VOICED_SAMPLES_TO_FOUND * 1_000
-        / crate::speaker_engine::row_attribution::SAMPLE_RATE) as i64;
-/// Share of all line time so far that an anonymous speaker the attributor founded must hold
-/// before it is numbered (LUM-0318), kept between [`MIN_ATTRIBUTOR_SPEECH_MS`] and
-/// [`MAX_ATTRIBUTOR_SPEECH_MS`]. Early in a meeting that is the founding amount; as the meeting
-/// grows, so does the floor, and the short fragments a long meeting accumulates stay
-/// "Unknown speaker" instead of becoming "Speaker 5", "Speaker 6". On three whole public meetings,
-/// 71 of 81 extra speakers held under 10 s and every real person over 20 s; on the replay bench
-/// this floor saved about 5 speakers for those meetings' 4 people, against 17-19, losing no one.
-/// It left the 16 short composed meetings and the held-out legs exactly as they were, and hid 6
-/// brief speakers (2.6-6.8 s) in the two-minute clips and the dominant-speaker shapes.
-const ATTRIBUTOR_SPEECH_SHARE_PERCENT: i64 = 3;
-/// The most line time an anonymous speaker the attributor founded needs, however long the
-/// meeting (LUM-0318).
-const MAX_ATTRIBUTOR_SPEECH_MS: i64 = 20_000;
-
+const MIN_ATTRIBUTOR_SPEECH_MS: i64 = crate::speaker_engine::row_attribution::SPEAKER_FLOOR_MIN_MS;
 /// Line time an anonymous speaker the attributor founded needs before it is numbered, in a
-/// meeting whose lines cover `meeting_line_ms` (LUM-0318).
+/// meeting whose lines cover `meeting_line_ms` (LUM-0318). The calculation lives with the
+/// attributor's founding amount.
 fn attributor_speech_floor_ms(meeting_line_ms: i64) -> i64 {
-    (meeting_line_ms.saturating_mul(ATTRIBUTOR_SPEECH_SHARE_PERCENT) / 100)
-        .clamp(MIN_ATTRIBUTOR_SPEECH_MS, MAX_ATTRIBUTOR_SPEECH_MS)
-}
-
-/// Time covered by `spans`, counting overlaps once.
-fn covered_ms(mut spans: Vec<(i64, i64)>) -> i64 {
-    spans.sort_unstable();
-    let mut total = 0_i64;
-    let mut covered_until: Option<i64> = None;
-    for (start_ms, end_ms) in spans {
-        if end_ms <= start_ms {
-            continue;
-        }
-        let from = covered_until.map_or(start_ms, |last_end| last_end.max(start_ms));
-        total = total.saturating_add(end_ms.saturating_sub(from).max(0));
-        covered_until = Some(covered_until.map_or(end_ms, |last_end| last_end.max(end_ms)));
-    }
-    total
+    crate::speaker_engine::row_attribution::speaker_floor_ms(meeting_line_ms)
 }
 /// A local owner can still be rewritten by the next two rolling contexts.
 /// Only older spans contribute to live numbering; stop-time drain removes the
@@ -8649,7 +8617,9 @@ impl LiveTranscriptBuffer {
         // embeddings remain available for recognition/heal, but no durable
         // person is created from one acknowledgement or boundary run.
         let row_ids: Vec<String> = rows.iter().map(|row| row.id.clone()).collect();
-        let attributor_floor_ms = attributor_speech_floor_ms(covered_ms(meeting_spans));
+        let attributor_floor_ms = attributor_speech_floor_ms(
+            crate::speaker_engine::row_attribution::covered_ms(meeting_spans),
+        );
         let meeting_finished = self.acoustic_finalized.load(Ordering::Relaxed);
         let mut dropped_at_stop = false;
         for row in &mut rows {

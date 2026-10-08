@@ -124,6 +124,49 @@ pub const MIN_VOICED_SAMPLES: usize = 4_400;
 /// corroboration ([`MIN_ROWS_TO_CORROBORATE`]) instead.
 pub const MIN_VOICED_SAMPLES_TO_FOUND: usize = 32_000;
 
+/// The least line time an anonymous speaker the attributor founded needs before the app numbers
+/// it: the founding amount, [`MIN_VOICED_SAMPLES_TO_FOUND`], counted as line time (LUM-0299).
+pub(crate) const SPEAKER_FLOOR_MIN_MS: i64 =
+    (MIN_VOICED_SAMPLES_TO_FOUND * 1_000 / SAMPLE_RATE) as i64;
+
+/// Share of all line time so far that an anonymous speaker the attributor founded must hold
+/// before it is numbered (LUM-0318), kept between [`SPEAKER_FLOOR_MIN_MS`] and
+/// [`SPEAKER_FLOOR_MAX_MS`]. Early in a meeting that is the founding amount; as the meeting
+/// grows, so does the floor, and the short fragments a long meeting accumulates stay
+/// "Unknown speaker" instead of becoming "Speaker 5", "Speaker 6". On three whole public meetings,
+/// 71 of 81 extra speakers held under 10 s and every real person over 20 s; on the replay bench
+/// this floor saved about 5 speakers for those meetings' 4 people, against 17-19, losing no one.
+/// It left the 16 short composed meetings and the held-out legs exactly as they were, and hid 6
+/// brief speakers (2.6-6.8 s) in the two-minute clips and the dominant-speaker shapes.
+pub(crate) const SPEAKER_FLOOR_SHARE_PERCENT: i64 = 3;
+
+/// The most line time an anonymous speaker the attributor founded needs, however long the
+/// meeting (LUM-0318).
+pub(crate) const SPEAKER_FLOOR_MAX_MS: i64 = 20_000;
+
+/// Line time an anonymous speaker the attributor founded needs before it is numbered, in a
+/// meeting whose lines cover `line_ms` (LUM-0318). The transcript buffer numbers speakers by it.
+pub(crate) fn speaker_floor_ms(line_ms: i64) -> i64 {
+    (line_ms.saturating_mul(SPEAKER_FLOOR_SHARE_PERCENT) / 100)
+        .clamp(SPEAKER_FLOOR_MIN_MS, SPEAKER_FLOOR_MAX_MS)
+}
+
+/// Time covered by `spans`, counting overlaps once.
+pub(crate) fn covered_ms(mut spans: Vec<(i64, i64)>) -> i64 {
+    spans.sort_unstable();
+    let mut total = 0_i64;
+    let mut covered_until: Option<i64> = None;
+    for (start_ms, end_ms) in spans {
+        if end_ms <= start_ms {
+            continue;
+        }
+        let from = covered_until.map_or(start_ms, |last_end| last_end.max(start_ms));
+        total = total.saturating_add(end_ms.saturating_sub(from).max(0));
+        covered_until = Some(covered_until.map_or(end_ms, |last_end| last_end.max(end_ms)));
+    }
+    total
+}
+
 /// How alike two groups of rows must be, in cohort-normalised standard
 /// deviations, before they are declared one person.
 ///
