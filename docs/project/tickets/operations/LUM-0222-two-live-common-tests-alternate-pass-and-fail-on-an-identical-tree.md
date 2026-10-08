@@ -6,7 +6,7 @@
 **Type:** quality
 **Owner:** Unassigned
 **Created:** 2026-08-12
-**Updated:** 2026-08-12
+**Updated:** 2026-10-08
 **Issue:** #284
 
 ## Problem
@@ -265,3 +265,8 @@ is loaded is how a fake fix lands. What the next session needs: why the planner
 thread exits before the barrier under load, starting from whether
 `spawn_boundary_planner` can drain and exit between `try_submit` returning true
 and the barrier being reached.
+
+2026-10-08: `sealed_boundary_commit_is_zero_allocation_and_fixed_operation_bounded` failed again
+once, counting 4 allocations in a full local suite run while benches loaded the machine, and passed
+on rerun. Same symptom as above; recorded from LUM-0323, which fixed a different load-sensitive
+test (the Soniox head-of-line test) and does not touch this one.

@@ -247,6 +247,7 @@ this queue true at once.
 
 | Ticket | Title | Track | Priority | Issue |
 | --- | --- | --- | --- | --- |
+| [LUM-0323](./tickets/operations/LUM-0323-the-head-of-line-test-passes-on-a-busy-machine.md) | The head-of-line test passes on a busy machine (started 2026-10-08, opened 2026-10-07: its drain check failed once during a full local test run on a loaded machine and passed alone and on rerun; CI has not shown it) | operations | P3 | #511 |
 | [LUM-0310](./tickets/desktop-quality/LUM-0310-a-new-speaker-shows-as-someone-new-at-once.md) | A new speaker shows as someone new as soon as their first line arrives (owner's next step 2026-09-30; a new voice's first line waits 3.1-3.6 s on managed Soniox because a new speaker needs 2 s of voice; PR #472 merged as commit 2e9f2226 on 2026-09-30; the new-speaker mark is not built) | desktop-quality | P1 | #471 |
 | [LUM-0309](./tickets/desktop-quality/LUM-0309-speaker-names-appear-within-seconds-of-speech.md) | A speaker's name appears within a few seconds of their words (owner's next focus 2026-09-30; measured: ElevenLabs 16 s after the words at its old 1.5 s pause and 8 s at 0.8 s; managed Soniox 2.7 s on conversation for lines that got a name; a monologue's first words wait about 8.6 s) | desktop-quality | P1 | #468 |
 | [LUM-0285](./tickets/desktop-quality/LUM-0285-a-host-led-call-absorbs-a-participant.md) | Two brief speakers merge on a degraded host-led call (located: the dominant speaker is not the attractor — two low-observation clusters collapse into each other) | desktop-quality | P1 | #403 |
@@ -403,7 +404,6 @@ this queue true at once.
 
 | Ticket | Title | Track | Priority | Issue |
 | --- | --- | --- | --- | --- |
-| [LUM-0323](./tickets/operations/LUM-0323-the-head-of-line-test-passes-on-a-busy-machine.md) | The head-of-line test passes on a busy machine (opened 2026-10-07: its drain check failed once during a full local test run on a loaded machine and passed alone and on rerun; CI has not shown it) | operations | P3 | #511 |
 | [LUM-0321](./tickets/desktop-quality/LUM-0321-a-recap-sections-time-points-at-the-lines-it-cites.md) | A recap section's time points at the lines it cites (opened 2026-10-07: 31% of section times in 71 saved recaps were past the meeting's end and are clamped to its last second; not shown anywhere yet, so low priority) | desktop-quality | P3 | #504 |
 | [LUM-0301](./tickets/desktop-quality/LUM-0301-recaps-on-the-eu-gateway-fail-with-the-default-model.md) | Recaps on the EU gateway fail with the default model (the EU host answers "model gpt-5-nano is not supported"; found while measuring LUM-0298) | desktop-quality | P2 | #441 |
 | [LUM-0230](./tickets/desktop-quality/LUM-0230-live-meeting-findings-2026-08-19.md) | The eight live-meeting findings, and where each one lives (index only — no scope of its own) | desktop-quality | P1 | #292 |
