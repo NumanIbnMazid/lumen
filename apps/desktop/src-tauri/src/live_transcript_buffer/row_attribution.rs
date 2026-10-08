@@ -8,6 +8,7 @@
 //! Two writers fighting over one row is exactly the "names keep changing"
 //! symptom this replaces.
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
@@ -89,6 +90,9 @@ pub(crate) struct RowAttributionHook {
     stopping: AtomicBool,
     commits: Mutex<Vec<RowCommit>>,
     stop: Mutex<Option<RowAttributionStop>>,
+    /// Anonymous speakers under the speaker floor whose voice the attributor's final pass found
+    /// clearly their own (LUM-0326); kept at Stop.
+    quiet_speakers: Mutex<HashSet<String>>,
 }
 
 /// A row the pass may never change: the reader decided it, or a source lock
@@ -390,6 +394,26 @@ impl LiveTranscriptBuffer {
     pub(crate) fn create_row_attribution_speaker(&self) -> Option<String> {
         let _transition = self.begin_speaker_state_transition()?;
         self.engine.create_live_row_cluster()
+    }
+
+    /// The anonymous speakers under the floor that the attributor's latest pass found to have a
+    /// voice of their own (LUM-0326). Only the final pass names any; every other pass clears them.
+    pub(crate) fn set_row_attribution_quiet_speakers(&self, ids: &[String]) {
+        *self
+            .row_attribution
+            .quiet_speakers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = ids.iter().cloned().collect();
+    }
+
+    /// Whether the attributor's final pass found `cluster_id` to be a quiet speaker with a voice
+    /// of its own (LUM-0326).
+    pub(crate) fn is_row_attribution_quiet_speaker(&self, cluster_id: &str) -> bool {
+        self.row_attribution
+            .quiet_speakers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(cluster_id)
     }
 
     /// Record the voice the attributor judged a speaker's rows by.
@@ -781,7 +805,7 @@ mod tests {
 
         assert!(b.drain_embedding_pipeline(std::time::Duration::from_millis(50)));
         assert_eq!(roster_source(&b, &named), "provisional");
-        assert!(b.speakers_dropped_at_stop());
+        assert!(b.speakers_changed_at_stop());
     }
 
     #[test]
@@ -813,7 +837,66 @@ mod tests {
         assert_eq!(roster_source(&b, &brief), "unknown");
         long_meeting(&b, 10_000, 400);
         assert_eq!(roster_source(&b, &brief), "unknown");
-        assert!(!b.speakers_dropped_at_stop());
+        assert!(!b.speakers_changed_at_stop());
+    }
+
+    #[test]
+    fn at_stop_a_quiet_speaker_the_final_pass_reported_is_kept() {
+        // LUM-0326: two speakers with 12 s each against a floor of about 12.7 s (3% of 424 s).
+        // While the meeting runs the floor decides; at Stop the one the attributor's final pass
+        // reported as a quiet speaker with a voice of its own is kept, the other is not.
+        let b = LiveTranscriptBuffer::new("m".into());
+        b.set_local_first(true);
+        b.enable_row_attribution();
+        let host = long_meeting(&b, 0, 400);
+        let speaker = |from_ms: i64| {
+            let rows: Vec<String> = (0..3)
+                .map(|i| line(&b, from_ms + i * 4_000, from_ms + i * 4_000 + 4_000))
+                .collect();
+            let sid = attributor_speaker_on(&b, &rows[..1]);
+            show(&b, &sid, &[&rows[1], &rows[2]]);
+            sid
+        };
+        let quiet = speaker(400_000);
+        let other = speaker(412_000);
+        b.set_row_attribution_quiet_speakers(std::slice::from_ref(&quiet));
+        assert_eq!(
+            roster_source(&b, &quiet),
+            "provisional",
+            "the floor decides while recording"
+        );
+        assert_eq!(roster_source(&b, &other), "provisional");
+
+        assert!(b.drain_embedding_pipeline(std::time::Duration::from_millis(50)));
+        assert_eq!(roster_source(&b, &quiet), "unknown", "kept at Stop");
+        assert_eq!(
+            roster_source(&b, &other),
+            "provisional",
+            "not reported, not kept"
+        );
+        assert_eq!(roster_source(&b, &host), "unknown");
+        assert!(
+            b.speakers_changed_at_stop(),
+            "the open views have not shown it yet"
+        );
+    }
+
+    #[test]
+    fn at_stop_a_quiet_speaker_numbered_while_recording_keeps_its_number() {
+        // Numbered early, while the floor was 2 s, and under the whole meeting's floor at Stop:
+        // reported as a quiet speaker, it keeps its number, and the open views already show it.
+        let b = LiveTranscriptBuffer::new("m".into());
+        b.set_local_first(true);
+        b.enable_row_attribution();
+        let early = line(&b, 0, 3_000);
+        let brief = attributor_speaker_on(&b, &[early]);
+        assert_eq!(roster_source(&b, &brief), "unknown");
+        long_meeting(&b, 10_000, 400);
+        b.set_row_attribution_quiet_speakers(std::slice::from_ref(&brief));
+
+        assert!(b.drain_embedding_pipeline(std::time::Duration::from_millis(50)));
+        assert_eq!(roster_source(&b, &brief), "unknown");
+        assert!(!b.speakers_changed_at_stop());
     }
 
     #[test]
@@ -848,7 +931,7 @@ mod tests {
         assert_eq!(roster_source(&b, &touched), "unknown");
         assert_eq!(roster_source(&b, &host), "unknown");
         assert_eq!(roster_source(&b, &named), "voice_library");
-        assert!(b.speakers_dropped_at_stop());
+        assert!(b.speakers_changed_at_stop());
 
         let saved = crate::db::transcript_document::transcript_json_from_live_buffer_with_budget(
             &b, "test", 20,
