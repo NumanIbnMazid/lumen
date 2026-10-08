@@ -865,8 +865,8 @@ heard so far is re-grouped about once a second. What an operator should see:
   re-derivation of a saved meeting do the same. Named speakers, a speaker the
   reader renamed (during the meeting or afterwards), and a speaker holding a
   line the reader moved stay as they are, and the live view never does this
-  while the meeting runs. On the synthetic five-voice fixture every voice is well over the bar,
-  so nothing should change this way there.
+  while the meeting runs. On the synthetic five-voice fixture every voice is
+  well over the bar, so nothing should change this way there.
 - A saved transcript never shows the green `Live` badge or a blinking typing
   cursor, including on the line under the playback head.
 
