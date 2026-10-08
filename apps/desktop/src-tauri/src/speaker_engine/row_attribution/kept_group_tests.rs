@@ -371,6 +371,7 @@ fn a_saved_meeting_does_not_hand_a_dissolved_line_the_person_its_group_gave_up()
             .iter()
             .map(|(id, _)| (id.clone(), format!("Synthetic {id}")))
             .collect(),
+        reader_named_speakers: Vec::new(),
     };
     let verdicts = decide(&rows, &observed, &voices, &library);
     assert!(verdicts

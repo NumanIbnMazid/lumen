@@ -285,6 +285,7 @@ fn saved_projection_and_planner_cannot_restore_a_rejected_profile() {
             ("profile-a".into(), "Synthetic 1".into()),
             ("profile-b".into(), "Synthetic 2".into()),
         ],
+        reader_named_speakers: Vec::new(),
     };
     let control = decide(&rows, &observed, &request.profile_embeddings, &[]);
     let control_plan = plan_rederivation(
@@ -545,6 +546,7 @@ fn assert_negative_only_snapshot_rejects_stored_name(old_model: Option<&str>, vo
             .map(|(id, _, embedding)| (id, embedding))
             .collect(),
         profile_negatives: snapshot.negatives,
+        reader_named_speakers: Vec::new(),
     };
     let observed = vec![
         Observed {

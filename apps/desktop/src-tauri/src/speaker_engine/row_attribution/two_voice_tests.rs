@@ -402,6 +402,7 @@ fn the_saved_pass_judges_rows_by_the_voice_counts_its_contexts_read() {
                 profiles: &[],
                 negatives: &[],
             },
+            &[],
             Opts {
                 two_voice_bar: bar,
                 ..Opts::default()
@@ -465,6 +466,7 @@ fn the_saved_pass_applies_the_rule() {
             },
             &embedder,
             &segmenter,
+            &[],
             Opts {
                 two_voice_bar: bar,
                 ..Opts::default()

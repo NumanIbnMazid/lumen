@@ -440,6 +440,7 @@ fn row_anchored_attribution_replay() {
                 other => panic!("LUMEN_ROW_HEARD_FILL: any, margin or never, not {other:?}"),
             }
         }),
+        join_small_groups: d.join_small_groups,
         // This evaluator reads no segmentation, so these rules have nothing to judge.
         two_voice_bar: d.two_voice_bar,
         overlap_dominance: d.overlap_dominance,

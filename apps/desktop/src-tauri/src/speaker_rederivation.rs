@@ -656,6 +656,10 @@ pub struct ReplayRequest<'a> {
     pub profile_embeddings: Vec<(String, Vec<f32>)>,
     pub profile_names: Vec<(String, String)>,
     pub profile_negatives: Vec<(String, Vec<f32>)>,
+    /// The meeting's speakers the reader named (`match_source` `manual`). A rename marks the
+    /// speaker row, not its lines, so the replay treats those lines as a reader's decision: the
+    /// small-group join leaves their groups where they are (LUM-0324).
+    pub reader_named_speakers: Vec<String>,
 }
 
 /// Drives a meeting's own audio through the current engine.
@@ -786,6 +790,13 @@ pub fn run_rederivation(
         .map(|(id, _, embedding)| (id, embedding))
         .collect();
     let profile_negatives = library.negatives;
+    let reader_named_speakers = db
+        .get_speakers(meeting_id)
+        .map_err(|error| RederiveError::new("replay_failed", error.to_string()))?
+        .into_iter()
+        .filter(|speaker| speaker.match_source.eq_ignore_ascii_case("manual"))
+        .map(|speaker| speaker.id)
+        .collect();
 
     let replayed = replay.replay(
         &ReplayRequest {
@@ -795,6 +806,7 @@ pub fn run_rederivation(
             profile_embeddings,
             profile_names,
             profile_negatives,
+            reader_named_speakers,
         },
         &cancelled,
     )?;

@@ -573,6 +573,7 @@ fn the_saved_pass_lets_same_speaker_readings_outvote_a_lone_call() {
                 profiles: &[],
                 negatives: &[],
             },
+            &[],
             Opts {
                 turn_agreements,
                 ..Opts::default()
