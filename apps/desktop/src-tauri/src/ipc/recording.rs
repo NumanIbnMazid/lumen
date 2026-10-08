@@ -537,9 +537,10 @@ pub fn stop_recording(
             {
                 log::warn!("[lumen] sync_transcript_document_snapshot failed: {e}");
             }
-            // LUM-0318: the finished meeting can save a speaker numbered while recording as
-            // "Unknown speaker"; the open views still hold the live list until told.
-            if speakers_changed || live_transcript.speakers_dropped_at_stop() {
+            // The finished meeting can save a speaker numbered while recording as "Unknown
+            // speaker" (LUM-0318), or keep a quiet one the floor hid (LUM-0326); the open views
+            // still hold the live list until told.
+            if speakers_changed || live_transcript.speakers_changed_at_stop() {
                 let _ = app_clone.emit("speaker-updated", meeting_id.clone());
             }
 

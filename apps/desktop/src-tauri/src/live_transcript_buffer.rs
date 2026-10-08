@@ -2701,10 +2701,11 @@ pub struct LiveTranscriptBuffer {
     /// promotion uses a correction watermark; the durable snapshot can use all
     /// final ownership once no later local context can rewrite it.
     acoustic_finalized: AtomicBool,
-    /// A speaker numbered during the meeting was saved as "Unknown speaker" once the meeting
-    /// finished, for holding less than the whole meeting's floor (LUM-0318), so Stop tells the
-    /// views to read the speakers again.
-    speakers_dropped_at_stop: AtomicBool,
+    /// Once the meeting finished, a speaker was saved differently from how it read while
+    /// recording: one numbered during the meeting saved as "Unknown speaker" for holding less
+    /// than the whole meeting's floor (LUM-0318), or a quiet speaker the floor hid kept as a
+    /// speaker (LUM-0326). Stop then tells the views to read the speakers again.
+    speakers_changed_at_stop: AtomicBool,
     /// Session-frozen advance between rolling acoustic contexts, resolved from
     /// signed managed config at recording start. Freezing it avoids a dashboard
     /// edit changing evidence scheduling in the middle of a meeting.
@@ -2813,7 +2814,7 @@ impl LiveTranscriptBuffer {
             local_context_seed_end_ms: AtomicI64::new(i64::MIN),
             audio_clock_contexts_active: AtomicBool::new(false),
             acoustic_finalized: AtomicBool::new(false),
-            speakers_dropped_at_stop: AtomicBool::new(false),
+            speakers_changed_at_stop: AtomicBool::new(false),
             local_context_advance_ms: local_context_advance_ms
                 .clamp(MIN_LOCAL_CONTEXT_ADVANCE_MS, MAX_LOCAL_CONTEXT_ADVANCE_MS),
             uplink_backlog_ms: AtomicI64::new(-1),
@@ -6288,10 +6289,10 @@ impl LiveTranscriptBuffer {
         complete
     }
 
-    /// Whether the finished meeting saved as "Unknown speaker" a speaker it had numbered while
-    /// recording (LUM-0318), so the views must read the speakers again.
-    pub fn speakers_dropped_at_stop(&self) -> bool {
-        self.speakers_dropped_at_stop.load(Ordering::Relaxed)
+    /// Whether the finished meeting saved a speaker differently from how it read while recording
+    /// (LUM-0318, LUM-0326), so the views must read the speakers again.
+    pub fn speakers_changed_at_stop(&self) -> bool {
+        self.speakers_changed_at_stop.load(Ordering::Relaxed)
     }
 
     pub fn meeting_id(&self) -> &str {
@@ -8621,7 +8622,7 @@ impl LiveTranscriptBuffer {
             crate::speaker_engine::row_attribution::covered_ms(meeting_spans),
         );
         let meeting_finished = self.acoustic_finalized.load(Ordering::Relaxed);
-        let mut dropped_at_stop = false;
+        let mut changed_at_stop = false;
         for row in &mut rows {
             let stat = stats.get(&row.id).copied().unwrap_or_default();
             let unattributed = row.name.as_ref().is_none_or(|n| n.trim().is_empty())
@@ -8736,13 +8737,22 @@ impl LiveTranscriptBuffer {
             // a long meeting accumulates: 5 s across three lines, 8 s at once, or, below,
             // a voice unlike the others with no minimum at all.
             let floor_alone = written_only_by_attributor && unattributed;
+            // At Stop, a quiet person whose voice is clearly their own is kept under the floor
+            // (LUM-0326). The attributor's final pass judged it on the same lines: at least 10 s,
+            // unlike every shown speaker, its own turns alike.
+            let quiet_speaker =
+                floor_alone && meeting_finished && self.is_row_attribution_quiet_speaker(&row.id);
+            // One the floor hid while recording is new to the open views.
+            changed_at_stop |=
+                quiet_speaker && local_hypothesis && !self.cluster_was_promoted(&row.id);
             let confirmed_by_attributor = written_only_by_attributor
-                && stat.duration_ms
-                    >= if floor_alone {
-                        attributor_floor_ms
-                    } else {
-                        MIN_ATTRIBUTOR_SPEECH_MS
-                    };
+                && (quiet_speaker
+                    || stat.duration_ms
+                        >= if floor_alone {
+                            attributor_floor_ms
+                        } else {
+                            MIN_ATTRIBUTOR_SPEECH_MS
+                        });
             let insufficient_evidence = !confirmed_by_attributor
                 && (floor_alone
                     || (!confirmed_by_repeated_finals
@@ -8803,12 +8813,12 @@ impl LiveTranscriptBuffer {
             // speaker". Its lines keep their speaker (LUM-0146); the saved views hide it.
             let judged_afresh = floor_alone && meeting_finished;
             if would_be_provisional && (judged_afresh || !self.cluster_was_promoted(&row.id)) {
-                dropped_at_stop |= judged_afresh && self.cluster_was_promoted(&row.id);
+                changed_at_stop |= judged_afresh && self.cluster_was_promoted(&row.id);
                 row.match_source = "provisional".to_string();
             }
         }
-        if dropped_at_stop {
-            self.speakers_dropped_at_stop.store(true, Ordering::Relaxed);
+        if changed_at_stop {
+            self.speakers_changed_at_stop.store(true, Ordering::Relaxed);
         }
 
         if rows.len() <= max_visible {

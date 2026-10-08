@@ -554,6 +554,10 @@ pub struct Opts {
     /// clearly matches (LUM-0324; see [`small_groups::join_small_groups`]). The live engine applies
     /// it only in its final pass, at Stop; the saved-meeting re-derivation applies it too.
     pub join_small_groups: bool,
+    /// At Stop, report each anonymous speaker under the speaker floor whose voice is clearly its
+    /// own, so the transcript buffer keeps it (LUM-0326; see `live_rows::quiet_speakers`). Only
+    /// the live engine's final pass reads it.
+    pub show_quiet_speakers: bool,
 }
 
 impl Default for Opts {
@@ -585,6 +589,7 @@ impl Default for Opts {
             min_turn_agreements: 0,
             live_min_turn_agreements: Some(LIVE_MIN_TURN_AGREEMENTS),
             join_small_groups: true,
+            show_quiet_speakers: true,
         }
     }
 }
