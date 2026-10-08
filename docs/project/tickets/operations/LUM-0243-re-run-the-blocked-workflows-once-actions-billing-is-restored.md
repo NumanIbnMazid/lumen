@@ -6,7 +6,7 @@
 **Type:** chore
 **Owner:** Unassigned
 **Created:** 2026-08-26
-**Updated:** 2026-08-26
+**Updated:** 2026-10-08
 **Issue:** #305
 **Related:** LUM-0182
 
@@ -66,3 +66,13 @@ These are the four the report states, and they are the reason this re-run matter
 - Both workflows have a green hosted run on the merge commit.
 - Any disagreement with the local evidence is filed as a P0 against the parity gate.
 - This ticket closes only after the hosted runs exist, not when billing is paid.
+
+## Notes
+
+2026-10-08: hosted CI was billing-blocked again (every job failed in seconds with zero
+steps). PR #517 (LUM-0324) merged on recorded local verification with the owner's
+written authorization ("Skip the github billing. Manually verify by yourself."): `pnpm
+ci:parity` gave `local-parity-pass` at the merged tree and `bash
+scripts/speaker-harness.sh` passed. When runners start jobs again, re-run PR Checks
+and Speaker harness on commit 379e50d4 and compare them with the evidence on the pull
+request.

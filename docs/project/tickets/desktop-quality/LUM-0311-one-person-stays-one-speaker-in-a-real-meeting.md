@@ -3,7 +3,7 @@
 **Status:** Deferred
 **Issue:** #473
 **Created:** 2026-09-30
-**Updated:** 2026-10-07
+**Updated:** 2026-10-08
 **Landed:** commit 91c95d55 (#474), commit 94215686 (#483); parts of the work, the rest deferred
 **Owner:** Numan Ibn Mazid
 **Track:** desktop-quality
@@ -509,3 +509,38 @@ floor. The ticket stays Deferred.
   stranger who sounds alike. Joining two people under one name is the error the owner ranks worst,
   so this is not offered as a trade. The reconsideration condition above stands: a voice model
   that keeps one person's voice together more reliably.
+
+2026-10-07 (later): the turn model's guard tried once more, with the usual normalised bar. Not
+shipped; the ticket stays Deferred.
+
+- **The rule:** after groups form, two of them whose average plain similarity is between 0.50 and
+  the 0.55 floor may join when the turn model heard at least one pair of their lines as one speaker
+  and nothing keeps them apart (lab branch `spike/es2002a-split-diag`, not pushed).
+- **Why:** on a new capture of ES2002a in the app, one person showed as two speakers. Their main
+  group and a small piece of them scored 8.1 on the normalised similarity but 0.507 on plain
+  similarity, with one same-speaker reading and nothing separating them. On the app's own
+  recordings of the three public meetings, every pair of groups at plain similarity 0.40 or more
+  was one person.
+- **Result:** on that capture it joined the piece back (81.9% to 86.0% of speech under the right
+  speaker, 12.1% to 7.4% under a wrong one). On the replay bench it failed as before: 20 of 72 runs
+  got worse, the look-alike recordings joined two people (one run fell from 98.3% to 90.8% under
+  the right speaker); keeping it to the pass at Stop left 12 runs worse; asking for two readings, 8.
+- **So** the turn model's same-speaker readings are fooled by look-alike voices as the voice
+  embeddings are. The reconsideration condition above stands.
+
+2026-10-08: the stronger voice models re-measured on today's engine (LUM-0303 had compared them
+with every bar tuned for the shipped model). Not shipped; the ticket stays Deferred.
+
+- **On the app's own recordings** both larger wespeaker models helped the meeting that splits
+  most: ES2002a rose from 81.9-86.6% to 89.0-89.6% of speech under the right speaker with ResNet152
+  or ResNet293 and a founding floor of 0.50. But ES2004a's second capture fell from 85.8% to 82.7%
+  with ResNet152 (wrong names while the meeting ran 7.5% to 12.2%), and TS3004a gained a little
+  wrong.
+- **On the replay bench** ResNet152 made 42 to 43 of 72 runs worse on some measure, with or
+  without the lower floor. It lifted the composed meetings (96.5% to 99.3-99.7%) and the whole
+  meetings slightly (66.3% to 68.0-68.7% as stamped lines), but with the lower floor the
+  look-alike recordings merged more often (wrong names while the meeting ran 8.5% to 12.6%).
+- **So** a stronger model is not a drop-in improvement: it would need the bars that depend on its
+  similarity scale re-tuned and measured again, and switching rebuilds every stored voiceprint from
+  retained audio (LUM-0245 found 3 enrolled profiles with none left). That is a project of its own,
+  and the owner's to start.
