@@ -134,12 +134,29 @@ impl SpeakerReplaySource for RowAnchoredReplay {
             library,
             &embedder,
             &segmenter,
+            &reader_named_rows(request),
             Opts::default(),
             cancelled,
         )
         .map_err(attribution_error)?;
         Ok(project_verdicts(request, &rows, &verdicts))
     }
+}
+
+/// Which stored rows, in the request's order, belong to a speaker the reader named.
+fn reader_named_rows(request: &ReplayRequest<'_>) -> Vec<bool> {
+    request
+        .finals
+        .iter()
+        .map(|row| {
+            row.speaker_id.as_deref().is_some_and(|id| {
+                request
+                    .reader_named_speakers
+                    .iter()
+                    .any(|named| named == id)
+            })
+        })
+        .collect()
 }
 
 fn attribution_error(error: String) -> RederiveError {
@@ -333,11 +350,34 @@ mod tests {
             profile_embeddings: Vec::new(),
             profile_names: Vec::new(),
             profile_negatives: Vec::new(),
+            reader_named_speakers: Vec::new(),
         };
         let error = RowAnchoredReplay
             .replay(&request, &|| true)
             .expect_err("must refuse");
         assert_eq!(error.code, "cancelled");
+    }
+
+    #[test]
+    fn the_lines_of_a_speaker_the_reader_named_are_marked_for_the_pass() {
+        // LUM-0324: a rename marks the speaker row, not its lines.
+        let mut finals = vec![
+            segment("a", 0, 1_000),
+            segment("b", 1_000, 2_000),
+            segment("c", 2_000, 3_000),
+        ];
+        finals[0].speaker_id = Some("spk-named".into());
+        finals[1].speaker_id = Some("spk-other".into());
+        let request = ReplayRequest {
+            meeting_id: "m",
+            audio_path: std::path::PathBuf::from("/nonexistent/recording.wav"),
+            finals: &finals,
+            profile_embeddings: Vec::new(),
+            profile_names: Vec::new(),
+            profile_negatives: Vec::new(),
+            reader_named_speakers: vec!["spk-named".into()],
+        };
+        assert_eq!(reader_named_rows(&request), vec![true, false, false]);
     }
 
     #[test]
@@ -361,6 +401,7 @@ mod tests {
             profile_embeddings: Vec::new(),
             profile_names: Vec::new(),
             profile_negatives: Vec::new(),
+            reader_named_speakers: Vec::new(),
         };
         let error = RowAnchoredReplay.replay(&request, &|| false).unwrap_err();
         assert_eq!(error.code, ATTRIBUTION_LIMIT);
@@ -522,6 +563,7 @@ mod end_to_end {
                 ("profile-b".to_string(), "Reader B".to_string()),
             ],
             profile_negatives: Vec::new(),
+            reader_named_speakers: Vec::new(),
         };
 
         let replayed = RowAnchoredReplay
@@ -588,6 +630,7 @@ mod end_to_end {
                 ("profile-b".to_string(), "Reader B".to_string()),
             ],
             profile_negatives: Vec::new(),
+            reader_named_speakers: Vec::new(),
         };
         let replayed = RowAnchoredReplay
             .replay(&request, &|| false)

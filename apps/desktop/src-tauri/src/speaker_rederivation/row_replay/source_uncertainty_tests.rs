@@ -42,6 +42,7 @@ fn project(finals: &[TranscriptSegmentRow], middle: Reason) -> Vec<ReplayedRow> 
         profile_embeddings: vec![],
         profile_names: vec![("profile-a".into(), "Synthetic A".into())],
         profile_negatives: vec![],
+        reader_named_speakers: Vec::new(),
     };
     let rows: Vec<_> = finals
         .iter()

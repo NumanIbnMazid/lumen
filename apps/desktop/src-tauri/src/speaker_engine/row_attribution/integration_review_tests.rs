@@ -170,6 +170,7 @@ fn all_short_fallback_preserves_manual_verdict_through_projection() {
         profile_embeddings: profiles.to_vec(),
         profile_names: vec![("profile-a".into(), "Synthetic A".into())],
         profile_negatives: vec![],
+        reader_named_speakers: Vec::new(),
     };
     let projected = project_verdicts(&request, &rows, &verdicts);
     assert_eq!(projected[0].recognised_name, None);
@@ -300,6 +301,7 @@ fn conflicting_profile_cannot_return_through_planner_and_manual_owner_is_preserv
         profile_embeddings: profiles.to_vec(),
         profile_names: vec![("profile-a".into(), "Synthetic A".into())],
         profile_negatives: vec![],
+        reader_named_speakers: Vec::new(),
     };
     let projected = project_verdicts(&request, &rows, &verdicts);
     assert!(projected.iter().all(|r| r.recognised_profile_id.is_none()));
@@ -412,6 +414,7 @@ fn cannot_link_short_refusal_survives_saved_projection_planner_and_database() {
                     Vec::new()
                 },
                 profile_negatives: vec![],
+                reader_named_speakers: Vec::new(),
             };
             let projected = project_verdicts(&request, &rows, &verdicts);
             let plan = plan_rederivation(&stored, &projected, &db.get_speakers(mid).unwrap());
@@ -495,6 +498,7 @@ fn cannot_link_refusal_preserves_a_valid_different_anonymous_cluster_owner() {
         profile_embeddings: vec![],
         profile_names: vec![],
         profile_negatives: vec![],
+        reader_named_speakers: Vec::new(),
     };
     let speakers: Vec<_> = ["stored-a", "stored-b"]
         .into_iter()

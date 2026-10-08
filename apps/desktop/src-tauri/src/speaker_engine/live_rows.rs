@@ -533,9 +533,14 @@ impl LiveRowAttributor {
         // them removed every change, a ratio of two or three did not. With the minimum, no
         // replay run changed, and the live view kept that gain on the app's own recording of a
         // whole public meeting. At Stop any majority counts, as in the saved speakers.
+        //
+        // The small-group join (LUM-0324) waits for Stop too. While the meeting runs every new
+        // voice starts under the speaker floor, and joining then could show a newcomer's first
+        // lines under someone else's name until they had said enough to be shown.
         let live_min_turn_agreements = self.opts.live_min_turn_agreements.filter(|_| !final_pass);
         let opts = Opts {
             join_leftover_groups: self.opts.join_leftover_groups && final_pass,
+            join_small_groups: self.opts.join_small_groups && final_pass,
             two_voice_bar: self.opts.two_voice_bar.filter(|_| final_pass),
             turn_agreements: self.opts.turn_agreements
                 && (final_pass || live_min_turn_agreements.is_some()),
@@ -545,6 +550,27 @@ impl LiveRowAttributor {
                 .max(live_min_turn_agreements.unwrap_or(0)),
             ..self.opts
         };
+        // Rows under a reader's decision: a correction, or a line showing a speaker the reader
+        // named. The pass takes them as ordinary rows (see above); the small-group join at Stop
+        // leaves their groups where they are (LUM-0324).
+        let reader_rows: Vec<bool> = {
+            let mut marked = vec![false; self.units.len()];
+            for row in &self.rows {
+                let reader_named = row
+                    .display
+                    .displayed
+                    .as_ref()
+                    .is_some_and(|id| self.manual_ids.contains_key(id));
+                if row.locked.is_some() || reader_named {
+                    for &(unit, _) in &row.units {
+                        if let Some(slot) = marked.get_mut(unit) {
+                            *slot = true;
+                        }
+                    }
+                }
+            }
+            marked.split_off(first)
+        };
         let mut windowed = row_attribution::attribute_observations(
             &attribution_rows,
             &observations,
@@ -552,6 +578,7 @@ impl LiveRowAttributor {
             &local_separations,
             &local_agreements,
             local_voices,
+            &reader_rows,
             opts,
             cancelled,
         )
@@ -1948,6 +1975,207 @@ mod tests {
         let saved = shown(&a);
         assert!(saved[0].is_some() && saved[4].is_some());
         assert_ne!(saved[0], saved[4]);
+    }
+
+    /// A unit voice from components on a few of the 256 axes.
+    fn voice_of(parts: &[(usize, f32)]) -> Vec<f32> {
+        let mut v = vec![0.0f32; 256];
+        for &(axis, x) in parts {
+            v[axis] = x;
+        }
+        let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+        v.iter_mut().for_each(|x| *x /= norm);
+        v
+    }
+
+    /// A voice at plain cosine 0.52 to the first person's: under the 0.55 that founding asks of
+    /// two groups, over the 0.50 of the small-group join (LUM-0324).
+    fn near_the_first_person() -> Vec<f32> {
+        voice_of(&[(0, 0.52), (5, (1.0f32 - 0.52 * 0.52).sqrt())])
+    }
+
+    /// Two people taking turns on `lines` lines of 3 s each, then one line `lone` from
+    /// `start_ms` to `end_ms` in a third voice near the first person's. With `noise`, each of the
+    /// people's lines carries a little: hundreds of exactly equal scores are a shape no meeting
+    /// has, and they run the grouping past its work budget.
+    fn two_people_then_a_lone_line(
+        lines: usize,
+        start_ms: i64,
+        end_ms: i64,
+        noise: Option<u64>,
+    ) -> LiveRowAttributor {
+        let mut a = LiveRowAttributor::new(Opts::default());
+        a.set_display_rules(immediate_rules());
+        let mut state = noise.unwrap_or(0);
+        for i in 0..lines {
+            let (s, e) = (i as i64 * 3_500, i as i64 * 3_500 + 3_000);
+            let u = a.push_unit(s, e);
+            a.commit_row(&format!("r{i}"), s, e, vec![(u, e - s)], e, None);
+            let person = voice_of(&[(i % 2, 1.0)]);
+            a.observe_unit(
+                u,
+                Some(RowObservation {
+                    embedding: if noise.is_some() {
+                        embedding(&mut state, Some(&person))
+                    } else {
+                        person
+                    },
+                    voiced: 48_000,
+                }),
+            );
+        }
+        let u = a.push_unit(start_ms, end_ms);
+        a.commit_row(
+            "lone",
+            start_ms,
+            end_ms,
+            vec![(u, end_ms - start_ms)],
+            end_ms,
+            None,
+        );
+        a.observe_unit(
+            u,
+            Some(RowObservation {
+                embedding: near_the_first_person(),
+                voiced: ((end_ms - start_ms) * 16) as usize,
+            }),
+        );
+        a
+    }
+
+    #[test]
+    fn a_small_group_joins_its_person_only_in_the_final_pass() {
+        // LUM-0324: founding keeps the lone 2.2 s line apart, and its group holds less than the
+        // speaker floor. While the meeting runs it keeps its own group; at Stop it joins.
+        let mut a = two_people_then_a_lone_line(26, 100_000, 102_200, None);
+        a.pass(110_000, nobody(), &[], &[], &[], &|| false, minter())
+            .expect("live pass");
+        let live = shown(&a);
+        assert!(live[26].is_some() && live[0].is_some());
+        assert_ne!(
+            live[26], live[0],
+            "while the meeting runs it keeps its own group"
+        );
+        a.finish(nobody(), &[], &[], &[], &|| false, minter())
+            .expect("final pass");
+        let saved = shown(&a);
+        assert!(saved[0].is_some());
+        assert_eq!(saved[26], saved[0], "at Stop it joins the first person");
+    }
+
+    #[test]
+    fn a_small_speaker_the_reader_decided_keeps_its_lines_at_stop() {
+        // LUM-0324: the pass takes a reader's corrections as ordinary rows, so the join must be
+        // told which groups hold one. Two people on 40 lines put the floor near 3.7 s; the third
+        // voice says 2.2 s, shows as its own speaker, and then says 0.8 s more.
+        let at_stop = |decide: &dyn Fn(&mut LiveRowAttributor, &str)| {
+            let mut a = two_people_then_a_lone_line(40, 145_000, 147_200, None);
+            let mut mint = minter();
+            a.pass(150_000, nobody(), &[], &[], &[], &|| false, &mut mint)
+                .expect("live pass");
+            let third = shown(&a)[40]
+                .clone()
+                .expect("the lone line shows a speaker");
+            assert_ne!(shown(&a)[0].as_deref(), Some(third.as_str()));
+            decide(&mut a, &third);
+            let u = a.push_unit(152_000, 152_800);
+            a.commit_row("later", 152_000, 152_800, vec![(u, 800)], 152_800, None);
+            a.observe_unit(
+                u,
+                Some(RowObservation {
+                    embedding: near_the_first_person(),
+                    voiced: 12_800,
+                }),
+            );
+            a.pass(160_000, nobody(), &[], &[], &[], &|| false, &mut mint)
+                .expect("live pass");
+            assert_eq!(shown(&a)[41].as_deref(), Some(third.as_str()));
+            a.finish(nobody(), &[], &[], &[], &|| false, &mut mint)
+                .expect("final pass");
+            let saved = shown(&a);
+            (saved[41].clone(), Some(third), saved[0].clone())
+        };
+        let (later, third, first) = at_stop(&|_, _| {});
+        assert_eq!(
+            later, first,
+            "undecided, the small speaker joins the first person"
+        );
+        assert_ne!(later, third);
+        let (later, third, _) = at_stop(&|a, id| {
+            a.set_manual_ids([(id.to_string(), None)].into());
+        });
+        assert_eq!(later, third, "a speaker the reader named keeps its lines");
+        let (later, third, _) = at_stop(&|a, id| {
+            assert!(a.lock_row("lone", Some(id.to_string()), true));
+        });
+        assert_eq!(
+            later, third,
+            "so does a speaker holding a reader's correction"
+        );
+    }
+
+    #[test]
+    fn a_long_meetings_final_pass_reads_the_readers_marks_by_unit() {
+        // LUM-0324: a meeting longer than the window leaves its oldest units out even at Stop,
+        // so the marks for a reader's decisions must move to the window's own indices.
+        let lines = MAX_WINDOW_UNITS + 20;
+        let lone_start = lines as i64 * 3_500 + 5_000;
+        let at_stop = |rename: bool| {
+            let mut a =
+                two_people_then_a_lone_line(lines, lone_start, lone_start + 2_200, Some(0x0324));
+            let mut mint = minter();
+            a.pass(
+                lone_start + 3_000,
+                nobody(),
+                &[],
+                &[],
+                &[],
+                &|| false,
+                &mut mint,
+            )
+            .expect("live pass");
+            let third = shown(&a)[lines]
+                .clone()
+                .expect("the lone line shows a speaker");
+            if rename {
+                a.set_manual_ids([(third.clone(), None)].into());
+            }
+            let later = lone_start + 4_000;
+            let u = a.push_unit(later, later + 800);
+            a.commit_row(
+                "later",
+                later,
+                later + 800,
+                vec![(u, 800)],
+                later + 800,
+                None,
+            );
+            a.observe_unit(
+                u,
+                Some(RowObservation {
+                    embedding: near_the_first_person(),
+                    voiced: 12_800,
+                }),
+            );
+            a.pass(later + 8_000, nobody(), &[], &[], &[], &|| false, &mut mint)
+                .expect("live pass");
+            assert_eq!(shown(&a)[lines + 1].as_deref(), Some(third.as_str()));
+            a.finish(nobody(), &[], &[], &[], &|| false, &mut mint)
+                .expect("final pass");
+            (shown(&a)[lines + 1].clone(), third)
+        };
+        let (later, third) = at_stop(false);
+        assert_ne!(
+            later.as_deref(),
+            Some(third.as_str()),
+            "undecided, it joins"
+        );
+        let (later, third) = at_stop(true);
+        assert_eq!(
+            later.as_deref(),
+            Some(third.as_str()),
+            "named, it keeps its line"
+        );
     }
 
     #[test]

@@ -801,8 +801,8 @@ const MIN_SUSTAINED_LOCAL_SPEECH_MS: i64 = 8_000;
 /// one (LUM-0154).
 const MIN_ATTRIBUTOR_SPEECH_MS: i64 = crate::speaker_engine::row_attribution::SPEAKER_FLOOR_MIN_MS;
 /// Line time an anonymous speaker the attributor founded needs before it is numbered, in a
-/// meeting whose lines cover `meeting_line_ms` (LUM-0318). The calculation lives with the
-/// attributor's founding amount.
+/// meeting whose lines cover `meeting_line_ms` (LUM-0318). The calculation is shared with the
+/// small-group join at Stop (LUM-0324).
 fn attributor_speech_floor_ms(meeting_line_ms: i64) -> i64 {
     crate::speaker_engine::row_attribution::speaker_floor_ms(meeting_line_ms)
 }

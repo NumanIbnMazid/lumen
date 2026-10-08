@@ -74,6 +74,8 @@ use super::embedder::SpeakerEmbedder;
 mod linkage;
 #[path = "row_attribution/local_separation.rs"]
 mod local_separation;
+#[path = "row_attribution/small_groups.rs"]
+mod small_groups;
 
 use linkage::{average_linkage_gated_cancellable, average_linkage_matrix_cancellable, Gate};
 
@@ -145,7 +147,8 @@ pub(crate) const SPEAKER_FLOOR_SHARE_PERCENT: i64 = 3;
 pub(crate) const SPEAKER_FLOOR_MAX_MS: i64 = 20_000;
 
 /// Line time an anonymous speaker the attributor founded needs before it is numbered, in a
-/// meeting whose lines cover `line_ms` (LUM-0318). The transcript buffer numbers speakers by it.
+/// meeting whose lines cover `line_ms` (LUM-0318). The transcript buffer numbers speakers by it,
+/// and the small-group join at Stop (LUM-0324) moves only groups under it.
 pub(crate) fn speaker_floor_ms(line_ms: i64) -> i64 {
     (line_ms.saturating_mul(SPEAKER_FLOOR_SHARE_PERCENT) / 100)
         .clamp(SPEAKER_FLOOR_MIN_MS, SPEAKER_FLOOR_MAX_MS)
@@ -503,14 +506,15 @@ pub struct Opts {
     pub library_cohort_floor: f32,
     pub neighbour_fill_gap_ms: i64,
     /// Which rows the voice check heard may still be named by agreeing neighbours (LUM-0310).
-    /// See the neighbour-fill step in [`attribute_observed_rows_cancellable`] for the
+    /// See the neighbour-fill step in [`attribute_observed_rows_with_reader_rows`] for the
     /// measurement.
     pub heard_fill: HeardFill,
     /// Let a decisive library match keep two voices apart. See
     /// [`decisive_profile`].
     pub library_separates: bool,
     /// Let a row still unexplained after corroboration join the corroborated group it
-    /// decisively matches (LUM-0313). See stage 3c of [`attribute_observed_rows_cancellable`].
+    /// decisively matches (LUM-0313). See stage 3c of
+    /// [`attribute_observed_rows_with_reader_rows`].
     /// The live engine uses it only in its final pass; measured that way on every replay leg
     /// (72 runs), no run changed on any measure, and the speaker harness's stray reply is named.
     pub join_leftover_groups: bool,
@@ -546,6 +550,10 @@ pub struct Opts {
     /// (LUM-0322, [`LIVE_MIN_TURN_AGREEMENTS`]). `None` keeps the readings for the final pass,
     /// which lets any majority count.
     pub live_min_turn_agreements: Option<usize>,
+    /// Let a group holding less line time than the speaker floor join the shown group its voice
+    /// clearly matches (LUM-0324; see [`small_groups::join_small_groups`]). The live engine applies
+    /// it only in its final pass, at Stop; the saved-meeting re-derivation applies it too.
+    pub join_small_groups: bool,
 }
 
 impl Default for Opts {
@@ -576,6 +584,7 @@ impl Default for Opts {
             turn_agreements: true,
             min_turn_agreements: 0,
             live_min_turn_agreements: Some(LIVE_MIN_TURN_AGREEMENTS),
+            join_small_groups: true,
         }
     }
 }
@@ -870,6 +879,7 @@ pub fn attribute_rows_with_local_turns(
         },
         embedder,
         segmenter,
+        &[],
         opts,
         cancelled,
     )
@@ -880,18 +890,24 @@ pub fn attribute_rows_with_local_turns(
 /// The segmentation model's readings add different-speaker constraints and each
 /// row's voice counts, which can dissolve a founded group made only of two-voice
 /// rows ([`Opts::two_voice_bar`]); they never assign an owner on their own.
+/// `reader_rows[i]` says `rows[i]` is a line of a speaker the reader named: a rename marks the
+/// speaker, not its lines, so the small-group join is told which groups to leave where they are
+/// (LUM-0324). Empty means none.
+#[allow(clippy::too_many_arguments)]
 pub fn attribute_rows_with_library_evidence(
     pcm16k: &[f32],
     rows: &[AttributionRow],
     library: LibraryEvidence<'_>,
     embedder: &SpeakerEmbedder,
     segmenter: &super::segmentation::PyannoteSegmenter,
+    reader_rows: &[bool],
     opts: Opts,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Vec<RowVerdict>, String> {
     attribute_saved_rows(
         rows,
         library,
+        reader_rows,
         opts,
         pcm16k.len(),
         |start, end| segmenter.read_context(&pcm16k[start..end]),
@@ -902,9 +918,11 @@ pub fn attribute_rows_with_library_evidence(
 
 /// [`attribute_rows_with_library_evidence`] after the models: `read` gives each context's
 /// reading and `observe` each row's own embedding, in that order.
+#[allow(clippy::too_many_arguments)]
 fn attribute_saved_rows(
     rows: &[AttributionRow],
     library: LibraryEvidence<'_>,
+    reader_rows: &[bool],
     opts: Opts,
     samples: usize,
     read: impl FnMut(usize, usize) -> Result<super::segmentation::ContextReading, String>,
@@ -917,7 +935,7 @@ fn attribute_saved_rows(
     admit_attribution(rows.len(), library)?;
     let evidence = local_separation::collect(rows, samples, read, cancelled)?;
     let observed = observe()?;
-    let verdicts = attribute_observed_rows_cancellable(
+    let verdicts = attribute_observed_rows_with_reader_rows(
         rows,
         library,
         opts,
@@ -925,6 +943,7 @@ fn attribute_saved_rows(
         &evidence.separations,
         &evidence.agreements,
         &evidence.voices,
+        reader_rows,
         cancelled,
     )?;
     if cancelled() {
@@ -1022,7 +1041,10 @@ pub(crate) fn local_evidence(
 }
 
 /// The pass over observations computed earlier — [`attribute_rows_with_library_evidence`]
-/// without the audio. `observations[i]` belongs to `rows[i]`.
+/// without the audio. `observations[i]` belongs to `rows[i]`. `reader_rows[i]` says `rows[i]`
+/// sits under a reader's decision although it is handed over as an ordinary row (the live engine
+/// lets a corrected row take part like any other, so its speaker can still form a group); the
+/// small-group join leaves the groups of such rows where they are (LUM-0324). Empty means none.
 #[allow(clippy::too_many_arguments)]
 pub fn attribute_observations(
     rows: &[AttributionRow],
@@ -1031,6 +1053,7 @@ pub fn attribute_observations(
     separations: &[(usize, usize)],
     agreements: &[(usize, usize)],
     voices: &[VoiceCounts],
+    reader_rows: &[bool],
     opts: Opts,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Vec<RowVerdict>, String> {
@@ -1048,7 +1071,7 @@ pub fn attribute_observations(
             })
         })
         .collect();
-    attribute_observed_rows_cancellable(
+    attribute_observed_rows_with_reader_rows(
         rows,
         library,
         opts,
@@ -1056,6 +1079,7 @@ pub fn attribute_observations(
         separations,
         agreements,
         voices,
+        reader_rows,
         cancelled,
     )
 }
@@ -1159,6 +1183,9 @@ fn attribute_observed_rows_with_evidence(
     .expect("uncancellable constraints cannot be cancelled")
 }
 
+/// [`attribute_observed_rows_with_reader_rows`] with no rows under a reader's decision, as most
+/// tests want.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn attribute_observed_rows_cancellable(
     rows: &[AttributionRow],
@@ -1168,6 +1195,35 @@ fn attribute_observed_rows_cancellable(
     separations: &[(usize, usize)],
     agreements: &[(usize, usize)],
     voices: &[VoiceCounts],
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Vec<RowVerdict>, String> {
+    attribute_observed_rows_with_reader_rows(
+        rows,
+        library,
+        opts,
+        observed,
+        separations,
+        agreements,
+        voices,
+        &[],
+        cancelled,
+    )
+}
+
+/// The pass over observations. `reader_rows[i]` says `rows[i]` sits under a reader's decision
+/// although it is handed over as an ordinary row: a live correction (see
+/// [`attribute_observations`]) or a line of a speaker the reader named. The small-group join
+/// leaves their groups where they are (LUM-0324). Empty means none.
+#[allow(clippy::too_many_arguments)]
+fn attribute_observed_rows_with_reader_rows(
+    rows: &[AttributionRow],
+    library: LibraryEvidence<'_>,
+    opts: Opts,
+    observed: &[Observed],
+    separations: &[(usize, usize)],
+    agreements: &[(usize, usize)],
+    voices: &[VoiceCounts],
+    reader_rows: &[bool],
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Vec<RowVerdict>, String> {
     let mut work = AttributionWork::new(cancelled);
@@ -2302,6 +2358,19 @@ fn attribute_observed_rows_cancellable(
         v.rejected_profile_ids.dedup();
     }
 
+    // A person's small leftover groups join them (LUM-0324); the groups they leave close up below.
+    if opts.join_small_groups {
+        let emptied = small_groups::join_small_groups(
+            rows,
+            observed,
+            &mut verdicts,
+            reader_rows,
+            &corroborated,
+            &mut work,
+        )?;
+        dissolved_after_naming.extend(emptied);
+    }
+
     // Groups dissolved after naming leave no gap in the group numbers, as at founding.
     if !dissolved_after_naming.is_empty() {
         let mut renumber = vec![None; cluster_count];
@@ -2751,3 +2820,7 @@ mod kept_group_tests;
 #[cfg(test)]
 #[path = "row_attribution/overlap_dominance_tests.rs"]
 mod overlap_dominance_tests;
+
+#[cfg(test)]
+#[path = "row_attribution/small_group_tests.rs"]
+mod small_group_tests;

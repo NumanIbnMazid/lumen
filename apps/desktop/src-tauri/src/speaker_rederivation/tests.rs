@@ -53,6 +53,7 @@ impl SpeakerReplaySource for ScriptedReplay {
 struct CapturingReplay {
     seen_embeddings: std::sync::Mutex<Vec<(String, Vec<f32>)>>,
     seen_names: std::sync::Mutex<Vec<(String, String)>>,
+    seen_reader_named: std::sync::Mutex<Vec<String>>,
 }
 
 impl CapturingReplay {
@@ -60,6 +61,7 @@ impl CapturingReplay {
         Self {
             seen_embeddings: std::sync::Mutex::new(Vec::new()),
             seen_names: std::sync::Mutex::new(Vec::new()),
+            seen_reader_named: std::sync::Mutex::new(Vec::new()),
         }
     }
 }
@@ -72,6 +74,7 @@ impl SpeakerReplaySource for CapturingReplay {
     ) -> Result<Vec<ReplayedRow>, RederiveError> {
         *self.seen_embeddings.lock().unwrap() = request.profile_embeddings.clone();
         *self.seen_names.lock().unwrap() = request.profile_names.clone();
+        *self.seen_reader_named.lock().unwrap() = request.reader_named_speakers.clone();
         Ok(Vec::new())
     }
 }
@@ -1201,6 +1204,34 @@ fn a_rederivation_is_handed_the_enrolled_voice_library() {
 }
 
 #[test]
+fn a_speaker_the_reader_renamed_reaches_the_replay() {
+    // LUM-0324: a rename marks the speaker row, not its lines, so the replay is told which
+    // speakers the reader named.
+    let db = DbHandle::open_in_memory().unwrap();
+    let mid = "m-rederive-renamed";
+    let ids = seed_meeting(&db, mid, &["S1", "S2"]);
+    seed_rows(
+        &db,
+        mid,
+        &[
+            segment("r1", 0, 1_000, Some(&ids[0]), None, None),
+            segment("r2", 1_000, 2_000, Some(&ids[1]), None, None),
+        ],
+    );
+    let _audio = with_audio(&db, mid);
+    db.update_speaker_name(&ids[1], "Synthetic B")
+        .expect("rename");
+
+    let replay = CapturingReplay::new();
+    let _ = run_rederivation(&db, mid, &replay);
+
+    assert_eq!(
+        *replay.seen_reader_named.lock().unwrap(),
+        vec![ids[1].clone()]
+    );
+}
+
+#[test]
 fn failed_negative_read_does_not_publish_positive_saved_authority() {
     let db = DbHandle::open_in_memory().unwrap();
     let mid = "m-rederive-negative-failure";
@@ -1507,6 +1538,7 @@ fn rederiving_a_real_meeting_changes_what_the_reader_sees() {
                     profile_embeddings: embs,
                     profile_names: names,
                     profile_negatives: Vec::new(),
+                    reader_named_speakers: Vec::new(),
                 },
                 &|| false,
             )
