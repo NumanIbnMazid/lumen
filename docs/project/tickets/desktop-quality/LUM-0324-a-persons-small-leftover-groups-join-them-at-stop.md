@@ -1,9 +1,10 @@
 # LUM-0324: A person's small leftover groups join them at Stop
 
-**Status:** In Progress
+**Status:** Done
 **Issue:** #516
+**Landed:** commit 379e50d4 (PR #517)
 **Created:** 2026-10-07
-**Updated:** 2026-10-07
+**Updated:** 2026-10-08
 **Owner:** Numan Ibn Mazid
 **Track:** desktop-quality
 **Priority:** P1
@@ -124,12 +125,14 @@ writing-for-humans skill for owner-facing text.
   lines already joined and every line carrying the target's name; the live engine and the saved
   re-derivation tell the step which lines a reader corrected or named (a rename in a saved meeting
   marks the speaker, not its lines); a score that is not a number never joins; refusals follow a
-  joined group to its target; with one shown group nothing joins. Tests for each; of 42 undo checks,
-  40 are caught, and the other two drop the reader marks on the path that loads the voice models,
-  which no unit test runs (checked by reading). These fixes changed no bench run and no recording
-  above. Kept as a known risk: moved lines keep the voice profiles their old group ruled out. The
-  guard for a reader's decisions also keeps a renamed speaker's own small fragments from rejoining
-  that speaker at Stop; they read "Unknown speaker" or a new speaker, as on main.
+  joined group to its target; with one shown group nothing joins. Tests for each. Undo checks: the
+  author's 34 on commit e87098ed (U31 rerun after its new test) and 8 on commit f588c4b9 are all
+  caught except two that drop the reader marks on the path that loads the voice models, which no
+  unit test runs (checked by reading); the reviewer's 47 on the final head catch 45, all but the
+  same two. These fixes changed no bench run and no recording above. Kept as a known risk: moved
+  lines keep the voice profiles their old group ruled out. The guard for a reader's decisions also
+  keeps a renamed speaker's own small fragments from rejoining that speaker at Stop; they read
+  "Unknown speaker" or a new speaker, as on main.
 - **In the app** (driven native lane, this branch's build, nobody enrolled): the five-voice fixture
   showed 5 speakers for 5 voices, each voice under exactly one speaker, and the recap saved 21 s
   after Stop. The whole ES2002a meeting ended with 15.9% of its speech unnamed (20.6% on main,
@@ -139,3 +142,32 @@ writing-for-humans skill for owner-facing text.
 - **Not taken:** joining held-back groups with each other first (it helped one recording and joined
   pieces of different people on three), and joining very similar groups while they form (LUM-0311,
   2026-10-07: it joined look-alike strangers).
+
+2026-10-08: Landed and closed.
+
+- PR #517 merged on main as commit 379e50d4, a squash of the reviewed and checked head,
+  commit f85b30b6 (its tree is the head's tree), after an independent review and two follow-up
+  reviews: changes asked for twice and all made; the last approves with nits, which this record
+  carries.
+- **Hosted CI could not run** on that head: the account's GitHub Actions billing stopped every job
+  before it started (zero steps). The owner wrote "Skip the github billing. Manually verify by
+  yourself.", so the merge followed `.rules/blocked-verification.mdc`: `pnpm ci:parity
+  --commit f85b30b6...` gave `local-parity-pass`, and `bash scripts/speaker-harness.sh` passed at
+  the same commit on macOS. The evidence and its coverage gaps (not Linux; workflow mechanics; Node
+  22 instead of 20) are on the pull request. The previous head, commit 77b0ecf9, had passed all 14
+  hosted checks. Follow-up: LUM-0243 re-runs both workflows on commit 379e50d4 when billing is back.
+- **Native check** (driven native core lane, background variant, a build of commit f85b30b6): the
+  five-voice fixture showed 5 speakers for 5 voices, each voice under exactly one speaker (5 of 30
+  lines unnamed); the final pass decided every row; the recap saved 27 s after Stop with no banner.
+  The whole ES2002a meeting ran on a build of commit 921ab1d7 (the note above); the later fixes
+  change only enrolled-name and saved-rename cases that run does not exercise.
+- **Gates** on commit f85b30b6: `cargo fmt --check`, `cargo nextest run --bin lumen` (2193 passed),
+  both clippy forms and the docs guards pass.
+- **Acceptance criteria met.** (1) On the app's own recordings of three public meetings, 2 to 7 more
+  points of speech end under the right speaker at Stop and less under a wrong one, with fewer
+  groups. (2) No replay or library run lost accuracy or gained wrong names; more lines change
+  speaker at Stop, the accepted cost. (3) The look-alike, composed and short-clip runs did not
+  change. (4) Named speakers and reader decisions never move and live passes never join; tests pin
+  it. (5) In the app the whole ES2002a meeting ended with 15.9% of its speech unnamed, against 20.6%
+  on main.
+- **Status: Done.**
