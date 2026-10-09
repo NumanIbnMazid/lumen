@@ -83,3 +83,9 @@ Re-run PR Checks on commit 5287d34b (PR #519, documentation)
 and on commit 0b4bc378 (PR #520, documentation),
 and both PR Checks and Speaker harness on commit 12ac5bf5 (PR #522, LUM-0326, speaker engine).
 The evidence for each is on its pull request and in the comments on #305.
+
+2026-10-09: two more merges landed on recorded local verification under the same block, each
+with the owner's written authorization and `local-parity-pass` at its exact tree. Re-run PR
+Checks on commit 67bc9093 (PR #523, documentation)
+and on commit 1f1d54cd (PR #524, LUM-0323, a test and documentation).
+The evidence for each is on its pull request and in the comments on #305.
