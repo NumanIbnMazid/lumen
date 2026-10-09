@@ -1848,6 +1848,10 @@ struct SonioxBoundaryCommitGarbage {
 
 #[cfg(test)]
 struct AtomicCommitPause {
+    /// The buffer whose commit should pause. The slot is process-wide, so without this another
+    /// test's commit, running in the same test process, could take the pause and wait on its
+    /// channels inside that test's measured window (LUM-0327).
+    meeting_id: String,
     after_operation: usize,
     entered: std::sync::mpsc::Sender<()>,
     release: std::sync::mpsc::Receiver<()>,
@@ -1857,15 +1861,14 @@ struct AtomicCommitPause {
 static ATOMIC_COMMIT_PAUSE: Mutex<Option<AtomicCommitPause>> = Mutex::new(None);
 
 #[cfg(test)]
-fn pause_atomic_commit_for_test(after_operation: usize) {
+fn pause_atomic_commit_for_test(meeting_id: &str, after_operation: usize) {
     let pause = {
         let mut slot = ATOMIC_COMMIT_PAUSE
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        if slot
-            .as_ref()
-            .is_some_and(|pause| pause.after_operation == after_operation)
-        {
+        if slot.as_ref().is_some_and(|pause| {
+            pause.after_operation == after_operation && pause.meeting_id == meeting_id
+        }) {
             slot.take()
         } else {
             None
@@ -1878,7 +1881,7 @@ fn pause_atomic_commit_for_test(after_operation: usize) {
 }
 
 #[cfg(not(test))]
-fn pause_atomic_commit_for_test(_after_operation: usize) {}
+fn pause_atomic_commit_for_test(_meeting_id: &str, _after_operation: usize) {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SonioxBoundaryRecordState {
@@ -4493,7 +4496,7 @@ impl LiveTranscriptBuffer {
             allocation_marks[1] = boundary_commit_allocations::count();
         }
 
-        pause_atomic_commit_for_test(0);
+        pause_atomic_commit_for_test(&self.meeting_id, 0);
         let engine_output = engine.apply_prevalidated();
         #[cfg(test)]
         let engine_allocation_marks = engine_output.allocation_marks;
@@ -4501,7 +4504,7 @@ impl LiveTranscriptBuffer {
         {
             allocation_marks[2] = boundary_commit_allocations::count();
         }
-        pause_atomic_commit_for_test(1);
+        pause_atomic_commit_for_test(&self.meeting_id, 1);
         let mut timeline_garbage = VecDeque::new();
         std::mem::swap(&mut timeline_garbage, &mut *timeline);
         std::mem::swap(&mut *timeline, &mut plan.replacement_timeline);
@@ -4509,7 +4512,7 @@ impl LiveTranscriptBuffer {
         {
             allocation_marks[3] = boundary_commit_allocations::count();
         }
-        pause_atomic_commit_for_test(2);
+        pause_atomic_commit_for_test(&self.meeting_id, 2);
         let mut row_garbage: [Option<BoundaryRowGarbage>; MAX_SONIOX_BOUNDARY_ROW_DELTAS] =
             std::array::from_fn(|_| None);
         let mut row_swaps = 0usize;
@@ -4545,7 +4548,7 @@ impl LiveTranscriptBuffer {
                 self.boundary_writer_relabels
                     .fetch_add(1, Ordering::Relaxed);
             }
-            pause_atomic_commit_for_test(3 + row_swaps - 1);
+            pause_atomic_commit_for_test(&self.meeting_id, 3 + row_swaps - 1);
         }
         self.acoustic_status
             .turns_embedded
@@ -4554,7 +4557,7 @@ impl LiveTranscriptBuffer {
         {
             allocation_marks[4] = boundary_commit_allocations::count();
         }
-        pause_atomic_commit_for_test(67);
+        pause_atomic_commit_for_test(&self.meeting_id, 67);
         segments.mark_mutated();
         timeline.mark_mutated();
         let operation_count = engine_output.operation_count;
@@ -9702,6 +9705,7 @@ impl LiveTranscriptBuffer {
         *ATOMIC_COMMIT_PAUSE
             .lock()
             .unwrap_or_else(|error| error.into_inner()) = Some(AtomicCommitPause {
+            meeting_id: self.meeting_id.clone(),
             after_operation,
             entered: entered_tx,
             release: release_rx,
@@ -16375,7 +16379,7 @@ mod tests {
         let plan = buffer.atomic_boundary_fixture_for_test(64);
         // Exclude the test-only pause seam's platform mutex lazy init; the
         // production build compiles every pause call to a no-op.
-        pause_atomic_commit_for_test(usize::MAX);
+        pause_atomic_commit_for_test(buffer.meeting_id(), usize::MAX);
         let (result, allocations) = boundary_commit_allocations::measure(|| {
             buffer.commit_atomic_boundary_receipt_for_test(plan)
         });
