@@ -1,6 +1,6 @@
 # LUM-0222 — Two `live_common` tests alternate pass and fail on an identical tree
 
-**Status:** In Progress
+**Status:** Done
 **Track:** operations
 **Priority:** P1
 **Type:** quality
@@ -8,6 +8,7 @@
 **Created:** 2026-08-12
 **Updated:** 2026-10-09
 **Issue:** #284
+**Landed:** commit 64627996 (PR #527)
 
 ## Problem
 
@@ -312,3 +313,15 @@ writing-for-humans skill for owner-facing text.
 - **Acceptance.** 1: the original two-test filter passed 50 of 50. 2: ten consecutive full runs on
   the fixed tree passed 2210 of 2210 each. 3: no test deleted or ignored and no assertion weakened;
   the preload check moved to where it cannot race, and a check that the sampler ran was added.
+
+2026-10-09: Landed and closed.
+
+- PR #527 merged on main as commit 64627996, a squash of the reviewed and checked head,
+  commit 4010ad86 (its tree is the head's tree), after an independent review that asked for
+  changes and a follow-up review that approved with nits; all of it is in the merged change.
+- **Hosted CI could not run:** GitHub Actions billing stopped every job before it started (zero
+  steps). The owner chose "Merge it" for this pull request, so it merged on recorded local
+  verification under `.rules/blocked-verification.mdc`: `pnpm ci:parity` gave `local-parity-pass`
+  at the merged tree. The evidence and its coverage gaps are on the pull request. Follow-up:
+  LUM-0243 re-runs PR Checks on commit 64627996 when billing is back.
+- **Acceptance:** 1, 2 and 3 hold as recorded above.
