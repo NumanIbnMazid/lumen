@@ -1,9 +1,10 @@
 # LUM-0323: The head-of-line test passes on a busy machine
 
-**Status:** In Progress
+**Status:** Done
 **Issue:** #511
+**Landed:** commit 1f1d54cd (PR #524)
 **Created:** 2026-10-07
-**Updated:** 2026-10-08
+**Updated:** 2026-10-09
 **Owner:** Numan Ibn Mazid
 **Track:** operations
 **Priority:** P3
@@ -105,3 +106,17 @@ test timing fix; an independent reviewer (a general-purpose agent briefed with
   4); the new occurrence is added to its notes. Also left as it is: the comment in
   `audio/buffer.rs` and the LUM-0165 text still describe this test as reproducing the slow tap,
   which no test pins now.
+
+2026-10-09: Landed and closed.
+
+- PR #524 merged on main as commit 1f1d54cd, a squash of the reviewed and checked head,
+  commit 55ca0acd (its tree is the head's tree), after an independent review that asked for text
+  changes (the cause had named the wrong mechanism) and a follow-up review that approved with
+  nits; all of it is in the merged change.
+- **Hosted CI could not run:** GitHub Actions billing stopped every job before it started (zero
+  steps). The owner chose "Merge it" for this pull request, so it merged on recorded local
+  verification under `.rules/blocked-verification.mdc`: `pnpm ci:parity` gave `local-parity-pass`
+  at the merged tree. The evidence and its coverage gaps are on the pull request. Follow-up:
+  LUM-0243 re-runs PR Checks on commit 1f1d54cd when billing is back.
+- **Acceptance:** 1 (10 of 10 runs under load) and 2 (fails with the hog removed or shortened)
+  hold, as recorded above; 3 holds on macOS, and Linux follows with the hosted re-run.
