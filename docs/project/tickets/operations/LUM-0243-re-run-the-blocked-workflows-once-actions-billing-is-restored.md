@@ -89,3 +89,8 @@ with the owner's written authorization and `local-parity-pass` at its exact tree
 Checks on commit 67bc9093 (PR #523, documentation)
 and on commit 1f1d54cd (PR #524, LUM-0323, a test and documentation).
 The evidence for each is on its pull request and in the comments on #305.
+
+2026-10-09 (later): Re-run PR Checks also on commit 51c99bdc (PR #525, documentation)
+and on commit 64627996 (PR #527, LUM-0222 and LUM-0327, tests and test-only seams); both merged on
+recorded local verification with the owner's written authorization and `local-parity-pass` at
+their exact trees. The evidence is on each pull request and in the comments on #305.

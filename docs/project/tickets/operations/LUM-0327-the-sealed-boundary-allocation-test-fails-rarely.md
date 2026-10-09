@@ -1,7 +1,8 @@
 # LUM-0327: The sealed-boundary allocation test fails rarely on unchanged code
 
-**Status:** In Progress
+**Status:** Done
 **Issue:** #526
+**Landed:** commit 64627996 (PR #527)
 **Created:** 2026-10-09
 **Updated:** 2026-10-09
 **Owner:** Numan Ibn Mazid
@@ -71,3 +72,8 @@ id of the buffer that installed it, and `pause_atomic_commit_for_test` takes the
 that buffer. The pair in one process: 94 failures in 100 before, 0 in 100 after. The
 zero-allocation assertion is unchanged. Capabilities: the same as LUM-0222 (no skill applies; an
 independent reviewer before merge).
+
+2026-10-09: Landed and closed with LUM-0222 in PR #527 (commit 64627996, on recorded local
+verification after the owner's "Merge it"). Acceptance: 1, the cause is named from a deliberate
+reproduction; 2, the zero-allocation assertion is unchanged, the pair in one process passed 100 of
+100 (the reviewer's own runs 200 of 200) and ten consecutive full runs passed.
