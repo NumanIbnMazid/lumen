@@ -3218,6 +3218,8 @@ mod uplink_replay {
     struct StallSplit {
         blocked_ms: i64,
         starved_ms: i64,
+        /// The longest single backlogged iteration, wall ms.
+        peak_ms: i64,
         wire_ms: i64,
         wall_ms: i64,
     }
@@ -3235,11 +3237,11 @@ mod uplink_replay {
     /// **production topology**, and return the persisted blocked/starved split.
     ///
     /// `consume_rate` sets vendor greed (`0.0` = as fast as it can, i.e. no
-    /// backpressure). `hog_duty` co-schedules a synchronous hog on the same
-    /// runtime for that fraction of each 1 s cycle, standing in for
-    /// `flush_segment` — which is a **non-async fn** called from `receive_loop`
-    /// (`soniox.rs:1051`, `:1074`) and therefore holds the single thread for the
-    /// whole of `push_final_segment_with_lexical_evidence`.
+    /// backpressure). `hog_busy` co-schedules a synchronous hog on the same
+    /// runtime for that long in every cycle (a 200 ms yield, then the hog),
+    /// standing in for `flush_segment`, a **non-async fn** that `receive_loop`
+    /// calls and that therefore holds the single thread for the whole of
+    /// `push_final_segment_with_turn_evidence`.
     async fn run_stall_arm(
         consume_rate: f64,
         vendor_initial_pause: Duration,
@@ -3331,11 +3333,11 @@ mod uplink_replay {
         // runtime as the uplink — `std::thread::sleep`, not `tokio::time::sleep`,
         // because the point is to hold the executor, not to yield it.
         //
-        // `hog_busy` must exceed `MAX_FRAMES_PER_WAKE × frame_ms` (= 1 s) to
-        // produce a sub-realtime tap: the send loop drains up to a full second
-        // of audio per wake, so a hog shorter than that is absorbed by the
-        // per-wake cap and the tap stays near realtime. The deterministic test
-        // asserts the resulting starvation classification directly.
+        // `hog_busy` must exceed `MAX_FRAMES_PER_WAKE` frames (1 s) to give
+        // stalls longer than one wake can clear: the send loop sends up to a
+        // second of audio per wake, so it clears a shorter hog's backlog in one
+        // wake. The deterministic test asserts the resulting starvation
+        // classification directly.
         let hogging = Arc::new(AtomicBool::new(true));
         let hog_flag = Arc::clone(&hogging);
         let hog = tokio::spawn(async move {
@@ -3402,6 +3404,7 @@ mod uplink_replay {
         StallSplit {
             blocked_ms: evidence.uplink_stall_blocked_ms.unwrap_or(0),
             starved_ms: evidence.uplink_stall_starved_ms.unwrap_or(0),
+            peak_ms: evidence.uplink_stall_peak_ms.unwrap_or(0),
             wire_ms: evidence.uplink_wire_audio_ms.unwrap_or(0),
             wall_ms,
         }
@@ -3419,18 +3422,22 @@ mod uplink_replay {
     /// Note `flavor = "current_thread"`. Every existing uplink harness in this
     /// file uses `multi_thread`, which is exactly why none of them could ever
     /// reproduce head-of-line blocking: with spare workers the send loop always
-    /// gets a thread. Production has one (`soniox.rs:158-164`).
+    /// gets a thread. Production has one (the runtime `SonioxStreamer::run`
+    /// builds).
     ///
     /// **What this establishes and what it does not.** It establishes that
-    /// runtime head-of-line blocking is *sufficient* to produce a sub-realtime
-    /// tap with a flat wire clock. It does not assign that cause to any
-    /// historical session.
+    /// runtime head-of-line blocking reads as STARVED in the persisted split and
+    /// keeps the send loop off the thread for most of the run, with the socket
+    /// willing throughout. It does not assign that cause to any historical
+    /// session, and it does not pin a drain rate: whether the shed rule drops
+    /// 2 s after the second stall turns on a 20 ms remainder against the 4 s
+    /// soft cap (LUM-0323).
     #[tokio::test(flavor = "current_thread")]
     async fn persisted_timing_identifies_runtime_head_of_line_starvation() {
         // ARM 1 — RUNTIME. Vendor reads as fast as it can, so the socket cannot
         // be the cause by construction; a 4 s synchronous hog on a 4.2 s cycle
-        // shares the uplink's thread. Expected tap ≈ 1 s of audio per 4.2 s of
-        // wall = 0.24x — the reported ~1/5.
+        // shares the uplink's thread, so the send loop runs only in the 200 ms
+        // gaps.
         let runtime_arm = run_stall_arm(
             0.0,
             Duration::ZERO,
@@ -3441,9 +3448,10 @@ mod uplink_replay {
         )
         .await;
         println!(
-            "[hol] RUNTIME arm: blocked {}ms starved {}ms wire {:.2}s wall {:.2}s drain {:.2}x",
+            "[hol] RUNTIME arm: blocked {}ms starved {}ms peak {}ms wire {:.2}s wall {:.2}s drain {:.2}x",
             runtime_arm.blocked_ms,
             runtime_arm.starved_ms,
+            runtime_arm.peak_ms,
             runtime_arm.wire_ms as f64 / 1_000.0,
             runtime_arm.wall_ms as f64 / 1_000.0,
             runtime_arm.drain_rate(),
@@ -3468,12 +3476,34 @@ mod uplink_replay {
             runtime_arm.starved_ms
         );
 
-        // And the cause under test genuinely reproduces the reported symptom: a
-        // tap well below realtime with the socket entirely willing.
+        // And the hog really held the uplink: for at least half of the run the
+        // send loop had a frame waiting and was not scheduled. This holds
+        // whatever the machine is doing; the audio on the wire does not
+        // (LUM-0323). After a 4 s stall the backlog is 4.00 s plus whatever 20 ms
+        // pushes had not yet made a 100 ms frame, right at the 4 s soft cap, and
+        // the shed rule (decision 0001) drops 2 s only when it is above. Where
+        // the feeder's pushes fall against the stalls decides that, so the same
+        // code puts 6.6 s or 8.6 s on the wire in 12.6 s. The share is about 65%
+        // rather than nearly all: Stop arrives during the third stall, which is
+        // never closed as an iteration, though the wall time counts it.
         assert!(
-            runtime_arm.drain_rate() < 0.6,
-            "the RUNTIME arm did not reproduce a sub-realtime tap (drain {:.2}x)",
-            runtime_arm.drain_rate()
+            runtime_arm.starved_ms * 2 >= runtime_arm.wall_ms,
+            "the hog must keep the uplink unscheduled for at least half the run: starved {}ms of {}ms",
+            runtime_arm.starved_ms,
+            runtime_arm.wall_ms
+        );
+
+        // And the stalls are long ones: the longest single stall must be
+        // longer than one wake can send. The starved share alone cannot tell
+        // this hog from a short one: a 500 ms hog on a 700 ms cycle also starves
+        // the loop for most of the run, but one wake clears each of its stalls.
+        // A busy machine can only lengthen a stall.
+        let one_wake_ms =
+            (super::MAX_FRAMES_PER_WAKE as u64 * super::SONIOX_UPLINK_BATCH_MS) as i64;
+        assert!(
+            runtime_arm.peak_ms > one_wake_ms,
+            "the longest stall ({}ms) must exceed what one wake can send ({one_wake_ms}ms)",
+            runtime_arm.peak_ms
         );
     }
 
@@ -3486,8 +3516,9 @@ mod uplink_replay {
     /// which is red against the `Vec` form) and the wrong tier for "does ring
     /// depth slow the uplink down". This runs the real `send_audio_loop` over a
     /// real loopback socket with `flavor = "current_thread"` — production's
-    /// shape (`soniox.rs:158-164`), and the reason no `multi_thread` harness in
-    /// this file could ever see a single-threaded stall.
+    /// shape (the runtime `SonioxStreamer::run` builds), and the reason no
+    /// `multi_thread` harness in this file could ever see a single-threaded
+    /// stall.
     ///
     /// Both arms use a greedy vendor and no hog, so socket backpressure and
     /// head-of-line blocking — the two causes the sibling test separates — are
