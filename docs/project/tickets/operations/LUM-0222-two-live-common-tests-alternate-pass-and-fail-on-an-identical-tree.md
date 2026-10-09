@@ -1,12 +1,12 @@
 # LUM-0222 — Two `live_common` tests alternate pass and fail on an identical tree
 
-**Status:** Todo
+**Status:** In Progress
 **Track:** operations
 **Priority:** P1
 **Type:** quality
 **Owner:** Unassigned
 **Created:** 2026-08-12
-**Updated:** 2026-10-08
+**Updated:** 2026-10-09
 **Issue:** #284
 
 ## Problem
@@ -267,6 +267,48 @@ thread exits before the barrier under load, starting from whether
 and the barrier being reached.
 
 2026-10-08: `sealed_boundary_commit_is_zero_allocation_and_fixed_operation_bounded` failed again
-once, counting 4 allocations in a full local suite run while benches loaded the machine, and passed
+once, counting 4 allocations in a local run of 560 tests while benches loaded the machine, and passed
 on rerun. Same symptom as above; recorded from LUM-0323, which fixed a different load-sensitive
 test (the Soniox head-of-line test) and does not touch this one.
+
+2026-10-09: Started. Since August two of the causes above were fixed in the code: the heal test
+now reads a latch (`heal_was_armed_for_test`) instead of racing to catch a transient flag, and the
+two 10,000-row database tests report their timing (`report_perf_budget`) instead of asserting it.
+The plan now: measure which tests still give different answers on the same code (ten full runs on
+a quiet machine and ten with the machine loaded), capture each failure's assertion, then fix the
+cause of each one found, test by test. Capabilities: no skill applies; an independent reviewer (a
+general-purpose agent briefed with `.plumbline/agents/reviewer.md`) before merge; the
+writing-for-humans skill for owner-facing text.
+
+2026-10-09: Measured on main, then the remaining causes fixed.
+
+- **What still flaked.** Ten full `cargo nextest run` passes on a quiet machine and ten with 14
+  processes spinning the CPU: 19 of 20 passed. The one failure was a test not listed above,
+  `transcription::soniox::uplink_replay::slow_vendor_cannot_grow_the_uplink_ring_without_bound`:
+  "harness defect: the 30s preload never reached the ring (peak 1.00s)". Its sampler task reads the
+  ring's depth every 20 ms to find the peak, but the send loop's first wake finds the ring above
+  the 10 s ceiling, sheds it to 2 s (half the 4 s soft cap) and sends 1 s of that, so a sampler
+  whose first read comes after that wake sees about 1 s. Fixed by reading the depth right after the
+  preload push, before anything can drain the ring, and checking it there; the reported all-time
+  peak starts from that reading. The test now also checks that the sampler took at least one
+  steady-state reading; the old check only proved, as a side effect, that the sampler ran once
+  early. With only 1 s pushed the test fails at once; with a sampler that never reads it fails at
+  the end of the run.
+- **Already fixed in the code since August** (no failures in the 20 runs): the heal test reads a
+  latch instead of racing a flag that clears itself (commit ec1dc1a1); the sidecar test, the second
+  test in this ticket's title, retries its queue setup and keeps the fastest of five timings
+  (commit 48dccd5c, LUM-0247); the two 10,000-row database tests report their timing instead of
+  asserting it (commit 8887e8d8, and commit 48dccd5c for two more budgets in the meeting-library
+  test); the two paused-planner tests hold a lock across their shared barrier slot, so a concurrent
+  test can no longer overwrite it (commit 2c2f712f).
+- **The allocation test, split out as LUM-0327 and fixed here too.** It did not fail in 600 runs of
+  it alone nor in the 20 full runs. The independent reviewer found the cause: in one test process
+  (plain `cargo test`, not nextest), another test fills the process-wide pause slot that the
+  measured commit checks, and taking that pause sends on a channel inside the measured window. The
+  2026-10-08 failure was most likely in such a one-process run (the run journal and that day's
+  logs point to a single libtest process). The pause is now keyed to the buffer it was
+  installed for, so no other commit can take it; the pair in one process went from 94 failures in
+  100 to none. Details in LUM-0327.
+- **Acceptance.** 1: the original two-test filter passed 50 of 50. 2: ten consecutive full runs on
+  the fixed tree passed 2210 of 2210 each. 3: no test deleted or ignored and no assertion weakened;
+  the preload check moved to where it cannot race, and a check that the sampler ran was added.
