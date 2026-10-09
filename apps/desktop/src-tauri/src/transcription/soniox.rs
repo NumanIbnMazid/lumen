@@ -3053,6 +3053,19 @@ mod uplink_replay {
         }
         preload.truncate(PRELOAD_SECONDS * REPLAY_RATE as usize);
         ring.push(&preload);
+        // Sanity on the harness itself, read here before anything can drain the
+        // ring: if the preload never landed, the test proves nothing and would
+        // pass trivially. A sampler task cannot check this reliably: the send
+        // loop's first wake finds the ring above the 10 s ceiling, sheds it to
+        // 2 s (half the 4 s soft cap) and sends 1 s of that, so a sampler whose
+        // first read comes after that wake sees about 1 s, and a busy machine
+        // can schedule it that late (LUM-0222).
+        let preloaded = ring.len();
+        assert!(
+            preloaded >= PRELOAD_SECONDS * REPLAY_RATE as usize,
+            "harness defect: the {PRELOAD_SECONDS}s preload never reached the ring ({:.2}s)",
+            preloaded as f64 / REPLAY_RATE as f64
+        );
         let feed_ring = Arc::clone(&ring);
         let feeding = Arc::new(AtomicBool::new(true));
         let feeding_flag = Arc::clone(&feeding);
@@ -3080,18 +3093,21 @@ mod uplink_replay {
         //
         // Asserting on the all-time peak is unsatisfiable by construction: the
         // ring is deliberately seeded at `PRELOAD_SECONDS` *before* the stream is
-        // polled, so the sampler's first read returns the initial condition and
-        // no bound, however correct, could ever clamp it retroactively. Reading
-        // that number as a measurement is the same error as the retracted
-        // "20 clusters for 4 speakers" — a harness constant mistaken for a
-        // finding. The property the product actually needs is that the ring
-        // *converges* and stays bounded, which is what `peak_steady` measures.
+        // polled, and the all-time peak starts from the depth read right after
+        // that push, so no bound, however correct, could ever clamp it
+        // retroactively. Reading that number as a measurement is the same
+        // error as the retracted "20 clusters for 4 speakers": a harness
+        // constant mistaken for a finding. The property the product actually
+        // needs is that the ring *converges* and stays bounded, which is what
+        // `peak_steady` measures.
         const SETTLE_MS: u64 = 1_500;
         let watch_ring = Arc::clone(&ring);
-        let peak_backlog = Arc::new(AtomicUsize::new(0));
+        let peak_backlog = Arc::new(AtomicUsize::new(preloaded));
         let peak_for_task = Arc::clone(&peak_backlog);
         let peak_steady = Arc::new(AtomicUsize::new(0));
         let steady_for_task = Arc::clone(&peak_steady);
+        let steady_reads = Arc::new(AtomicUsize::new(0));
+        let steady_reads_for_task = Arc::clone(&steady_reads);
         let sampling = Arc::new(AtomicBool::new(true));
         let sampling_flag = Arc::clone(&sampling);
         let sampler = tokio::spawn(async move {
@@ -3101,6 +3117,7 @@ mod uplink_replay {
                 peak_for_task.fetch_max(depth, Ordering::Relaxed);
                 if started.elapsed() >= Duration::from_millis(SETTLE_MS) {
                     steady_for_task.fetch_max(depth, Ordering::Relaxed);
+                    steady_reads_for_task.fetch_add(1, Ordering::Relaxed);
                 }
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
@@ -3183,11 +3200,11 @@ mod uplink_replay {
             evidence.degradation_signals
         );
 
-        // Sanity on the harness itself: if the preload never landed, the test
-        // proves nothing and would pass trivially.
+        // The bound below is only as good as the sampler: it must have read the
+        // ring after the settle time at least once.
         assert!(
-            peak_ms >= PRELOAD_SECONDS as f64,
-            "harness defect: the {PRELOAD_SECONDS}s preload never reached the ring (peak {peak_ms:.2}s)"
+            steady_reads.load(Ordering::Relaxed) > 0,
+            "harness defect: the sampler took no steady-state reading, so the bound was not measured"
         );
 
         // THE BOUND. Steady state, not all-time — see the sampler comment.
