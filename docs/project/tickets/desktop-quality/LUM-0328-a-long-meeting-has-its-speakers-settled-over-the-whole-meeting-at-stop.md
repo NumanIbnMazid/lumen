@@ -1,6 +1,6 @@
 # LUM-0328: A long meeting has its speakers settled over the whole meeting at Stop
 
-**Status:** In Progress
+**Status:** Blocked
 **Issue:** #530
 **Created:** 2026-10-11
 **Updated:** 2026-10-12
@@ -147,6 +147,13 @@ the driven native lane on long public meetings in a development build, and a rep
 captured.
 
 ## Notes
+
+2026-10-12: Blocked on the owner. The change is pull request #537. Hosted CI cannot run on it
+(account billing: every job stops in seconds with no step run), so the merge needs a written
+authorization that names that pull request; the same checks passed locally at its commit
+(`pnpm ci:parity`: `local-parity-pass`; the speaker harness: PASS). Also needed: a choice for
+acceptance criterion 5, which is half met: reword it and close this ticket, or keep the
+ticket open until LUM-0333. Nothing else is waiting.
 
 2026-10-11: Opened after the 2026-10-11 report. The cause was located in the app's own log lines
 and the code, with no meeting content read. Capabilities selected: the replay harness

@@ -247,7 +247,6 @@ this queue true at once.
 
 | Ticket | Title | Track | Priority | Issue |
 | --- | --- | --- | --- | --- |
-| [LUM-0328](./tickets/desktop-quality/LUM-0328-a-long-meeting-has-its-speakers-settled-over-the-whole-meeting-at-stop.md) | A long meeting has its speakers settled over the whole meeting at Stop (opened 2026-10-11: the engine regroups only the most recent 700 turns, at Stop too, and the pass after Stop refuses a meeting above the same size, so past about half an hour nothing looks at the whole meeting; every bench meeting so far is at most 22 minutes) | desktop-quality | P1 | #530 |
 | [LUM-0285](./tickets/desktop-quality/LUM-0285-a-host-led-call-absorbs-a-participant.md) | Two brief speakers merge on a degraded host-led call (located: the dominant speaker is not the attractor — two low-observation clusters collapse into each other) | desktop-quality | P1 | #403 |
 | [LUM-0264](./tickets/cloud/LUM-0264-folders-and-tags-never-leave-this-device.md) | Folders and tags never leave this device (2026-09-14: PR #347 convergence repairs independently accepted; integrating onto current main; exact parity and real two-device QA pending) | cloud-platform | P1 | #334 |
 | [LUM-0269](./tickets/cloud-platform/LUM-0269-a-reinstall-loses-every-transcript.md) | A reinstall loses every transcript, and the voice library forgets everyone (root cause measured: transcript bodies have never synced since the LUM-0160 containment) | cloud-platform | P0 | #344 |
@@ -468,6 +467,7 @@ this queue true at once.
 
 | Ticket | Title | Track | Priority | Issue |
 | --- | --- | --- | --- | --- |
+| [LUM-0328](./tickets/desktop-quality/LUM-0328-a-long-meeting-has-its-speakers-settled-over-the-whole-meeting-at-stop.md) | A long meeting has its speakers settled over the whole meeting at Stop (opened 2026-10-11: the engine regroups only the most recent 700 turns, at Stop too, and the pass after Stop refuses a meeting above the same size, so past about half an hour nothing looks at the whole meeting; every bench meeting so far is at most 22 minutes) BLOCKED on the owner since 2026-10-12: pull request #537 needs a written authorization to merge (hosted CI cannot run: account billing; the same checks passed locally), and acceptance criterion 5 is half met and needs a choice | desktop-quality | P1 | #530 |
 | [LUM-0209](./tickets/desktop-quality/LUM-0209-the-release-gate-scores-a-threshold-nobody-ships.md) | The speaker release gate scored a threshold nobody ships | desktop-quality | P1 | #273 |
 | [LUM-0073](./tickets/desktop-quality/LUM-0073-speaker-identity-v2-local-first-cross-device.md) | Speaker identity v2: local-first diarization + cross-device recognition | desktop-quality | P0 | #212 |
 | [LUM-0101](./tickets/desktop-quality/LUM-0101-transcription-flow-deep-reverification.md) | Transcription flow: deep reverification (epic) | desktop-quality | P1 | #218 |
