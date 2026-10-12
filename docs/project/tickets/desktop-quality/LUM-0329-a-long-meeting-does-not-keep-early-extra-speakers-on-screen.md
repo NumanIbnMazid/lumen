@@ -164,3 +164,50 @@ scope can be played back exactly, because the rule under study only decides whic
 shown and changes nothing the engine does. Capabilities chosen at the start: the saved bench
 runs of LUM-0330 and LUM-0328, the replay harness's floor scoring for the build that follows, an
 independent reviewer at review time, the writing-for-humans skill for owner-facing text.
+
+2026-10-12: The options played back from saved bench runs, one cut each, no engine run. The runs
+are LUM-0330's (each live pass also takes the speakers' earlier lines), at the full live window
+and at a small one (60 lines of the bench's shape, about four minutes). The playback was checked
+against the bench first: for today's rule it gives the bench's own figures to a tenth of a point.
+
+The rule played back: a shown speaker whose lines hold less than the bar as it stands now, and
+who has had no new line for two minutes, is not shown. Two forms of it. "Until the bar": the
+speaker stays hidden until its lines hold the bar. "Until they speak": a new line under the
+speaker shows it again at once, so it is hidden only while it is both under the bar and silent.
+
+Speakers on screen for the four people, averaged over the meeting, then speech under the right
+speaker, a wrong one and nobody while recording (percent):
+
+| Meeting, live window | Today | Until the bar | Until they speak |
+| --- | --- | --- | --- |
+| ES2004b, 39 min, full | 8.3; 83.6 / 10.6 / 5.8 | 4.0; 83.0 / 8.6 / 8.4 | 4.5; 83.1 / 8.8 / 8.0 |
+| ES2004b, small | 7.8; 84.5 / 10.6 / 4.9 | 4.1; 84.1 / 9.6 / 6.4 | 4.2; 84.1 / 9.6 / 6.3 |
+| TS3004c, 50 min, small | 7.9; 76.6 / 16.7 / 6.7 | 4.1; 76.6 / 14.6 / 8.8 | 4.6; 76.6 / 15.0 / 8.4 |
+| ES2004 joined, 132 min, small | 9.5; 80.5 / 13.1 / 6.4 | 4.7; 80.5 / 12.4 / 7.1 | 4.7; 80.5 / 12.4 / 7.1 |
+| TS3004 joined, 155 min, full | 17.0; 66.4 / 18.6 / 15.0 | 8.9; 66.2 / 17.5 / 16.3 | 9.2; 66.2 / 17.5 / 16.2 |
+| TS3004 joined, small | 12.4; 68.9 / 16.4 / 14.7 | 5.5; 68.7 / 15.5 / 15.8 | 5.7; 68.7 / 15.6 / 15.7 |
+
+What it says:
+
+- Either form about halves the speakers on screen. With the small live window the count stays
+  within two of the people present on every meeting (4.1 to 5.7 for four people).
+- It costs at most half a point of speech under the right speaker, and takes 0.7 to 2 points
+  off the speech under a wrong one. Those lines read "Unknown speaker" instead.
+- The two forms differ little in the counts. "Until they speak" leaves a real person without a
+  speaker on screen less often (on the longest meeting, of the people who have said ten seconds
+  or more, 0.18 on average have no speaker shown, against 0.22; today it is 0.15), because a
+  quiet person is shown again the moment they speak, and not only once they have said twenty
+  seconds.
+- Waiting five minutes in place of two shows about half a speaker more and changes the speech
+  figures by a few tenths. One minute is no better than two.
+- Letting the bar keep to its 3% with no 20-second cap gets nearer four speakers still, and
+  hides more: on the longest meeting at the full window, nobody rises from 15.0 to 21.7 and 0.9
+  points of right speech are hidden.
+
+So the lead for the part while recording is "until they speak", at two minutes, with today's bar.
+Two things the playback cannot answer, to settle in the build: how a quiet real person reads
+(their earlier lines would turn to "Unknown speaker" two minutes after they stop, and back when
+they speak; the test LUM-0326 uses at Stop for a voice that is clearly its own could spare them),
+and that the other speakers keep their numbers when one is hidden. The other option in scope,
+joining a small silent group to the speaker its voice matches, needs the voices and an engine
+run. The playback tool and its outputs are in the run's evidence folder.
