@@ -147,3 +147,57 @@ what they hear:
 What is still open is the difference in the grouping itself, which needs the app's own capture:
 a two-hour public meeting through a development build with the switch on is queued behind a
 short check run, and waits for the machine to be idle.
+
+2026-10-12: Independent review of the code (a separate reviewer, no part in writing it):
+approve with nits. It found nothing wrong in what the app does: no speaker decision changes,
+a release build cannot write the file, and the capture adds nothing that matters to Stop's
+wait. What it asked for, and what was done:
+
+- A correction to the note of this morning. "What the lines showed before Stop cannot change
+  who is grouped with whom" is true only of lines the pass can place. A line with no voice
+  under it that its neighbours cannot place keeps the speaker it showed, and which group takes
+  a speaker's name goes by the line time each group holds of each shown speaker. The app and
+  a replay differ here too: the app gives a line that continues a turn that turn's speaker
+  the moment it arrives, and a replay starts every line with nobody. The swap test now has an
+  arm for it (the pass again with every uncorrected line showing nobody) and prints how much
+  line time is carried over this way. On the bench-made file it is 6.2 seconds of 1,597.
+- A whole replay of the app's capture did not provably cut the app's units. Lines that reached
+  the engine together were put in order of their start, a line of no length was dropped, and
+  nothing stopped the replay being run with another way of cutting units. It now keeps the
+  app's order and every line, refuses any policy but the turn-key one, and fails unless the
+  units it cut are exactly the app's. A test pins the three cases (a turn longer than 8
+  seconds, two lines in one tick with the later one first, a line of no length).
+- One input is not swapped by itself: the units. A replay of saved lines cuts its own, and
+  only a whole replay shows what that changes. The plan of this morning named it as a third
+  swap; it is not one.
+- Smaller things: a test that read the environment now sets what it needs; the file records
+  which voice model its voices came from, and the swap test refuses to compare two models; a
+  recording that starts with the switch on removes a file an earlier one left; the reader's
+  and the library's named speakers are kept by the floor when the result is scored; two tests
+  that proved nothing are gone; the runbook says what the file holds (the voice library's
+  voiceprints among it), when to trust it, and gives both commands whole.
+
+Still to compare when the app run is in: the speakers the capture says the pass put on the
+lines against the speakers the meeting saved. The transcript can refuse a change the pass
+asked for, and the capture is the engine's side only.
+
+2026-10-12: First capture from the app, a short check before the long run: the registered
+synthetic five-voice clip (81 seconds) through a development build with the switch on. The pass
+repeated from the app's file gives the app's speakers back on every line, so the file is
+complete on a real run. The app showed 5 speakers for the 5 voices, 98.2% of speech under the
+right one and none under a wrong one. Two differences between what the app heard and what the
+bench hears from the audio file showed at once:
+
+- The app's clock is about 0.2 seconds ahead of the audio file. The app's voices are most like
+  the file's when the file is read 0.2 seconds earlier than the app's times say (0.983 alike,
+  against 0.961 at the app's own times). A replay of saved lines reads the file at the app's
+  times, so it hears every line 0.2 seconds late and scores it against a reference that is
+  0.2 seconds off.
+- Even so the two do not hear the same voice. Of the 25 units both heard, the middle one is
+  0.954 alike and the lowest tenth 0.833, where two readings of the same audio give 1.000.
+  The speaker-change model also differs: 16 pairs of units heard as two people on each side,
+  12 of them the same pairs.
+
+On this clip neither changes the result much (swapping in the file's voices moves half a second
+of lines). Whether they explain the difference on a long meeting is what the two-hour run is
+for.

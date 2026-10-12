@@ -225,7 +225,7 @@ impl Default for Session {
             turn_cap_ms: turn_unit_cap_ms(),
             window_cap: super::MAX_WINDOW_UNITS,
             windows: WindowCache::default(),
-            stop_capture_path: stop_capture::path(),
+            stop_capture_path: stop_capture::for_new_recording(),
             stop_capture: None,
         }
     }
@@ -1199,7 +1199,6 @@ mod tests {
         assert_eq!(shown(&s, "a"), shown(&s, "c"));
     }
 
-    /// One window with each `(start, end, local voice)` turn, in samples from its start.
     /// A place for a capture that is one test's own.
     fn capture_file(test: &str) -> std::path::PathBuf {
         let dir =
@@ -1210,10 +1209,11 @@ mod tests {
 
     #[test]
     fn a_session_with_nowhere_to_write_keeps_nothing_of_the_pass_at_stop() {
-        // LUM-0333: a test process is no live replay, so a session starts with no capture path,
-        // and without one the pass at Stop leaves nothing behind to write.
+        // LUM-0333: without a place to write, the pass at Stop leaves nothing behind to write.
+        // The path is set here and not read from the environment: a shell that still has the
+        // replay variables and the switch exported must not change what this test sees.
         let mut s = look_alike_lines();
-        assert_eq!(s.stop_capture_path, None);
+        s.stop_capture_path = None;
         s.attribute(
             20_000,
             20_000,
@@ -1231,7 +1231,7 @@ mod tests {
     #[test]
     fn only_the_pass_at_stop_is_captured() {
         let mut s = look_alike_lines();
-        s.stop_capture_path = Some(capture_file("live"));
+        s.stop_capture_path = Some(std::path::PathBuf::from("never-written"));
         s.attribute(
             20_000,
             20_000,
@@ -1341,6 +1341,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(path.parent().expect("capture dir"));
     }
 
+    /// One window with each `(start, end, local voice)` turn, in samples from its start.
     fn turns_of(spans: &[(usize, usize, u8)]) -> ContextReading {
         let mut reading = two_voices(0, 0);
         reading.turns = spans

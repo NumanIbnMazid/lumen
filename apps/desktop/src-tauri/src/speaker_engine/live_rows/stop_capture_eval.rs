@@ -9,6 +9,14 @@
 //! from the audio file, with the speaker changes read from the audio file, and with both, and
 //! says how far each moves the result from the app's and against the reference.
 //!
+//! One more input differs between the app and a bench replay and has an arm of its own: what
+//! each line showed before Stop. A line the pass cannot place keeps it, and which group takes a
+//! speaker's name goes by the line time each group holds of each shown speaker.
+//!
+//! The units themselves are not swapped here: a replay of saved lines cuts its own, and only a
+//! whole replay can show what that changes (`LUMEN_LRA_CAPTURE` with the app's capture cuts
+//! the app's units and fails if it does not).
+//!
 //! ```text
 //! LUMEN_LRA_ENGINE_CAPTURE=… the file the app wrote (speaker-engine-at-stop.json)
 //! LUMEN_LRA_WAV=…            the audio that played as the microphone, 16 kHz mono
@@ -35,9 +43,9 @@ use crate::speaker_engine::segmentation::PyannoteSegmenter;
 
 /// The speaker floor the app applies at Stop, as the bench models it (LUM-0318).
 const STOP_FLOOR: ShowFloor = ShowFloor::Growing {
-    pct: 3.0,
-    min_ms: 2_000,
-    max_ms: 20_000,
+    pct: row_attribution::SPEAKER_FLOOR_SHARE_PERCENT as f64,
+    min_ms: row_attribution::SPEAKER_FLOOR_MIN_MS,
+    max_ms: row_attribution::SPEAKER_FLOOR_MAX_MS,
 };
 
 /// The capture's lines in its own order, for scoring.
@@ -203,11 +211,13 @@ struct Arm {
     groups: usize,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn judge(
     arm: &'static str,
     label: &str,
     scoring_lines: &[ReplayRow],
     truth: &[TruthSegment],
+    named: &std::collections::HashMap<String, String>,
     app: &[Option<String>],
     shown: Vec<Option<String>>,
     quiet_speakers: Vec<String>,
@@ -234,7 +244,12 @@ fn judge(
         final_covered_all: true,
         final_pass: std::time::Duration::ZERO,
     };
+    // A speaker the reader or the library named is shown whatever it holds, so the floor is
+    // applied with those names in place; the score then matches every speaker to a person by
+    // the lines it holds, named or not, since nobody in the reference is enrolled by name.
+    replay.final_names.clone_from(named);
     apply_show_floor(&mut replay, scoring_lines, STOP_FLOOR);
+    replay.final_names.clear();
     let s = score(scoring_lines, truth, &replay, &[]);
     let result = Arm {
         arm,
@@ -288,6 +303,30 @@ fn the_pass_at_stop_from_an_engine_capture() {
     )
     .expect("load segmenter");
     let opts = Opts::default();
+    assert!(
+        capture
+            .voice_model
+            .as_deref()
+            .is_none_or(|model| model == embedder::EMBEDDING_MODEL_TAG),
+        "the capture's voices are another model's ({:?}); they cannot be compared with this build's",
+        capture.voice_model
+    );
+    // Speakers shown whatever they hold: the reader's and the library's, as they stood after
+    // the app's pass.
+    let mut named: std::collections::HashMap<String, String> = capture
+        .named_by_library
+        .iter()
+        .map(|(id, profile)| (id.clone(), profile.clone()))
+        .collect();
+    for (id, profile) in &capture.result.names {
+        match profile {
+            Some(profile) => named.insert(id.clone(), profile.clone()),
+            None => named.remove(id),
+        };
+    }
+    for id in capture.named_by_reader.keys() {
+        named.entry(id.clone()).or_default();
+    }
     let scoring_lines = lines(&capture, offset_ms);
     let mut app: Vec<Option<String>> = capture
         .rows
@@ -296,12 +335,13 @@ fn the_pass_at_stop_from_an_engine_capture() {
         .collect();
     fold(&mut app, &capture.result.absorbed);
     let line_s = |keep: &dyn Fn(usize) -> bool| -> f64 {
-        capture
+        let ms: i64 = capture
             .rows
             .iter()
             .filter(|row| row.units.iter().any(|&(unit, _)| keep(unit)))
-            .map(|row| (row.end_ms - row.start_ms).max(0) as f64 / 1000.0)
-            .sum()
+            .map(|row| (row.end_ms - row.start_ms).max(0))
+            .sum();
+        ms as f64 / 1000.0
     };
     println!(
         "ECR {label} capture: {} units, {} lines ({:.0} s of lines), stream end {} ms, live window {} units, the app's pass took {} ms, offset {offset_ms} ms",
@@ -319,6 +359,7 @@ fn the_pass_at_stop_from_an_engine_capture() {
         &label,
         &scoring_lines,
         &truth,
+        &named,
         &app,
         app.clone(),
         capture.result.quiet_speakers.clone(),
@@ -333,6 +374,50 @@ fn the_pass_at_stop_from_an_engine_capture() {
         &label,
         &scoring_lines,
         &truth,
+        &named,
+        &app,
+        shown,
+        quiet,
+    ));
+
+    // Lines the pass cannot place keep the speaker they showed before it, so part of what the
+    // app saved is carried over from the meeting as it ran, and a bench replay shows other
+    // speakers before Stop. How much: the lines with no voice under them that show after the
+    // pass exactly what they showed before, and the pass again with every uncorrected line
+    // showing nobody.
+    let unheard = |row: &super::stop_capture::CapturedRow| {
+        row.units
+            .iter()
+            .all(|&(unit, _)| capture.units[unit].voice.is_none())
+    };
+    let carried: Vec<&super::stop_capture::CapturedRow> = capture
+        .rows
+        .iter()
+        .filter(|row| unheard(row) && row.shown_after.is_some())
+        .filter(|row| row.shown_after == row.shown_before)
+        .collect();
+    println!(
+        "ECR {label} carried over: {} lines with no voice under them ({:.1} s) show after the pass what they showed before it; {} lines have no voice under them in all",
+        carried.len(),
+        carried
+            .iter()
+            .map(|row| (row.end_ms - row.start_ms).max(0))
+            .sum::<i64>() as f64
+            / 1000.0,
+        capture.rows.iter().filter(|row| unheard(row)).count()
+    );
+    let mut nothing_shown = capture.clone();
+    for row in nothing_shown.rows.iter_mut().filter(|row| !row.corrected) {
+        row.shown_before = None;
+    }
+    let mut a = nothing_shown.attributor(opts);
+    let (shown, quiet) = finish(&mut a, &capture, &app_evidence);
+    arms.push(judge(
+        "nothing-shown-before",
+        &label,
+        &scoring_lines,
+        &truth,
+        &named,
         &app,
         shown,
         quiet,
@@ -453,6 +538,9 @@ fn the_pass_at_stop_from_an_engine_capture() {
     );
     let swaps: Vec<Swap> = vec![
         ("file-voices", Box::new(|_| true), &app_evidence),
+        // Only where both heard a voice: a unit the app heard and the file does not keeps the
+        // app's voice here and loses it in "file-voices", so the two partial arms add up to
+        // the whole one only when no unit is "the app only".
         (
             "file-voices-where-the-app-heard-one",
             Box::new(|u| app_has(u) && file_has(u)),
@@ -477,6 +565,7 @@ fn the_pass_at_stop_from_an_engine_capture() {
             &label,
             &scoring_lines,
             &truth,
+            &named,
             &app,
             shown,
             quiet,

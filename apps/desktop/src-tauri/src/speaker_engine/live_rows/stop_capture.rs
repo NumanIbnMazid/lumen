@@ -8,8 +8,10 @@
 //! swap one input at a time for its own.
 //!
 //! It is written only by a development build, only for a meeting on the disposable data root of
-//! a live replay, and only when `LUMEN_TEST_SPEAKER_CAPTURE=1` (see [`path`]). It holds spans,
-//! ids, voices and counts, and no transcript text.
+//! a live replay, and only when `LUMEN_TEST_SPEAKER_CAPTURE=1` (see [`for_new_recording`]). It
+//! holds spans, ids, voices and counts, and no transcript text. The voices include the voice
+//! library the pass was given, so the switch is for registered public fixtures on a root with
+//! no real person's voice in it.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -28,7 +30,7 @@ const VERSION: u32 = 1;
 
 /// Where this process writes the capture, or `None`, which is every release build, every
 /// recording outside a live replay's disposable root, and every replay without the switch.
-pub(crate) fn path() -> Option<PathBuf> {
+fn path() -> Option<PathBuf> {
     path_from(
         crate::runtime_paths::debug_replay_data_root(),
         std::env::var(SWITCH).ok().as_deref(),
@@ -42,10 +44,34 @@ fn path_from(replay_root: Option<PathBuf>, switch: Option<&str>) -> Option<PathB
     Some(replay_root?.join(FILE_NAME))
 }
 
+/// [`path`] for a recording that is starting, with whatever an earlier recording on the same
+/// root left there removed. The file carries no time and no meeting, so a file from an earlier
+/// meeting could otherwise be read as this one's when this one writes nothing (no lines, a pass
+/// that was refused, a Stop that gave up waiting).
+pub(crate) fn for_new_recording() -> Option<PathBuf> {
+    let path = path()?;
+    forget_earlier(&path);
+    Some(path)
+}
+
+fn forget_earlier(path: &Path) {
+    let _ = std::fs::remove_file(path);
+    let _ = std::fs::remove_file(part_of(path));
+}
+
+/// Where the capture is written before it is moved into place whole.
+fn part_of(path: &Path) -> PathBuf {
+    path.with_extension("json.part")
+}
+
 /// Everything the pass at Stop grouped the meeting from, and what it then put on the lines.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct StopCapture {
     pub version: u32,
+    /// The voice model the units' voices came from, so they are never compared with another
+    /// model's. `None` in a file written before this was recorded.
+    #[serde(default)]
+    pub voice_model: Option<String>,
     /// Audio the tap had streamed when the pass ran, on the tap's clock.
     pub stream_end_ms: i64,
     /// Units the next live pass would have re-clustered: [`super::MAX_WINDOW_UNITS`] unless slow
@@ -203,6 +229,7 @@ impl Before {
             .collect();
         StopCapture {
             version: VERSION,
+            voice_model: Some(crate::speaker_engine::embedder::EMBEDDING_MODEL_TAG.to_owned()),
             stream_end_ms: self.stream_end_ms,
             live_window_units: self.live_window_units,
             units,
@@ -239,7 +266,7 @@ pub(crate) fn write(path: &Path, capture: &StopCapture) {
     let written = serde_json::to_vec(capture)
         .map_err(|error| error.to_string())
         .and_then(|bytes| {
-            let part = path.with_extension("json.part");
+            let part = part_of(path);
             std::fs::write(&part, bytes)
                 .and_then(|()| std::fs::rename(&part, path))
                 .map_err(|error| error.to_string())
@@ -259,8 +286,13 @@ pub(crate) fn write(path: &Path, capture: &StopCapture) {
 #[cfg(test)]
 impl StopCapture {
     pub(crate) fn read(path: &Path) -> Self {
-        let capture: Self =
-            serde_json::from_slice(&std::fs::read(path).expect("engine capture")).expect("json");
+        Self::from_json(
+            serde_json::from_slice(&std::fs::read(path).expect("engine capture")).expect("json"),
+        )
+    }
+
+    pub(crate) fn from_json(value: serde_json::Value) -> Self {
+        let capture: Self = serde_json::from_value(value).expect("engine capture");
         assert_eq!(capture.version, VERSION, "engine capture version");
         capture
     }
@@ -335,20 +367,6 @@ mod tests {
         );
     }
 
-    /// A test process is no live replay, so the switch alone writes nothing.
-    #[test]
-    fn a_process_that_is_no_live_replay_has_nowhere_to_write() {
-        if crate::runtime_paths::debug_replay_data_root().is_none() {
-            assert_eq!(path(), None);
-        }
-    }
-
-    #[cfg(not(debug_assertions))]
-    #[test]
-    fn a_release_build_has_no_replay_root() {
-        assert_eq!(crate::runtime_paths::debug_replay_data_root(), None);
-    }
-
     fn keys(value: &serde_json::Value, into: &mut std::collections::BTreeSet<String>) {
         match value {
             serde_json::Value::Object(map) => {
@@ -368,6 +386,7 @@ mod tests {
     fn the_capture_holds_these_fields_and_no_transcript_text() {
         let capture = StopCapture {
             version: VERSION,
+            voice_model: Some("a-voice-model".into()),
             stream_end_ms: 9_000,
             live_window_units: 700,
             units: vec![CapturedUnit {
@@ -441,6 +460,7 @@ mod tests {
             "units",
             "version",
             "voice",
+            "voice_model",
             "voiced",
             "voices",
         ];
@@ -449,7 +469,138 @@ mod tests {
             expected
         );
         // A correction to nobody and a line that shows nobody both survive the round trip.
-        let back: StopCapture = serde_json::from_value(json).expect("back");
+        let back = StopCapture::from_json(json.clone());
         assert_eq!(back, capture);
+        // A file written before the voice model was recorded still reads.
+        let mut older = json;
+        older.as_object_mut().expect("object").remove("voice_model");
+        assert_eq!(StopCapture::from_json(older).voice_model, None);
+    }
+
+    #[test]
+    fn a_capture_left_by_an_earlier_recording_is_removed_when_one_starts() {
+        let dir =
+            std::env::temp_dir().join(format!("lumen-stop-capture-{}-earlier", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let path = dir.join(FILE_NAME);
+        std::fs::write(&path, b"{}").expect("earlier capture");
+        std::fs::write(part_of(&path), b"{").expect("earlier part");
+        forget_earlier(&path);
+        assert!(!path.exists() && !part_of(&path).exists());
+        // Nothing there is not an error.
+        forget_earlier(&path);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What the reader did and what the library named are put back as they were: a correction
+    /// to nobody, a rename that says whose voice a line is, a moved line that does not, the
+    /// reader's speakers and the library's.
+    #[test]
+    fn the_attributor_rebuilt_from_a_capture_holds_its_corrections_and_names() {
+        let row = |id: &str, start_ms: i64, unit: usize| CapturedRow {
+            id: id.into(),
+            start_ms,
+            end_ms: start_ms + 3_000,
+            units: vec![(unit, 3_000)],
+            committed_ms: start_ms + 3_100,
+            shown_before: Some("S1".into()),
+            corrected: false,
+            corrected_to: None,
+            correction_votes: false,
+            shown_after: None,
+        };
+        let unit = |start_ms: i64, closed: bool| CapturedUnit {
+            start_ms,
+            end_ms: start_ms + 3_000,
+            closed,
+            heard_to_ms: Some(start_ms + 3_000),
+            voiced: Some(48_000),
+            voice: Some(vec![1.0, 0.0]),
+        };
+        let capture = StopCapture {
+            version: VERSION,
+            voice_model: None,
+            stream_end_ms: 16_000,
+            live_window_units: 700,
+            units: vec![
+                unit(0, true),
+                unit(4_000, true),
+                unit(8_000, true),
+                CapturedUnit {
+                    voiced: None,
+                    voice: None,
+                    ..unit(12_000, false)
+                },
+            ],
+            rows: vec![
+                row("plain", 0, 0),
+                CapturedRow {
+                    corrected: true,
+                    corrected_to: None,
+                    shown_before: None,
+                    ..row("to-nobody", 4_000, 1)
+                },
+                CapturedRow {
+                    corrected: true,
+                    corrected_to: Some("S1".into()),
+                    correction_votes: true,
+                    ..row("renamed", 8_000, 2)
+                },
+                CapturedRow {
+                    corrected: true,
+                    corrected_to: Some("S2".into()),
+                    shown_before: Some("S2".into()),
+                    ..row("moved", 12_000, 3)
+                },
+            ],
+            separations: Vec::new(),
+            agreements: Vec::new(),
+            voices: Vec::new(),
+            named_by_reader: BTreeMap::from([("S1".into(), Some("profile-1".into()))]),
+            named_by_library: BTreeMap::from([("S2".into(), "profile-2".into())]),
+            library: Vec::new(),
+            library_negatives: Vec::new(),
+            result: CapturedResult {
+                minted: Vec::new(),
+                absorbed: Vec::new(),
+                names: Vec::new(),
+                quiet_speakers: Vec::new(),
+                pass_ms: 0,
+            },
+        };
+        let a = capture.attributor(crate::speaker_engine::row_attribution::Opts::default());
+        let rows = a.rows();
+        assert_eq!(
+            rows.iter()
+                .map(|row| row.locked.clone())
+                .collect::<Vec<_>>(),
+            vec![
+                None,
+                Some(None),
+                Some(Some("S1".to_string())),
+                Some(Some("S2".to_string()))
+            ]
+        );
+        assert_eq!(
+            rows.iter().map(|row| row.lock_votes).collect::<Vec<_>>(),
+            [false, false, true, false]
+        );
+        assert_eq!(
+            rows.iter()
+                .map(|row| row.display.displayed.as_deref())
+                .collect::<Vec<_>>(),
+            [Some("S1"), None, Some("S1"), Some("S2")]
+        );
+        assert_eq!(rows[0].committed_ms, 3_100);
+        assert_eq!(
+            a.units().iter().map(|unit| unit.closed).collect::<Vec<_>>(),
+            [true, true, true, false]
+        );
+        assert!(a.units()[3].observation.is_none());
+        assert_eq!(a.manual_ids.get("S1"), Some(&Some("profile-1".to_string())));
+        assert_eq!(
+            a.id_profiles.get("S2").map(String::as_str),
+            Some("profile-2")
+        );
     }
 }
