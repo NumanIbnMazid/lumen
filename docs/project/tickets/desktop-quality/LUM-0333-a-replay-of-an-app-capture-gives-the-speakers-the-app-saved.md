@@ -114,3 +114,36 @@ driven native lane; the writing-for-humans skill for owner-facing text; an indep
 (a separate general-purpose agent given the reviewer brief, since the live catalogue has no
 reviewer agent of its own) at review time. No other skill in the catalogue fits Rust test
 tooling.
+
+2026-10-12: Built, and checked against itself before any app run. A development build with
+`LUMEN_TEST_SPEAKER_CAPTURE=1` on a live replay's data root writes
+`speaker-engine-at-stop.json` after Stop has its answer: every unit's span and voice, every
+line's span, unit and arrival, what the speaker-change model heard, and the speaker each line
+showed before and after the pass (`speaker_engine/live_rows/stop_capture.rs`; the runbook says
+how to use it). The harness reads that file in place of saved lines, and a new ignored test
+(`the_pass_at_stop_from_an_engine_capture`) repeats the pass from it and swaps one input at a
+time. A bench replay can write the same file for its own engine
+(`LUMEN_LRA_ENGINE_CAPTURE_OUT`). Run on such a file from a replay of the 39-minute meeting's
+saved lines, the test agrees with the replay on every arm (0 seconds of lines differ), the
+voices match exactly, and shifting the audio by a tenth of a second already shows (the voices
+are then 0.976 alike where 1.000 is identical). So the test reads a capture correctly and would
+see a clock offset between the app and the audio file.
+
+Two things the check turned up about how the two sides are counted, before any difference in
+what they hear:
+
+- "The app shows 4 speakers, the replay shows 8" compared two counting rules. The tool that
+  scores a saved meeting counts a speaker as shown at 20 seconds of lines or more. The replay
+  harness also counts the quiet speakers the pass reports (LUM-0326), which the app keeps too.
+  By the 20-second rule alone the same replay shows 6, not 8: the four people and two extra
+  groups of 31 and 27 seconds, where the app's leftovers hold at most 13 seconds each.
+- The replay's printed score for that meeting (81.0% right, 13.1% wrong) is about one point
+  kinder than the score read from its saved result (79.9%, 14.3%). It credits a line that still
+  shows a speaker who was merged away to the speaker who absorbed them. In the app such a line
+  is moved at the merge, and with the replay set to do the same
+  (`LUMEN_LRA_APPLY_ABSORB=1`) both read 79.9% and 14.3%. The groups at Stop are the same
+  either way.
+
+What is still open is the difference in the grouping itself, which needs the app's own capture:
+a two-hour public meeting through a development build with the switch on is queued behind a
+short check run, and waits for the machine to be idle.
