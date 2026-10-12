@@ -443,6 +443,7 @@ fn row_anchored_attribution_replay() {
         join_small_groups: d.join_small_groups,
         show_quiet_speakers: d.show_quiet_speakers,
         window_rows: d.window_rows,
+        earlier_lines: d.earlier_lines,
         // This evaluator reads no segmentation, so these rules have nothing to judge.
         two_voice_bar: d.two_voice_bar,
         overlap_dominance: d.overlap_dominance,

@@ -277,6 +277,11 @@ pub const TWO_VOICE_BAR: f32 = 0.4;
 /// worse. The bench has no such meeting.
 pub const OVERLAP_DOMINANCE: f32 = 10.0;
 
+/// Earlier lines of each speaker a live pass takes besides its window ([`Opts::earlier_lines`],
+/// LUM-0330). On four long public meetings replayed with a live window of 60 turns, six brought
+/// speech under the right speaker while recording back to what the full window shows.
+pub const EARLIER_LINES: usize = 6;
+
 /// How many same-speaker readings between two neighbourhoods a live pass needs before they can
 /// outvote the turn model's separations there ([`Opts::live_min_turn_agreements`], LUM-0322).
 ///
@@ -563,6 +568,11 @@ pub struct Opts {
     /// Most rows one pass decides together ([`MEETING_WINDOW_ROWS`]). A meeting with more is
     /// decided in windows of this many, half a window apart (LUM-0328; see [`long_meeting`]).
     pub window_rows: usize,
+    /// How many earlier lines of each speaker a live pass also takes once its window no longer
+    /// starts the meeting, so a person back after a long silence is grouped with their own
+    /// lines (LUM-0330; see `LiveRowAttributor::earlier_units`). `0` takes none. Only the live
+    /// engine's passes before Stop read it.
+    pub earlier_lines: usize,
 }
 
 impl Default for Opts {
@@ -596,6 +606,7 @@ impl Default for Opts {
             join_small_groups: true,
             show_quiet_speakers: true,
             window_rows: MEETING_WINDOW_ROWS,
+            earlier_lines: EARLIER_LINES,
         }
     }
 }

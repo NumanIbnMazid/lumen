@@ -69,6 +69,8 @@
 //!                         display is judged afresh over the whole meeting
 //! LUMEN_LRA_WINDOW_CAP=<units>  re-cluster at most this many units per live pass, as the runtime
 //!                         does once its passes run slow; the pass at Stop is unaffected (LUM-0328)
+//! LUMEN_LRA_EARLIER_LINES=<n>|off  override Opts::earlier_lines: the earlier lines of each
+//!                         speaker a live pass takes once its window has moved on (LUM-0330)
 //! LUMEN_LRA_WINDOW_ROWS=<rows>  override Opts::window_rows: the most rows one pass decides
 //!                         together, so a meeting with more is decided in windows (LUM-0328)
 //! LUMEN_LRA_APPLY_ABSORB=1  when one speaker absorbs another, move every line of the absorbed
@@ -1592,6 +1594,11 @@ fn live_row_attribution_replay() {
             Some("off") => None,
             Some(v) => Some(v.parse().expect("LUMEN_LRA_LIVE_TURN_AGREEMENTS")),
             None => Opts::default().live_min_turn_agreements,
+        },
+        earlier_lines: match env("LUMEN_LRA_EARLIER_LINES").as_deref() {
+            Some("off") => 0,
+            Some(v) => v.parse().expect("LUMEN_LRA_EARLIER_LINES"),
+            None => Opts::default().earlier_lines,
         },
         ..Opts::default()
     };
