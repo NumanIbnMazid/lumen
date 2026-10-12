@@ -91,15 +91,9 @@ fn test_data_root() -> PathBuf {
 /// writing files into it on every run. A control that fails open is not a
 /// control, so the fallback is now a per-process scratch root.
 pub fn lumen_data_dir() -> PathBuf {
-    #[cfg(debug_assertions)]
-    if let Some(path) = debug_replay_data_root_from_values(
-        std::env::var("LUMEN_TEST_REPLAY").ok().as_deref(),
-        std::env::var("LUMEN_TEST_DATA_DIR").ok().as_deref(),
-        std::env::var("LUMEN_TEST_API_TOKEN").ok().as_deref(),
-        std::env::var("LUMEN_TEST_API_USER_ID").ok().as_deref(),
-    ) {
-        // Checked before the test guard so the app-driving replay harness keeps
-        // its four-variable contract unchanged.
+    // Checked before the test guard so the app-driving replay harness keeps
+    // its four-variable contract unchanged.
+    if let Some(path) = debug_replay_data_root() {
         return path;
     }
 
@@ -109,6 +103,27 @@ pub fn lumen_data_dir() -> PathBuf {
     }
 
     normal_lumen_data_dir()
+}
+
+/// The disposable data root of a debug live replay, when this process is one:
+/// a debug build given the explicit `LUMEN_TEST_REPLAY=1` opt-in plus the data
+/// dir, the replay token and the test-user id. `None` in every release build
+/// and in a debug build without the whole tuple, so development-only output
+/// keyed on it can never land beside a person's meetings (LUM-0333).
+pub fn debug_replay_data_root() -> Option<PathBuf> {
+    #[cfg(debug_assertions)]
+    {
+        debug_replay_data_root_from_values(
+            std::env::var("LUMEN_TEST_REPLAY").ok().as_deref(),
+            std::env::var("LUMEN_TEST_DATA_DIR").ok().as_deref(),
+            std::env::var("LUMEN_TEST_API_TOKEN").ok().as_deref(),
+            std::env::var("LUMEN_TEST_API_USER_ID").ok().as_deref(),
+        )
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        None
+    }
 }
 
 #[cfg(all(test, debug_assertions))]

@@ -13,7 +13,9 @@
 //!
 //! ```text
 //! LUMEN_LRA_WAV=…         16 kHz mono meeting audio
-//! LUMEN_LRA_CAPTURE=…     frozen capture evidence JSON (finals with arrival), or
+//! LUMEN_LRA_CAPTURE=…     frozen capture evidence JSON (finals with arrival), or the file a
+//!                         development build wrote of what its engine held at Stop (LUM-0333:
+//!                         the app's own lines, when each arrived, and the units it cut), or
 //! LUMEN_LRA_ROWS=…        [{start_ms,end_ms}] rows; arrival = end + LUMEN_LRA_LAG_MS
 //! LUMEN_LRA_TRUTH=…       [{start,end,speaker}] reference segments (seconds)
 //! LUMEN_LRA_PROFILES=…    optional {"speaker": "enrolment.wav"}; first half enrolled
@@ -279,7 +281,7 @@ pub(super) fn apply_show_floor(replay: &mut Replay, rows: &[ReplayRow], floor: S
     );
 }
 
-fn env(key: &str) -> Option<String> {
+pub(super) fn env(key: &str) -> Option<String> {
     std::env::var(key).ok().filter(|v| !v.trim().is_empty())
 }
 
@@ -309,6 +311,10 @@ fn display_rules_from_env() -> super::stable_ids::DisplayRules {
 pub(super) fn load_capture_rows(path: &Path) -> Vec<ReplayRow> {
     let bytes = std::fs::read(path).expect("capture evidence");
     let value: serde_json::Value = serde_json::from_slice(&bytes).expect("capture json");
+    if value.get("units").is_some() {
+        // What the app's engine itself held at Stop (LUM-0333), in place of saved lines.
+        return engine_capture_rows(&serde_json::from_value(value).expect("engine capture"));
+    }
     let events = value["events"].as_array().expect("capture events");
     let mut rows: Vec<ReplayRow> = events
         .iter()
@@ -320,6 +326,28 @@ pub(super) fn load_capture_rows(path: &Path) -> Vec<ReplayRow> {
             turn: e["turn_key"].as_str().map(str::to_owned),
         })
         .filter(|r| r.end_ms > r.start_ms)
+        .collect();
+    rows.sort_by_key(|r| (r.arrival_ms, r.start_ms));
+    rows
+}
+
+/// The lines of an engine capture as the replay commits them: each line when the engine was
+/// given it, and under a turn of its own unit, so the replay cuts the units the app cut.
+pub(super) fn engine_capture_rows(capture: &super::stop_capture::StopCapture) -> Vec<ReplayRow> {
+    let mut rows: Vec<ReplayRow> = capture
+        .rows
+        .iter()
+        .filter(|row| row.end_ms > row.start_ms)
+        .map(|row| ReplayRow {
+            start_ms: row.start_ms,
+            end_ms: row.end_ms,
+            arrival_ms: row.committed_ms,
+            turn: row
+                .units
+                .iter()
+                .max_by_key(|&&(unit, ms)| (ms, std::cmp::Reverse(unit)))
+                .map(|(unit, _)| format!("unit-{unit}")),
+        })
         .collect();
     rows.sort_by_key(|r| (r.arrival_ms, r.start_ms));
     rows
