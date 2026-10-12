@@ -61,6 +61,16 @@
 //! LUMEN_LRA_SHOW_FLOOR_SHARE=<pct>:<min_ms>:<max_ms>  lab (LUM-0318): the same with a floor of pct%
 //!                         of all line time so far, kept between min_ms and max_ms; the final
 //!                         display is judged afresh over the whole meeting
+//! LUMEN_LRA_WINDOW_CAP=<units>  re-cluster at most this many units per live pass, as the runtime
+//!                         does once its passes run slow; the pass at Stop is unaffected (LUM-0328)
+//! LUMEN_LRA_WINDOW_ROWS=<rows>  override Opts::window_rows: the most rows one pass decides
+//!                         together, so a meeting with more is decided in windows (LUM-0328)
+//! LUMEN_LRA_APPLY_ABSORB=1  when one speaker absorbs another, move every line of the absorbed
+//!                         one, as the app does (the transcript buffer moves them and the
+//!                         attributor follows); without it only the lines inside the pass's
+//!                         window move, which matters once a meeting outgrows the window (LUM-0328)
+//! LUMEN_LRA_DUMP_TRACE=off  leave the per-pass trace out of LUMEN_LRA_DUMP: on a meeting of an
+//!                         hour or more it is most of a dump of hundreds of megabytes (LUM-0328)
 //! ```
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -473,6 +483,10 @@ pub(super) struct Replay {
     pub units: Vec<super::Unit>,
     /// The quiet speakers the final pass reported (LUM-0326): the floor scoring keeps them.
     pub quiet_speakers: Vec<String>,
+    /// Whether the pass at Stop re-clustered every unit of the meeting, and how long it took
+    /// (LUM-0328).
+    pub final_covered_all: bool,
+    pub final_pass: std::time::Duration,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -489,6 +503,9 @@ pub(super) fn replay(
     let mut windows = super::runtime::WindowCache::default();
     let mut a = LiveRowAttributor::new(opts);
     a.set_display_rules(display_rules_from_env());
+    if let Some(cap) = env("LUMEN_LRA_WINDOW_CAP") {
+        a.set_window_cap(cap.parse().expect("LUMEN_LRA_WINDOW_CAP"));
+    }
     let mut builder = UnitBuilder::new(policy);
     let mut next_id = 0u32;
     let mut mint = || {
@@ -504,6 +521,8 @@ pub(super) fn replay(
     let mut refused = 0usize;
     let mut absorbed = Vec::new();
     let mut quiet_speakers: Vec<String> = Vec::new();
+    let mut final_pass = std::time::Duration::ZERO;
+    let absorb_everywhere = env("LUMEN_LRA_APPLY_ABSORB").as_deref() == Some("1");
     let first = rows.first().map_or(0, |r| r.arrival_ms);
     let last = rows.last().map_or(0, |r| r.arrival_ms);
     let library_evidence = LibraryEvidence {
@@ -559,14 +578,17 @@ pub(super) fn replay(
             None => row_attribution::LocalEvidence::default(),
         };
         let outcome = if stop {
-            a.finish(
+            let started = std::time::Instant::now();
+            let outcome = a.finish(
                 library_evidence,
                 &evidence.separations,
                 &evidence.agreements,
                 &evidence.voices,
                 &|| false,
                 &mut mint,
-            )
+            );
+            final_pass = started.elapsed();
+            outcome
         } else {
             a.pass(
                 t,
@@ -581,6 +603,11 @@ pub(super) fn replay(
         match outcome {
             Ok(outcome) => {
                 absorbed.extend(outcome.absorbed.iter().cloned());
+                if absorb_everywhere {
+                    for (from, into) in &outcome.absorbed {
+                        a.rename_id(from, into);
+                    }
+                }
                 if stop {
                     quiet_speakers = outcome.quiet_speakers.clone();
                 }
@@ -635,6 +662,8 @@ pub(super) fn replay(
         absorbed,
         units: a.units().to_vec(),
         quiet_speakers,
+        final_covered_all: a.last_pass_covered_all(),
+        final_pass,
     }
 }
 
@@ -1028,6 +1057,8 @@ fn a_group_shows_only_once_it_holds_the_floor_and_stays_shown() {
         absorbed: Vec::new(),
         units: Vec::new(),
         quiet_speakers: Vec::new(),
+        final_covered_all: true,
+        final_pass: std::time::Duration::ZERO,
     };
     apply_show_floor(&mut replay, &rows, ShowFloor::Fixed(5_000));
     let pass = |i: usize, row: usize| replay.snapshots[i].1[&row].clone();
@@ -1097,6 +1128,8 @@ fn floor_meeting(quiet: &[&str]) -> (Vec<ReplayRow>, Replay, ShowFloor) {
         absorbed: Vec::new(),
         units: Vec::new(),
         quiet_speakers: quiet.iter().map(|id| (*id).to_owned()).collect(),
+        final_covered_all: true,
+        final_pass: std::time::Duration::ZERO,
     };
     let floor = ShowFloor::Growing {
         pct: 25.0,
@@ -1240,6 +1273,8 @@ fn score_counts_returns_and_wrong_first_names() {
         absorbed: Vec::new(),
         units: Vec::new(),
         quiet_speakers: Vec::new(),
+        final_covered_all: true,
+        final_pass: std::time::Duration::ZERO,
     };
     let s = score(&rows, &truth, &replay, &[]);
     assert_eq!(s.returns, 1);
@@ -1387,6 +1422,9 @@ fn live_row_attribution_replay() {
         turn_agreements: env("LUMEN_LRA_TURN_AGREEMENTS").as_deref() != Some("off"),
         join_small_groups: env("LUMEN_LRA_SMALL_GROUPS").as_deref() != Some("off"),
         show_quiet_speakers: env("LUMEN_LRA_QUIET_SPEAKERS").as_deref() != Some("off"),
+        window_rows: env("LUMEN_LRA_WINDOW_ROWS").map_or(Opts::default().window_rows, |v| {
+            v.parse().expect("LUMEN_LRA_WINDOW_ROWS")
+        }),
         live_min_turn_agreements: match env("LUMEN_LRA_LIVE_TURN_AGREEMENTS").as_deref() {
             Some("off") => None,
             Some(v) => Some(v.parse().expect("LUMEN_LRA_LIVE_TURN_AGREEMENTS")),
@@ -1476,6 +1514,12 @@ fn live_row_attribution_replay() {
         voices.join(" | ")
     );
     println!(
+        "LRA {label} stop: units={} covered-all={} final-pass={:.0}ms",
+        result.units.len(),
+        result.final_covered_all,
+        result.final_pass.as_secs_f64() * 1000.0
+    );
+    println!(
         "LRA-JSON {}",
         serde_json::to_string(&s).expect("score json")
     );
@@ -1501,6 +1545,7 @@ fn live_row_attribution_replay() {
         .expect("write embed dump");
     }
     if let Some(dump) = env("LUMEN_LRA_DUMP") {
+        let with_trace = env("LUMEN_LRA_DUMP_TRACE").as_deref() != Some("off");
         let rows_json: Vec<_> = rows
             .iter()
             .zip(&result.final_display)
@@ -1519,6 +1564,7 @@ fn live_row_attribution_replay() {
                     .snapshots
                     .iter()
                     .zip(&result.verdicts)
+                    .filter(|_| with_trace)
                     .filter_map(|((t, snap), verdicts)| {
                         let now = snap.get(&i)?;
                         let (reason, score) = verdicts.get(i).copied().flatten().unwrap_or(("none", 0.0));
@@ -1542,8 +1588,9 @@ fn live_row_attribution_replay() {
             .collect();
         std::fs::write(
             &dump,
-            serde_json::to_vec(&serde_json::json!({"rows": rows_json, "speakers": speakers}))
-                .expect("dump json"),
+            serde_json::to_vec(&serde_json::json!({"rows": rows_json, "speakers": speakers,
+                "quiet_speakers": result.quiet_speakers, "absorbed": result.absorbed}))
+            .expect("dump json"),
         )
         .expect("write dump");
     }

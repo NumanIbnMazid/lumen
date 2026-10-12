@@ -42,8 +42,10 @@ use super::row_attribution::{
 };
 use stable_ids::{map_clusters, settle_row, PassRow, RowDisplay, Settle, MATURE_UNIT_MS};
 
-/// Most units one pass re-clusters. Older rows keep what they show; newer
-/// speech is still recognised against the window's speakers and the library.
+/// Most units one live pass re-clusters. While the meeting runs, older rows
+/// keep what they show; newer speech is still recognised against the window's
+/// speakers and the library. The pass at Stop decides every unit, a long
+/// meeting in windows of this size (LUM-0328).
 ///
 /// Set by [`row_attribution::admit_attribution`], which caps row-pair and
 /// library scoring: at the model's 256 dimensions it admits 724 units with no
@@ -52,7 +54,14 @@ use stable_ids::{map_clusters, settle_row, PassRow, RowDisplay, Settle, MATURE_U
 /// [`LiveRowAttributor::window_start`] rather than refusing the pass — a
 /// refused pass would freeze every name on screen. Linkage no longer binds
 /// first: it used to refuse a pass above roughly 255 founding units.
-pub(crate) const MAX_WINDOW_UNITS: usize = 700;
+pub(crate) const MAX_WINDOW_UNITS: usize = row_attribution::MEETING_WINDOW_ROWS;
+
+/// At Stop, how much more a line counts toward which speaker a group is when it
+/// shows a speaker the reader named, sits in the group that holds most of the
+/// lines the reader's rename fixed, and an unnamed speaker was about to take
+/// the group (see `settle`). Large enough that the reader's speaker keeps the
+/// group whatever the unnamed one holds there.
+const READER_NAMED_WEIGHT: f64 = 1.0e6;
 
 /// One audio span the pass listens to.
 #[derive(Debug, Clone, PartialEq)]
@@ -432,15 +441,16 @@ impl LiveRowAttributor {
         self.display_rules = rules;
     }
 
-    /// Re-cluster at most `units` per live pass (at least one). The final
-    /// pass at Stop still takes the full window.
+    /// Re-cluster at most `units` per live pass (at least one). The pass at
+    /// Stop still takes every unit.
     pub(crate) fn set_window_cap(&mut self, units: usize) {
         self.window_cap = Some(units.clamp(1, MAX_WINDOW_UNITS));
     }
 
-    /// Whether the last pass re-clustered every unit of the meeting. When it
-    /// did not, rows before its window kept what they showed, and the whole-
-    /// meeting pass after Stop still has something to add.
+    /// Whether the last pass re-clustered every unit of the meeting. A live
+    /// pass on a long meeting does not: rows before its window keep what they
+    /// showed. The pass at Stop always does.
+    #[cfg(test)]
     pub(crate) fn last_pass_covered_all(&self) -> bool {
         self.last_window_first == 0
     }
@@ -472,12 +482,14 @@ impl LiveRowAttributor {
                 negatives: &[],
             }
         };
-        let cap = if final_pass {
-            MAX_WINDOW_UNITS
+        // A live pass re-clusters its newest units. The pass at Stop takes every unit: the
+        // meeting is over, and a long one is decided in windows that together cover it
+        // (LUM-0328; see `row_attribution::long_meeting`).
+        let first = if final_pass {
+            0
         } else {
-            self.window_cap.unwrap_or(MAX_WINDOW_UNITS)
+            self.window_start(library, self.window_cap.unwrap_or(MAX_WINDOW_UNITS))
         };
-        let first = self.window_start(library, cap);
         self.last_window_first = first;
         // A corrected row's audio still says whose voice it is, so it takes
         // part like any other; only the display of a corrected row is fixed.
@@ -554,27 +566,7 @@ impl LiveRowAttributor {
                 .max(live_min_turn_agreements.unwrap_or(0)),
             ..self.opts
         };
-        // Rows under a reader's decision: a correction, or a line showing a speaker the reader
-        // named. The pass takes them as ordinary rows (see above); the small-group join at Stop
-        // leaves their groups where they are (LUM-0324).
-        let reader_rows: Vec<bool> = {
-            let mut marked = vec![false; self.units.len()];
-            for row in &self.rows {
-                let reader_named = row
-                    .display
-                    .displayed
-                    .as_ref()
-                    .is_some_and(|id| self.manual_ids.contains_key(id));
-                if row.locked.is_some() || reader_named {
-                    for &(unit, _) in &row.units {
-                        if let Some(slot) = marked.get_mut(unit) {
-                            *slot = true;
-                        }
-                    }
-                }
-            }
-            marked.split_off(first)
-        };
+        let reader_rows = self.reader_decisions().split_off(first);
         let mut windowed = row_attribution::attribute_observations(
             &attribution_rows,
             &observations,
@@ -633,6 +625,38 @@ impl LiveRowAttributor {
         nobody.iter().zip(other).map(|(n, o)| *n && !o).collect()
     }
 
+    /// For every unit, whose decision it sits under when a reader made one: the speaker a
+    /// correction gave its row (empty for "nobody"), or the speaker the reader named that its
+    /// row shows. The pass takes such rows as ordinary rows; the small-group join at Stop
+    /// leaves their groups where they are (LUM-0324), and a long meeting never joins two
+    /// speakers under different decisions (LUM-0328). A unit two rows share keeps a decision
+    /// that names a speaker over one that names nobody, and the earlier row's over the later.
+    fn reader_decisions(&self) -> Vec<row_attribution::ReaderRow> {
+        let mut marked: Vec<row_attribution::ReaderRow> = vec![None; self.units.len()];
+        for row in &self.rows {
+            let decision = match &row.locked {
+                Some(speaker) => Some(speaker.clone().unwrap_or_default()),
+                None => row
+                    .display
+                    .displayed
+                    .as_ref()
+                    .filter(|id| self.manual_ids.contains_key(*id))
+                    .cloned(),
+            };
+            let Some(decision) = decision else {
+                continue;
+            };
+            for &(unit, _) in &row.units {
+                if let Some(slot) = marked.get_mut(unit) {
+                    if slot.as_deref().is_none_or(str::is_empty) {
+                        *slot = Some(decision.clone());
+                    }
+                }
+            }
+        }
+        marked
+    }
+
     fn settle(
         &mut self,
         now_ms: i64,
@@ -666,7 +690,7 @@ impl LiveRowAttributor {
             .zip(&in_window)
             .map(|(row, inside)| inside.then(|| dominant_cluster(row, verdicts)).flatten())
             .collect();
-        let pass_rows: Vec<PassRow> = self
+        let mut pass_rows: Vec<PassRow> = self
             .rows
             .iter()
             .zip(&row_cluster)
@@ -705,6 +729,102 @@ impl LiveRowAttributor {
         for (id, profile) in &self.manual_ids {
             if let Some(profile) = profile {
                 known_profiles.insert(id.clone(), profile.clone());
+            }
+        }
+        // At Stop a speaker the reader named is not folded into an unnamed one. The pass at
+        // Stop is what brings the two halves of a split person together, and a reader has
+        // often named one of them by then: by line time alone the unnamed half can take the
+        // group, and the named speaker's later lines with it.
+        //
+        // Who the reader named is read from what the reader did. A rename or a merge fixes the
+        // lines the speaker has at that moment, and those lines say whose voice the name is
+        // (they are the ones that vote, see `Row::lock_votes`). The group that holds most of
+        // their time ([`row_attribution::TIE_SHARE`] of it) is the named speaker's own. The
+        // mapping is tried first without creating anything, and where it hands that group to
+        // an unnamed speaker, the named speaker's lines in it keep it.
+        //
+        // That help is only for a name the mapping would otherwise leave with nothing better.
+        // The fixed lines can be few, and Stop can hear one of them as somebody else's: when
+        // the mapping already leaves the name another group, one that holds some of the fixed
+        // lines, or that shows more of the name, in line time, than the name's own group does
+        // outside its fixed lines, the name is where it belongs and nothing is weighted. The
+        // fixed lines are left out of that comparison because they are what made the group the
+        // name's: counted again, a line fixed by mistake would outweigh what a quiet person
+        // says themselves.
+        //
+        // Nothing else is touched. Lines that only show the name weigh as any others, and so
+        // do lines the reader moved to the name one by one (a split). A named speaker with no
+        // line fixed by a rename or a merge goes by line time, as before (LUM-0328).
+        if final_pass && !self.manual_ids.is_empty() {
+            let mut fixed: HashMap<&str, (f64, HashMap<usize, f64>)> = HashMap::new();
+            for ((row, cluster), _) in self
+                .rows
+                .iter()
+                .zip(&row_cluster)
+                .zip(&in_window)
+                .filter(|(_, inside)| **inside)
+            {
+                let Some((id, _)) = row
+                    .locked
+                    .as_ref()
+                    .filter(|_| row.lock_votes)
+                    .and_then(|speaker| speaker.as_ref())
+                    .and_then(|id| self.manual_ids.get_key_value(id))
+                else {
+                    continue;
+                };
+                let line_ms = (row.end_ms - row.start_ms).max(1) as f64;
+                let (all, by_group) = fixed.entry(id.as_str()).or_default();
+                *all += line_ms;
+                if let Some(group) = cluster {
+                    *by_group.entry(*group).or_default() += line_ms;
+                }
+            }
+            let mut dry = 0usize;
+            let trial = map_clusters(
+                &pass_rows,
+                &cluster_profiles,
+                &known_profiles,
+                &recall,
+                &spare,
+                || {
+                    dry += 1;
+                    format!("untaken-{dry}")
+                },
+            );
+            let kept: std::collections::HashSet<(&str, usize)> = fixed
+                .iter()
+                .filter_map(|(&id, (all, by_group))| {
+                    let (&home, _) = by_group
+                        .iter()
+                        .find(|(_, held)| **held >= row_attribution::TIE_SHARE * all)?;
+                    let taker = trial.ids.get(home)?;
+                    if taker == id || self.manual_ids.contains_key(taker) {
+                        return None;
+                    }
+                    let shows = |group: usize| -> f64 {
+                        pass_rows
+                            .iter()
+                            .filter(|row| {
+                                row.displayed.as_deref() == Some(id) && row.cluster == Some(group)
+                            })
+                            .filter(|row| group != home || !row.locked)
+                            .map(|row| row.weight)
+                            .sum()
+                    };
+                    // The mapping gave the home to somebody else, so a group it gives the name
+                    // is never the home.
+                    let keeps_better = trial.ids.iter().enumerate().any(|(group, taken)| {
+                        taken == id && (by_group.contains_key(&group) || shows(group) > shows(home))
+                    });
+                    (!keeps_better).then_some((id, home))
+                })
+                .collect();
+            for row in &mut pass_rows {
+                let at = row.displayed.as_deref().zip(row.cluster);
+                if at.is_some_and(|at| kept.contains(&at)) {
+                    row.weight *= READER_NAMED_WEIGHT;
+                }
             }
         }
         let mapping = map_clusters(
@@ -2138,8 +2258,8 @@ mod tests {
 
     #[test]
     fn a_long_meetings_final_pass_reads_the_readers_marks_by_unit() {
-        // LUM-0324: a meeting longer than the window leaves its oldest units out even at Stop,
-        // so the marks for a reader's decisions must move to the window's own indices.
+        // LUM-0324: a meeting longer than one pass is decided in windows at Stop (LUM-0328), so
+        // the marks for a reader's decisions must reach each window at its own indices.
         let lines = MAX_WINDOW_UNITS + 20;
         let lone_start = lines as i64 * 3_500 + 5_000;
         let at_stop = |rename: bool| {
@@ -2336,8 +2456,8 @@ mod tests {
 
     #[test]
     fn a_final_pass_over_a_long_meeting_reads_each_units_own_counts() {
-        // Counts come by unit index. A meeting longer than the window leaves its oldest
-        // units out even at Stop, so the window's units must be judged by their own counts.
+        // Counts come by unit index. A meeting longer than one pass is decided in windows at
+        // Stop (LUM-0328), and each window's units must be judged by their own counts.
         let units = MAX_WINDOW_UNITS + 3;
         let last_shown = |voices: &[VoiceCounts]| {
             let mut a = two_voice_meeting(units);
@@ -2353,9 +2473,9 @@ mod tests {
 
     #[test]
     fn a_final_pass_over_a_long_meeting_shifts_the_same_speaker_readings() {
-        // LUM-0320: readings come by unit index like separations. A meeting longer than the
-        // window leaves its oldest units out even at Stop, so both must move to the window's
-        // own indices. The talker's six lines are the newest units.
+        // LUM-0320: readings come by unit index like separations. A meeting longer than one
+        // pass is decided in windows at Stop (LUM-0328), so both must move to each window's own
+        // indices. The talker's six lines are the newest units.
         let units = MAX_WINDOW_UNITS + 3;
         let mut a = LiveRowAttributor::new(Opts::default());
         a.set_display_rules(immediate_rules());
@@ -2395,6 +2515,937 @@ mod tests {
         let saved = shown(&a);
         assert!(saved[n - 6].is_some());
         assert!(saved[n - 6..].iter().all(|s| *s == saved[n - 6]));
+    }
+
+    /// Two people taking turns of four lines, `units` lines of three seconds in all, in an
+    /// attributor whose passes take `window_rows` rows at a time. `shown(i)` is the speaker
+    /// line `i` already shows, as if earlier live passes had decided it.
+    fn long_two_person_meeting(
+        units: usize,
+        window_rows: usize,
+        shown: impl Fn(usize) -> Option<String>,
+    ) -> LiveRowAttributor {
+        long_meeting_of(units, window_rows, 2, |i| i / 4 % 2, shown)
+    }
+
+    /// A meeting of `people` voices, one line every 3.5 s, line `i` spoken by `who(i)` and
+    /// already showing `shown(i)`.
+    fn long_meeting_of(
+        units: usize,
+        window_rows: usize,
+        people: usize,
+        who: impl Fn(usize) -> usize,
+        shown: impl Fn(usize) -> Option<String>,
+    ) -> LiveRowAttributor {
+        long_meeting_with(units, window_rows, people, who, shown, |_| 3_000)
+    }
+
+    /// The same, with line `i` lasting `len(i)` ms.
+    fn long_meeting_with(
+        units: usize,
+        window_rows: usize,
+        people: usize,
+        who: impl Fn(usize) -> usize,
+        shown: impl Fn(usize) -> Option<String>,
+        len: impl Fn(usize) -> i64,
+    ) -> LiveRowAttributor {
+        let mut a = LiveRowAttributor::new(Opts {
+            window_rows,
+            ..Opts::default()
+        });
+        a.set_display_rules(immediate_rules());
+        let mut state = 0x0328_u64;
+        let people: Vec<Vec<f32>> = (0..people).map(|_| embedding(&mut state, None)).collect();
+        for i in 0..units {
+            let (s, e) = (i as i64 * 3_500, i as i64 * 3_500 + len(i));
+            let u = a.push_unit(s, e);
+            a.commit_row(&format!("r{i}"), s, e, vec![(u, e - s)], e, shown(i));
+            a.observe_unit(
+                u,
+                Some(RowObservation {
+                    embedding: embedding(&mut state, Some(&people[who(i)])),
+                    voiced: 48_000,
+                }),
+            );
+        }
+        a
+    }
+
+    #[test]
+    fn the_pass_at_stop_decides_every_line_of_a_meeting_longer_than_a_window() {
+        // LUM-0328: the pass at Stop used to re-cluster only the newest window, leave older
+        // lines as they were, and report that it had not covered the meeting, which sent the
+        // meeting to a saved pass that refused it for its size. Here no line shows a speaker
+        // yet, and the meeting is three windows long.
+        let units = 120;
+        let mut a = long_two_person_meeting(units, 40, |_| None);
+        let outcome = a
+            .finish(nobody(), &[], &[], &[], &|| false, minter())
+            .expect("final pass");
+        assert!(a.last_pass_covered_all());
+        assert_eq!(outcome.changed_rows.len(), units);
+        let saved = shown(&a);
+        let (first, second) = (saved[0].clone(), saved[4].clone());
+        assert!(first.is_some() && second.is_some() && first != second);
+        for (i, speaker) in saved.iter().enumerate() {
+            let expected = if i / 4 % 2 == 0 { &first } else { &second };
+            assert_eq!(speaker, expected, "line {i}");
+        }
+    }
+
+    #[test]
+    fn a_person_shown_as_two_speakers_is_one_after_stop() {
+        // While a long meeting runs, a person who comes back after the live window has moved
+        // on can be given a second speaker, and no live pass sees both halves again. The pass
+        // at Stop does: the first person's lines show "S-early" for the first sixty lines and
+        // "S-late" after, the second person's show "S-other" throughout.
+        let units = 120;
+        let split = |i: usize| {
+            Some(
+                match (i / 4 % 2, i < 60) {
+                    (0, true) => "S-early",
+                    (0, false) => "S-late",
+                    _ => "S-other",
+                }
+                .to_string(),
+            )
+        };
+        let mut a = long_two_person_meeting(units, 40, split);
+        let outcome = a
+            .finish(nobody(), &[], &[], &[], &|| false, minter())
+            .expect("final pass");
+        let saved = shown(&a);
+        let one = saved[0].clone().expect("the first person's speaker");
+        assert!(one == "S-early" || one == "S-late");
+        for (i, speaker) in saved.iter().enumerate() {
+            let expected = if i / 4 % 2 == 0 {
+                one.as_str()
+            } else {
+                "S-other"
+            };
+            assert_eq!(speaker.as_deref(), Some(expected), "line {i}");
+        }
+        // The buffer is told one speaker absorbed the other, so it moves the speaker's lines,
+        // its name and its voice in one step.
+        let gone = if one == "S-early" {
+            "S-late"
+        } else {
+            "S-early"
+        };
+        assert_eq!(outcome.absorbed, vec![(gone.to_string(), one.clone())]);
+        assert!(outcome.minted.is_empty());
+    }
+
+    #[test]
+    fn two_people_shown_as_two_speakers_stay_two_after_stop() {
+        // The other way round: two different people the live passes kept apart, never heard in
+        // the same window, are not joined at Stop.
+        let units = 120;
+        let mut a = LiveRowAttributor::new(Opts {
+            window_rows: 40,
+            ..Opts::default()
+        });
+        a.set_display_rules(immediate_rules());
+        let mut state = 0x0328_u64;
+        let people = [
+            embedding(&mut state, None),
+            embedding(&mut state, None),
+            embedding(&mut state, None),
+        ];
+        // The first person talks for forty lines, the second for the next forty, the third
+        // for the last forty.
+        for i in 0..units {
+            let (s, e) = (i as i64 * 3_500, i as i64 * 3_500 + 3_000);
+            let u = a.push_unit(s, e);
+            let id = ["S1", "S2", "S3"][i / 40].to_string();
+            a.commit_row(&format!("r{i}"), s, e, vec![(u, e - s)], e, Some(id));
+            a.observe_unit(
+                u,
+                Some(RowObservation {
+                    embedding: embedding(&mut state, Some(&people[i / 40])),
+                    voiced: 48_000,
+                }),
+            );
+        }
+        let outcome = a
+            .finish(nobody(), &[], &[], &[], &|| false, minter())
+            .expect("final pass");
+        assert!(outcome.absorbed.is_empty());
+        assert!(outcome.changed_rows.is_empty());
+        for (i, speaker) in shown(&a).iter().enumerate() {
+            assert_eq!(
+                speaker.as_deref(),
+                Some(["S1", "S2", "S3"][i / 40]),
+                "line {i}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_pass_at_stop_decides_a_meeting_too_long_for_one_pass() {
+        // 760 lines at the shipped window: more than one pass admits, so the pass at Stop
+        // decides them in two windows. Before LUM-0328 it re-clustered the newest 700 and left
+        // the first sixty lines as they were.
+        let units = 760;
+        assert!(row_attribution::admit_attribution(units, nobody()).is_err());
+        let mut a = long_two_person_meeting(units, MAX_WINDOW_UNITS, |_| None);
+        a.finish(nobody(), &[], &[], &[], &|| false, minter())
+            .expect("final pass");
+        assert!(a.last_pass_covered_all());
+        let saved = shown(&a);
+        let (first, second) = (saved[0].clone(), saved[4].clone());
+        assert!(first.is_some() && second.is_some() && first != second);
+        for (i, speaker) in saved.iter().enumerate() {
+            let expected = if i / 4 % 2 == 0 { &first } else { &second };
+            assert_eq!(speaker, expected, "line {i}");
+        }
+    }
+
+    /// The first person's lines show "S-early" before line `from` and "S-late" after it; the
+    /// second person's show "S-other" throughout.
+    fn shown_as_two(from: usize) -> impl Fn(usize) -> Option<String> {
+        move |i| {
+            Some(
+                match (i / 4 % 2, i < from) {
+                    (0, true) => "S-early",
+                    (0, false) => "S-late",
+                    _ => "S-other",
+                }
+                .to_string(),
+            )
+        }
+    }
+
+    /// The reader renamed `id` when it had `lines`: the app fixes those lines under the name,
+    /// and they say whose voice the name is (`sync_corrections`). The caller still has to tell
+    /// the attributor which speakers are named.
+    fn renamed(a: &mut LiveRowAttributor, id: &str, lines: impl IntoIterator<Item = usize>) {
+        for i in lines {
+            assert!(a.lock_row(&format!("r{i}"), Some(id.to_string()), true));
+        }
+    }
+
+    fn named(a: &mut LiveRowAttributor, ids: &[&str]) {
+        a.set_manual_ids(ids.iter().map(|id| ((*id).to_string(), None)).collect());
+    }
+
+    fn stop(a: &mut LiveRowAttributor) -> PassOutcome {
+        a.finish(nobody(), &[], &[], &[], &|| false, minter())
+            .expect("final pass")
+    }
+
+    #[test]
+    fn a_speaker_the_reader_named_stays_when_stop_joins_a_person_shown_as_two() {
+        // "S-early" holds two thirds of the first person's lines, and the reader renamed
+        // "S-late" when it had its first four lines. At Stop the two are one person. By line
+        // time alone "S-early" would take the group, and the named speaker's later lines with
+        // it; the speaker the reader named stays.
+        let mut a = long_two_person_meeting(120, 40, shown_as_two(80));
+        renamed(&mut a, "S-late", 80..84);
+        named(&mut a, &["S-late"]);
+        let outcome = stop(&mut a);
+        for (i, speaker) in shown(&a).iter().enumerate() {
+            let expected = if i / 4 % 2 == 0 { "S-late" } else { "S-other" };
+            assert_eq!(speaker.as_deref(), Some(expected), "line {i}");
+        }
+        assert_eq!(
+            outcome.absorbed,
+            vec![("S-early".to_string(), "S-late".to_string())]
+        );
+
+        // Unnamed, the speaker holding more of the lines stays. Line 112 is the first person's.
+        let mut a = long_two_person_meeting(120, 40, shown_as_two(80));
+        stop(&mut a);
+        assert_eq!(shown(&a)[112].as_deref(), Some("S-early"));
+
+        // Named with no line fixed under the name (the reader linked a voice to the speaker,
+        // say): nothing says which lines the reader meant, so line time decides.
+        let mut a = long_two_person_meeting(120, 40, shown_as_two(80));
+        named(&mut a, &["S-late"]);
+        stop(&mut a);
+        assert_eq!(shown(&a)[112].as_deref(), Some("S-early"));
+
+        // Both renamed: neither name outranks the other. Each keeps the lines the reader
+        // fixed, and line time decides the rest.
+        let mut a = long_two_person_meeting(120, 40, shown_as_two(80));
+        renamed(&mut a, "S-early", 0..4);
+        renamed(&mut a, "S-late", 80..84);
+        named(&mut a, &["S-late", "S-early"]);
+        stop(&mut a);
+        let saved = shown(&a);
+        assert_eq!(saved[0].as_deref(), Some("S-early"));
+        assert_eq!(saved[80].as_deref(), Some("S-late"));
+        assert_eq!(saved[112].as_deref(), Some("S-early"));
+    }
+
+    #[test]
+    fn a_speaker_the_reader_renamed_keeps_its_later_lines_at_stop() {
+        // A rename fixes the lines the speaker has at that moment, and no pass moves those.
+        // The speaker's later lines are ordinary lines. At Stop they stay under the name too,
+        // however many lines the name had when the reader gave it.
+        for fixed in [1usize, 4, 8, 20] {
+            let mut a = long_two_person_meeting(120, 40, shown_as_two(80));
+            renamed(
+                &mut a,
+                "S-late",
+                (80..120).filter(|i| i / 4 % 2 == 0).take(fixed),
+            );
+            named(&mut a, &["S-late"]);
+            stop(&mut a);
+            for (i, speaker) in shown(&a).iter().enumerate() {
+                let expected = if i / 4 % 2 == 0 { "S-late" } else { "S-other" };
+                assert_eq!(
+                    speaker.as_deref(),
+                    Some(expected),
+                    "line {i}, {fixed} fixed"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_stray_line_under_the_named_speaker_does_not_cost_it_its_group() {
+        // The same halves, and some lines of the other person also show "S-late" (the live
+        // view got them wrong). `own` of the first person's lines were under the name when the
+        // reader gave it. When the stray lines came later (not fixed), the fixed lines all sit
+        // in the first person's group: the name keeps that group and the strays go with the
+        // other person's. When a stray line was already there at the rename it is fixed too,
+        // and what counts is where most of the fixed time sits. Four fifths is most: four
+        // lines of five and five of six are, three of four and nineteen of twenty-four are
+        // not, and then line time decides as if nobody were named.
+        for (own, strays, strays_fixed, keeps) in [
+            (4usize, 1usize, false, true),
+            (4, 2, false, true),
+            (4, 4, false, true),
+            (20, 2, false, true),
+            (5, 1, true, true),
+            (4, 1, true, true),
+            (3, 1, true, false),
+            (19, 5, true, false),
+        ] {
+            let case = format!("{own} fixed, {strays} stray, strays fixed {strays_fixed}");
+            let halves = shown_as_two(80);
+            // The other person's first `strays` lines from line 100 on.
+            let stray: Vec<usize> = (100..120).filter(|i| i / 4 % 2 == 1).take(strays).collect();
+            let under_name = stray.clone();
+            let mut a = long_two_person_meeting(120, 40, move |i| {
+                if under_name.contains(&i) {
+                    Some("S-late".to_string())
+                } else {
+                    halves(i)
+                }
+            });
+            renamed(
+                &mut a,
+                "S-late",
+                (80..120).filter(|i| i / 4 % 2 == 0).take(own),
+            );
+            if strays_fixed {
+                renamed(&mut a, "S-late", stray.iter().copied());
+            }
+            named(&mut a, &["S-late"]);
+            stop(&mut a);
+            let saved = shown(&a);
+            for (i, speaker) in saved.iter().enumerate() {
+                let reader_fixed = strays_fixed && stray.contains(&i)
+                    || i / 4 % 2 == 0
+                        && (80..120)
+                            .filter(|i| i / 4 % 2 == 0)
+                            .take(own)
+                            .any(|f| f == i);
+                let expected = match (i / 4 % 2 == 0, reader_fixed, keeps) {
+                    (_, true, _) | (true, _, true) => "S-late",
+                    (true, _, false) => "S-early",
+                    (false, ..) => "S-other",
+                };
+                assert_eq!(speaker.as_deref(), Some(expected), "line {i}, {case}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_named_speakers_group_is_judged_by_line_time_not_by_lines() {
+        // The reader renamed "S-late" when it had one line of the first person's (3 s) and two
+        // short stray lines of the other person's (0.3 s each). By time most of what the reader
+        // fixed is the first person's, so the name keeps that person's group.
+        let halves = shown_as_two(80);
+        let mut a = long_meeting_with(
+            120,
+            40,
+            2,
+            |i| i / 4 % 2,
+            move |i| {
+                if i == 100 || i == 101 {
+                    Some("S-late".to_string())
+                } else {
+                    halves(i)
+                }
+            },
+            |i| if i == 100 || i == 101 { 300 } else { 3_000 },
+        );
+        renamed(&mut a, "S-late", [80, 100, 101]);
+        named(&mut a, &["S-late"]);
+        stop(&mut a);
+        assert_eq!(shown(&a)[0].as_deref(), Some("S-late"));
+        assert_eq!(shown(&a)[112].as_deref(), Some("S-late"));
+    }
+
+    #[test]
+    fn a_fixed_line_stop_hears_as_somebody_elses_does_not_move_the_name() {
+        // Alice says the even turns and shows "S-alice", Bob the odd turns and shows "S-bob",
+        // which the reader named. The only line fixed under "S-bob" is one of Alice's (a merge
+        // of a wrong fragment, or a rename made at the speaker's first line, which the live
+        // view had given to the wrong person). The name already keeps Bob's group, which holds
+        // far more of the lines showing it, so nothing is weighted: Alice's lines stay Alice's
+        // and Bob's stay Bob's. The fixed line stays where the reader put it.
+        let label = |i: usize| Some(if i / 4 % 2 == 1 { "S-bob" } else { "S-alice" }.to_string());
+        for (window, fixed) in [
+            (700usize, vec![40usize]),
+            (40, vec![40]),
+            (700, vec![40, 41]),
+            (700, vec![40, 41, 42, 43]),
+            // One of Bob's own lines and four of Alice's: Bob's group holds a fixed line.
+            (700, vec![4, 40, 41, 42, 43]),
+        ] {
+            let mut a = long_two_person_meeting(120, window, label);
+            renamed(&mut a, "S-bob", fixed.iter().copied());
+            named(&mut a, &["S-bob"]);
+            let outcome = stop(&mut a);
+            for (i, speaker) in shown(&a).iter().enumerate() {
+                let expected = if i / 4 % 2 == 1 || fixed.contains(&i) {
+                    "S-bob"
+                } else {
+                    "S-alice"
+                };
+                assert_eq!(
+                    speaker.as_deref(),
+                    Some(expected),
+                    "line {i}, window {window}, fixed {fixed:?}"
+                );
+            }
+            assert!(outcome.absorbed.is_empty() && outcome.minted.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_rename_made_over_stray_lines_does_not_take_the_other_persons_speech() {
+        // Bob says four lines. When the reader renamed "S-bob" it already showed on sixteen
+        // or twenty of Alice's lines too, so those are fixed with Bob's own. Most of what was
+        // fixed is Alice's, but the name keeps Bob's group, which holds fixed lines of its own:
+        // Alice's other lines stay Alice's.
+        for strays in [16usize, 20] {
+            let mut a = bob_and_alice(|i| (20..20 + strays).contains(&i));
+            renamed(&mut a, "S-bob", (4..8).chain(20..20 + strays));
+            named(&mut a, &["S-bob"]);
+            let outcome = stop(&mut a);
+            for (i, speaker) in shown(&a).iter().enumerate() {
+                let expected = if (4..8).contains(&i) || (20..20 + strays).contains(&i) {
+                    "S-bob"
+                } else {
+                    "S-alice"
+                };
+                assert_eq!(
+                    speaker.as_deref(),
+                    Some(expected),
+                    "line {i}, {strays} stray"
+                );
+            }
+            assert!(outcome.absorbed.is_empty() && outcome.minted.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_small_group_the_name_would_win_anyway_does_not_cost_it_its_person() {
+        // One person shown as "S-early" then "S-late", renamed on its first four lines, and a
+        // third person whose four late lines also show "S-late". By line time the name would
+        // win that third person's small group and lose its own. That group holds none of the
+        // fixed lines and far less of the name than its own person's group, so it is not
+        // "something better": the name keeps its person, and the third person gets a speaker
+        // of their own.
+        let third = |i: usize| (116..120).contains(&i);
+        let halves = shown_as_two(80);
+        let mut a = long_meeting_of(
+            120,
+            40,
+            3,
+            |i| if third(i) { 2 } else { i / 4 % 2 },
+            |i| {
+                if third(i) {
+                    Some("S-late".to_string())
+                } else {
+                    halves(i)
+                }
+            },
+        );
+        renamed(&mut a, "S-late", 80..84);
+        named(&mut a, &["S-late"]);
+        let outcome = stop(&mut a);
+        let saved = shown(&a);
+        assert_eq!(outcome.minted.len(), 1);
+        for (i, speaker) in saved.iter().enumerate() {
+            let expected = match (third(i), i / 4 % 2) {
+                (true, _) => outcome.minted[0].as_str(),
+                (false, 0) => "S-late",
+                _ => "S-other",
+            };
+            assert_eq!(speaker.as_deref(), Some(expected), "line {i}");
+        }
+    }
+
+    #[test]
+    fn fixed_lines_that_are_somebody_elses_do_not_outweigh_a_quiet_named_speaker() {
+        // Alice says every line but Bob's and shows "S-alice". Bob's few lines came after the
+        // rename, show "S-bob" and are not fixed. The lines fixed under "S-bob" are Alice's (a
+        // rename made when the speaker held only those). However little Bob says beside them,
+        // in lines or in time, the name keeps Bob's group and Alice's speech stays hers.
+        for (bobs, bob_ms, strays) in [
+            (1usize, 3_000i64, 1usize),
+            (1, 3_000, 2),
+            (3, 3_000, 4),
+            (4, 3_000, 4),
+            (4, 1_000, 2),
+            (2, 1_000, 1),
+        ] {
+            let is_bob = |i: usize| (8..8 + bobs).contains(&i);
+            let is_stray = |i: usize| (40..40 + strays).contains(&i);
+            let mut a = long_meeting_with(
+                120,
+                700,
+                2,
+                |i| usize::from(is_bob(i)),
+                |i| {
+                    let label = if is_bob(i) || is_stray(i) {
+                        "S-bob"
+                    } else {
+                        "S-alice"
+                    };
+                    Some(label.to_string())
+                },
+                |i| if is_bob(i) { bob_ms } else { 3_000 },
+            );
+            renamed(&mut a, "S-bob", 40..40 + strays);
+            named(&mut a, &["S-bob"]);
+            let outcome = stop(&mut a);
+            for (i, speaker) in shown(&a).iter().enumerate() {
+                let expected = if is_bob(i) || is_stray(i) {
+                    "S-bob"
+                } else {
+                    "S-alice"
+                };
+                assert_eq!(
+                    speaker.as_deref(),
+                    Some(expected),
+                    "line {i}: {bobs} of Bob's at {bob_ms} ms, {strays} fixed"
+                );
+            }
+            assert!(outcome.absorbed.is_empty() && outcome.minted.is_empty());
+        }
+    }
+
+    #[test]
+    fn another_group_is_better_for_a_name_only_by_more_line_time_than_its_home_shows_unfixed() {
+        // One person shown as "S-early" then "S-late", renamed on the first four lines that
+        // showed it; four more of their lines show the name afterwards (12 s, not fixed). A
+        // third person's last lines also show "S-late", and by line time the mapping would
+        // hand the name to that small group and its person to "S-early". The small group is
+        // something better for the name only when it shows more of it, in time, than the
+        // name's own group does outside the fixed lines. Sixteen short lines (4.8 s) are not,
+        // and neither is an exact tie (four lines, 12 s): the name keeps its person, and the
+        // third person gets a speaker of their own.
+        for (thirds, third_ms) in [(16usize, 300i64), (4, 3_000)] {
+            let third = |i: usize| (92..92 + thirds).contains(&i);
+            let halves = shown_as_two(80);
+            let mut a = long_meeting_with(
+                92 + thirds,
+                40,
+                3,
+                |i| if third(i) { 2 } else { i / 4 % 2 },
+                |i| {
+                    if third(i) {
+                        Some("S-late".to_string())
+                    } else {
+                        halves(i)
+                    }
+                },
+                |i| if third(i) { third_ms } else { 3_000 },
+            );
+            renamed(&mut a, "S-late", 80..84);
+            named(&mut a, &["S-late"]);
+            let outcome = stop(&mut a);
+            let saved = shown(&a);
+            assert_eq!(outcome.minted.len(), 1, "{thirds} lines of {third_ms} ms");
+            for (i, speaker) in saved.iter().enumerate() {
+                let expected = match (third(i), i / 4 % 2) {
+                    (true, _) => outcome.minted[0].as_str(),
+                    (false, 0) => "S-late",
+                    _ => "S-other",
+                };
+                assert_eq!(
+                    speaker.as_deref(),
+                    Some(expected),
+                    "line {i}: {thirds} lines of {third_ms} ms"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_group_holding_lines_the_reader_fixed_is_something_better_however_little_it_shows() {
+        // Bob says four lines. The rename of "S-bob" fixed those and seventeen of Alice's that
+        // showed it then, and six more of Alice's lines came to show it afterwards. Most of
+        // what was fixed is Alice's, and outside the fixed lines her group shows more of the
+        // name than Bob's group shows at all. Bob's group still holds lines the reader fixed,
+        // so the name is left where the mapping puts it, with Bob: Alice's speech stays hers.
+        let fixed_strays = 20..37;
+        let later_strays = 44..50;
+        let mut a = bob_and_alice(|i| fixed_strays.contains(&i) || later_strays.contains(&i));
+        renamed(&mut a, "S-bob", (4..8).chain(fixed_strays.clone()));
+        named(&mut a, &["S-bob"]);
+        let outcome = stop(&mut a);
+        for (i, speaker) in shown(&a).iter().enumerate() {
+            let expected = if (4..8).contains(&i) || fixed_strays.contains(&i) {
+                "S-bob"
+            } else {
+                "S-alice"
+            };
+            assert_eq!(speaker.as_deref(), Some(expected), "line {i}");
+        }
+        assert!(outcome.absorbed.is_empty() && outcome.minted.is_empty());
+    }
+
+    /// People 0 and 1 talk, then people 2 and 3 for longer than a window, then 0 and 1 again.
+    fn away_and_back(i: usize) -> usize {
+        match i {
+            0..=39 | 120.. => i / 4 % 2,
+            _ => 2 + i / 4 % 2,
+        }
+    }
+
+    #[test]
+    fn a_named_speaker_heard_in_two_stretches_is_one_speaker_at_stop() {
+        // Every line already shows its own speaker. Person 0's two stretches are one speaker
+        // at Stop whether nobody named them, the reader named them, or the reader confirmed
+        // one line in each stretch: a name on a speaker is one decision however often the
+        // speaker was heard, so it must not split them where an unnamed speaker is joined.
+        let who = away_and_back;
+        for case in ["unnamed", "named", "confirmed"] {
+            let mut a = long_meeting_of(160, 40, 4, who, |i| Some(format!("S-{}", who(i))));
+            match case {
+                "named" => named(&mut a, &["S-0"]),
+                "confirmed" => renamed(&mut a, "S-0", [0, 120]),
+                _ => {}
+            }
+            let outcome = stop(&mut a);
+            assert!(outcome.minted.is_empty(), "{case}");
+            for (i, speaker) in shown(&a).iter().enumerate() {
+                let expected = format!("S-{}", who(i));
+                assert_eq!(
+                    speaker.as_deref(),
+                    Some(expected.as_str()),
+                    "line {i}, {case}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn one_line_under_another_name_does_not_split_a_named_speaker() {
+        // The same meeting with two speakers named, and one line of person 0 showing the other
+        // name, as the live view often has it. Person 0's stretch is still under their own
+        // name, which holds nearly all of it, so the two stretches are joined and the stray
+        // line comes back to them.
+        let who = away_and_back;
+        for stray in [0usize, 120] {
+            let mut a = long_meeting_of(160, 40, 4, who, |i| {
+                Some(if i == stray {
+                    "S-1".to_string()
+                } else {
+                    format!("S-{}", who(i))
+                })
+            });
+            named(&mut a, &["S-0", "S-1"]);
+            let outcome = stop(&mut a);
+            assert!(outcome.minted.is_empty(), "stray line {stray}");
+            for (i, speaker) in shown(&a).iter().enumerate() {
+                let expected = format!("S-{}", who(i));
+                assert_eq!(
+                    speaker.as_deref(),
+                    Some(expected.as_str()),
+                    "line {i}, stray line {stray}"
+                );
+            }
+        }
+
+        // The reader moved one line of person 0's second stretch to "S-1". That line stays
+        // where the reader put it, and the rest of the stretch is still person 0's.
+        let mut a = long_meeting_of(160, 40, 4, who, |i| Some(format!("S-{}", who(i))));
+        named(&mut a, &["S-0"]);
+        assert!(a.lock_row("r120", Some("S-1".to_string()), false));
+        let outcome = stop(&mut a);
+        assert!(outcome.minted.is_empty());
+        for (i, speaker) in shown(&a).iter().enumerate() {
+            let expected = if i == 120 {
+                "S-1".to_string()
+            } else {
+                format!("S-{}", who(i))
+            };
+            assert_eq!(speaker.as_deref(), Some(expected.as_str()), "line {i}");
+        }
+    }
+
+    #[test]
+    fn two_speakers_the_reader_named_differently_are_not_joined_across_a_long_meeting() {
+        // The same meeting, but person 0 shows "S-0" in the first stretch and "S-0b" in the
+        // second. Unnamed, Stop makes them one speaker. When the reader has named both, they
+        // are two decisions of the reader's, and Stop leaves them as the reader has them.
+        let who = away_and_back;
+        let own = |i: usize| match (who(i), i >= 120) {
+            (0, true) => "S-0b".to_string(),
+            (person, _) => format!("S-{person}"),
+        };
+        let mut a = long_meeting_of(160, 40, 4, who, |i| Some(own(i)));
+        let outcome = stop(&mut a);
+        assert_eq!(outcome.absorbed.len(), 1);
+        assert_eq!(shown(&a)[0], shown(&a)[120]);
+
+        let mut a = long_meeting_of(160, 40, 4, who, |i| Some(own(i)));
+        named(&mut a, &["S-0", "S-0b"]);
+        let outcome = stop(&mut a);
+        assert!(outcome.absorbed.is_empty() && outcome.minted.is_empty());
+        for (i, speaker) in shown(&a).iter().enumerate() {
+            assert_eq!(speaker.as_deref(), Some(own(i).as_str()), "line {i}");
+        }
+    }
+
+    /// A short meeting, one pass: Bob says lines 4 to 7 and Alice the other 56. Line `i` shows
+    /// "S-bob" when it is Bob's or `under_bob(i)`, and "S-alice" otherwise.
+    fn bob_and_alice(under_bob: impl Fn(usize) -> bool) -> LiveRowAttributor {
+        let bob = |i: usize| (4..8).contains(&i);
+        long_meeting_of(
+            60,
+            700,
+            2,
+            |i| usize::from(bob(i)),
+            |i| {
+                Some(
+                    if bob(i) || under_bob(i) {
+                        "S-bob"
+                    } else {
+                        "S-alice"
+                    }
+                    .to_string(),
+                )
+            },
+        )
+    }
+
+    #[test]
+    fn stray_lines_under_a_named_speaker_do_not_take_another_persons_speech() {
+        // The reader named "S-bob". Some of Alice's lines also show "S-bob" (the live view got
+        // them wrong): six, then sixteen, then twenty, which is more than Bob ever said. However
+        // many they are, they are not lines the reader fixed under the name, so they weigh as
+        // any others and Alice's lines stay Alice's. That holds whether Bob's own lines were
+        // fixed by a rename or the name came with no line fixed.
+        for strays in [6usize, 16, 20] {
+            for fixed in [false, true] {
+                let mut a = bob_and_alice(|i| (20..20 + strays).contains(&i));
+                if fixed {
+                    renamed(&mut a, "S-bob", 4..8);
+                }
+                named(&mut a, &["S-bob"]);
+                let outcome = stop(&mut a);
+                for (i, speaker) in shown(&a).iter().enumerate() {
+                    let expected = if (4..8).contains(&i) {
+                        "S-bob"
+                    } else {
+                        "S-alice"
+                    };
+                    assert_eq!(
+                        speaker.as_deref(),
+                        Some(expected),
+                        "line {i}, {strays} stray, fixed {fixed}"
+                    );
+                }
+                assert!(outcome.absorbed.is_empty() && outcome.minted.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn lines_the_reader_moved_to_a_name_do_not_carry_the_rest_of_that_voice() {
+        // The reader moved sixteen of Alice's lines to "S-bob" one by one (a split: such lines
+        // do not say whose voice the name is), and one more of her lines shows "S-bob". The
+        // moved lines stay where the reader put them; Alice's other lines stay Alice's, and
+        // Bob keeps his own.
+        let mut a = bob_and_alice(|i| i == 36);
+        for i in 20..36 {
+            assert!(a.lock_row(&format!("r{i}"), Some("S-bob".to_string()), false));
+        }
+        named(&mut a, &["S-bob"]);
+        let outcome = stop(&mut a);
+        for (i, speaker) in shown(&a).iter().enumerate() {
+            let expected = if (4..8).contains(&i) || (20..36).contains(&i) {
+                "S-bob"
+            } else {
+                "S-alice"
+            };
+            assert_eq!(speaker.as_deref(), Some(expected), "line {i}");
+        }
+        assert!(outcome.minted.is_empty());
+
+        // The same when the name has no lines of its own: the reader made a speaker "S-carol"
+        // by moving sixteen of Alice's lines to it, and one more of her lines shows it. Lines
+        // moved one by one are not lines a rename fixed, so "S-carol" has no group to keep and
+        // Alice's other lines stay Alice's.
+        let bob = |i: usize| (4..8).contains(&i);
+        let mut a = long_meeting_of(
+            60,
+            700,
+            2,
+            |i| usize::from(bob(i)),
+            |i| {
+                Some(
+                    match i {
+                        _ if bob(i) => "S-bob",
+                        36 => "S-carol",
+                        _ => "S-alice",
+                    }
+                    .to_string(),
+                )
+            },
+        );
+        for i in 20..36 {
+            assert!(a.lock_row(&format!("r{i}"), Some("S-carol".to_string()), false));
+        }
+        named(&mut a, &["S-carol"]);
+        stop(&mut a);
+        for (i, speaker) in shown(&a).iter().enumerate() {
+            let expected = match i {
+                _ if bob(i) => "S-bob",
+                20..=35 => "S-carol",
+                _ => "S-alice",
+            };
+            assert_eq!(speaker.as_deref(), Some(expected), "line {i}");
+        }
+    }
+
+    #[test]
+    fn a_renamed_speaker_takes_its_person_back_from_a_second_speaker() {
+        // Turns of four lines. The reader renamed "S-bob" on Bob's first turn; Bob's later
+        // lines came back as "S-bob2", and two to six of Alice's turns show "S-bob". The lines
+        // the reader fixed are Bob's, so the name is Bob's: at Stop all of Bob's lines show it,
+        // "S-bob2" is gone, and Alice's lines are Alice's, however many showed the name.
+        for stray_turns in [2usize, 4, 6] {
+            let stray = move |i: usize| (40..40 + 8 * stray_turns).contains(&i) && i / 4 % 2 == 0;
+            let mut a = long_two_person_meeting(120, 700, move |i| {
+                Some(
+                    match (i / 4 % 2, i < 8) {
+                        (1, true) => "S-bob",
+                        (1, false) => "S-bob2",
+                        _ if stray(i) => "S-bob",
+                        _ => "S-alice",
+                    }
+                    .to_string(),
+                )
+            });
+            renamed(&mut a, "S-bob", 4..8);
+            named(&mut a, &["S-bob"]);
+            let outcome = stop(&mut a);
+            for (i, speaker) in shown(&a).iter().enumerate() {
+                let expected = if i / 4 % 2 == 1 { "S-bob" } else { "S-alice" };
+                assert_eq!(
+                    speaker.as_deref(),
+                    Some(expected),
+                    "line {i}, {stray_turns} stray turns"
+                );
+            }
+            assert_eq!(
+                outcome.absorbed,
+                vec![("S-bob2".to_string(), "S-bob".to_string())]
+            );
+        }
+    }
+
+    #[test]
+    fn a_live_pass_gives_a_named_speaker_no_extra_weight() {
+        // The halves of one person again, "S-late" renamed by the reader. Only the pass at
+        // Stop lets the named speaker keep the group; while the meeting runs the mapping goes
+        // by line time, as it always has, and the lines the reader fixed stay. A line on
+        // screen changes speaker once enough passes in a row agree.
+        let mut a = long_two_person_meeting(120, 40, shown_as_two(80));
+        renamed(&mut a, "S-late", 80..84);
+        named(&mut a, &["S-late"]);
+        let mut mint = minter();
+        for _ in 0..4 {
+            a.pass(i64::MAX / 8, nobody(), &[], &[], &[], &|| false, &mut mint)
+                .expect("live pass");
+        }
+        let live = shown(&a);
+        assert_eq!(live[80].as_deref(), Some("S-late"));
+        assert_eq!(live[112].as_deref(), Some("S-early"));
+    }
+
+    #[test]
+    fn a_unit_two_rows_share_keeps_the_decision_that_names_a_speaker() {
+        // Three units. The first row covers units 0 and 1 and the reader marked it as nobody;
+        // the second covers units 1 and 2 and shows a speaker the reader named; the third
+        // covers unit 2 and shows another named speaker.
+        let mut a = LiveRowAttributor::new(Opts::default());
+        let units: Vec<usize> = (0..3)
+            .map(|i| a.push_unit(i * 3_000, i * 3_000 + 3_000))
+            .collect();
+        a.commit_row(
+            "first",
+            0,
+            6_000,
+            vec![(units[0], 3_000), (units[1], 3_000)],
+            6_000,
+            None,
+        );
+        a.commit_row(
+            "second",
+            3_000,
+            9_000,
+            vec![(units[1], 3_000), (units[2], 3_000)],
+            9_000,
+            Some("S-a".to_string()),
+        );
+        a.commit_row(
+            "third",
+            6_000,
+            9_000,
+            vec![(units[2], 3_000)],
+            9_000,
+            Some("S-b".to_string()),
+        );
+        assert!(a.lock_row("first", None, false));
+        named(&mut a, &["S-a", "S-b"]);
+        assert_eq!(
+            a.reader_decisions(),
+            vec![
+                Some(String::new()),
+                Some("S-a".to_string()),
+                Some("S-a".to_string())
+            ]
+        );
+        // Unnamed speakers and uncorrected rows are under no decision.
+        named(&mut a, &[]);
+        assert!(a.unlock_row("first", None));
+        assert_eq!(a.reader_decisions(), vec![None, None, None]);
+    }
+
+    #[test]
+    fn a_pass_at_stop_that_is_stopped_changes_no_line() {
+        // On a long meeting the pass at Stop is several passes. Told to stop (Stop has given up
+        // waiting for it), it stops between them with every line as it was.
+        let mut a = long_two_person_meeting(120, 40, shown_as_two(60));
+        let before = shown(&a);
+        let refused = a
+            .finish(nobody(), &[], &[], &[], &|| true, minter())
+            .map(|_| ())
+            .expect_err("a stopped pass is refused");
+        assert_eq!(refused.0, "cancelled");
+        assert_eq!(shown(&a), before);
     }
 
     #[test]
