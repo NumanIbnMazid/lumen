@@ -1,6 +1,6 @@
 # LUM-0333: A replay of an app capture gives the speakers the app saved
 
-**Status:** Todo
+**Status:** In Progress
 **Issue:** #535
 **Created:** 2026-10-12
 **Updated:** 2026-10-12
@@ -100,3 +100,17 @@ a long public meeting match a replay of the same capture. They do not, on a quie
 either, so the first guess (a busy machine) was wrong. The first half of that criterion (the
 pass after Stop is no longer refused) is met. Capabilities: the driven native lane and the
 replay harness; an independent reviewer at review time.
+
+2026-10-12: Started. Read from the code first: the pass at Stop groups the whole meeting from
+four inputs only (each unit's span and voice, what the speaker-change model heard between
+units, the reader's decisions, the voice library), so what the lines showed before Stop cannot
+change who is grouped with whom. The plan follows from that. The switch writes those inputs and
+what the pass then put on the lines. The replay harness first repeats the pass on the file and
+must get the same speakers, which proves the file is complete. It then swaps one input at a time
+for what a replay of the saved lines would have been given (units cut from the saved lines,
+voices heard from the audio file, speaker changes read from the audio file) and measures how far
+each swap moves the result. Capabilities chosen again at the start: the replay harness and the
+driven native lane; the writing-for-humans skill for owner-facing text; an independent reviewer
+(a separate general-purpose agent given the reviewer brief, since the live catalogue has no
+reviewer agent of its own) at review time. No other skill in the catalogue fits Rust test
+tooling.
