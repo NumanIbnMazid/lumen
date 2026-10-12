@@ -1,6 +1,6 @@
 # LUM-0329: A long meeting does not keep early extra speakers on screen
 
-**Status:** Todo
+**Status:** In Progress
 **Issue:** #531
 **Created:** 2026-10-11
 **Updated:** 2026-10-12
@@ -8,7 +8,7 @@
 **Track:** desktop-quality
 **Priority:** P1
 **Type:** bug
-**Related:** LUM-0318, LUM-0324, LUM-0326, LUM-0328, LUM-0333
+**Related:** LUM-0318, LUM-0324, LUM-0326, LUM-0328, LUM-0330, LUM-0333
 
 ## Problem
 
@@ -153,3 +153,14 @@ end with 4 speakers shown for the 4 people. So there is no evidence left here of
 speakers at Stop after LUM-0328. What remains is the live view: on the same captures the list
 on screen grows from 7 to between 9 and 12 while a two-hour meeting records, and the app
 itself had 14 speakers on its lines just before Stop.
+
+2026-10-12: Started, with the part about speakers on screen while recording, on a branch stacked
+on LUM-0330. LUM-0330's first results say why this ticket is still needed: giving each live pass
+the speakers' earlier lines brings speech under the right speaker back, and does not lower the
+number of speakers on screen (8 through a 39-minute meeting of four, 9 to 14 through the
+two-hour ones). The first step is a measurement with no engine run: the bench already saved, for
+every line of every long run, each speaker the line showed and when. From that the options in
+scope can be played back exactly, because the rule under study only decides which speakers are
+shown and changes nothing the engine does. Capabilities chosen at the start: the saved bench
+runs of LUM-0330 and LUM-0328, the replay harness's floor scoring for the build that follows, an
+independent reviewer at review time, the writing-for-humans skill for owner-facing text.
