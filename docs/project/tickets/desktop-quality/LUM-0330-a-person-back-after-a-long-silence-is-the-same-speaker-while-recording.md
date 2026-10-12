@@ -1,14 +1,14 @@
 # LUM-0330: A person back after a long silence is the same speaker while recording
 
-**Status:** Todo
+**Status:** In Progress
 **Issue:** #532
 **Created:** 2026-10-11
-**Updated:** 2026-10-11
+**Updated:** 2026-10-12
 **Owner:** Numan Ibn Mazid
 **Track:** desktop-quality
 **Priority:** P1
 **Type:** bug
-**Related:** LUM-0287, LUM-0322, LUM-0328
+**Related:** LUM-0287, LUM-0322, LUM-0328, LUM-0333
 
 ## Problem
 
@@ -108,3 +108,16 @@ The pass at Stop in a development build, on the 143-minute meeting with the mach
 seconds unoptimised, 0.94 seconds with only the voice comparison loops built optimised, 0.17
 seconds with the application built at the first optimisation level, 0.14 seconds fully optimised.
 The cost of each option to an incremental build is not measured yet.
+
+2026-10-12: Started, on a branch stacked on LUM-0333 (which is stacked on LUM-0328), because the
+replay harness there can replay the app's own lines as the engine got them. The order of work:
+first the earlier lines of every speaker in each live pass (the first measurement's lead), built
+on the current code with tests, then measured on the long legs at the full window and at 60
+turns over three cuts each, on the 72-run bench and on the library bench; then the window a
+development build keeps, where the choice is between building the application at the first
+optimisation level in development, building only the voice comparison loops optimised, and a
+pass budget that fits an unoptimised build, decided on pass time and on what each costs an
+incremental build. Capabilities chosen at the start: the replay harness with the long legs and
+its live-window setting, the driven native lane for the check in a development build, the
+writing-for-humans skill for owner-facing text, and an independent reviewer (a separate
+general-purpose agent given the reviewer brief) at review time.
