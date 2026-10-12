@@ -73,6 +73,9 @@
 //!                         window move, which matters once a meeting outgrows the window (LUM-0328)
 //! LUMEN_LRA_DUMP_TRACE=off  leave the per-pass trace out of LUMEN_LRA_DUMP: on a meeting of an
 //!                         hour or more it is most of a dump of hundreds of megabytes (LUM-0328)
+//! LUMEN_LRA_ENGINE_CAPTURE_OUT=…  write what the replay's engine held at Stop, in the format a
+//!                         development build writes for its own engine, so the two can be
+//!                         compared input by input (LUM-0333)
 //! ```
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -606,6 +609,19 @@ pub(super) fn replay(
             None => row_attribution::LocalEvidence::default(),
         };
         let outcome = if stop {
+            let before = env("LUMEN_LRA_ENGINE_CAPTURE_OUT").map(|path| {
+                let stream_end_ms =
+                    i64::try_from(pcm.len() * 1000 / SAMPLE_RATE).unwrap_or(i64::MAX);
+                let before = super::stop_capture::Before::take(
+                    &a,
+                    stream_end_ms,
+                    a.window_cap.unwrap_or(super::MAX_WINDOW_UNITS),
+                    &observed_ends,
+                    library_evidence,
+                    &evidence,
+                );
+                (path, before)
+            });
             let started = std::time::Instant::now();
             let outcome = a.finish(
                 library_evidence,
@@ -616,6 +632,12 @@ pub(super) fn replay(
                 &mut mint,
             );
             final_pass = started.elapsed();
+            if let (Some((path, before)), Ok(outcome)) = (before, &outcome) {
+                super::stop_capture::write(
+                    Path::new(&path),
+                    &before.capture(&a, outcome, final_pass),
+                );
+            }
             outcome
         } else {
             a.pass(

@@ -78,12 +78,26 @@ fn finish(
             },
         )
         .expect("the pass at Stop");
-    let shown = a
+    let mut shown: Vec<Option<String>> = a
         .rows()
         .iter()
         .map(|row| row.display.displayed.clone())
         .collect();
+    fold(&mut shown, &outcome.absorbed);
     (shown, outcome.quiet_speakers)
+}
+
+/// Every line of a speaker the pass folded into another shows the other, as the app's
+/// transcript does once the pass is on it. A line the pass could not place keeps the speaker
+/// it showed, so without this it would still show the one that is gone.
+fn fold(shown: &mut [Option<String>], absorbed: &[(String, String)]) {
+    for (from, into) in absorbed {
+        for id in shown.iter_mut().flatten() {
+            if id == from {
+                id.clone_from(into);
+            }
+        }
+    }
 }
 
 /// Line time (ms) on which two labellings of the same lines agree, and all line time, once the
@@ -275,11 +289,12 @@ fn the_pass_at_stop_from_an_engine_capture() {
     .expect("load segmenter");
     let opts = Opts::default();
     let scoring_lines = lines(&capture, offset_ms);
-    let app: Vec<Option<String>> = capture
+    let mut app: Vec<Option<String>> = capture
         .rows
         .iter()
         .map(|row| row.shown_after.clone())
         .collect();
+    fold(&mut app, &capture.result.absorbed);
     let line_s = |keep: &dyn Fn(usize) -> bool| -> f64 {
         capture
             .rows
@@ -478,6 +493,17 @@ fn the_pass_at_stop_from_an_engine_capture() {
         "the pass repeated from the capture differs from the app's on {} s of lines: the capture is incomplete",
         repeat.differs_from_app_s
     );
+}
+
+#[test]
+fn lines_of_a_speaker_folded_into_another_show_the_other() {
+    let s = |id: &str| Some(id.to_owned());
+    let mut shown = vec![s("a"), s("b"), None, s("c")];
+    fold(
+        &mut shown,
+        &[("b".into(), "a".into()), ("a".into(), "c".into())],
+    );
+    assert_eq!(shown, vec![s("c"), s("c"), None, s("c")]);
 }
 
 #[test]

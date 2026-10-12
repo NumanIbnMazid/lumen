@@ -1001,6 +1001,51 @@ A whole session was once spent concluding the test account had no plan and
 routing around it with BYOK. It had a plan the entire time; the API simply had
 no replay mapping. Check the curl above first.
 
+#### Capturing what the speaker engine held at Stop (LUM-0333)
+
+A replay of the lines a meeting saved is not given what the app's engine was
+given, so it does not end with the speakers the app saved. To compare the two,
+ask a development build to write what its engine held when Stop asked for the
+last speaker pass:
+
+```bash
+export LUMEN_TEST_SPEAKER_CAPTURE=1
+```
+
+After Stop has its answer the app writes `speaker-engine-at-stop.json` into the
+replay's data root (`LUMEN_TEST_DATA_DIR`) and logs it:
+
+```bash
+grep -E "engine held at Stop" <log>   # "wrote what the engine held at Stop: N units, M lines"
+```
+
+The file holds each unit's span and voice, each line's span, unit and arrival
+time, what the speaker-change model heard between units, and the speaker every
+line showed before and after the pass. It holds no transcript text. It is
+written only when all of these hold: a development build, the full replay tuple
+(so the data root is a disposable one), and the switch set to `1`. Nothing is
+written if Stop gave up waiting for the pass. Treat the file like the root it
+sits in: it stays on this machine and is never committed.
+
+The replay harness reads it in two ways (both ignored tests of the desktop
+crate, run on an optimised test build):
+
+```bash
+# The pass at Stop again, from the file alone, then with one input at a time
+# swapped for what the bench hears from the audio file.
+LUMEN_LRA_ENGINE_CAPTURE=<root>/speaker-engine-at-stop.json \
+LUMEN_LRA_WAV=<fixture>.wav LUMEN_LRA_TRUTH=<fixture>.turn-truth.json \
+  <test binary> the_pass_at_stop_from_an_engine_capture --ignored --nocapture
+
+# A whole replay of the app's own lines, each arriving when the app got it and
+# cut into the units the app cut.
+LUMEN_LRA_CAPTURE=<root>/speaker-engine-at-stop.json LUMEN_LRA_POLICY=turnkey ...
+```
+
+The first one fails if repeating the pass from the file does not give the
+app's speakers back: the file is then incomplete, and nothing else it prints
+can be trusted.
+
 #### Background replay variant (LUM-0237)
 
 When a person may be working on this machine, add `LUMEN_TEST_BACKGROUND=1` to
