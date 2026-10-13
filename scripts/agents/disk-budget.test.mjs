@@ -2,10 +2,13 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import {
   chmodSync,
+  closeSync,
   existsSync,
+  ftruncateSync,
   linkSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
   realpathSync,
   rmSync,
   symlinkSync,
@@ -24,6 +27,7 @@ import {
   DEFAULT_CAP_GB,
   GATE_WORKTREE_MAX_AGE_MS,
   INCREMENTAL_MAX_AGE_MS,
+  KEEP_SETS,
   MAIN_CHECKOUT_BUILD_DIR,
   OTHER_DIRS,
   WORKTREE_SEARCH_DEPTH,
@@ -139,6 +143,9 @@ test('nothing that is not a build of an own crate is read as one', () => {
   assert.equal(ownArtifact('lumen_core-0123456789abcdef.rlib'), null);
   assert.equal(ownArtifact('lumen2-0123456789abcdef.rlib'), null);
   assert.equal(ownArtifact('my_lumen-0123456789abcdef.rlib'), null);
+  // The name is read from its first character: ours inside a longer name is not ours.
+  assert.equal(ownArtifact('my-lumen-0123456789abcdef.rlib'), null);
+  assert.equal(ownArtifact('other.lumen-0123456789abcdef.d'), null);
   assert.equal(ownArtifact('libtokio-0123456789abcdef.rlib'), null);
   assert.equal(ownArtifact('tokio-0123456789abcdef.tokio.80b9c2db3865710-cgu.0.rcgu.o'), null);
   // Not cargo's naming: a digest that is too short, too long, or missing.
@@ -165,15 +172,31 @@ test('an object file named any other way has no generation, so it is never taken
   assert.deepEqual(staleFiles(entries, NOW), []);
 });
 
-test('a time in the future counts as now', () => {
-  // A file dated ahead (a clock that was wrong) must not make its set the newest for ever.
+test('a file dated in the future says nothing about its set', () => {
+  // A clock that was wrong once must not make an old set the newest for ever, nor cost the
+  // current one its place. The old set has one file dated an hour ahead.
   const entries = [
-    { name: `${BUILD}.unit0aa.skewed.rcgu.o`, mtimeMs: NOW + 900 * HOUR },
-    { name: `${BUILD}.unit0aa.current.rcgu.o`, mtimeMs: NOW },
-    { name: `${BUILD}.unit0aa.older.rcgu.o`, mtimeMs: NOW - HOUR },
+    { name: `${BUILD}.unit0aa.oldest.rcgu.o`, mtimeMs: NOW - 9 * HOUR },
+    { name: `${BUILD}.unit1bb.oldest.rcgu.o`, mtimeMs: NOW + HOUR },
+    { name: `${BUILD}.unit0aa.before.rcgu.o`, mtimeMs: NOW - 2 * HOUR },
+    { name: `${BUILD}.unit0aa.current.rcgu.o`, mtimeMs: NOW - 5 * MINUTE },
   ];
-  // Tied with the current set at "now": both stay, the older one goes.
-  assert.deepEqual(staleFiles(entries, NOW), [`${BUILD}.unit0aa.older.rcgu.o`]);
+  for (const order of orders(entries)) {
+    assert.deepEqual(staleFiles(order, NOW), [
+      `${BUILD}.unit0aa.oldest.rcgu.o`,
+      `${BUILD}.unit1bb.oldest.rcgu.o`,
+    ]);
+  }
+  // A set with nothing but future dates cannot be placed: it counts as written now, and stays.
+  const unplaced = [
+    { name: `${BUILD}.unit0aa.ahead.rcgu.o`, mtimeMs: NOW + HOUR },
+    { name: `${BUILD}.unit0aa.before.rcgu.o`, mtimeMs: NOW - 2 * HOUR },
+    { name: `${BUILD}.unit0aa.oldest.rcgu.o`, mtimeMs: NOW - 9 * HOUR },
+  ];
+  assert.deepEqual(staleFiles(unplaced, NOW), [`${BUILD}.unit0aa.oldest.rcgu.o`]);
+  // Nor does a build whose every file is dated ahead go by the week rule.
+  const whole = [BUILD, `${BUILD}.d`].map((name) => ({ name, mtimeMs: NOW + 900 * HOUR }));
+  assert.deepEqual(staleFiles(whole, NOW), []);
 });
 
 test('a very large old build is listed without failing', () => {
@@ -184,7 +207,8 @@ test('a very large old build is listed without failing', () => {
   assert.equal(staleFiles(entries, NOW).length, 200_000);
 });
 
-test('every generation of object files but the newest is stale, in whatever order they are listed', () => {
+test('the two newest sets of object files stay and the older ones go, in whatever order they are listed', () => {
+  assert.equal(KEEP_SETS, 2);
   const fixed = [
     { name: BUILD, mtimeMs: NOW - 2 * MINUTE },
     { name: `${BUILD}.d`, mtimeMs: NOW - 2 * MINUTE },
@@ -197,6 +221,7 @@ test('every generation of object files but the newest is stale, in whatever orde
     ['old1', 9 * HOUR],
     ['new1', 2 * MINUTE],
     ['old2', 5 * HOUR],
+    ['old3', 7 * HOUR],
   ].map(([token, ageMs]) => [
     { name: `${BUILD}.unit0aa.${token}.rcgu.o`, mtimeMs: NOW - ageMs },
     { name: `${BUILD}.unit1bb.${token}.rcgu.o`, mtimeMs: NOW - ageMs - MINUTE },
@@ -204,55 +229,80 @@ test('every generation of object files but the newest is stale, in whatever orde
   for (const order of orders(sets)) {
     assert.deepEqual(staleFiles([...order.flat(), ...fixed], NOW), [
       `${BUILD}.unit0aa.old1.rcgu.o`,
-      `${BUILD}.unit0aa.old2.rcgu.o`,
+      `${BUILD}.unit0aa.old3.rcgu.o`,
       `${BUILD}.unit1bb.old1.rcgu.o`,
-      `${BUILD}.unit1bb.old2.rcgu.o`,
+      `${BUILD}.unit1bb.old3.rcgu.o`,
     ]);
   }
+  // Two sets or one: nothing goes.
+  assert.deepEqual(staleFiles([...sets[1], ...sets[2], ...fixed], NOW), []);
+  assert.deepEqual(staleFiles([...sets[0], ...fixed], NOW), []);
 });
 
-test('a generation is as new as its newest file, in whatever order they are listed', () => {
-  // Generation `a` holds the oldest file of all and also the newest: it is the one in use.
+test('a set is as new as its newest file, in whatever order they are listed', () => {
+  // Set `a` holds the oldest file of all and also the newest: it is the one in use.
   const entries = [
     { name: `${BUILD}.unit0aa.a.rcgu.o`, mtimeMs: NOW - 50 * HOUR },
     { name: `${BUILD}.unit1bb.a.rcgu.o`, mtimeMs: NOW },
     { name: `${BUILD}.unit0aa.b.rcgu.o`, mtimeMs: NOW - HOUR },
     { name: `${BUILD}.unit1bb.b.rcgu.o`, mtimeMs: NOW - HOUR },
+    { name: `${BUILD}.unit0aa.c.rcgu.o`, mtimeMs: NOW - 2 * HOUR },
+    { name: `${BUILD}.unit1bb.c.rcgu.o`, mtimeMs: NOW - 3 * HOUR },
   ];
-  for (const order of orders(entries)) {
-    assert.deepEqual(staleFiles(order, NOW), [
-      `${BUILD}.unit0aa.b.rcgu.o`,
-      `${BUILD}.unit1bb.b.rcgu.o`,
+  for (const order of orders(entries.slice(0, 4))) {
+    assert.deepEqual(staleFiles([...order, ...entries.slice(4)], NOW), [
+      `${BUILD}.unit0aa.c.rcgu.o`,
+      `${BUILD}.unit1bb.c.rcgu.o`,
     ]);
   }
 });
 
-test('generations tied for newest all stay', () => {
+test('sets with the same newest time count as one, so a tie never decides which goes', () => {
   // A rebuild that recompiles nothing gives the unchanged files new names and leaves their
-  // times alone, so the two sets tie. Which one the binary reads cannot be told: keep both.
+  // times alone, so its set ties with the one before. A build that failed at its link step
+  // leaves a set newer than the one the binary on disk reads. Both at once: the failed
+  // build's set is the newest, and the two tied behind it both stay.
   const entries = [
-    { name: `${BUILD}.unit0aa.first.rcgu.o`, mtimeMs: NOW - HOUR },
-    { name: `${BUILD}.unit0aa.again.rcgu.o`, mtimeMs: NOW - HOUR },
+    { name: `${BUILD}.unit0aa.failed.rcgu.o`, mtimeMs: NOW - MINUTE },
+    { name: `${BUILD}.unit0aa.inuse.rcgu.o`, mtimeMs: NOW - HOUR },
+    { name: `${BUILD}.unit0aa.before.rcgu.o`, mtimeMs: NOW - HOUR },
     { name: `${BUILD}.unit0aa.older.rcgu.o`, mtimeMs: NOW - 2 * HOUR },
+    { name: `${BUILD}.unit0aa.oldest.rcgu.o`, mtimeMs: NOW - 2 * HOUR },
   ];
   for (const order of orders(entries)) {
-    assert.deepEqual(staleFiles(order, NOW), [`${BUILD}.unit0aa.older.rcgu.o`]);
+    assert.deepEqual(staleFiles(order, NOW), [
+      `${BUILD}.unit0aa.older.rcgu.o`,
+      `${BUILD}.unit0aa.oldest.rcgu.o`,
+    ]);
+  }
+  // Tied at the top: two sets with the newest time are one place, and the next time down is
+  // the second. Counting sets instead of times would let the tie use up both places.
+  const top = [
+    { name: `${BUILD}.unit0aa.inuse.rcgu.o`, mtimeMs: NOW - HOUR },
+    { name: `${BUILD}.unit0aa.before.rcgu.o`, mtimeMs: NOW - HOUR },
+    { name: `${BUILD}.unit0aa.older.rcgu.o`, mtimeMs: NOW - 2 * HOUR },
+    { name: `${BUILD}.unit0aa.oldest.rcgu.o`, mtimeMs: NOW - 3 * HOUR },
+  ];
+  for (const order of orders(top)) {
+    assert.deepEqual(staleFiles(order, NOW), [`${BUILD}.unit0aa.oldest.rcgu.o`]);
   }
 });
 
-test('each build keeps its own newest generation', () => {
+test('each build keeps its own two newest sets', () => {
   // The test binary, a lint check and the app binary are three builds, each in use.
   const other = 'lumen-fedcba9876543210';
   const entries = [
     { name: `${BUILD}.unit0aa.a.rcgu.o`, mtimeMs: NOW - 3 * HOUR },
     { name: `${BUILD}.unit0aa.b.rcgu.o`, mtimeMs: NOW - 2 * HOUR },
-    { name: `${other}.unit0aa.c.rcgu.o`, mtimeMs: NOW - 30 * HOUR },
-    { name: `${other}.unit0aa.d.rcgu.o`, mtimeMs: NOW - 40 * HOUR },
+    { name: `${BUILD}.unit0aa.c.rcgu.o`, mtimeMs: NOW - HOUR },
+    { name: `${other}.unit0aa.d.rcgu.o`, mtimeMs: NOW - 30 * HOUR },
+    { name: `${other}.unit0aa.e.rcgu.o`, mtimeMs: NOW - 40 * HOUR },
+    { name: `${other}.unit0aa.f.rcgu.o`, mtimeMs: NOW - 50 * HOUR },
     { name: `lib${other}.rmeta`, mtimeMs: NOW - 30 * HOUR },
   ];
   assert.deepEqual(staleFiles(entries, NOW), [
     `${BUILD}.unit0aa.a.rcgu.o`,
-    `${other}.unit0aa.d.rcgu.o`,
+    `${other}.unit0aa.f.rcgu.o`,
   ]);
 });
 
@@ -289,6 +339,7 @@ test('prune deletes replaced object files and stale incremental folders, in both
     kept.push(join(deps, BUILD), join(deps, `${BUILD}.d`));
     expected.push(...generation(deps, BUILD, 'old', 3 * HOUR).map((n) => join(deps, n)));
     kept.push(...generation(deps, BUILD, 'new', 2 * MINUTE).map((n) => join(deps, n)));
+    generation(deps, BUILD, 'mid', 30 * MINUTE);
     // A dependency, and another crate whose name starts like ours: both far older.
     put(join(deps, 'libserde-fedcba9876543210.rlib'), 900 * HOUR);
     put(join(deps, 'lumen_core-fedcba9876543210.core.x-cgu.0.rcgu.o'), 900 * HOUR);
@@ -315,6 +366,7 @@ test('prune deletes replaced object files and stale incremental folders, in both
   // A build folder two levels below a target triple is not a profile: it is not walked.
   const deep = join(places.root, 'target', 'a', 'b', 'debug', 'deps');
   kept.push(...generation(deep, BUILD, 'old', 3 * HOUR).map((n) => join(deep, n)));
+  generation(deep, BUILD, 'mid', 30 * MINUTE);
   generation(deep, BUILD, 'new', 2 * MINUTE);
   // None of these is the tool's to delete, however old.
   const strayDeps = join(places.root, 'target-review', 'debug', 'deps');
@@ -346,6 +398,7 @@ test('a build folder written in the last two minutes is left alone', (t) => {
   const deps = join(profile, 'deps');
   const old = generation(deps, BUILD, 'old', 3 * HOUR).map((name) => join(deps, name));
   generation(deps, BUILD, 'new', 5 * MINUTE);
+  generation(deps, BUILD, 'mid', 30 * MINUTE);
   const incremental = join(profile, 'incremental', 'lumen-stale');
   put(join(incremental, 'dep-graph.bin'), 0);
   age(incremental, 900 * HOUR);
@@ -376,6 +429,7 @@ test('a dry run names what a prune would delete and deletes nothing', (t) => {
   const deps = join(places.root, 'target', 'debug', 'deps');
   const old = generation(deps, BUILD, 'old', 3 * HOUR).map((name) => join(deps, name));
   generation(deps, BUILD, 'new', 5 * MINUTE);
+  generation(deps, BUILD, 'mid', 30 * MINUTE);
   const left = join(places.tmp, 'lumen-ci-parity-finished0000');
   put(join(left, 'leftover'), 0);
   age(left, GATE_WORKTREE_MAX_AGE_MS + MINUTE);
@@ -545,6 +599,7 @@ test('prune does not follow a symbolic link, at any level', (t) => {
   const realDeps = join(places.dir, 'real-root', 'target', 'debug', 'deps');
   const victims = generation(realDeps, BUILD, 'old', HOUR);
   generation(realDeps, BUILD, 'new', 0);
+  generation(realDeps, BUILD, 'mid', 30 * MINUTE);
   const linkedRoot = join(places.dir, 'linked-root');
   symlinkSync(join(places.dir, 'real-root'), linkedRoot);
   const linked = prune({ root: linkedRoot, now: NOW });
@@ -576,8 +631,10 @@ function oneLockedFolder(places, now) {
   const open = join(places.root, 'target-opt', 'debug', 'deps');
   const stuck = generation(locked, BUILD, 'old', HOUR, 16, now).map((name) => join(locked, name));
   generation(locked, BUILD, 'new', 0, 16, now);
+  generation(locked, BUILD, 'mid', 30 * MINUTE, 16, now);
   const free = generation(open, BUILD, 'old', HOUR, 16, now).map((name) => join(open, name));
   generation(open, BUILD, 'new', 0, 16, now);
+  generation(open, BUILD, 'mid', 30 * MINUTE, 16, now);
   return { locked, stuck, free };
 }
 
@@ -645,6 +702,13 @@ test('a size is what a path holds on disk, counted once', (t) => {
   const fresh = new Set();
   assert.ok(sizeOf(join(places.dir, 'outer'), fresh) >= MIB);
   assert.equal(sizeOf(join(places.dir, 'outer', 'inner'), fresh), 0);
+
+  // What a file occupies, not the length it claims: a file with a hole of 64 MiB in it.
+  const sparse = join(places.dir, 'sparse');
+  const handle = openSync(sparse, 'w');
+  ftruncateSync(handle, 64 * MIB);
+  closeSync(handle);
+  assert.ok(sizeOf(sparse) < 8 * MIB, `${sizeOf(sparse)}`);
 
   // The same folder under another spelling of its path is still the same folder. The
   // temporary folder on macOS has two spellings, and git prints the other one.
@@ -757,19 +821,30 @@ test('what cannot be measured is said, and is not a clean result', { skip: AS_RO
   assert.equal(exitCode(blind, 40), 3);
   assert.equal(exitCode(measure({ ...places, now: NOW }), 40), 0);
 
-  // A folder that may not be read holds an unknown amount.
-  const closed = join(places.audio, 'closed');
-  put(join(closed, 'big'), 0, MIB);
-  chmodSync(closed, 0o000);
+  // A folder that may not be read holds an unknown amount, wherever it is: in the audio
+  // cache, the build root, the temporary folder or a worktree. Mode 000 cannot be listed;
+  // mode 444 can be listed and not entered, and would otherwise count as empty.
+  const worktree = join(places.dir, 'wt');
+  const closed = [
+    [join(places.audio, 'closed'), 0o000],
+    [join(places.audio, 'listed-only'), 0o444],
+    [join(places.root, 'target', 'closed'), 0o000],
+    [join(places.tmp, 'lumen-ci-parity-closed000000', 'inside'), 0o000],
+    [join(worktree, 'apps', 'closed'), 0o000],
+  ];
+  for (const [path] of closed) put(join(path, 'big'), 0, MIB);
+  for (const [path, mode] of closed) chmodSync(path, mode);
   let measured;
   try {
-    measured = measure({ ...places, now: NOW });
+    measured = measure({ ...places, worktrees: [worktree], now: NOW });
   } finally {
-    chmodSync(closed, 0o755);
+    for (const [path] of closed) chmodSync(path, 0o755);
   }
-  assert.deepEqual(measured.unmeasured, [
-    { path: closed, reason: 'could not be read: what it holds is not counted' },
-  ]);
+  assert.deepEqual(
+    measured.unmeasured.map((item) => [item.path, item.reason]).sort(),
+    closed.map(([path]) => [path, 'could not be read: what it holds is not counted']).sort()
+  );
+  assert.ok(measured.totalBytes < MIB, `${measured.totalBytes}`);
   assert.equal(exitCode(measured, 40), 3);
 });
 
@@ -886,20 +961,25 @@ function run(places, args = [], { env = {}, cwd = places.dir, script = SCRIPT } 
         HOME: places.dir,
         XDG_CACHE_HOME: places.cache,
         LUMEN_AGENT_TMPDIR: places.tmp,
-        LUMEN_AGENT_WORKTREES: '',
+        // Named, so git is not asked about the real repository; nothing is there.
+        LUMEN_AGENT_WORKTREES: join(places.dir, 'no-worktree-here'),
         ...env,
       }).filter(([, value]) => value !== undefined)
     ),
   });
 }
 
-/** A `git` that prints `listing` for any command, or fails when `listing` is null. */
+/**
+ * A `git` that prints `listing`, or fails when `listing` is null. It answers only the one
+ * question the tool may ask, about the repository the tool sits in.
+ */
 function fakeGit(places, listing) {
   const bin = join(places.dir, 'bin');
   mkdirSync(bin, { recursive: true });
-  const script =
-    listing === null ? '#!/bin/sh\nexit 128\n' : `#!/bin/sh\ncat '${join(bin, 'listing')}'\n`;
-  writeFileSync(join(bin, 'git'), script, { mode: 0o755 });
+  const repository = resolve(SCRIPT, '..', '..', '..');
+  const asked = `[ "$1" = "-C" ] && [ "$2" = '${repository}' ] && [ "$3 $4 $5" = "worktree list --porcelain" ] || exit 64`;
+  const answer = listing === null ? 'exit 128' : `cat '${join(bin, 'listing')}'`;
+  writeFileSync(join(bin, 'git'), `#!/bin/sh\n${asked}\n${answer}\n`, { mode: 0o755 });
   if (listing !== null) writeFileSync(join(bin, 'listing'), listing);
   return { PATH: `${bin}:/bin:/usr/bin`, LUMEN_AGENT_WORKTREES: undefined };
 }
@@ -964,6 +1044,7 @@ test('the command prunes only when asked, and says what came back', (t) => {
   const real = Date.now();
   const old = generation(deps, BUILD, 'old', HOUR, MIB, real).map((name) => join(deps, name));
   const fresh = generation(deps, BUILD, 'new', 0, MIB, real).map((name) => join(deps, name));
+  generation(deps, BUILD, 'mid', 30 * MINUTE, 16, real);
   // A unit the rebuild reused: one file under the old set's name and the new set's, with
   // the old time, as cargo leaves it.
   const reused = join(deps, `${BUILD}.unit9zz.old.rcgu.o`);
@@ -983,10 +1064,13 @@ test('the command prunes only when asked, and says what came back', (t) => {
   for (const path of [...old, reused]) assert.ok(!existsSync(path));
   for (const path of fresh) assert.ok(existsSync(path));
 
-  generation(deps, BUILD, 'newer', -MINUTE, 16, Date.now());
+  // One more rebuild: the set before the last two goes, and the tool says how much came
+  // back in the same line.
+  generation(deps, BUILD, 'newer', 0, 16, Date.now() + 1);
   const again = run(places, ['--prune']);
   assert.equal(again.status, 0, again.stdout + again.stderr);
-  assert.match(again.stdout, /pruned 3 items, 0\.00 GB freed/);
+  assert.match(again.stdout, /pruned 2 items, 0\.00 GB freed/);
+  for (const path of fresh) assert.ok(existsSync(path));
 });
 
 test(
@@ -1031,6 +1115,7 @@ test('a long report comes through a pipe whole', (t) => {
     age(name, HOUR, real);
   }
   generation(deps, BUILD, 'new', 0, 16, real);
+  generation(deps, BUILD, 'mid', 30 * MINUTE, 16, real);
 
   const result = run(places, ['--prune', '--json']);
 
@@ -1045,6 +1130,7 @@ test('bad usage is refused before anything is touched', (t) => {
   const real = Date.now();
   const old = generation(deps, BUILD, 'old', HOUR, 16, real).map((name) => join(deps, name));
   generation(deps, BUILD, 'new', 0, 16, real);
+  generation(deps, BUILD, 'mid', 30 * MINUTE, 16, real);
   mkdirSync(join(places.cache, '--json'));
 
   const refused = [
@@ -1090,10 +1176,12 @@ test('an empty folder setting means the default, never the current folder', (t) 
   const real = Date.now();
   const old = generation(deps, BUILD, 'old', HOUR, 16, real).map((name) => join(deps, name));
   generation(deps, BUILD, 'new', 0, 16, real);
+  generation(deps, BUILD, 'mid', 30 * MINUTE, 16, real);
   // And the default build root holds the same.
   const defaults = join(places.root, 'target', 'debug', 'deps');
   const gone = generation(defaults, BUILD, 'old', HOUR, 16, real).map((n) => join(defaults, n));
   generation(defaults, BUILD, 'new', 0, 16, real);
+  generation(defaults, BUILD, 'mid', 30 * MINUTE, 16, real);
 
   const result = run(places, ['--prune'], {
     cwd: here,
@@ -1133,6 +1221,11 @@ test("the command asks git for the worktrees, and leaves out only the main check
     [join(linked, MAIN_CHECKOUT_BUILD_DIR), join(main, '.qa-fixtures', 'a-target')]
   );
   assert.deepEqual(report.unmeasured, []);
+  // An empty setting is no setting: git is asked, as for every other setting.
+  const empty = run(places, ['--json'], {
+    env: { ...fakeGit(places, listing), LUMEN_AGENT_WORKTREES: '' },
+  });
+  assert.equal(JSON.parse(empty.stdout).strays.length, 2);
 });
 
 test('when git cannot list the worktrees the command says so and does not exit 0', (t) => {
@@ -1158,12 +1251,14 @@ test('the command counts and prunes each place it is pointed at', (t) => {
   const deps = join(root, 'target', 'debug', 'deps');
   const old = generation(deps, BUILD, 'old', HOUR, MIB, real).map((name) => join(deps, name));
   generation(deps, BUILD, 'new', 5 * MINUTE, MIB, real);
+  generation(deps, BUILD, 'mid', 30 * MINUTE, 16, real);
   // The default build root holds the same and must not be touched or counted.
   const defaults = join(places.root, 'target', 'debug', 'deps');
   const untouched = generation(defaults, BUILD, 'old', HOUR, MIB, real).map((n) =>
     join(defaults, n)
   );
   generation(defaults, BUILD, 'new', 5 * MINUTE, MIB, real);
+  generation(defaults, BUILD, 'mid', 30 * MINUTE, 16, real);
   // The temporary folder: a leftover to delete, a young gate folder to count.
   const left = join(places.tmp, 'lumen-ci-parity-finished0000');
   put(join(left, 'leftover'), 0, MIB, real);
@@ -1203,6 +1298,7 @@ test('the command leaves a build folder written just now alone and says so', (t)
   const real = Date.now();
   const old = generation(deps, BUILD, 'old', HOUR, 16, real).map((name) => join(deps, name));
   generation(deps, BUILD, 'new', 5 * MINUTE, 16, real);
+  generation(deps, BUILD, 'mid', 30 * MINUTE, 16, real);
   // Something has just written into the folder: a build may be running.
   put(join(deps, 'a-new-file'), 0, 16, real);
 
@@ -1211,7 +1307,10 @@ test('the command leaves a build folder written just now alone and says so', (t)
   assert.equal(result.status, 0, result.stdout + result.stderr);
   for (const path of old) assert.ok(existsSync(path));
   assert.match(result.stdout, /LEFT ALONE, written in the last two minutes: .*target\/debug$/m);
-  assert.match(result.stdout, /A build may be running there\./);
+  assert.match(
+    result.stdout,
+    /A build, or this tool, was at work there\. Prune again in two minutes\./
+  );
   assert.doesNotMatch(result.stdout, /pruned/);
 });
 
@@ -1221,6 +1320,7 @@ test("the command's dry run lists and deletes nothing", (t) => {
   const real = Date.now();
   const old = generation(deps, BUILD, 'old', HOUR, 16, real).map((name) => join(deps, name));
   generation(deps, BUILD, 'new', 5 * MINUTE, 16, real);
+  generation(deps, BUILD, 'mid', 30 * MINUTE, 16, real);
 
   const text = run(places, ['--dry-run']);
   assert.equal(text.status, 0, text.stdout + text.stderr);
@@ -1232,6 +1332,15 @@ test("the command's dry run lists and deletes nothing", (t) => {
   assert.equal(json.freedBytes, 0);
   assert.deepEqual([...json.removed].sort(), [...old].sort());
   for (const path of old) assert.ok(existsSync(path));
+  // A long list is cut at twenty in the text; --json has it whole.
+  for (let unit = 0; unit < 23; unit += 1) {
+    put(join(deps, `${BUILD}.many${unit}.oldest.rcgu.o`), 2 * HOUR, 16, real);
+  }
+  quiet(deps, real);
+  const long = run(places, ['--dry-run']);
+  assert.match(long.stdout, /--prune would delete 25 items:/);
+  assert.match(long.stdout, /and 5 more \(--json lists them all\)/);
+  assert.equal(long.stdout.split('\n').filter((line) => /rcgu\.o$/.test(line)).length, 20);
   // With nothing to delete it says that, in words.
   rmSync(join(places.root, 'target'), { recursive: true });
   assert.match(run(places, ['--dry-run']).stdout, /--prune would delete nothing$/m);

@@ -22,10 +22,12 @@
  * What `--prune` deletes, and nothing else:
  *   1. In `deps` of `target` and `target-opt` under the build root: object files of the
  *      workspace's own crate that a later rebuild replaced. Every rebuild writes a full new
- *      set (about 450 MB for this app) beside the old one, under the same build name. Only
- *      the newest set of each build is kept, and every set tied for newest. This is what
- *      makes a reused build folder grow without limit. The price: a binary copied out
- *      earlier loses file and line information in its backtraces once its set is gone.
+ *      set (about 450 MB for this app) beside the old one, under the same build name. The
+ *      two newest sets of each build are kept, and every set tied with either. This is what
+ *      makes a reused build folder grow without limit. Two, because the newest set is not
+ *      always the one the binary on disk reads: a build that failed at its link step, or
+ *      was stopped, leaves a newer one. The price: a binary copied out earlier loses file
+ *      and line information in its backtraces once its set is gone.
  *   2. In the same `deps` folders: every file of a build of the own crate that nothing has
  *      written for a week, a configuration nobody builds any more.
  *   3. Incremental-compilation folders there not written for a day.
@@ -38,7 +40,9 @@
  * Never prune while a build runs in the same folder: a build's new set of object files
  * starts out as old files under new names, and deleting those breaks the link step. The
  * tool leaves alone any build folder whose `deps` was written in the last two minutes, by
- * a build or by itself, and says so; that narrows the risk, it does not remove it.
+ * a build or by itself, and says so; that narrows the risk, it does not remove it. So a
+ * prune straight after a build does nothing in that folder: the next run, two minutes or
+ * more later, does it.
  *
  * What it only reports, as a stray, and never deletes:
  *   - a folder under the build root that the rule does not name (one build folder per kind);
@@ -57,6 +61,7 @@
  * Usage:
  *   node scripts/agents/disk-budget.mjs [--prune | --dry-run] [--cap-gb <n>]
  *                                       [--also <path>]... [--json]
+ *   Through pnpm, `--json` needs `pnpm -s agents:disk --json`: pnpm prints a banner first.
  */
 import { execFileSync } from 'node:child_process';
 import { lstatSync, readdirSync, realpathSync, rmSync, statfsSync } from 'node:fs';
@@ -83,6 +88,8 @@ export const GATE_WORKTREE_MAX_AGE_MS = 6 * 60 * 60 * 1000;
 export const GATE_WORKTREE_PREFIX = 'lumen-ci-parity-';
 /** A build folder whose `deps` was written this recently may have a build running in it. */
 export const BUILD_QUIET_MS = 2 * 60 * 1000;
+/** How many of a build's sets of object files stay, counted by distinct newest time. */
+export const KEEP_SETS = 2;
 
 const GIB = 1024 ** 3;
 const REPO_ROOT = resolve(fileURLToPath(new URL('../..', import.meta.url)));
@@ -103,10 +110,12 @@ const UNREADABLE = 'could not be read: what it holds is not counted';
  * suffix. The hyphen must follow the crate name directly: `lumen_core-<digest>` is another
  * crate and must never match `lumen`.
  *
- * An object file also carries the rebuild that wrote it, here called its generation:
+ * An object file also carries a token for the set it belongs to, here called its generation:
  *   `<build>.<unit>.<generation>.rcgu.o`              (incremental builds)
  *   `<build>.<crate>.<generation>-cgu.<n>.rcgu.o`     (non-incremental builds)
- * Only these two shapes have one. An object file named any other way (an older compiler
+ * In an incremental build every rebuild has a new token, which is what leaves the old sets
+ * behind. In a non-incremental build the token stays the same from one rebuild to the next,
+ * so there is one set and nothing to prune. Only these two shapes have one. An object file named any other way (an older compiler
  * wrote `<build>.<unit>.rcgu.o`) has none, like the binary, `.d`, `.rmeta` and `.rlib`,
  * which a rebuild overwrites in place: a file with no generation is never taken for a
  * replaced one.
@@ -125,40 +134,44 @@ export function ownArtifact(name, crates = OWN_CRATES) {
  * The file names to delete from one `deps` folder.
  *
  * A build nothing has written for `BUILD_MAX_AGE_MS` goes whole. In a build still in use,
- * every generation of object files older than the newest goes; a generation is as new as its
- * newest file. Generations tied for newest all stay: a rebuild that recompiles nothing gives
- * the unchanged files new names without touching their times, and which of the tied sets the
- * binary reads cannot be told from here. A time in the future counts as now.
+ * the `KEEP_SETS` newest generations of object files stay and the older ones go; a
+ * generation is as new as its newest file, and generations with the same newest time count
+ * as one. So a tie never decides which set goes: a rebuild that recompiles nothing gives
+ * the unchanged files new names without touching their times. A file dated in the future
+ * says nothing about its set, and a set with no other file counts as written now.
  */
 export function staleFiles(entries, now, crates = OWN_CRATES) {
   const builds = new Map();
+  const later = (newest, entry) => (entry.mtimeMs > now ? newest : Math.max(newest, entry.mtimeMs));
   for (const entry of entries) {
     const artifact = ownArtifact(entry.name, crates);
     if (!artifact) continue;
-    const at = Math.min(entry.mtimeMs, now);
-    const build = builds.get(artifact.build) ?? { newest: 0, names: [], generations: new Map() };
-    build.newest = Math.max(build.newest, at);
+    const build = builds.get(artifact.build) ?? { newest: -1, names: [], generations: new Map() };
+    build.newest = later(build.newest, entry);
     build.names.push(entry.name);
     if (artifact.generation !== null) {
-      const generation = build.generations.get(artifact.generation) ?? { newest: 0, names: [] };
-      generation.newest = Math.max(generation.newest, at);
+      const generation = build.generations.get(artifact.generation) ?? { newest: -1, names: [] };
+      generation.newest = later(generation.newest, entry);
       generation.names.push(entry.name);
       build.generations.set(artifact.generation, generation);
     }
     builds.set(artifact.build, build);
   }
+  const known = (newest) => (newest < 0 ? now : newest);
   const stale = [];
   for (const build of builds.values()) {
-    if (now - build.newest > BUILD_MAX_AGE_MS) {
+    if (now - known(build.newest) > BUILD_MAX_AGE_MS) {
       for (const name of build.names) stale.push(name);
       continue;
     }
-    let newest = 0;
+    const times = new Set();
+    for (const generation of build.generations.values()) times.add(known(generation.newest));
+    const kept = [...times].sort((a, b) => b - a).slice(0, KEEP_SETS);
+    const oldestKept = kept.length === 0 ? 0 : kept[kept.length - 1];
     for (const generation of build.generations.values()) {
-      newest = Math.max(newest, generation.newest);
-    }
-    for (const generation of build.generations.values()) {
-      if (generation.newest < newest) for (const name of generation.names) stale.push(name);
+      if (known(generation.newest) < oldestKept) {
+        for (const name of generation.names) stale.push(name);
+      }
     }
   }
   return stale.sort();
@@ -211,15 +224,22 @@ function entriesOf(dir, unreadable = null) {
   }
   const entries = [];
   for (const name of names) {
-    const info = stat(join(dir, name));
-    if (info) {
-      entries.push({
-        name,
-        mtimeMs: info.mtimeMs,
-        isDir: info.isDirectory(),
-        isLink: info.isSymbolicLink(),
-      });
+    let info;
+    try {
+      info = lstatSync(join(dir, name));
+    } catch (error) {
+      // Gone since the listing is nothing to report. Listed but not to be looked at is: a
+      // folder that can be read and not entered would otherwise count as empty.
+      const gone = error.code === 'ENOENT' || error.code === 'ENOTDIR';
+      if (unreadable && !gone && !unreadable.includes(dir)) unreadable.push(dir);
+      continue;
     }
+    entries.push({
+      name,
+      mtimeMs: info.mtimeMs,
+      isDir: info.isDirectory(),
+      isLink: info.isSymbolicLink(),
+    });
   }
   return entries;
 }
@@ -247,7 +267,8 @@ export function sizeOf(path, seen = new Set(), unreadable = null) {
     if (seen.has(key)) return 0;
     seen.add(key);
   }
-  return info.blocks > 0 ? info.blocks * 512 : info.size;
+  // Blocks, where the system reports them: a file with holes occupies less than its length.
+  return typeof info.blocks === 'number' ? info.blocks * 512 : info.size;
 }
 
 /** `<build folder>/<profile>` and `<build folder>/<target triple>/<profile>`, real folders only. */
@@ -519,7 +540,8 @@ function settings(argv) {
   const home = absolute(homedir(), 'the home folder');
   const cache = place('XDG_CACHE_HOME', join(home, '.cache'));
   const envCap = process.env.LUMEN_AGENT_DISK_CAP_GB;
-  const listed = process.env.LUMEN_AGENT_WORKTREES;
+  // Empty means the default here as for every other setting: ask git.
+  const listed = process.env.LUMEN_AGENT_WORKTREES || undefined;
   const fromGit = listed === undefined ? gitWorktrees() : null;
   return {
     ...args,
@@ -623,7 +645,7 @@ function main(argv) {
     console.log(`  LEFT ALONE, written in the last two minutes: ${short(path)}`);
   }
   if (pruned.busy.length > 0) {
-    console.log('  A build may be running there. Prune again when it has been quiet.');
+    console.log('  A build, or this tool, was at work there. Prune again in two minutes.');
   }
   for (const row of measured.strays) {
     console.log(`  STRAY ${gb(row.bytes)} GB  ${short(row.path)}: ${row.stray}`);

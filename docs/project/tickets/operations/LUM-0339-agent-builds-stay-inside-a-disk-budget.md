@@ -178,9 +178,40 @@ and after a full run of the local CI gate; `pnpm ci:parity`.
     its own configured build folder is; any other build folder there is reported.
   - Smaller: a folder that cannot be read is named as not measured; `--also ""` is refused; a
     `.git` that cannot be looked at counts as there; an object file named any other way than
-    the two known shapes is never taken for a replaced one; a file dated in the future no
-    longer pins its set; a very large old build no longer crashes the tool, and a crash has
-    its own exit status; `--dry-run` lists what `--prune` would delete.
+    the two known shapes is never taken for a replaced one; a very large old build no longer
+    crashes the tool, and a crash has its own exit status; `--dry-run` lists what `--prune`
+    would delete. A file dated in the future was meant to stop pinning its set; my first form
+    of that was wrong, as the fourth review showed, and is put right there.
+- 2026-10-13: fourth review, by another fresh reviewer: approve with nits. Nothing blocking
+  and nothing to fix first: "Nothing I found can lose a person's files or work, break on the
+  CI platform, or give a false 'inside the budget' on an ordinary setup." It ran the tests on
+  Node 22 and on Node 20, the 90 undo changes, and 720 random folder layouts, in each of which
+  the dry run changed nothing, listed exactly what the prune then deleted, and nothing outside
+  the watched places was touched. Acceptance criterion 5 is met by this review. Its nits, and
+  what was done with them after the approval:
+  - After a build that fails at its link step, the newest set of object files is the failed
+    build's, and the tool deleted the one the binary on disk reads; the cost is file and line
+    numbers in backtraces. Taken: the two newest sets of each build now stay, counted by
+    distinct time, so neither a failed or stopped build nor a tie decides which goes. This
+    only makes the tool delete less.
+  - A file dated in the future still beat a current set. Taken: such a file says nothing
+    about its set.
+  - A file with holes in it was counted at its length, not at what it occupies. Found by the
+    test written for the reviewer's "apparent size" remark. Fixed.
+  - `LUMEN_AGENT_WORKTREES` set but empty hid every worktree. Taken: empty means ask git.
+  - A folder that can be listed and not entered counted as empty. Taken: it is named as not
+    measured.
+  - Tests the reviewer's own undo changes passed: unreadable places other than the audio
+    cache, size on disk, how git is asked, the start of the name pattern, the cut of a long
+    dry-run list. Taken: 45 tests, 103 undo changes, each failing at least one. Left: a test
+    that a fault inside the tool exits 70, which would need a fault put into it on purpose.
+  - Wording: the rule now says that the run straight after a build does not prune that
+    folder, and names exit 64 and 70; the "left alone" line no longer blames a build alone.
+  - Left as they are, stated here: folder identities are read as ordinary numbers; the tests
+    assume a filesystem that does not compress; a prune that deletes a large old gate leftover
+    while a gate run starts for the same commit could disturb that run.
+  Because the first two of these change which files are kept, the difference since the
+  approved commit is given to one more reviewer before the pull request.
 - Since 2026-10-13 the run that caused this keeps to the rule by hand with a first form of the
   tool (one `target` folder, pruned after each heavy step). Three full runs of the local CI
   gate and one of the speaker harness left 6.2 GB in the build folder and 7.9 GB in all. That

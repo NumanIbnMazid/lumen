@@ -323,16 +323,18 @@ took the run's working record with it (LUM-0339).
   driven run through the app) with
   `pnpm agents:disk --prune --also <scratch folder>`, and write the total
   into the journal. A rebuild of the app leaves about 450 MB of replaced
-  object files behind each time; `--prune` deletes those, incremental
-  folders not written for a day, builds nothing has written for a week, and
-  what a finished gate run left in the temporary folder. It follows no
-  symbolic link, and `--dry-run` lists what it would delete. Never prune
-  while a build runs in the same folder: a build's new object files start
-  out as old files under new names, and deleting those breaks its link
-  step. The tool leaves a build folder written in the last two minutes
-  alone and says so, which narrows that risk and does not remove it. When
-  pruning is not enough, delete `target` or `target-opt` whole: a full
-  rebuild takes minutes.
+  object files behind each time; `--prune` keeps the two newest sets of
+  each build and deletes the older ones, incremental folders not written
+  for a day, builds nothing has written for a week, and what a finished
+  gate run left in the temporary folder. It follows no symbolic link, and
+  `--dry-run` lists what it would delete. Never prune while a build runs in
+  the same folder: a build's new object files start out as old files under
+  new names, and deleting those breaks its link step. The tool leaves a
+  build folder written in the last two minutes alone and says so, which
+  narrows that risk and does not remove it. So the run straight after a
+  build measures and does not prune that folder; the run before the next
+  heavy step does. When pruning is not enough, delete `target` or
+  `target-opt` whole: a full rebuild takes minutes.
 - **Read the exit status.** 0: inside the budget. 2: over the cap, so stop
   and free space. 1: something could not be deleted; the report names it.
   3: a stray, which the tool never deletes, or a part it could not
@@ -342,7 +344,8 @@ took the run's working record with it (LUM-0339).
   stray is yours, move what you need out of it and remove it. If it is
   not, tell the owner and carry on. Not measured means a folder the tool
   may not read, or the worktrees when git cannot list them: the total is
-  then too low. In the main checkout one folder is not looked at, its own
+  then too low. 64 is a wrong argument or setting, 70 a fault in the tool
+  itself. In the main checkout one folder is not looked at, its own
   build folder `apps/desktop/src-tauri/target`, where the repository's
   cargo setting puts the owner's build; any other build folder there is a
   stray like any other.
