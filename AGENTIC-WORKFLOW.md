@@ -304,29 +304,38 @@ took the run's working record with it (LUM-0339).
   total, unless the owner names another figure. Counted: the build root
   (`~/.cache/lumen-agent-build`), the public audio cache (`~/.cache/lumen`),
   what the local CI gate leaves in the temporary folder, a build folder
-  inside any worktree, and the session's scratch folder. Another figure is
-  passed as `--cap-gb <n>` or set in `LUMEN_AGENT_DISK_CAP_GB`, and written
-  in the run's journal with the owner's words.
+  inside any linked worktree, and the session's scratch folder (the folder
+  a tool gives the session for temporary files). Another figure is passed
+  as `--cap-gb <n>` or set in `LUMEN_AGENT_DISK_CAP_GB`, and written in the
+  run's journal with the owner's words.
 - **One build folder per kind, and no others.** Under the build root:
   `target` for tests, lint, the local CI gate and the speaker harness, and
   `target-opt` for an optimized bench binary. Reviews, labs and undo checks
-  reuse them one after another. Run every cargo command, and
-  `pnpm ci:parity` too, with
-  `CARGO_TARGET_DIR="$HOME/.cache/lumen-agent-build/target"`: without it
+  reuse them one after another. Give every cargo command one of the two,
+  and `pnpm ci:parity` the first:
+  `CARGO_TARGET_DIR="$HOME/.cache/lumen-agent-build/target"`. Without it
   cargo builds inside the checkout, and the gate builds from nothing in its
-  temporary worktree every time. The build root may also hold `bin` (copied
-  binaries), `runs` (data of driven runs) and `logs`. Anything else there,
-  and any build folder inside a worktree, is a stray.
+  temporary worktree every time. A script that sets its own build folder
+  inside the checkout builds there whatever you pass; move the result out
+  and delete the folder when it is done. The build root may also hold `bin`
+  (copied binaries), `runs` (data of driven runs) and `logs`.
 - **Measure before and after every heavy step** (a build, a bench queue, a
   driven run through the app) with
   `pnpm agents:disk --prune --also <scratch folder>`, and write the total
   into the journal. A rebuild of the app leaves about 450 MB of replaced
   object files behind each time; `--prune` deletes those, incremental
   folders not written for a day, builds nothing has written for a week, and
-  what a finished gate run left in the temporary folder. It exits 2 over
-  the cap and 3 on a stray. It never deletes a stray and never follows a
+  what a finished gate run left in the temporary folder. It follows no
   symbolic link. When pruning is not enough, delete `target` or
   `target-opt` whole: a full rebuild takes minutes.
+- **Read the exit status.** 0: inside the budget. 2: over the cap, so stop
+  and free space. 1: something could not be deleted; the report names it.
+  3: a stray, which the tool never deletes: a folder in the build root that
+  is not one of the five above, a build folder inside a linked worktree, a
+  worktree of the local CI gate left behind, or a watched place that is a
+  symbolic link. If the stray is yours, move what you need out of it and
+  remove it. If it is not, tell the owner and carry on. The main checkout's
+  own build folder is the owner's and is not looked at.
 - **Delete run data once it is read.** A driven run's data folder, its app
   build and any copied test binary go as soon as the small results (lines,
   captures, clocks) are copied into the run directory.

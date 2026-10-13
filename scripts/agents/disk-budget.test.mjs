@@ -23,7 +23,10 @@ import {
   GATE_WORKTREE_MAX_AGE_MS,
   INCREMENTAL_MAX_AGE_MS,
   OTHER_DIRS,
+  WORKTREE_SEARCH_DEPTH,
+  buildDirsIn,
   exitCode,
+  linkedWorktrees,
   measure,
   ownArtifact,
   prune,
@@ -77,12 +80,21 @@ function generation(deps, build, token, ageMs, bytes = 16, now = NOW) {
   return names;
 }
 
+/** Every order of a short list: a rule must not depend on the order files are listed in. */
+function orders(list) {
+  if (list.length <= 1) return [list];
+  return list.flatMap((item, index) =>
+    orders([...list.slice(0, index), ...list.slice(index + 1)]).map((rest) => [item, ...rest])
+  );
+}
+
 test('the cap and the ages are the ones the rule states', () => {
   // AGENTIC-WORKFLOW.md 7.4 quotes these figures. Change both or neither.
   assert.equal(DEFAULT_CAP_GB, 40);
   assert.equal(BUILD_MAX_AGE_MS, 7 * 24 * HOUR);
   assert.equal(INCREMENTAL_MAX_AGE_MS, 24 * HOUR);
   assert.equal(GATE_WORKTREE_MAX_AGE_MS, 6 * HOUR);
+  assert.equal(WORKTREE_SEARCH_DEPTH, 4);
 });
 
 test('an artifact of an own crate is read by its build and its generation', () => {
@@ -105,6 +117,8 @@ test('an artifact of an own crate is read by its build and its generation', () =
 test('nothing that is not a build of an own crate is read as one', () => {
   // Another crate whose name starts the same way is not ours to delete.
   assert.equal(ownArtifact('lumen_core-0123456789abcdef.rlib'), null);
+  assert.equal(ownArtifact('lumen2-0123456789abcdef.rlib'), null);
+  assert.equal(ownArtifact('my_lumen-0123456789abcdef.rlib'), null);
   assert.equal(ownArtifact('libtokio-0123456789abcdef.rlib'), null);
   assert.equal(ownArtifact('tokio-0123456789abcdef.tokio.80b9c2db3865710-cgu.0.rcgu.o'), null);
   // Not cargo's naming: a digest that is too short, too long, or missing.
@@ -116,39 +130,34 @@ test('nothing that is not a build of an own crate is read as one', () => {
   assert.equal(ownArtifact('lumen.d'), null);
 });
 
-test('every generation of object files but the newest is stale', () => {
-  const entries = [
+test('every generation of object files but the newest is stale, in whatever order they are listed', () => {
+  const fixed = [
     { name: BUILD, mtimeMs: NOW - 2 * MINUTE },
     { name: `${BUILD}.d`, mtimeMs: NOW - 2 * MINUTE },
     { name: `lib${BUILD}.rmeta`, mtimeMs: NOW - 9 * HOUR },
+    // A dependency with the same shape of name, far older, is not ours.
+    { name: 'serde-fedcba9876543210.serde.aaa-cgu.0.rcgu.o', mtimeMs: NOW - 900 * HOUR },
+    { name: 'serde-fedcba9876543210.serde.bbb-cgu.0.rcgu.o', mtimeMs: NOW - 800 * HOUR },
   ];
-  for (const [token, ageMs] of [
+  const sets = [
     ['old1', 9 * HOUR],
     ['new1', 2 * MINUTE],
     ['old2', 5 * HOUR],
-  ]) {
-    entries.push({ name: `${BUILD}.unit0aa.${token}.rcgu.o`, mtimeMs: NOW - ageMs });
-    entries.push({ name: `${BUILD}.unit1bb.${token}.rcgu.o`, mtimeMs: NOW - ageMs - MINUTE });
-  }
-  // A dependency with the same shape of name, far older, is not ours.
-  entries.push({
-    name: 'serde-fedcba9876543210.serde.aaa-cgu.0.rcgu.o',
-    mtimeMs: NOW - 900 * HOUR,
-  });
-  entries.push({
-    name: 'serde-fedcba9876543210.serde.bbb-cgu.0.rcgu.o',
-    mtimeMs: NOW - 800 * HOUR,
-  });
-
-  assert.deepEqual(staleFiles(entries, NOW), [
-    `${BUILD}.unit0aa.old1.rcgu.o`,
-    `${BUILD}.unit0aa.old2.rcgu.o`,
-    `${BUILD}.unit1bb.old1.rcgu.o`,
-    `${BUILD}.unit1bb.old2.rcgu.o`,
+  ].map(([token, ageMs]) => [
+    { name: `${BUILD}.unit0aa.${token}.rcgu.o`, mtimeMs: NOW - ageMs },
+    { name: `${BUILD}.unit1bb.${token}.rcgu.o`, mtimeMs: NOW - ageMs - MINUTE },
   ]);
+  for (const order of orders(sets)) {
+    assert.deepEqual(staleFiles([...order.flat(), ...fixed], NOW), [
+      `${BUILD}.unit0aa.old1.rcgu.o`,
+      `${BUILD}.unit0aa.old2.rcgu.o`,
+      `${BUILD}.unit1bb.old1.rcgu.o`,
+      `${BUILD}.unit1bb.old2.rcgu.o`,
+    ]);
+  }
 });
 
-test('a generation is as new as its newest file', () => {
+test('a generation is as new as its newest file, in whatever order they are listed', () => {
   // Generation `a` holds the oldest file of all and also the newest: it is the one in use.
   const entries = [
     { name: `${BUILD}.unit0aa.a.rcgu.o`, mtimeMs: NOW - 50 * HOUR },
@@ -156,10 +165,25 @@ test('a generation is as new as its newest file', () => {
     { name: `${BUILD}.unit0aa.b.rcgu.o`, mtimeMs: NOW - HOUR },
     { name: `${BUILD}.unit1bb.b.rcgu.o`, mtimeMs: NOW - HOUR },
   ];
-  assert.deepEqual(staleFiles(entries, NOW), [
-    `${BUILD}.unit0aa.b.rcgu.o`,
-    `${BUILD}.unit1bb.b.rcgu.o`,
-  ]);
+  for (const order of orders(entries)) {
+    assert.deepEqual(staleFiles(order, NOW), [
+      `${BUILD}.unit0aa.b.rcgu.o`,
+      `${BUILD}.unit1bb.b.rcgu.o`,
+    ]);
+  }
+});
+
+test('generations tied for newest all stay', () => {
+  // A rebuild that recompiles nothing gives the unchanged files new names and leaves their
+  // times alone, so the two sets tie. Which one the binary reads cannot be told: keep both.
+  const entries = [
+    { name: `${BUILD}.unit0aa.first.rcgu.o`, mtimeMs: NOW - HOUR },
+    { name: `${BUILD}.unit0aa.again.rcgu.o`, mtimeMs: NOW - HOUR },
+    { name: `${BUILD}.unit0aa.older.rcgu.o`, mtimeMs: NOW - 2 * HOUR },
+  ];
+  for (const order of orders(entries)) {
+    assert.deepEqual(staleFiles(order, NOW), [`${BUILD}.unit0aa.older.rcgu.o`]);
+  }
 });
 
 test('each build keeps its own newest generation', () => {
@@ -183,9 +207,9 @@ test('a build nothing has written for a week goes whole, and not a moment sooner
   const at = (ageMs) => names.map((name) => ({ name, mtimeMs: NOW - ageMs }));
   assert.deepEqual(staleFiles(at(BUILD_MAX_AGE_MS + 1), NOW), [...names].sort());
   assert.deepEqual(staleFiles(at(BUILD_MAX_AGE_MS), NOW), []);
-  // One fresh file keeps the build.
+  // One fresh file keeps the build, wherever it comes in the listing.
   const mixed = [...at(BUILD_MAX_AGE_MS + HOUR), { name: `lib${BUILD}.rmeta`, mtimeMs: NOW }];
-  assert.deepEqual(staleFiles(mixed, NOW), []);
+  for (const order of orders(mixed)) assert.deepEqual(staleFiles(order, NOW), []);
 });
 
 test('a folder the rule does not name is a stray', () => {
@@ -209,8 +233,8 @@ test('prune deletes replaced object files and stale incremental folders, in both
     put(join(deps, BUILD), 2 * MINUTE);
     put(join(deps, `${BUILD}.d`), 2 * MINUTE);
     kept.push(join(deps, BUILD), join(deps, `${BUILD}.d`));
-    expected.push(...generation(deps, BUILD, 'old', 3 * HOUR, MIB).map((n) => join(deps, n)));
-    kept.push(...generation(deps, BUILD, 'new', 2 * MINUTE, MIB).map((n) => join(deps, n)));
+    expected.push(...generation(deps, BUILD, 'old', 3 * HOUR).map((n) => join(deps, n)));
+    kept.push(...generation(deps, BUILD, 'new', 2 * MINUTE).map((n) => join(deps, n)));
     // A dependency, and another crate whose name starts like ours: both far older.
     put(join(deps, 'libserde-fedcba9876543210.rlib'), 900 * HOUR);
     put(join(deps, 'lumen_core-fedcba9876543210.core.x-cgu.0.rcgu.o'), 900 * HOUR);
@@ -223,13 +247,17 @@ test('prune deletes replaced object files and stale incremental folders, in both
     kept.push(join(profile, BUILD), join(profile, `${BUILD}.unit0aa.old.rcgu.o`));
 
     const incremental = join(profile, 'incremental');
-    put(join(incremental, 'lumen-stale', 's-1', 'dep-graph.bin'), 0, MIB);
+    put(join(incremental, 'lumen-stale', 's-1', 'dep-graph.bin'), 0);
     age(join(incremental, 'lumen-stale'), INCREMENTAL_MAX_AGE_MS + MINUTE);
     put(join(incremental, 'lumen-fresh', 's-2', 'dep-graph.bin'), 0);
     age(join(incremental, 'lumen-fresh'), INCREMENTAL_MAX_AGE_MS - MINUTE);
     expected.push(join(incremental, 'lumen-stale'));
     kept.push(join(incremental, 'lumen-fresh', 's-2', 'dep-graph.bin'));
   }
+  // A build folder two levels below a target triple is not a profile: it is not walked.
+  const deep = join(places.root, 'target', 'a', 'b', 'debug', 'deps');
+  kept.push(...generation(deep, BUILD, 'old', 3 * HOUR).map((n) => join(deep, n)));
+  generation(deep, BUILD, 'new', 2 * MINUTE);
   // None of these is the tool's to delete, however old.
   const strayDeps = join(places.root, 'target-review', 'debug', 'deps');
   kept.push(...generation(strayDeps, BUILD, 'old', 900 * HOUR).map((n) => join(strayDeps, n)));
@@ -244,35 +272,69 @@ test('prune deletes replaced object files and stale incremental folders, in both
     kept.push(path);
   }
   age(join(places.tmp, 'someone-elses-folder'), 900 * HOUR);
-  // Three folders named like the local CI gate's worktrees. What a finished run left goes
-  // once it is six hours old; one git still lists is somebody's, with their edits in it;
-  // a young one may belong to a run in progress.
-  const gate = (name) => join(places.tmp, `lumen-ci-parity-${name}`);
-  put(join(gate('finished0000'), 'apps', 'leftover'), 0, MIB);
-  age(gate('finished0000'), GATE_WORKTREE_MAX_AGE_MS + MINUTE);
-  put(join(gate('stilllisted0'), 'apps', 'edited.rs'), 0, MIB);
-  age(gate('stilllisted0'), 900 * HOUR);
-  put(join(gate('inprogress00'), 'apps', 'file'), 0, MIB);
-  age(gate('inprogress00'), GATE_WORKTREE_MAX_AGE_MS - MINUTE);
-  expected.push(gate('finished0000'));
-  kept.push(
-    join(gate('stilllisted0'), 'apps', 'edited.rs'),
-    join(gate('inprogress00'), 'apps', 'file')
-  );
 
-  const { removed, failed, skipped } = prune({
-    ...places,
-    worktrees: [gate('stilllisted0')],
-    now: NOW,
-  });
+  const { removed, failed, skipped } = prune({ ...places, now: NOW });
 
-  assert.deepEqual(removed.map((item) => item.path).sort(), [...expected].sort());
+  assert.deepEqual([...removed].sort(), [...expected].sort());
   assert.deepEqual(failed, []);
   assert.deepEqual(skipped, []);
   for (const path of expected) assert.ok(!existsSync(path), `still there: ${path}`);
   for (const path of kept) assert.ok(existsSync(path), `gone: ${path}`);
-  // What was freed is reported: every deleted item here holds a megabyte or more.
-  for (const item of removed) assert.ok(item.bytes >= MIB, `${item.path}: ${item.bytes}`);
+});
+
+test('of the gate folders in the temporary folder only old leftovers go', (t) => {
+  const places = sandbox(t);
+  const gate = (name) => join(places.tmp, `lumen-ci-parity-${name}`);
+  // What a finished run left: the worktree is gone, a build step wrote a file afterwards.
+  put(join(gate('finished0000'), 'apps', 'desktop', 'leftover'), 0);
+  age(gate('finished0000'), GATE_WORKTREE_MAX_AGE_MS + MINUTE);
+  // Still a worktree (it has its `.git`), of this checkout or another: somebody kept it,
+  // or a run was interrupted. However old, it is not this tool's to delete.
+  put(join(gate('keptworktree'), '.git'), 0);
+  put(join(gate('keptworktree'), 'apps', 'edited.rs'), 0);
+  age(gate('keptworktree'), 900 * HOUR);
+  // A young one may belong to a run in progress, `.git` or not.
+  put(join(gate('inprogress00'), 'apps', 'file'), 0);
+  age(gate('inprogress00'), GATE_WORKTREE_MAX_AGE_MS - MINUTE);
+  // A link named like a gate folder is nobody's worktree; what it points at stays.
+  put(join(places.dir, 'precious', 'file'), 0);
+  symlinkSync(join(places.dir, 'precious'), gate('alinkedone00'));
+
+  const run = (tmp) => prune({ root: places.root, tmp, now: NOW });
+  // Reached through a link, as the temporary folder is on macOS, the answer is the same.
+  const linkedTmp = join(places.dir, 'tmp-by-link');
+  symlinkSync(places.tmp, linkedTmp);
+  assert.deepEqual(run(linkedTmp).removed, [join(linkedTmp, 'lumen-ci-parity-finished0000')]);
+  assert.deepEqual(run(places.tmp).removed, []);
+
+  assert.ok(!existsSync(gate('finished0000')));
+  assert.ok(existsSync(join(gate('keptworktree'), 'apps', 'edited.rs')));
+  assert.ok(existsSync(join(gate('inprogress00'), 'apps', 'file')));
+  assert.ok(existsSync(join(places.dir, 'precious', 'file')));
+
+  const measured = measure({ ...places, now: NOW });
+  assert.deepEqual(
+    measured.rows
+      .filter((row) => row.path.startsWith(places.tmp))
+      .map((row) => [row.path, row.stray, row.note]),
+    [
+      [gate('inprogress00'), null, null],
+      [gate('keptworktree'), 'a worktree of the local CI gate left behind', null],
+    ]
+  );
+});
+
+test('an old leftover of the gate is named as what --prune removes, and is not a stray', (t) => {
+  const places = sandbox(t);
+  const left = join(places.tmp, 'lumen-ci-parity-finished0000');
+  put(join(left, 'apps', 'leftover'), 0);
+  age(left, GATE_WORKTREE_MAX_AGE_MS + MINUTE);
+  const measured = measure({ ...places, now: NOW });
+  assert.deepEqual(
+    measured.rows.filter((row) => row.path === left).map((row) => [row.stray, row.note]),
+    [[null, 'left by a finished run of the local CI gate: --prune removes it']]
+  );
+  assert.deepEqual(measured.strays, []);
 });
 
 test('prune does not follow a symbolic link, at any level', (t) => {
@@ -315,22 +377,15 @@ test('prune does not follow a symbolic link, at any level', (t) => {
   );
 
   // A build root that is itself a link is not walked either.
+  const realDeps = join(places.dir, 'real-root', 'target', 'debug', 'deps');
+  const victims = generation(realDeps, BUILD, 'old', HOUR);
+  generation(realDeps, BUILD, 'new', 0);
   const linkedRoot = join(places.dir, 'linked-root');
-  mkdirSync(join(places.dir, 'real-root', 'target', 'debug', 'deps'), { recursive: true });
-  const victims = generation(
-    join(places.dir, 'real-root', 'target', 'debug', 'deps'),
-    BUILD,
-    'old',
-    HOUR
-  );
-  generation(join(places.dir, 'real-root', 'target', 'debug', 'deps'), BUILD, 'new', 0);
   symlinkSync(join(places.dir, 'real-root'), linkedRoot);
   const linked = prune({ root: linkedRoot, now: NOW });
   assert.deepEqual(linked.removed, []);
   assert.deepEqual(linked.skipped, [linkedRoot]);
-  for (const name of victims) {
-    assert.ok(existsSync(join(places.dir, 'real-root', 'target', 'debug', 'deps', name)));
-  }
+  for (const name of victims) assert.ok(existsSync(join(realDeps, name)));
 });
 
 test('a stale link inside an incremental folder is removed without touching what it points at', (t) => {
@@ -340,41 +395,49 @@ test('a stale link inside an incremental folder is removed without touching what
   const incremental = join(places.root, 'target', 'debug', 'incremental');
   mkdirSync(join(places.root, 'target', 'debug', 'deps'), { recursive: true });
   mkdirSync(incremental, { recursive: true });
-  // Make the link itself old: lutimes is not everywhere, so run prune from the far future.
+  // A link's own time cannot be set everywhere, so prune is run from the far future.
   symlinkSync(precious, join(incremental, 'lumen-link'));
   const later = Date.now() + INCREMENTAL_MAX_AGE_MS + HOUR;
 
-  const { removed } = prune({ ...places, now: later });
+  const { removed } = prune({ root: places.root, now: later });
 
-  assert.deepEqual(
-    removed.map((item) => item.path),
-    [join(incremental, 'lumen-link')]
-  );
+  assert.deepEqual(removed, [join(incremental, 'lumen-link')]);
   assert.ok(existsSync(join(precious, 'file')));
 });
 
+/** Two build folders with a replaced set each; the first one's `deps` cannot be written. */
+function oneLockedFolder(places, now) {
+  const locked = join(places.root, 'target', 'debug', 'deps');
+  const open = join(places.root, 'target-opt', 'debug', 'deps');
+  const stuck = generation(locked, BUILD, 'old', HOUR, 16, now).map((name) => join(locked, name));
+  generation(locked, BUILD, 'new', 0, 16, now);
+  const free = generation(open, BUILD, 'old', HOUR, 16, now).map((name) => join(open, name));
+  generation(open, BUILD, 'new', 0, 16, now);
+  return { locked, stuck, free };
+}
+
+function whileReadOnly(folder, work) {
+  spawnSync('chmod', ['555', folder]);
+  try {
+    return work();
+  } finally {
+    spawnSync('chmod', ['755', folder]);
+  }
+}
+
+const AS_ROOT = process.getuid?.() === 0;
+
 test(
   'a file that cannot be deleted is reported and the rest still goes',
-  { skip: process.getuid?.() === 0 },
+  { skip: AS_ROOT },
   (t) => {
     const places = sandbox(t);
-    const locked = join(places.root, 'target', 'debug', 'deps');
-    const open = join(places.root, 'target-opt', 'debug', 'deps');
-    const stuck = generation(locked, BUILD, 'old', HOUR).map((name) => join(locked, name));
-    generation(locked, BUILD, 'new', 0);
-    const free = generation(open, BUILD, 'old', HOUR).map((name) => join(open, name));
-    generation(open, BUILD, 'new', 0);
-    spawnSync('chmod', ['555', locked]);
-    let outcome;
-    try {
-      outcome = prune({ ...places, now: NOW });
-    } finally {
-      spawnSync('chmod', ['755', locked]);
-    }
-    const { removed, failed } = outcome;
+    const { locked, stuck, free } = oneLockedFolder(places, NOW);
+
+    const { removed, failed } = whileReadOnly(locked, () => prune({ ...places, now: NOW }));
 
     assert.deepEqual(failed.map((item) => item.path).sort(), [...stuck].sort());
-    assert.deepEqual(removed.map((item) => item.path).sort(), [...free].sort());
+    assert.deepEqual([...removed].sort(), [...free].sort());
     assert.equal(exitCode({ totalBytes: 0, strays: [] }, 40, failed), 1);
   }
 );
@@ -402,7 +465,80 @@ test('a size is what a path holds on disk, counted once', (t) => {
   const again = sizeOf(join(places.dir, 'sizes'));
   assert.ok(again >= whole && again < whole + 64 * 1024, `${again} against ${whole}`);
   symlinkSync(join(places.dir, 'sizes'), join(places.dir, 'link-to-sizes'));
-  assert.ok(sizeOf(join(places.dir, 'link-to-sizes')) < 4096);
+  assert.ok(sizeOf(join(places.dir, 'link-to-sizes')) <= 4096);
+
+  // With one `seen`, a folder reached a second time adds nothing, nor does a folder inside
+  // one already counted.
+  const seen = new Set();
+  const first = sizeOf(join(places.dir, 'sizes'), seen);
+  assert.ok(first >= whole);
+  assert.equal(sizeOf(join(places.dir, 'sizes'), seen), 0);
+  put(join(places.dir, 'outer', 'inner', 'file'), 0, MIB);
+  const fresh = new Set();
+  assert.ok(sizeOf(join(places.dir, 'outer'), fresh) >= MIB);
+  assert.equal(sizeOf(join(places.dir, 'outer', 'inner'), fresh), 0);
+});
+
+test('a build folder is found wherever it sits in the top levels of a worktree', (t) => {
+  const places = sandbox(t);
+  const worktree = join(places.dir, 'wt');
+  const mark = (path, kind) => {
+    if (kind === 'info') put(join(path, '.rustc_info.json'), 0);
+    else {
+      put(join(path, 'CACHEDIR.TAG'), 0);
+      put(join(path, kind, 'deps', 'x'), 0);
+    }
+  };
+  // Where cargo builds without CARGO_TARGET_DIR, where two scripts of this repository
+  // build, and one four levels down.
+  mark(join(worktree, 'apps', 'desktop', 'src-tauri', 'target'), 'debug');
+  mark(join(worktree, '.qa-fixtures', 'meeting-replay-target'), 'info');
+  mark(join(worktree, 'target'), 'release');
+  mark(join(worktree, 'a', 'b', 'c', 'deep-target'), 'info');
+  // Not found: five levels down; inside node_modules or .git; a build folder inside a
+  // build folder; a folder with only one of the two marks; a link to a build folder.
+  mark(join(worktree, 'a', 'b', 'c', 'd', 'too-deep'), 'info');
+  mark(join(worktree, 'node_modules', 'pkg', 'target'), 'info');
+  mark(join(worktree, '.git', 'target'), 'info');
+  mark(join(worktree, 'target', 'nested'), 'info');
+  put(join(worktree, 'docs', 'CACHEDIR.TAG'), 0);
+  put(join(worktree, 'tools', 'debug', 'x'), 0);
+  symlinkSync(join(worktree, 'target'), join(worktree, 'linked-target'));
+
+  assert.deepEqual(buildDirsIn(worktree), [
+    join(worktree, '.qa-fixtures', 'meeting-replay-target'),
+    join(worktree, 'a', 'b', 'c', 'deep-target'),
+    join(worktree, 'apps', 'desktop', 'src-tauri', 'target'),
+    join(worktree, 'target'),
+  ]);
+  assert.deepEqual(buildDirsIn(join(places.dir, 'no-such-worktree')), []);
+  symlinkSync(worktree, join(places.dir, 'linked-wt'));
+  assert.deepEqual(buildDirsIn(join(places.dir, 'linked-wt')), []);
+});
+
+test('the main checkout is not one of the worktrees searched', () => {
+  // What `git worktree list --porcelain` prints: the main checkout first, then the linked
+  // ones, a detached one and a bare-looking line included.
+  const porcelain = [
+    'worktree /repo/lumen',
+    'HEAD 1111111111111111111111111111111111111111',
+    'branch refs/heads/main',
+    '',
+    'worktree /repo/lumen-worktrees/a fix',
+    'HEAD 2222222222222222222222222222222222222222',
+    'branch refs/heads/fix/a',
+    '',
+    'worktree /private/var/folders/x/T/lumen-ci-parity-333333333333',
+    'HEAD 3333333333333333333333333333333333333333',
+    'detached',
+    '',
+  ].join('\n');
+  assert.deepEqual(linkedWorktrees(porcelain), [
+    '/repo/lumen-worktrees/a fix',
+    '/private/var/folders/x/T/lumen-ci-parity-333333333333',
+  ]);
+  assert.deepEqual(linkedWorktrees('worktree /repo/lumen\nHEAD 1\n'), []);
+  assert.deepEqual(linkedWorktrees(''), []);
 });
 
 test('the total counts every watched place once, and says which are strays', (t) => {
@@ -415,13 +551,9 @@ test('the total counts every watched place once, and says which are strays', (t)
   put(join(places.audio, 'd'), 0, MIB);
   put(join(places.tmp, 'lumen-ci-parity-fresh0000000', 'e'), 0, MIB);
   age(join(places.tmp, 'lumen-ci-parity-fresh0000000'), GATE_WORKTREE_MAX_AGE_MS - MINUTE);
-  put(join(places.tmp, 'lumen-ci-parity-left00000000', 'f'), 0, MIB);
-  age(join(places.tmp, 'lumen-ci-parity-left00000000'), GATE_WORKTREE_MAX_AGE_MS + MINUTE);
-  put(join(places.tmp, 'lumen-ci-parity-listed000000', 'f'), 0, MIB);
-  age(join(places.tmp, 'lumen-ci-parity-listed000000'), GATE_WORKTREE_MAX_AGE_MS + MINUTE);
   put(join(places.tmp, 'not-counted', 'g'), 0, MIB);
   const worktree = join(places.dir, 'a-worktree');
-  put(join(worktree, 'apps', 'desktop', 'src-tauri', 'target', 'h'), 0, MIB);
+  put(join(worktree, 'apps', 'desktop', 'src-tauri', 'target', '.rustc_info.json'), 0, MIB);
   put(join(worktree, 'apps', 'desktop', 'src-tauri', 'src', 'main.rs'), 0, MIB);
   const clean = join(places.dir, 'a-clean-worktree');
   put(join(clean, 'README.md'), 0, MIB);
@@ -430,8 +562,9 @@ test('the total counts every watched place once, and says which are strays', (t)
 
   const measured = measure({
     ...places,
-    also: [scratch, scratch],
-    worktrees: [worktree, clean, join(places.tmp, 'lumen-ci-parity-listed000000')],
+    // The scratch folder twice, and two places that are counted already.
+    also: [scratch, scratch, places.audio, join(places.root, 'bin')],
+    worktrees: [worktree, clean],
     now: NOW,
   });
 
@@ -445,45 +578,55 @@ test('the total counts every watched place once, and says which are strays', (t)
       [places.audio, null],
       [join(places.tmp, 'lumen-ci-parity-fresh0000000'), null],
       [
-        join(places.tmp, 'lumen-ci-parity-left00000000'),
-        'left by a finished run of the local CI gate: --prune removes it',
-      ],
-      [
-        join(places.tmp, 'lumen-ci-parity-listed000000'),
-        'a worktree of the local CI gate left behind',
-      ],
-      [
         join(worktree, 'apps', 'desktop', 'src-tauri', 'target'),
         'a build folder inside a worktree',
       ],
       [scratch, null],
+      [places.audio, null],
+      [join(places.root, 'bin'), null],
     ]
   );
-  // Nine megabyte files and one small one, and nothing else: not the worktree's source,
-  // not the folder nobody named, not the scratch folder twice.
+  // Seven megabyte files and one small one, and nothing else: not the worktree's source,
+  // not the folder nobody named, and no place twice.
   assert.ok(
-    measured.totalBytes >= 9 * MIB + 4096 && measured.totalBytes < 10 * MIB,
+    measured.totalBytes >= 7 * MIB + 4096 && measured.totalBytes < 8 * MIB,
     `${measured.totalBytes}`
   );
-  for (const row of measured.rows.slice(1)) assert.ok(row.bytes >= MIB && row.bytes < 2 * MIB);
+  for (const row of measured.rows.slice(1, 8)) assert.ok(row.bytes >= MIB && row.bytes < 2 * MIB);
+  for (const row of measured.rows.slice(8)) assert.equal(row.bytes, 0);
   assert.deepEqual(
     measured.strays.map((row) => row.path),
-    [
-      join(places.root, 'target-lab'),
-      join(places.tmp, 'lumen-ci-parity-left00000000'),
-      join(places.tmp, 'lumen-ci-parity-listed000000'),
-      join(worktree, 'apps', 'desktop', 'src-tauri', 'target'),
-    ]
+    [join(places.root, 'target-lab'), join(worktree, 'apps', 'desktop', 'src-tauri', 'target')]
   );
 });
 
-test('a build root that is a link is not measured through', (t) => {
+test('a watched place that is a link is a stray, and is not measured through', (t) => {
   const places = sandbox(t);
-  put(join(places.dir, 'real', 'target', 'a'), 0, MIB);
-  rmSync(places.root, { recursive: true });
-  symlinkSync(join(places.dir, 'real'), places.root);
+  const why = 'a symbolic link: not followed, so what is behind it is not counted';
+  put(join(places.dir, 'real-target', 'debug', 'deps', 'a'), 0, MIB);
+  put(join(places.dir, 'real-audio', 'b'), 0, MIB);
+  symlinkSync(join(places.dir, 'real-target'), join(places.root, 'target'));
+  rmSync(places.audio, { recursive: true });
+  symlinkSync(join(places.dir, 'real-audio'), places.audio);
+
   const measured = measure({ ...places, now: NOW });
-  assert.ok(measured.totalBytes < 4096, `${measured.totalBytes}`);
+  assert.deepEqual(
+    measured.rows.map((row) => [row.path, row.stray]),
+    [
+      [join(places.root, 'target'), why],
+      [places.audio, why],
+    ]
+  );
+  assert.ok(measured.totalBytes < 8192, `${measured.totalBytes}`);
+  assert.equal(exitCode(measured, 40), 3);
+
+  // The build root itself as a link.
+  rmSync(places.root, { recursive: true });
+  put(join(places.dir, 'real-root', 'target', 'c'), 0, MIB);
+  symlinkSync(join(places.dir, 'real-root'), places.root);
+  const linked = measure({ ...places, now: NOW });
+  assert.deepEqual([linked.rows[0].path, linked.rows[0].stray], [places.root, why]);
+  assert.ok(linked.totalBytes < 8192, `${linked.totalBytes}`);
 });
 
 test('over the cap is 2, a failed delete 1, a stray 3, in that order', () => {
@@ -503,6 +646,7 @@ function run(places, args = [], { env = {}, cwd = places.dir, script = SCRIPT } 
   return spawnSync(process.execPath, [script, ...args], {
     encoding: 'utf8',
     cwd,
+    maxBuffer: 64 * MIB,
     env: {
       PATH: process.env.PATH,
       HOME: places.dir,
@@ -522,7 +666,7 @@ test('the command reports each place, the total, the cap and the free space', (t
   assert.equal(inside.status, 0, inside.stdout + inside.stderr);
   assert.match(inside.stdout, /^disk-budget \d{4}-\d\d-\d\dT\d\d:\d\dZ$/m);
   assert.match(inside.stdout, /^ +0\.00 GB {2}.*lumen-agent-build\/target$/m);
-  assert.match(inside.stdout, /^ +0\.00 GB {2}total, cap 1 GB; free on disk \d+ GB$/m);
+  assert.match(inside.stdout, /^ +0\.00 GB {2}total, cap 1 GB; free on the home disk \d+ GB$/m);
   assert.doesNotMatch(inside.stdout, /STRAY|OVER THE CAP|pruned|COULD NOT|SKIPPED/);
 
   const over = run(places, ['--cap-gb', '0.0005']);
@@ -539,6 +683,8 @@ test('the command reports each place, the total, the cap and the free space', (t
   const stray = run(places, ['--cap-gb', '1']);
   assert.equal(stray.status, 3);
   assert.match(stray.stdout, /STRAY 0\.00 GB {2}.*target-undo: not a folder the rule names/);
+  assert.match(stray.stdout, /The build root holds only: target, target-opt, bin, runs, logs\./);
+  assert.match(stray.stdout, /A stray is never deleted here\./);
   assert.ok(existsSync(join(places.root, 'target-undo', 'b')));
 
   const json = run(places, ['--cap-gb', '1', '--json']);
@@ -554,28 +700,96 @@ test('the command reports each place, the total, the cap and the free space', (t
 test('the command finds a build folder inside a worktree it is told about', (t) => {
   const places = sandbox(t);
   const worktree = join(places.dir, 'wt');
-  put(join(worktree, 'target', 'debug', 'x'), 0, MIB);
+  put(join(worktree, '.qa-fixtures', 'a-target', '.rustc_info.json'), 0, MIB);
   const result = run(places, [], { env: { LUMEN_AGENT_WORKTREES: worktree } });
   assert.equal(result.status, 3);
-  assert.match(result.stdout, /STRAY .*wt\/target: a build folder inside a worktree/);
+  assert.match(
+    result.stdout,
+    /STRAY .*wt\/\.qa-fixtures\/a-target: a build folder inside a worktree/
+  );
+  // That stray is not in the build root, so the line about the build root is not printed.
+  assert.doesNotMatch(result.stdout, /The build root holds only/);
 });
 
-test('the command prunes only when asked', (t) => {
+test('the command prunes only when asked, and says what came back', (t) => {
   const places = sandbox(t);
   const deps = join(places.root, 'target', 'debug', 'deps');
   // Ages are against the real clock here: the command takes no time from the test.
   const real = Date.now();
   const old = generation(deps, BUILD, 'old', HOUR, MIB, real).map((name) => join(deps, name));
   const fresh = generation(deps, BUILD, 'new', 0, MIB, real).map((name) => join(deps, name));
+  // A unit the rebuild reused: one file under the old set's name and the new set's, with
+  // the old time, as cargo leaves it.
+  const reused = join(deps, `${BUILD}.unit9zz.old.rcgu.o`);
+  put(reused, HOUR, MIB, real);
+  linkSync(reused, join(deps, `${BUILD}.unit9zz.new.rcgu.o`));
 
   assert.equal(run(places).status, 0);
-  for (const path of [...old, ...fresh]) assert.ok(existsSync(path));
+  for (const path of [...old, ...fresh, reused]) assert.ok(existsSync(path));
 
-  const pruned = run(places, ['--prune']);
+  // Two megabyte files go, and one name of a file that stays: two megabytes come back.
+  const pruned = run(places, ['--prune', '--json']);
   assert.equal(pruned.status, 0, pruned.stdout + pruned.stderr);
-  assert.match(pruned.stdout, /pruned 0\.00 GB in 2 items/);
-  for (const path of old) assert.ok(!existsSync(path));
+  const report = JSON.parse(pruned.stdout);
+  assert.deepEqual([...report.removed].sort(), [...old, reused].sort());
+  assert.ok(report.freedBytes >= 2 * MIB && report.freedBytes < 3 * MIB, `${report.freedBytes}`);
+  for (const path of [...old, reused]) assert.ok(!existsSync(path));
   for (const path of fresh) assert.ok(existsSync(path));
+
+  generation(deps, BUILD, 'newer', -MINUTE, 16, Date.now());
+  const again = run(places, ['--prune']);
+  assert.equal(again.status, 0, again.stdout + again.stderr);
+  assert.match(again.stdout, /pruned 3 items, 0\.00 GB freed/);
+});
+
+test(
+  'the command says what it could not delete and what it would not follow',
+  {
+    skip: AS_ROOT,
+  },
+  (t) => {
+    const places = sandbox(t);
+    const { locked, stuck, free } = oneLockedFolder(places, Date.now());
+    symlinkSync(places.dir, join(places.root, 'target', 'release'));
+
+    const result = whileReadOnly(locked, () => run(places, ['--prune']));
+
+    assert.equal(result.status, 1, result.stdout + result.stderr);
+    for (const path of stuck) assert.ok(existsSync(path));
+    for (const path of free) assert.ok(!existsSync(path));
+    assert.match(result.stdout, /COULD NOT DELETE .*unit0aa\.old\.rcgu\.o \(EACCES\)/);
+    assert.match(result.stdout, /SKIPPED a symbolic link, not followed: .*target\/release/);
+    assert.match(result.stdout, /pruned 2 items/);
+  }
+);
+
+test('a linked watched place makes the command exit 3', (t) => {
+  const places = sandbox(t);
+  put(join(places.dir, 'real-audio', 'b'), 0, MIB);
+  rmSync(places.audio, { recursive: true });
+  symlinkSync(join(places.dir, 'real-audio'), places.audio);
+  const result = run(places);
+  assert.equal(result.status, 3);
+  assert.match(result.stdout, /STRAY 0\.00 GB {2}.*cache\/lumen: a symbolic link: not followed/);
+});
+
+test('a long report comes through a pipe whole', (t) => {
+  const places = sandbox(t);
+  const deps = join(places.root, 'target', 'debug', 'deps');
+  const real = Date.now();
+  mkdirSync(deps, { recursive: true });
+  for (let unit = 0; unit < 1500; unit += 1) {
+    const name = join(deps, `${BUILD}.unit${String(unit).padStart(4, '0')}.old.rcgu.o`);
+    writeFileSync(name, 'x');
+    age(name, HOUR, real);
+  }
+  generation(deps, BUILD, 'new', 0, 16, real);
+
+  const result = run(places, ['--prune', '--json']);
+
+  assert.equal(result.status, 0, result.stderr);
+  assert.ok(result.stdout.length > 128 * 1024, `${result.stdout.length}`);
+  assert.equal(JSON.parse(result.stdout).removed.length, 1500);
 });
 
 test('bad usage is refused before anything is touched', (t) => {
@@ -584,25 +798,35 @@ test('bad usage is refused before anything is touched', (t) => {
   const real = Date.now();
   const old = generation(deps, BUILD, 'old', HOUR, 16, real).map((name) => join(deps, name));
   generation(deps, BUILD, 'new', 0, 16, real);
+  mkdirSync(join(places.cache, '--json'));
 
   const refused = [
     [['--prune', '--delete-everything'], {}],
     [['--prune', '--cap-gb', '0'], {}],
     [['--prune', '--cap-gb', 'lots'], {}],
     [['--prune', '--cap-gb', 'Infinity'], {}],
+    [['--prune', '--cap-gb', '0x10'], {}],
+    [['--prune', '--cap-gb', '1e3'], {}],
+    [['--prune', '--cap-gb', ' 40 '], {}],
     [['--prune', '--cap-gb'], {}],
     [['--prune', '--also'], {}],
     [['--also', '--prune'], {}],
+    // A value never starts with two dashes, even when a folder of that name exists.
+    [['--prune', '--also', '--json'], {}],
+    [['--prune', '--also', join(places.dir, 'no-such-folder')], {}],
     [['--prune'], { LUMEN_AGENT_DISK_CAP_GB: '4O' }],
     [['--prune'], { LUMEN_AGENT_BUILD_ROOT: 'relative/root' }],
     [['--prune'], { LUMEN_AGENT_AUDIO_CACHE: './audio' }],
     [['--prune'], { LUMEN_AGENT_TMPDIR: 'tmp' }],
+    [['--prune'], { LUMEN_AGENT_WORKTREES: 'a-relative-worktree' }],
     [['--prune'], { XDG_CACHE_HOME: 'cache' }],
+    // No temporary folder named and a relative one in the environment.
+    [['--prune'], { LUMEN_AGENT_TMPDIR: '', TMPDIR: 'relative-tmp' }],
   ];
   for (const [args, env] of refused) {
-    const result = run(places, args, { env });
+    const result = run(places, args, { env, cwd: places.cache });
     const label = `${args.join(' ')} ${JSON.stringify(env)}`;
-    assert.equal(result.status, 64, label);
+    assert.equal(result.status, 64, `${label}: ${result.stdout}${result.stderr}`);
     assert.match(result.stderr, /usage: disk-budget\.mjs/, label);
     assert.equal(result.stdout, '', label);
     for (const path of old) assert.ok(existsSync(path), label);

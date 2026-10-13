@@ -61,8 +61,9 @@ Nothing in the product is affected.
 
 1. `pnpm agents:disk` prints the size of each watched place, the total against the cap and
    the free space, and exits non-zero when the total is over the cap or when it finds a stray:
-   a folder in the build root that the rule does not name, a build folder inside a worktree,
-   or a worktree of the local CI gate left behind.
+   a folder in the build root that the rule does not name, a build folder inside a linked
+   worktree, a worktree of the local CI gate left behind, or a watched place that is a
+   symbolic link.
 2. `pnpm agents:disk --prune` deletes the object files a later rebuild replaced, builds of the
    app's own crate nothing has written for a week, incremental folders not written for a day
    and what a finished run of the local CI gate left in the temporary folder, and deletes
@@ -96,9 +97,10 @@ and after a full run of the local CI gate; `pnpm ci:parity`.
     tool had nothing to delete while 4 GB of replaced object files sat there. Now every set
     but the newest of each build goes (the reviewer checked with `nm` that the binary reads
     only its own set). Run for real after the change: "pruned 3.99 GB in 2304 items".
-  - Blocking: two cache marker files of the Swift package manager, made in the worktree by a
-    tool I have not identified, were committed by a careless `git add -A`. Removed, and
-    `.build/` is ignored.
+  - Blocking: two cache marker files of the Swift package manager were committed by a
+    careless `git add -A`. Removed, and `.build/` is ignored. What makes them: the git hook
+    script written by lefthook probes `swift package lefthook` when lefthook is not installed,
+    which is every commit in a worktree without `node_modules`.
   - An empty folder setting was read as the current folder, so `--prune` would have cleaned
     `./target` wherever it was run. Empty now means the default and a relative path is refused.
   - The delete path followed symbolic links and the measuring path did not. Neither follows
@@ -123,6 +125,35 @@ and after a full run of the local CI gate; `pnpm ci:parity`.
     those ten, each make at least one test fail.
   - Not taken: taking cargo's lock while pruning. The tool is run between builds, and a file
     deleted under a running build is rebuilt.
+- 2026-10-13: second review, by another fresh reviewer: request changes, nothing blocking.
+  It confirmed the two blocking findings of the first round fixed and found six things, each
+  with a concrete input:
+  - A gate worktree somebody kept was deleted whenever git could not answer (the list of
+    worktrees came back empty). The tool no longer asks git for this: a gate folder that still
+    has its `.git` is a worktree, of this checkout or another, and is reported and never
+    deleted; one without is what a finished run left, and goes after six hours.
+  - Two sets of object files tied for newest when a rebuild recompiles nothing (reused units
+    are the same file under a new name, with the old time), and the set kept was whichever
+    was listed first. Every set tied for newest now stays. What was freed is now the
+    difference of two measurements, because the sizes of the deleted names add up to more
+    than what comes back.
+  - A watched place that is a symbolic link read 0.00 GB with exit 0. It is now a stray.
+  - A build folder in a worktree was looked for at two fixed paths, and a real one of 6.7 GB
+    sat elsewhere. The top four levels of each linked worktree are now searched for cargo's
+    own marks. The main checkout is left out: its build folder is where the repository's
+    cargo setting puts the owner's own build (the first real run of this rule flagged
+    exactly that, while the owner was running the app).
+  - A long report through a pipe was cut at 64 KiB, because the tool exited before its
+    output was written.
+  - Nine wrong forms of the tool passed the tests. There are 31 tests now and 49 undo
+    changes, including those nine as far as they still apply, each failing at least one.
+  - Smaller: a home or temporary folder that is not an absolute path is refused; a place
+    named twice, or inside another, is counted once; `--also` with a path that does not
+    exist is refused; the cap is digits only; the rule text says what each exit status asks
+    for and what the scratch folder is.
+  - Known and left: `scripts/build-meeting-evidence-capture.sh` sets its own build folder
+    inside the checkout, whatever the caller passes. The tool reports that folder as a
+    stray; changing the script is not part of this ticket.
 - Since 2026-10-13 the run that caused this keeps to the rule by hand with a first form of the
   tool (one `target` folder, pruned after each heavy step). Three full runs of the local CI
   gate and one of the speaker harness left 6.2 GB in the build folder and 7.9 GB in all. That
