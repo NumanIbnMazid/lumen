@@ -165,8 +165,20 @@ pub(crate) struct LiveRowAttributor {
     /// A smaller window for live passes, set by the caller when passes run
     /// slow. `None` is [`MAX_WINDOW_UNITS`]. The final pass ignores it.
     window_cap: Option<usize>,
+    /// A live pass could not take the whole meeting once. From then on the live window is
+    /// [`Opts::recent_units`] at most (LUM-0330), whatever the cap grows back to: a window that
+    /// went back to the whole meeting and out again would re-decide every line and then leave
+    /// most of them, pass after pass.
+    outgrown: bool,
     /// The library could not be admitted at all, so passes ran without it.
     library_refused: bool,
+    /// Every pair of units a pass was told the speaker-change model heard as two people, and
+    /// every pair it heard as one, kept for the whole meeting (LUM-0330). A live pass is handed
+    /// only what was heard under its newest units, and what keeps two look-alike voices apart
+    /// is a change of voice heard where they met, which may be long ago
+    /// (see `speakers_heard_apart`).
+    heard_apart: std::collections::BTreeSet<(usize, usize)>,
+    heard_as_one: std::collections::BTreeSet<(usize, usize)>,
     opts: Opts,
     display_rules: stable_ids::DisplayRules,
     /// Per row, the reason and score the last pass placed its first unit by.
@@ -494,14 +506,36 @@ impl LiveRowAttributor {
                 negatives: &[],
             }
         };
+        let ordered = |&(a, b): &(usize, usize)| (a.min(b), a.max(b));
+        self.heard_apart.extend(separations.iter().map(ordered));
+        self.heard_as_one.extend(agreements.iter().map(ordered));
         // A live pass re-clusters its newest units. The pass at Stop takes every unit: the
         // meeting is over, and a long one is decided in windows that together cover it
         // (LUM-0328; see `row_attribution::long_meeting`).
         let total = self.units.len();
+        // While a pass can take the whole meeting it does. Once it cannot, it decides only the
+        // newest lines, [`Opts::recent_units`] of them at most, with each speaker's earlier
+        // lines beside them (LUM-0330). Sliding the largest window a pass admits over a long
+        // meeting re-decided some 24 minutes of lines every second: measured on long public
+        // meetings, lines changed speaker three to five times as often as with a small window
+        // and less of the speech showed the right speaker.
+        let cap = self.window_cap.unwrap_or(MAX_WINDOW_UNITS);
+        let recent = match self.opts.recent_units {
+            0 => cap,
+            units => cap.min(units),
+        };
         let first = if final_pass {
             0
+        } else if self.outgrown {
+            self.window_start(library, recent)
         } else {
-            self.window_start(library, self.window_cap.unwrap_or(MAX_WINDOW_UNITS))
+            let first = self.window_start(library, cap);
+            if first > 0 {
+                self.outgrown = true;
+                self.window_start(library, recent)
+            } else {
+                first
+            }
         };
         // Once its window no longer starts the meeting, a live pass also takes a few earlier
         // lines of every speaker shown before it (LUM-0330; see `earlier_units`). They come
@@ -712,6 +746,47 @@ impl LiveRowAttributor {
         }
         taken.sort_unstable();
         taken
+    }
+
+    /// Pairs of speakers the engine has heard change from one to the other (LUM-0330): the
+    /// speaker-change model heard a line of each as two people inside one stretch of audio,
+    /// more often than it heard lines of the two as one person, over the whole meeting so far.
+    /// Each pair is ordered.
+    ///
+    /// Two people whose voices the speaker model takes for one person are kept apart only by
+    /// such a change of voice, heard where they met. A pass that takes the earlier lines of a
+    /// speaker gets those lines without that moment, so by itself it would see one person.
+    fn speakers_heard_apart(&self) -> std::collections::BTreeSet<(String, String)> {
+        let mut shows: Vec<Option<&str>> = vec![None; self.units.len()];
+        for row in &self.rows {
+            if let Some(id) = row.display.displayed.as_deref() {
+                for &(unit, _) in &row.units {
+                    if let Some(slot) = shows.get_mut(unit) {
+                        slot.get_or_insert(id);
+                    }
+                }
+            }
+        }
+        let between = |pairs: &std::collections::BTreeSet<(usize, usize)>| {
+            let mut count: BTreeMap<(&str, &str), usize> = BTreeMap::new();
+            for &(a, b) in pairs {
+                let (Some(Some(left)), Some(Some(right))) = (shows.get(a), shows.get(b)) else {
+                    continue;
+                };
+                if left != right {
+                    *count
+                        .entry(((*left).min(*right), (*left).max(*right)))
+                        .or_default() += 1;
+                }
+            }
+            count
+        };
+        let as_one = between(&self.heard_as_one);
+        between(&self.heard_apart)
+            .into_iter()
+            .filter(|(pair, apart)| *apart > as_one.get(pair).copied().unwrap_or(0))
+            .map(|((left, right), _)| (left.to_owned(), right.to_owned()))
+            .collect()
     }
 
     /// First unit of the window this pass may re-cluster: the most recent
@@ -1007,7 +1082,7 @@ impl LiveRowAttributor {
                 }
             }
         }
-        let mapping = map_clusters(
+        let mut mapping = map_clusters(
             &pass_rows,
             &cluster_profiles,
             &known_profiles,
@@ -1015,6 +1090,23 @@ impl LiveRowAttributor {
             &spare,
             mint,
         );
+        // With earlier lines in the pass, a speaker can be folded into another on those lines
+        // alone. Two kinds of speaker are not (LUM-0330). One the engine has heard change to or
+        // from the other: the two are look-alikes the pass cannot tell apart without that
+        // moment, and a fold moves every line of theirs for the rest of the meeting. And one
+        // the reader named: a few earlier lines are not enough to take a name the reader gave
+        // off the lines it is on. Either's lines in the window still move one by one.
+        if !final_pass && !earlier.is_empty() && !mapping.absorbed.is_empty() {
+            let apart = self.speakers_heard_apart();
+            mapping.absorbed.retain(|(from, into)| {
+                let pair = if from <= into {
+                    (from.clone(), into.clone())
+                } else {
+                    (into.clone(), from.clone())
+                };
+                !apart.contains(&pair) && !self.manual_ids.contains_key(from)
+            });
+        }
         self.minted_ids.extend(mapping.minted.iter().cloned());
         let absorbed_into: HashMap<&str, &str> = mapping
             .absorbed
@@ -3749,6 +3841,24 @@ mod tests {
         };
         assert!(fragment(3).iter().all(|&unit| unit >= 3));
         assert_eq!(fragment(4).iter().filter(|&&unit| unit < 4).count(), 4);
+        // Exactly ten seconds is enough: four lines of 2.5 s.
+        let mut exactly = long_meeting_with(
+            130,
+            700,
+            2,
+            |i| usize::from(i >= 4),
+            |i| Some(if i < 4 { "S-few" } else { "S-many" }.to_string()),
+            |i| if i < 4 { 2_500 } else { 3_000 },
+        );
+        exactly.set_window_cap(40);
+        assert_eq!(
+            exactly
+                .earlier_units(103, 100)
+                .iter()
+                .filter(|&&unit| unit < 4)
+                .count(),
+            4
+        );
     }
 
     #[test]
@@ -3803,6 +3913,173 @@ mod tests {
         assert_eq!(after[125].as_deref(), Some("S-1"));
         assert_eq!(after[0].as_deref(), Some("S-few"));
         assert_eq!(after[1].as_deref(), Some("S-few"));
+    }
+
+    #[test]
+    fn once_a_meeting_outgrows_a_pass_the_live_window_is_the_recent_lines() {
+        // LUM-0330. A pass admits 40 units here. While the meeting fits, every pass takes all
+        // of it; from the first pass that cannot, the window is the newest 12 units, however
+        // far the cap grows back.
+        let meeting = |units: usize, recent_units: usize| {
+            let mut a = long_meeting_of(units, 700, 2, |i| i / 4 % 2, |_| None);
+            a.opts.recent_units = recent_units;
+            a.opts.earlier_lines = 0;
+            a.set_window_cap(40);
+            a
+        };
+        let pass = |a: &mut LiveRowAttributor| {
+            a.pass(460_000, nobody(), &[], &[], &[], &|| false, minter())
+                .expect("live pass");
+            a.last_window_first
+        };
+        let mut a = meeting(40, 12);
+        assert_eq!(pass(&mut a), 0);
+        assert!(!a.outgrown);
+        let u = a.push_unit(140_000, 143_000);
+        a.commit_row("later", 140_000, 143_000, vec![(u, 3_000)], 143_000, None);
+        assert_eq!(pass(&mut a), 41 - 12);
+        assert!(a.outgrown);
+        a.set_window_cap(MAX_WINDOW_UNITS);
+        assert_eq!(pass(&mut a), 41 - 12);
+        // The pass at Stop still takes every line.
+        a.finish(nobody(), &[], &[], &[], &|| false, minter())
+            .expect("final pass");
+        assert_eq!(a.last_window_first, 0);
+
+        // Without the setting the window slides at the size a pass admits, and goes back to
+        // the whole meeting when it fits again, as before.
+        let mut sliding = meeting(41, 0);
+        assert_eq!(pass(&mut sliding), 1);
+        sliding.set_window_cap(MAX_WINDOW_UNITS);
+        assert_eq!(pass(&mut sliding), 0);
+        // A cap under the setting is still the cap.
+        let mut slow = meeting(41, 60);
+        assert_eq!(pass(&mut slow), 1);
+    }
+
+    /// LUM-0330. Sixty lines of 3 s: the first eight are two people by turns whose voices the
+    /// speaker model takes for one person ("S-0" and "S-1"), the other fifty-two are the second
+    /// of them alone. A live window of 20 lines has long lost the first.
+    fn a_look_alike_gone_quiet() -> LiveRowAttributor {
+        let look_alike = |cosine: f32| {
+            let mut v = vec![0.0f32; 256];
+            v[200] = cosine;
+            v[201] = (1.0 - cosine * cosine).sqrt();
+            v
+        };
+        let who = |i: usize| if i < 8 { i % 2 } else { 1 };
+        let mut a = LiveRowAttributor::new(Opts::default());
+        a.set_display_rules(immediate_rules());
+        for i in 0..60 {
+            let (s, e) = (i as i64 * 3_500, i as i64 * 3_500 + 3_000);
+            let u = a.push_unit(s, e);
+            a.commit_row(
+                &format!("r{i}"),
+                s,
+                e,
+                vec![(u, e - s)],
+                e,
+                Some(format!("S-{}", who(i))),
+            );
+            a.observe_unit(
+                u,
+                Some(RowObservation {
+                    embedding: look_alike(if who(i) == 0 { 1.0 } else { 0.62 }),
+                    voiced: 48_000,
+                }),
+            );
+        }
+        a.set_window_cap(20);
+        a
+    }
+
+    #[test]
+    fn a_quiet_look_alike_is_not_folded_into_the_one_still_talking() {
+        // LUM-0330, LUM-0303. Nothing was heard where the two met: the pass takes the quiet
+        // one's earlier lines, cannot tell them from the other's, and folds the two.
+        let mut unheard = a_look_alike_gone_quiet();
+        let folded = unheard
+            .pass(215_000, nobody(), &[], &[], &[], &|| false, minter())
+            .expect("live pass")
+            .absorbed;
+        assert_eq!(folded, vec![("S-0".to_string(), "S-1".to_string())]);
+
+        // A change of voice was heard between them while they talked, and an early pass was
+        // told. Long after, with that moment far outside what a pass is handed, the engine
+        // still knows the two are two.
+        let mut a = a_look_alike_gone_quiet();
+        a.heard_apart.extend([(0, 1), (2, 3)]);
+        let outcome = a
+            .pass(215_000, nobody(), &[], &[], &[], &|| false, minter())
+            .expect("live pass");
+        assert!(outcome.absorbed.is_empty());
+        assert_eq!(shown(&a)[0].as_deref(), Some("S-0"));
+        assert_eq!(shown(&a)[59].as_deref(), Some("S-1"));
+
+        // Heard as one person at least as often as two, they are not kept apart: one wrong
+        // call must not keep a person's two halves apart for good (LUM-0320).
+        let mut b = a_look_alike_gone_quiet();
+        b.heard_apart.extend([(0, 1)]);
+        b.heard_as_one.extend([(2, 3)]);
+        let folded = b
+            .pass(215_000, nobody(), &[], &[], &[], &|| false, minter())
+            .expect("live pass")
+            .absorbed;
+        assert_eq!(folded, vec![("S-0".to_string(), "S-1".to_string())]);
+    }
+
+    #[test]
+    fn a_speaker_the_reader_named_is_not_folded_away_on_its_earlier_lines() {
+        // LUM-0330. The returning person's first speaker was named by the reader, and the
+        // second speaker given on the return already holds more line time than the earlier
+        // lines the pass takes. By line time the second would take the group and the first
+        // would be folded into it, the name with it.
+        let back = |i: usize| (i < 129).then(|| "S-again".to_string());
+        let mut unnamed = a_person_back_after_the_window_moved_on(2, back);
+        assert_eq!(
+            live_pass(&mut unnamed, minter()).absorbed,
+            vec![("S-0".to_string(), "S-again".to_string())]
+        );
+
+        let mut a = a_person_back_after_the_window_moved_on(2, back);
+        named(&mut a, &["S-0"]);
+        let mut mint = minter();
+        // Pass after pass the group goes to the second speaker, and the earlier lines the pass
+        // takes (the first two) still show the name: they say which speaker a group is and
+        // are not themselves decided.
+        for _ in 0..6 {
+            assert!(live_pass(&mut a, &mut mint).absorbed.is_empty());
+        }
+        assert_eq!(shown(&a)[0].as_deref(), Some("S-0"));
+        assert_eq!(shown(&a)[1].as_deref(), Some("S-0"));
+    }
+
+    #[test]
+    fn what_a_pass_is_told_was_heard_is_kept_for_the_rest_of_the_meeting() {
+        let mut a = a_look_alike_gone_quiet();
+        a.pass(
+            215_000,
+            nobody(),
+            &[(3, 2), (0, 1)],
+            &[(5, 4)],
+            &[],
+            &|| false,
+            minter(),
+        )
+        .expect("live pass");
+        assert_eq!(
+            a.heard_apart.iter().copied().collect::<Vec<_>>(),
+            [(0, 1), (2, 3)]
+        );
+        assert_eq!(a.heard_as_one.iter().copied().collect::<Vec<_>>(), [(4, 5)]);
+        // Two changes heard between the two speakers and one reading as one person.
+        assert_eq!(
+            a.speakers_heard_apart().into_iter().collect::<Vec<_>>(),
+            [("S-0".to_string(), "S-1".to_string())]
+        );
+        // The same count each way is no longer "apart".
+        a.heard_as_one.insert((6, 7));
+        assert!(a.speakers_heard_apart().is_empty());
     }
 
     #[test]

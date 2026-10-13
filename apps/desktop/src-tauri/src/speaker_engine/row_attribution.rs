@@ -573,6 +573,11 @@ pub struct Opts {
     /// lines (LUM-0330; see `LiveRowAttributor::earlier_units`). `0` takes none. Only the live
     /// engine's passes before Stop read it.
     pub earlier_lines: usize,
+    /// Once a live pass can no longer take the whole meeting, the most units its window holds
+    /// from then on (LUM-0330; see `LiveRowAttributor::run`). `0` leaves the window as large as
+    /// a pass admits, sliding over the meeting, as before. Only the live engine's passes before
+    /// Stop read it.
+    pub recent_units: usize,
 }
 
 impl Default for Opts {
@@ -607,6 +612,7 @@ impl Default for Opts {
             show_quiet_speakers: true,
             window_rows: MEETING_WINDOW_ROWS,
             earlier_lines: EARLIER_LINES,
+            recent_units: 0,
         }
     }
 }
@@ -1407,9 +1413,17 @@ fn attribute_observed_rows_with_reader_rows(
     for i in 0..n {
         work.spend(0)?;
         work.spend(n)?;
-        for j in 0..n {
-            raw[i][j] = cosine(&observed[i].embedding, &observed[j].embedding);
-            sim[i][j] = asnorm(raw[i][j], stats[i], stats[j]);
+        // A pair scores the same read from either side, to the last bit (a product and a sum
+        // of two terms do not depend on the order of their operands), so each pair is scored
+        // once. Scoring every pair twice was half of a pass's time, and most of it in a
+        // development build (LUM-0330).
+        for j in i..n {
+            let cos = cosine(&observed[i].embedding, &observed[j].embedding);
+            let score = asnorm(cos, stats[i], stats[j]);
+            raw[i][j] = cos;
+            raw[j][i] = cos;
+            sim[i][j] = score;
+            sim[j][i] = score;
         }
     }
     let corroborated = local_separation::corroborate(
@@ -2763,6 +2777,33 @@ mod tests {
             }
         }
         average_linkage_matrix(&sim, threshold, |_, _| false)
+    }
+
+    #[test]
+    fn a_pair_scores_the_same_read_from_either_side_to_the_last_bit() {
+        // LUM-0330: the pass scores each pair of voices once and writes it on both sides of
+        // its tables. That is only the same pass if the two readings are equal bit for bit.
+        let mut state = 0x0330_u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 40) as f32 / 16_777_216.0 * 2.0 - 1.0
+        };
+        for _ in 0..500 {
+            let mut a: Vec<f32> = (0..256).map(|_| next()).collect();
+            let mut b: Vec<f32> = (0..256).map(|_| next()).collect();
+            normalise(&mut a);
+            normalise(&mut b);
+            let cos = cosine(&a, &b);
+            assert_eq!(cos.to_bits(), cosine(&b, &a).to_bits());
+            let stats_a = (0.3 * next(), 0.01 + 0.1 * next().abs());
+            let stats_b = (0.3 * next(), 0.01 + 0.1 * next().abs());
+            assert_eq!(
+                asnorm(cos, stats_a, stats_b).to_bits(),
+                asnorm(cos, stats_b, stats_a).to_bits()
+            );
+        }
     }
 
     #[test]

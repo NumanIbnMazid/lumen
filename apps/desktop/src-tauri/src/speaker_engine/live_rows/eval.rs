@@ -71,6 +71,8 @@
 //!                         does once its passes run slow; the pass at Stop is unaffected (LUM-0328)
 //! LUMEN_LRA_EARLIER_LINES=<n>|off  override Opts::earlier_lines: the earlier lines of each
 //!                         speaker a live pass takes once its window has moved on (LUM-0330)
+//! LUMEN_LRA_RECENT_UNITS=<units>  override Opts::recent_units: the live window once the
+//!                         meeting has outgrown a pass; 0 keeps the sliding full window (LUM-0330)
 //! LUMEN_LRA_WINDOW_ROWS=<rows>  override Opts::window_rows: the most rows one pass decides
 //!                         together, so a meeting with more is decided in windows (LUM-0328)
 //! LUMEN_LRA_APPLY_ABSORB=1  when one speaker absorbs another, move every line of the absorbed
@@ -546,6 +548,8 @@ pub(super) struct Replay {
     /// (LUM-0328).
     pub final_covered_all: bool,
     pub final_pass: std::time::Duration,
+    /// How long each live pass took, in the order they ran (LUM-0330).
+    pub live_passes: Vec<std::time::Duration>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -581,6 +585,7 @@ pub(super) fn replay(
     let mut absorbed = Vec::new();
     let mut quiet_speakers: Vec<String> = Vec::new();
     let mut final_pass = std::time::Duration::ZERO;
+    let mut live_passes: Vec<std::time::Duration> = Vec::new();
     let absorb_everywhere = env("LUMEN_LRA_APPLY_ABSORB").as_deref() == Some("1");
     let first = rows.first().map_or(0, |r| r.arrival_ms);
     let last = rows.last().map_or(0, |r| r.arrival_ms);
@@ -670,7 +675,8 @@ pub(super) fn replay(
             }
             outcome
         } else {
-            a.pass(
+            let started = std::time::Instant::now();
+            let outcome = a.pass(
                 t,
                 library_evidence,
                 &evidence.separations,
@@ -678,7 +684,9 @@ pub(super) fn replay(
                 &evidence.voices,
                 &|| false,
                 &mut mint,
-            )
+            );
+            live_passes.push(started.elapsed());
+            outcome
         };
         match outcome {
             Ok(outcome) => {
@@ -744,6 +752,7 @@ pub(super) fn replay(
         quiet_speakers,
         final_covered_all: a.last_pass_covered_all(),
         final_pass,
+        live_passes,
     }
 }
 
@@ -1139,6 +1148,7 @@ fn a_group_shows_only_once_it_holds_the_floor_and_stays_shown() {
         quiet_speakers: Vec::new(),
         final_covered_all: true,
         final_pass: std::time::Duration::ZERO,
+        live_passes: Vec::new(),
     };
     apply_show_floor(&mut replay, &rows, ShowFloor::Fixed(5_000));
     let pass = |i: usize, row: usize| replay.snapshots[i].1[&row].clone();
@@ -1210,6 +1220,7 @@ fn floor_meeting(quiet: &[&str]) -> (Vec<ReplayRow>, Replay, ShowFloor) {
         quiet_speakers: quiet.iter().map(|id| (*id).to_owned()).collect(),
         final_covered_all: true,
         final_pass: std::time::Duration::ZERO,
+        live_passes: Vec::new(),
     };
     let floor = ShowFloor::Growing {
         pct: 25.0,
@@ -1427,6 +1438,7 @@ fn score_counts_returns_and_wrong_first_names() {
         quiet_speakers: Vec::new(),
         final_covered_all: true,
         final_pass: std::time::Duration::ZERO,
+        live_passes: Vec::new(),
     };
     let s = score(&rows, &truth, &replay, &[]);
     assert_eq!(s.returns, 1);
@@ -1600,6 +1612,9 @@ fn live_row_attribution_replay() {
             Some(v) => v.parse().expect("LUMEN_LRA_EARLIER_LINES"),
             None => Opts::default().earlier_lines,
         },
+        recent_units: env("LUMEN_LRA_RECENT_UNITS").map_or(Opts::default().recent_units, |v| {
+            v.parse().expect("LUMEN_LRA_RECENT_UNITS")
+        }),
         ..Opts::default()
     };
     let started = std::time::Instant::now();
@@ -1731,6 +1746,27 @@ fn live_row_attribution_replay() {
         result.units.len(),
         result.final_covered_all,
         result.final_pass.as_secs_f64() * 1000.0
+    );
+    // What a live pass costs: the runtime shrinks its window when one takes over 120 ms.
+    let mut live_ms: Vec<f64> = result
+        .live_passes
+        .iter()
+        .map(|took| took.as_secs_f64() * 1000.0)
+        .collect();
+    live_ms.sort_by(f64::total_cmp);
+    let at = |share: f64| {
+        live_ms
+            .get(((live_ms.len() as f64 - 1.0) * share).round() as usize)
+            .copied()
+            .unwrap_or(0.0)
+    };
+    println!(
+        "LRA {label} live passes: {} | median {:.1} ms, nine in ten under {:.1} ms, longest {:.1} ms | over 120 ms: {}",
+        live_ms.len(),
+        at(0.5),
+        at(0.9),
+        at(1.0),
+        live_ms.iter().filter(|ms| **ms > 120.0).count()
     );
     println!(
         "LRA-JSON {}",

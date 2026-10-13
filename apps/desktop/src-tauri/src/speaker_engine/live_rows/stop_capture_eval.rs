@@ -248,6 +248,7 @@ fn judge(
         quiet_speakers,
         final_covered_all: true,
         final_pass: std::time::Duration::ZERO,
+        live_passes: Vec::new(),
     };
     // A speaker the reader or the library named is shown whatever it holds, so the floor is
     // applied with those names in place; the score then matches every speaker to a person by
