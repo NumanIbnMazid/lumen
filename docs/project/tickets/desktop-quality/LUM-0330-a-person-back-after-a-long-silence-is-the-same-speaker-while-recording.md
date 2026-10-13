@@ -611,12 +611,42 @@ remembered voice; never for a shared home or for the window's lines. So on four 
 do not sound alike the remembered-voice condition acts in three passes of four and costs
 nothing that shows in these figures. Whose remembered voices set it off is not established.
 
-The other long meetings and the short runs on this code were still running when this note
-was written; the run's journal has them.
+The other long meetings finished after that paragraph was written, and they change the
+picture. Seven public meetings with the reference's own line times, three cuts each (21
+runs), live view while recording, means over the runs:
+
+| | Right | Wrong | Lines that changed speaker |
+| --- | --- | --- | --- |
+| Today, window 700 | 59.6% | 26.2% | 2,594 |
+| This code, window 700 | 60.6% | 24.5% | 1,141 |
+| Today, window 60 | 49.0% | 39.1% | 900 |
+| This code, window 60 | 64.8% | 21.2% | 729 |
+
+What is saved at Stop is the same in all 21. But at the full window, which is what an
+optimised build runs, this code shows MORE wrong speech than today on 6 of the 21 runs, and
+not by little: 14.5% to 23.0% on the two-hour ES2004 meeting, 33.6% to 45.4% and 33.3% to
+45.2% on two others. That breaks acceptance criterion 3 by itself.
+
+It is the last answer that did it, not the idea. On the two of those runs that were also
+measured on the form before it (commit eaedb26d), that form was better than today: 12.9%
+wrong against 14.5%, and 19.6% against 33.6%. The difference between the two forms is that a
+line left out is now left out of the pass altogether, so that its speaker can be brought
+back by the remembered voice "as today". But "today" at the same pass size is today's SMALL
+window, which is the bad case this ticket exists for: where many earlier lines are left out
+(on these runs 55,000 to 118,000 for no home and 15,000 to 25,000 for a shared home), the
+pass falls back to a window of about a hundred lines with recall, not to the 700 lines an
+optimised build has today. The fifth review's demand was right as logic and wrong as a
+fallback, and I did not run the long legs between the rounds, so nothing showed it until
+now.
+
+So the rewrite has two requirements, not one: what the sixth review asks (the window first,
+earlier lines only for a group that would otherwise be recalled or new), and that the window
+decided first is as large as the machine affords, as it is today, so that the floor is
+today's optimised build and not today's slowest one. And every step of it is measured on
+these 21 runs before the next review, not after.
 
 Still open, in this order: the rewrite described above, keeping every test the six reviewers
 wrote (those that record a behaviour given up on purpose stay as they are); its own review;
 the benches on it, with a leg in which the reader renames a speaker, which no bench has; the
 run through the app; the 24 short runs that need vendor captures; the gates; the pull
 request.
-
