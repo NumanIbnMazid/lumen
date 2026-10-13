@@ -3,7 +3,7 @@
 **Status:** In Progress
 **Issue:** #532
 **Created:** 2026-10-11
-**Updated:** 2026-10-12
+**Updated:** 2026-10-13
 **Owner:** Numan Ibn Mazid
 **Track:** desktop-quality
 **Priority:** P1
@@ -121,3 +121,66 @@ incremental build. Capabilities chosen at the start: the replay harness with the
 its live-window setting, the driven native lane for the check in a development build, the
 writing-for-humans skill for owner-facing text, and an independent reviewer (a separate
 general-purpose agent given the reviewer brief) at review time.
+
+2026-10-13: What was built, and why this form.
+
+Each live pass used to regroup the most recent turns only, and a person whose lines had all
+left that window was recognised again by one remembered average of their voice or not at all.
+Now:
+
+- Once a meeting no longer fits one pass, every live pass regroups the most recent 120 turns
+  (about four minutes of a meeting as a speech service cuts it) together with a few earlier
+  lines of every speaker outside them: up to six each, the lines they were heard longest on,
+  dealt one speaker at a time, never more than a third of the pass. A returning person is
+  grouped with their own earlier lines by the same grouping that decides everything else.
+- A speaker who has lines the pass does not hold is never merged away by it. What the engine
+  was told was heard as two people is kept for the whole meeting, and two speakers heard apart
+  more often than as one, or a speaker the reader named, are not merged on the strength of
+  earlier lines.
+- A meeting that fits one pass (about 700 turns, about 24 minutes in an optimised build) is
+  decided exactly as before. The pass at Stop is untouched.
+
+Why a small window, when the first plan was only to add earlier lines to the window as it was.
+Measured on the lines the app itself saved for a two-hour public meeting (ES2004 a to d, four
+people; three captures) and a 39-minute one (two captures), replayed on the audio file's clock
+(LUM-0333). "Today" is the live pass as it is on `main`; the number is how many turns a pass
+may regroup: 700 in an optimised build, about 257 where a development build on an idle machine
+ended its two-hour run, 120 the smallest it shrinks to on a busy one. Speech under the right
+speaker and a wrong one while recording, and how many times a line changed speaker:
+
+| Lines | Today, 700 | New, 700 | Today, 257 | New, 257 | Today, 120 | New, 120 |
+| --- | --- | --- | --- | --- | --- | --- |
+| Two hours, capture 1 | 87.4 / 6.6, 2,146 changes | 87.6 / 5.7, 699 | 72.8 / 21.0 | 87.8 / 5.3, 331 | 25.3 / 69.2 | 87.8 / 5.4, 312 |
+| Two hours, capture 2 | 87.3 / 6.5, 1,518 | 87.3 / 5.9, 436 | 64.7 / 29.6 | 87.5 / 6.1, 370 | 38.3 / 55.8 | 87.9 / 5.7, 340 |
+| Two hours, capture 3 | 88.1 / 6.5, 1,537 | 87.4 / 5.9, 528 | 42.2 / 52.4 | 87.8 / 5.7, 389 | 31.1 / 63.4 | 88.0 / 5.6, 375 |
+| 39 minutes, capture 1 | 90.6 / 5.8, 160 | 92.3 / 4.4, 113 | 92.2 / 4.5 | 92.4 / 4.5, 87 | 75.4 / 21.2 | 92.4 / 4.5, 81 |
+| 39 minutes, capture 2 | 91.4 / 4.2, 153 | 91.4 / 4.1, 129 | 91.9 / 4.5 | 92.1 / 4.3, 92 | 46.7 / 49.9 | 92.2 / 4.3, 93 |
+
+What the table says:
+
+- Today the live view depends entirely on the window. In the window of a development build a
+  two-hour meeting shows 25% to 73% of speech under the right speaker while it records, and up
+  to 28 speakers at one time or another for the 4 people. On `main`, where the pass at Stop is
+  refused for a long meeting, that is also what was saved. This is the 2026-10-11 report.
+- With the change the window no longer matters: 87% to 88% right on the two-hour lines and 92%
+  on the 39-minute lines at every size, so a development build shows what an optimised one
+  shows.
+- In an optimised build wrong speech is lower on all five (by 0.1 to 1.4 points) and lines
+  change speaker a third as often on the two-hour meetings. One capture goes the other way on
+  right speech: capture 3 at 700, 88.1% to 87.4%, with the difference under nobody, not under
+  a wrong speaker.
+- What is saved at Stop is the same in every column.
+- A pass over the small window costs about a tenth of a pass over 700 (1.9 ms against 17.7 ms
+  in the middle, on a loaded machine).
+
+The small window from the first minute, for every meeting, was measured too and not chosen. On
+the two-hour lines it is the steadiest of all (312 line changes, 6 speakers ever shown), but on
+the 18 short whole meetings of the replay bench 15 were worse than today on some measure (more
+name changes on 12, up to 1.4 points more wrong speech on 7), and the rule for this ticket is
+that no run gets worse. Switching to it only when a meeting outgrows a pass leaves every
+meeting that fits one pass exactly as it is.
+
+One thing a development build will show that it did not show before: on a short meeting where
+the full window merges two people who sound alike, the small window now shows that merge too,
+as an optimised build already does and as Stop saves it. Today's small window keeps such a
+pair apart only because it splits everybody.

@@ -841,16 +841,21 @@ heard so far is re-grouped about once a second. What an operator should see:
   expected. A long talker still saved as two speakers that each hold minutes of
   their speech is worth recording in the evidence, with the saved speakers'
   held times.
-- Somebody who stays quiet for a long stretch (beyond the roughly 700 turns
-  one pass re-groups — fewer with a large voice library or on a machine where
-  passes run slow) comes back under the same speaker, recognised by their
-  voice, rather than as a new "Speaker N". When that recognition misses while
-  recording, they show as a second speaker until Stop. The pass at Stop looks
-  at the whole meeting and joins the two (LUM-0328), so one person saved as
-  two speakers that each hold minutes of speech is worth recording in the
-  evidence. A development build runs these passes about 30 times slower than
-  an optimised one, so it re-groups fewer turns at a time and shows this more
-  often while recording.
+- Somebody who stays quiet for a long stretch comes back under the same
+  speaker, not as a new "Speaker N" (LUM-0330). While a meeting fits one pass
+  (about 700 turns, about 24 minutes; fewer with a large voice library or on a
+  machine where passes run slow), every pass re-groups all of it. After that,
+  each pass re-groups the most recent 120 turns (about four minutes) together
+  with a few earlier lines of every speaker outside them, up to six of the
+  lines each was heard longest on, so a returning person is grouped with their
+  own earlier lines. Expect far fewer lines changing speaker in a long meeting
+  than before, and the same picture in a development build as in an optimised
+  one: a development build runs passes about 30 times slower and used to
+  re-group so few turns that a long meeting showed many extra speakers and
+  most lines under a wrong one while recording. A person who still shows as a
+  second speaker holding a minute or more while recording is worth recording
+  in the evidence, with the minute it began. The pass at Stop looks at the
+  whole meeting whatever the live view showed (LUM-0328).
 - Renaming a speaker during the meeting keeps their later lines under the new
   name. Moving a line to another speaker by hand is never undone by an
   automatic merge.
