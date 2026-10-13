@@ -293,6 +293,39 @@ units, finish or checkpoint in-flight work, write a wind-down entry to the
 journal. Hitting 100% must be a non-event because 80% already made the run
 safe to kill (Section 9).
 
+### 7.4 Disk
+
+Disk is a budget like tokens, and the owner's disk is not yours to fill.
+One run made a build folder for each review, lab and undo check: 24 of them,
+about 530 GB, until the owner had to free the disk by hand and the cleanup
+took the run's working record with it (LUM-0339).
+
+- **A written cap.** Everything agent work keeps outside git stays under
+  40 GB in total, unless the owner names another figure: the build root
+  (`~/.cache/lumen-agent-build`), the public audio cache (`~/.cache/lumen`),
+  what the local CI gate leaves in the temporary folder, and the session's
+  scratch folder.
+- **One build folder per kind, and no others.** `target` for tests, lint, the
+  local CI gate and the speaker harness; `target-opt` for an optimized bench
+  binary. Reviews, labs and undo checks reuse them one after another. Set
+  `CARGO_TARGET_DIR` to the first for `pnpm ci:parity` too, or it builds from
+  nothing inside its temporary worktree every time. Never keep a build folder
+  inside a worktree.
+- **Measure before and after every heavy step** (a build, a bench queue, a
+  driven run through the app) with `pnpm agents:disk --prune --also
+  <scratch folder>`, and write the total into the journal. The command
+  deletes old builds of the app's own crate, stale incremental folders and
+  gate worktrees left by an interrupted run. It exits non-zero over the cap
+  or when the build root holds a folder it does not know, and it never
+  deletes such a folder.
+- **Delete run data once it is read.** A driven run's data folder, its app
+  build and any copied test binary go as soon as the small results (lines,
+  captures, clocks) are copied into the run directory.
+- **Remove a worktree when its pull request merges.**
+- Over the cap, or a build tool failing for lack of space: stop heavy work,
+  free what is yours, and if that is not enough raise an A2. Never delete
+  what you did not create.
+
 ---
 
 ## 8. Run state and checkpointing

@@ -27,6 +27,7 @@
     "privacy:check": "node scripts/check-repository-privacy.mjs",
     "privacy:check:test": "node --test scripts/check-repository-privacy.test.mjs",
     "agents:check": "node --test scripts/agents/agent-harness.test.mjs",
+    "agents:disk": "node scripts/agents/disk-budget.mjs",
     "ci:parity": "node scripts/ci-parity.mjs",
     "ci:parity:test": "node --test scripts/ci-parity.test.mjs",
     "generate-installer-assets": "node scripts/generate-nsis-bitmaps.mjs",

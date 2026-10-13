@@ -68,6 +68,7 @@ export const JOBS = {
     commands: [
       ['node', 'scripts/check-repository-rules.mjs'],
       ['node', '--test', 'scripts/agents/agent-harness.test.mjs'],
+      ['node', '--test', 'scripts/agents/disk-budget.test.mjs'],
       ['node', '--test', 'scripts/check-repository-privacy.test.mjs'],
       ['node', 'scripts/check-repository-privacy.mjs'],
     ],
