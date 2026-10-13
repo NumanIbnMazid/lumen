@@ -247,6 +247,7 @@ this queue true at once.
 
 | Ticket | Title | Track | Priority | Issue |
 | --- | --- | --- | --- | --- |
+| [LUM-0335](./tickets/desktop-quality/LUM-0335-a-meeting-loses-no-speech-when-the-vendor-ends-its-session.md) | A meeting loses no speech when the vendor ends its session after an hour (started 2026-10-13; found in LUM-0333: Soniox ends a managed session at 60 minutes, the app reads the error's words "limit exceeded" as a full account and waits 10 s or more, and about four seconds of audio are dropped unsent at every hour mark; measured on three driven two-hour runs) | desktop-quality | P1 | #538 |
 | [LUM-0285](./tickets/desktop-quality/LUM-0285-a-host-led-call-absorbs-a-participant.md) | Two brief speakers merge on a degraded host-led call (located: the dominant speaker is not the attractor — two low-observation clusters collapse into each other) | desktop-quality | P1 | #403 |
 | [LUM-0264](./tickets/cloud/LUM-0264-folders-and-tags-never-leave-this-device.md) | Folders and tags never leave this device (2026-09-14: PR #347 convergence repairs independently accepted; integrating onto current main; exact parity and real two-device QA pending) | cloud-platform | P1 | #334 |
 | [LUM-0269](./tickets/cloud-platform/LUM-0269-a-reinstall-loses-every-transcript.md) | A reinstall loses every transcript, and the voice library forgets everyone (root cause measured: transcript bodies have never synced since the LUM-0160 containment) | cloud-platform | P0 | #344 |
@@ -401,7 +402,6 @@ this queue true at once.
 
 | Ticket | Title | Track | Priority | Issue |
 | --- | --- | --- | --- | --- |
-| [LUM-0335](./tickets/desktop-quality/LUM-0335-a-meeting-loses-no-speech-when-the-vendor-ends-its-session.md) | A meeting loses no speech when the vendor ends its session after an hour (opened 2026-10-13 from LUM-0333: Soniox ends a managed session at 60 minutes, the app reads the error's words "limit exceeded" as a full account and waits 10 s or more, and about four seconds of audio are dropped unsent at every hour mark; measured on three driven two-hour runs) | desktop-quality | P1 | #538 |
 | [LUM-0321](./tickets/desktop-quality/LUM-0321-a-recap-sections-time-points-at-the-lines-it-cites.md) | A recap section's time points at the lines it cites (opened 2026-10-07: 31% of section times in 71 saved recaps were past the meeting's end and are clamped to its last second; not shown anywhere yet, so low priority) | desktop-quality | P3 | #504 |
 | [LUM-0301](./tickets/desktop-quality/LUM-0301-recaps-on-the-eu-gateway-fail-with-the-default-model.md) | Recaps on the EU gateway fail with the default model (the EU host answers "model gpt-5-nano is not supported"; found while measuring LUM-0298) | desktop-quality | P2 | #441 |
 | [LUM-0230](./tickets/desktop-quality/LUM-0230-live-meeting-findings-2026-08-19.md) | The eight live-meeting findings, and where each one lives (index only — no scope of its own) | desktop-quality | P1 | #292 |

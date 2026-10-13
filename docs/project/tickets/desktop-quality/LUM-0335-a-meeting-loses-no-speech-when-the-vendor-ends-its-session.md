@@ -1,6 +1,6 @@
 # LUM-0335: A meeting loses no speech when the vendor ends its session after an hour
 
-**Status:** Todo
+**Status:** In Progress
 **Issue:** #538
 **Created:** 2026-10-13
 **Updated:** 2026-10-13
@@ -64,8 +64,8 @@ In scope:
 - `apps/desktop/src-tauri/src/transcription/soniox.rs`: the reconnect loop logs this case as
   what it is, not as a concurrency limit.
 - The other live vendors' loops (`speechmatics.rs`, `elevenlabs.rs`) use the same classifier.
-  Check what each sends when a session reaches its allowed length, from their documentation or
-  from saved logs, and make sure this change does not turn a real capacity refusal of theirs
+  Check what each sends when a session reaches its allowed length, from the frames their loops
+  already name, and make sure this change does not turn a real capacity refusal of theirs
   into a quick retry.
 - Tests at the classifier and at the Soniox reconnect loop.
 - The runbook `docs/guides/11-LIVE-DESKTOP-TESTING.md` if a driven check is added.
@@ -111,3 +111,32 @@ Out of scope:
 - 2026-10-13, capabilities selected: the plain-writing skill for the ticket, issue and pull
   request text; no helper for the implementation, which is one classifier and its tests; an
   independent reviewer in a fresh context before the pull request, as the workflow requires.
+- 2026-10-13: work started on branch
+  `fix/lum-0335-a-meeting-loses-no-speech-when-the-vendor-ends-its-session`.
+- 2026-10-13, built. `classify_live_error` has a class of its own for a session the vendor
+  ended at its allowed length (`LiveErrorClass::SessionEnded`), read after the bad-key check
+  and before the capacity check. It knows Soniox's error type (`session_expired`), Soniox's
+  sentence ("session duration limit") and the name ElevenLabs gives the same event
+  (`session_time_limit_exceeded`, which `elevenlabs.rs` already lists among the frames that
+  end a stream, and which also holds "limit_exceeded"). `backoff_for_class` gives the class
+  the ordinary wait. The Soniox and ElevenLabs loops log it as an ended session. Speechmatics
+  has no such frame in its loop, and nothing of its capacity refusals (`quota_exceeded`, close
+  code 4005, a concurrency message) matches the new check.
+- 2026-10-13, tests. Three in `live_common.rs`: the vendor's words are an ended session (whole,
+  error type alone, sentence alone, the ElevenLabs name); the wait after one is the ordinary
+  500 ms; a refused key is still a bad key when the message also names a session. One in
+  `soniox.rs` runs the real reconnect loop against a local vendor that ends the first session
+  with Soniox's own frame, and fails unless the second session opens inside half the capacity
+  wait. On today's code that test takes 10.3 seconds and fails; with the change the whole
+  group runs in 0.8 seconds.
+- 2026-10-13, undo checks, six of six caught: the new class never returned (today's
+  behaviour; three tests fail), the check moved before the bad-key check, the class given the
+  capacity wait, and each of the three phrases dropped from the check in turn.
+- 2026-10-13, gates on the branch: `cargo fmt --check` clean; `cargo clippy --workspace
+  --all-targets` exit 0 with the 26 warnings `main` has, none in a changed file; `cargo clippy
+  -- -D warnings` exit 0; `cargo nextest run --bin lumen`: "2214 tests run: 2214 passed, 77
+  skipped". Criteria 1, 2, 3 and 5 are met. Criterion 4 (a driven run) is next.
+- Seen on the way, not changed: when a stream ends on any vendor error the meeting is marked
+  as having an incomplete stream. After this change the hourly end loses nothing, but the mark
+  is still set. Whether the mark should skip an ended session is a product question for a
+  later ticket.

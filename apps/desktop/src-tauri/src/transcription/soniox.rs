@@ -307,10 +307,16 @@ pub(crate) async fn stream_with_reconnect<R: tauri::Runtime>(
                     break Err(err);
                 }
                 last_error_class = classify_live_error(&err);
-                if last_error_class == LiveErrorClass::Capacity {
-                    log::warn!("[soniox] at concurrency limit; backing off: {err}");
-                } else {
-                    log::warn!("[soniox] live stream dropped: {err}");
+                match last_error_class {
+                    LiveErrorClass::Capacity => {
+                        log::warn!("[soniox] at concurrency limit; backing off: {err}");
+                    }
+                    LiveErrorClass::SessionEnded => {
+                        log::info!(
+                            "[soniox] the vendor ended the session at its allowed length; reconnecting with a new key: {err}"
+                        );
+                    }
+                    _ => log::warn!("[soniox] live stream dropped: {err}"),
                 }
             }
         }
@@ -3015,6 +3021,116 @@ mod uplink_replay {
                 _ => {}
             }
         }
+    }
+
+    /// LUM-0335. Soniox ends a managed key's session after 60 minutes. That is
+    /// not a refusal: the app asks for a new key and connects again. Its
+    /// sentence says "limit exceeded", though, and read as a full account it
+    /// made every meeting longer than an hour wait ten seconds or more at each
+    /// hour mark, with the audio the ring could not hold dropped unsent.
+    ///
+    /// The real reconnect loop against a vendor that ends the first session
+    /// the way Soniox does: the second session must open well inside the
+    /// capacity wait. Half of that wait is the bar, so a slow machine does not
+    /// fail this and today's ordinary first step (500 ms) passes it easily.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_session_the_vendor_ends_is_reopened_without_the_capacity_wait() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (reopened_tx, reopened_rx) = tokio::sync::oneshot::channel::<Duration>();
+        let vendor = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("first connection");
+            let mut ws = tokio_tungstenite::accept_async(stream)
+                .await
+                .expect("first handshake");
+            // The app's opening configuration, then the vendor's own words.
+            let _ = ws.next().await;
+            let ended = serde_json::json!({
+                "error_code": 408,
+                "error_type": "temp_api_key_session_expired",
+                "error_message": "Temporary API key session duration limit exceeded. Create a new temporary API key to start a new session.",
+            })
+            .to_string();
+            ws.send(Message::Text(ended))
+                .await
+                .expect("end the session");
+            let ended_at = std::time::Instant::now();
+            drop(ws);
+
+            let (stream, _) = listener.accept().await.expect("second connection");
+            let _ = reopened_tx.send(ended_at.elapsed());
+            let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                return;
+            };
+            while let Some(Ok(msg)) = ws.next().await {
+                match msg {
+                    Message::Text(text) if text.contains("finalize") => {
+                        let ack = serde_json::json!({
+                            "tokens": [{ "text": "<fin>", "is_final": true }]
+                        })
+                        .to_string();
+                        let _ = ws.send(Message::Text(ack)).await;
+                        return;
+                    }
+                    Message::Close(_) => return,
+                    _ => {}
+                }
+            }
+        });
+
+        let ring = Arc::new(AudioRingBuffer::new());
+        let live_buffer = Arc::new(LiveTranscriptBuffer::new("m-session-end".into()));
+        let app = tauri::test::mock_app();
+        let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+        // Stop like a user, a moment after the second session opened.
+        let stopper = tokio::spawn(async move {
+            let waited = reopened_rx.await.ok();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let _ = stop_tx.send(());
+            waited
+        });
+
+        let uplink = LiveTranscriptUplinkSettings {
+            skip_to_live_enabled: false,
+            max_ring_seconds: 2.0,
+            skip_after_seconds: 1.0,
+            skip_keep_ms: 2_000,
+        };
+        let result = tokio::time::timeout(
+            Duration::from_secs(40),
+            super::stream_with_reconnect(
+                "replay-key".to_string(),
+                Some(format!("ws://127.0.0.1:{port}")),
+                LiveCredentialRenewal::Reusable,
+                app.handle().clone(),
+                "m-session-end".into(),
+                Arc::clone(&ring),
+                REPLAY_RATE,
+                None,
+                uplink,
+                None,
+                Some(Arc::clone(&live_buffer)),
+                stop_rx,
+                None,
+            ),
+        )
+        .await;
+        vendor.abort();
+        let waited = stopper
+            .await
+            .expect("stopper")
+            .expect("the session was never opened again");
+
+        assert!(
+            matches!(result, Ok(Ok(()))),
+            "the stream must end cleanly at Stop, got {result:?}"
+        );
+        let capacity_wait =
+            Duration::from_millis(crate::transcription::live_common::CAPACITY_MIN_BACKOFF_MS);
+        assert!(
+            waited < capacity_wait / 2,
+            "the session was opened again {waited:?} after the vendor ended it; a full account waits {capacity_wait:?}, an ended session must not"
+        );
     }
 
     /// A vendor consuming below realtime must not be allowed to grow the local
