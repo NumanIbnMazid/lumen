@@ -796,6 +796,9 @@ mod tests {
         assert!(b.name_row_attribution_speaker(&named, Some("vp-a")));
         assert_eq!(roster_source(&b, &named), "voice_library");
         long_meeting(&b, 10_000, 600);
+        // It has just spoken again when the name goes, so it is not resting (LUM-0329).
+        let again = line(&b, 610_000, 612_000);
+        show(&b, &named, &[&again]);
         assert!(b.name_row_attribution_speaker(&named, None));
         assert_eq!(roster_source(&b, &named), "unknown");
 
@@ -822,18 +825,91 @@ mod tests {
     }
 
     #[test]
-    fn a_speaker_numbered_early_keeps_its_number_while_the_meeting_runs() {
-        // Early on the floor is 2 s, so a 3 s speaker is numbered; the floor rising later does
-        // not take the number away while the meeting runs.
+    fn a_speaker_numbered_early_rests_when_it_is_under_the_floor_and_silent() {
+        // LUM-0329. Early on the floor is 2 s, so a 3 s speaker is numbered. The floor then
+        // rises past it. While it has had a line in the last two minutes it stays; at two
+        // minutes without one it is not shown; its next line shows it again at once, although
+        // it still holds less than the floor.
         let b = LiveTranscriptBuffer::new("m".into());
         b.set_local_first(true);
         b.enable_row_attribution();
         let early = line(&b, 0, 3_000);
         let brief = attributor_speaker_on(&b, &[early]);
         assert_eq!(roster_source(&b, &brief), "unknown");
-        long_meeting(&b, 10_000, 400);
-        assert_eq!(roster_source(&b, &brief), "unknown");
+
+        // Somebody else talks. The floor is 3% of the line time, soon more than the 3 s the
+        // brief speaker holds. One millisecond short of two minutes since its line ended:
+        let host = long_meeting(&b, 10_000, 110);
+        let more = line(&b, 120_000, 122_999);
+        show(&b, &host, &[&more]);
+        assert_eq!(
+            roster_source(&b, &brief),
+            "unknown",
+            "under the floor, not yet silent for two minutes"
+        );
+
+        // Two minutes to the millisecond.
+        let tick = line(&b, 122_999, 123_000);
+        show(&b, &host, &[&tick]);
+        assert_eq!(
+            roster_source(&b, &brief),
+            "provisional",
+            "under the floor and silent for two minutes"
+        );
+        assert_eq!(roster_source(&b, &host), "unknown");
+
+        // It speaks: one second more, still under the floor of about 3.5 s.
+        let back = line(&b, 124_000, 125_000);
+        show(&b, &brief, &[&back]);
+        assert_eq!(
+            roster_source(&b, &brief),
+            "unknown",
+            "shown again with its next line"
+        );
         assert!(!b.speakers_changed_at_stop());
+    }
+
+    #[test]
+    fn a_speaker_that_holds_the_floor_is_shown_however_long_it_is_silent() {
+        // LUM-0329 hides fragments, not people who have stopped talking. The first speaker
+        // holds 60 s, far over the floor, and then says nothing for ten minutes.
+        let b = LiveTranscriptBuffer::new("m".into());
+        b.set_local_first(true);
+        b.enable_row_attribution();
+        let first = long_meeting(&b, 0, 60);
+        let second = long_meeting(&b, 60_000, 600);
+        assert_eq!(roster_source(&b, &first), "unknown");
+        assert_eq!(roster_source(&b, &second), "unknown");
+    }
+
+    #[test]
+    fn a_speaker_somebody_named_or_corrected_does_not_rest() {
+        // LUM-0329 is about speakers nobody has vouched for. One the library named, and one a
+        // reader moved a line onto, stay on the list under the floor and silent.
+        let b = LiveTranscriptBuffer::new("m".into());
+        b.set_local_first(true);
+        b.enable_row_attribution();
+        b.load_profile_names(vec![("vp-a".into(), "Synthetic A".into())]);
+        let named_line = line(&b, 0, 3_000);
+        let named = attributor_speaker_on(&b, &[named_line]);
+        assert!(b.name_row_attribution_speaker(&named, Some("vp-a")));
+        let touched_line = line(&b, 4_000, 7_000);
+        let touched = attributor_speaker_on(&b, &[touched_line]);
+        assert_eq!(roster_source(&b, &touched), "unknown");
+        let plain_line = line(&b, 9_000, 12_000);
+        let plain = attributor_speaker_on(&b, &[plain_line]);
+        assert_eq!(roster_source(&b, &plain), "unknown");
+        let moved = line(&b, 13_000, 14_000);
+        assert!(b.assign_segment_speaker(&moved, &touched, "manual_sentence_assign"));
+
+        long_meeting(&b, 20_000, 400);
+        assert_eq!(roster_source(&b, &named), "voice_library");
+        assert_eq!(roster_source(&b, &touched), "unknown");
+        assert_eq!(
+            roster_source(&b, &plain),
+            "provisional",
+            "the one nobody vouched for rests"
+        );
     }
 
     #[test]
@@ -879,8 +955,9 @@ mod tests {
 
     #[test]
     fn at_stop_a_quiet_speaker_numbered_while_recording_keeps_its_number() {
-        // Numbered early, while the floor was 2 s, and under the whole meeting's floor at Stop:
-        // reported as a quiet speaker, it keeps its number, and the open views already show it.
+        // Numbered early, while the floor was 2 s, under the whole meeting's floor at Stop,
+        // and it spoke again in the last two minutes: reported as a quiet speaker, it keeps
+        // its number, and the open views already show it.
         let b = LiveTranscriptBuffer::new("m".into());
         b.set_local_first(true);
         b.enable_row_attribution();
@@ -888,11 +965,34 @@ mod tests {
         let brief = attributor_speaker_on(&b, &[early]);
         assert_eq!(roster_source(&b, &brief), "unknown");
         long_meeting(&b, 10_000, 400);
+        let again = line(&b, 410_000, 411_000);
+        show(&b, &brief, &[&again]);
+        assert_eq!(roster_source(&b, &brief), "unknown");
         b.set_row_attribution_quiet_speakers(std::slice::from_ref(&brief));
 
         assert!(b.drain_embedding_pipeline(std::time::Duration::from_millis(50)));
         assert_eq!(roster_source(&b, &brief), "unknown");
         assert!(!b.speakers_changed_at_stop());
+    }
+
+    #[test]
+    fn at_stop_a_quiet_speaker_that_was_resting_is_shown_again() {
+        // LUM-0329, LUM-0326. The same speaker without the late line: it was resting when the
+        // meeting stopped, so the views were not showing it. Reported as a quiet speaker, it
+        // is kept, and the open views are told to read the speakers again.
+        let b = LiveTranscriptBuffer::new("m".into());
+        b.set_local_first(true);
+        b.enable_row_attribution();
+        let early = line(&b, 0, 3_000);
+        let brief = attributor_speaker_on(&b, &[early]);
+        assert_eq!(roster_source(&b, &brief), "unknown");
+        long_meeting(&b, 10_000, 400);
+        assert_eq!(roster_source(&b, &brief), "provisional");
+        b.set_row_attribution_quiet_speakers(std::slice::from_ref(&brief));
+
+        assert!(b.drain_embedding_pipeline(std::time::Duration::from_millis(50)));
+        assert_eq!(roster_source(&b, &brief), "unknown");
+        assert!(b.speakers_changed_at_stop());
     }
 
     #[test]
@@ -919,6 +1019,9 @@ mod tests {
         let named_line = line(&b, 425_000, 428_000);
         let named = attributor_speaker_on(&b, &[named_line]);
         assert!(b.name_row_attribution_speaker(&named, Some("vp-a")));
+        // The brief speaker says one more second, so it is on the list when the meeting stops.
+        let last = line(&b, 428_000, 429_000);
+        show(&b, &brief, &[&last]);
         assert_eq!(roster_source(&b, &brief), "unknown");
         assert_eq!(roster_source(&b, &touched), "unknown");
 

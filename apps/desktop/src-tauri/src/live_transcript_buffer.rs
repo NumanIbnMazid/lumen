@@ -806,6 +806,15 @@ const MIN_ATTRIBUTOR_SPEECH_MS: i64 = crate::speaker_engine::row_attribution::SP
 fn attributor_speech_floor_ms(meeting_line_ms: i64) -> i64 {
     crate::speaker_engine::row_attribution::speaker_floor_ms(meeting_line_ms)
 }
+/// How long an anonymous speaker the attributor founded may go without a line, while it holds
+/// less than the floor as it stands, before the live views stop showing it (LUM-0329).
+///
+/// A speaker is numbered on the floor of the moment, which is 2 to 9 seconds in a meeting's
+/// first minutes. Until Stop it then kept its number however long the meeting ran, so a long
+/// meeting of four showed nine to seventeen speakers, most of them fragments of the four.
+/// Two minutes was measured against one and five on long public meetings: one hides no more,
+/// five leaves about half a speaker more on screen.
+const ATTRIBUTOR_REST_MS: i64 = 120_000;
 /// A local owner can still be rewritten by the next two rolling contexts.
 /// Only older spans contribute to live numbering; stop-time drain removes the
 /// delay after all queued correction evidence has completed.
@@ -8511,6 +8520,8 @@ impl LiveTranscriptBuffer {
             duration_ms: i64,
             max_contiguous_ms: i64,
             first_start_ms: i64,
+            /// Where the speaker's newest line ends.
+            last_end_ms: i64,
         }
 
         let settled_before_ms = if self.local_first()
@@ -8610,6 +8621,7 @@ impl LiveTranscriptBuffer {
                     .max_contiguous_ms
                     .max(run_end.saturating_sub(run_start));
             }
+            stat.last_end_ms = covered_until.unwrap_or(stat.first_start_ms);
             stats.insert(speaker_id, stat);
         }
 
@@ -8621,6 +8633,8 @@ impl LiveTranscriptBuffer {
         // embeddings remain available for recognition/heal, but no durable
         // person is created from one acknowledgement or boundary run.
         let row_ids: Vec<String> = rows.iter().map(|row| row.id.clone()).collect();
+        // The meeting's clock for the views is its lines: where the newest one ends.
+        let meeting_end_ms = meeting_spans.iter().map(|span| span.1).max().unwrap_or(0);
         let attributor_floor_ms = attributor_speech_floor_ms(
             crate::speaker_engine::row_attribution::covered_ms(meeting_spans),
         );
@@ -8745,9 +8759,14 @@ impl LiveTranscriptBuffer {
             // unlike every shown speaker, its own turns alike.
             let quiet_speaker =
                 floor_alone && meeting_finished && self.is_row_attribution_quiet_speaker(&row.id);
+            // One numbered early that then held less than the floor as it stood and had no
+            // line for a while was not shown while the meeting ran (LUM-0329).
+            let rested = floor_alone
+                && meeting_end_ms.saturating_sub(stat.last_end_ms) >= ATTRIBUTOR_REST_MS;
             // One the floor hid while recording is new to the open views.
-            changed_at_stop |=
-                quiet_speaker && local_hypothesis && !self.cluster_was_promoted(&row.id);
+            changed_at_stop |= quiet_speaker
+                && local_hypothesis
+                && (rested || !self.cluster_was_promoted(&row.id));
             let confirmed_by_attributor = written_only_by_attributor
                 && (quiet_speaker
                     || stat.duration_ms
@@ -8815,8 +8834,15 @@ impl LiveTranscriptBuffer {
             // was low, that holds less than the whole meeting's floor is saved as "Unknown
             // speaker". Its lines keep their speaker (LUM-0146); the saved views hide it.
             let judged_afresh = floor_alone && meeting_finished;
-            if would_be_provisional && (judged_afresh || !self.cluster_was_promoted(&row.id)) {
-                changed_at_stop |= judged_afresh && self.cluster_was_promoted(&row.id);
+            // While the meeting runs, one that rested is not shown either. It is not
+            // forgotten: its lines keep their speaker, and its next line shows it again at
+            // once, without waiting for the floor.
+            let resting = rested && !meeting_finished;
+            if would_be_provisional
+                && (judged_afresh || resting || !self.cluster_was_promoted(&row.id))
+            {
+                // Hidden at Stop and shown until then: the open views have to read it again.
+                changed_at_stop |= judged_afresh && !rested && self.cluster_was_promoted(&row.id);
                 row.match_source = "provisional".to_string();
             }
         }
