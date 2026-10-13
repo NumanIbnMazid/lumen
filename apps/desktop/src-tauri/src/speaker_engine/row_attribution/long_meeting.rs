@@ -69,7 +69,9 @@ const MAX_ANCHORS: usize = 24;
 /// group count against it. Their longest rows are also their cleanest, so a row or two that
 /// strays (a line holding two voices, say) should not keep one person apart. The live engine
 /// asks the same share of the lines a rename fixed before it calls a group the named speaker's
-/// at Stop.
+/// at Stop, and in a live pass that takes earlier lines (LUM-0330) of a speaker's earlier lines
+/// before a group is their home, and of the lines a pass decides in a group before those
+/// outrank somebody's earlier lines.
 pub(crate) const TIE_SHARE: f64 = 0.8;
 
 /// A window smaller than this decides too little to be worth carrying speakers through.

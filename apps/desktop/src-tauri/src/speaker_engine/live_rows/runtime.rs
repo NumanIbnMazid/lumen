@@ -38,8 +38,9 @@ const TAP_GRACE_MS: i64 = 50;
 /// in a debug build.
 const PASS_BUDGET: Duration = Duration::from_millis(120);
 /// The live window never shrinks below this many units. Every pass of a meeting that has
-/// outgrown one pass is this size too (LUM-0330), which is what makes a slow machine and a fast
-/// one show the same from then on: the two figures must stay one.
+/// outgrown one pass is this size too (LUM-0330), so a slow machine and a fast one take passes
+/// of the same size once both are past that point (a slow one gets there sooner). The two
+/// figures must stay one.
 const MIN_WINDOW_UNITS: usize = 120;
 const _: () = assert!(MIN_WINDOW_UNITS == crate::speaker_engine::row_attribution::RECENT_UNITS);
 /// How often the development-only capture samples what the lines show (LUM-0333).

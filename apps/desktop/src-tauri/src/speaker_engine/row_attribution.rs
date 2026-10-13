@@ -286,10 +286,10 @@ pub const EARLIER_LINES: usize = 6;
 /// LUM-0330): the newest lines, about four minutes of a meeting as a speech service cuts it, less
 /// the earlier lines taken beside them (a third at most). With each speaker's earlier lines in the
 /// pass, the recent lines are enough to keep everybody as one speaker, and regrouping fewer of them
-/// changes fewer lines under the reader's eyes: on two-hour public meetings a pass over these
-/// showed as much speech under the right speaker as a pass over 700, with a third of the line
-/// changes, at a tenth of the cost. It is also the smallest window the runtime shrinks to when
-/// passes run slow, so a slow machine and a fast one show the same.
+/// changes fewer lines under the reader's eyes, at about a tenth of the cost of a pass over 700.
+/// The measurements on long public meetings are in LUM-0330's ticket. It is also the smallest
+/// window the runtime shrinks to when passes run slow, so a slow machine and a fast one take
+/// passes of the same size once both have outgrown one pass.
 pub const RECENT_UNITS: usize = 120;
 
 /// How many same-speaker readings between two neighbourhoods a live pass needs before they can
