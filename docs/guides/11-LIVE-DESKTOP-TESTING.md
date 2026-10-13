@@ -847,19 +847,20 @@ heard so far is re-grouped about once a second. What an operator should see:
   machine where passes run slow), every pass re-groups all of it. From the
   first pass that cannot, and for the rest of the recording, each pass
   re-groups 120 turns in all (about four minutes): the most recent ones, at
-  least 80 of them, and a few earlier lines of every speaker outside them, up
-  to six of the lines each was heard longest on, so a returning person is
-  grouped with their own earlier lines. Two people who sound alike stay two
-  speakers once a change of voice was heard between them, also after one of
-  them has been quiet for a long time: lines of the one who talks coming up
-  under the quiet one would be a defect. Expect far fewer lines changing
-  speaker in a long meeting than before, and the same picture in a development
-  build as in an optimised one: a development build runs passes about 30 times
-  slower and used to re-group so few turns that a long meeting showed many
-  extra speakers and most lines under a wrong one while recording. A person who
-  still shows as a second speaker holding a minute or more while recording is
-  worth recording in the evidence, with the minute it began. The pass at Stop
-  looks at the whole meeting whatever the live view showed (LUM-0328).
+  least 80 of them, and a few earlier lines of every speaker who said ten
+  seconds or more before them, up to six of the lines each was heard longest
+  on, so a returning person is grouped with their own earlier lines. Two people
+  who sound alike stay two speakers once a change of voice was heard between
+  them, also after one of them has been quiet for a long time: lines of the one
+  who talks coming up under the quiet one would be a defect. Expect far fewer
+  lines changing speaker in a long meeting than before, and the same picture in
+  a development build as in an optimised one: a development build runs passes
+  about 30 times slower and used to re-group so few turns that a long meeting
+  showed many extra speakers and most lines under a wrong one while recording.
+  A person who still shows as a second speaker holding a minute or more while
+  recording is worth recording in the evidence, with the minute it began. The
+  pass at Stop looks at the whole meeting whatever the live view showed
+  (LUM-0328).
 - Renaming a speaker during the meeting keeps their later lines under the new
   name. Moving a line to another speaker by hand is never undone by an
   automatic merge.

@@ -504,3 +504,46 @@ Still open, in this order: the benches on this code; a fifth reviewer on the rul
 stands; the run through the app once more; the 24 short runs that need vendor captures; the
 gates; the pull request.
 
+2026-10-13 (near midnight): A fifth review, of the rule as it stood and of the whole branch.
+
+It asked for changes again and wrote six tests; run as written on the rule's first form
+(commit eaedb26d), all six failed as it said. The points, and what was done:
+
+- An earlier line that said nothing was still a line of the pass, so its speaker counted as
+  present, and a speaker who is present is not looked for among the remembered voices. A
+  return that showed nobody then got a new speaker where `main` brings the old one back. So
+  "as today" was not true. Now a line that says nothing, like one the pass placed in no
+  group, is left out of the pass altogether, and its audio out of its group's voice. Three
+  of the reviewer's tests compare a pass with and without earlier lines and now pass.
+- A look-alike with no home in the pass (too little said before the window to have earlier
+  lines, or lines that are scattered), whose return shows nobody, was put under the quiet
+  speaker whose home the group is. This is as old as the change itself. A fourth condition
+  answers it: an earlier line says nothing when the window's lines in its group fit the
+  voice the engine remembers for a speaker heard apart from the line's own. The reviewer's
+  test could not pass as written, because its meeting gives the engine no remembered voice
+  for the look-alike; with one, as the engine has for every speaker it has shown, the return
+  is decided line for line as without earlier lines.
+- "At least two lines" counted lines, and the lines of one turn share one piece of audio. A
+  home now needs earlier lines over two turns.
+- The voice remembered for a talker included the silent lines of somebody else in the same
+  group. It no longer does.
+
+So an earlier line counts when four things hold: it is in its speaker's home; that home is
+not shared with a speaker heard apart; the window's lines there do not mostly show such a
+speaker; and they do not fit such a speaker's remembered voice. The bench harness counts the
+lines left out under each.
+
+A first count, on the rule's first form and the two-hour public meeting (four people who do
+not sound alike): no line was ever left out for a shared home or for the window's lines.
+All that were left out had no home: about an eighth of the speakers a pass took earlier
+lines for at the full window, a fifth at a window of 257, none at 60. Which speakers those
+are is not known yet. The live figures did not move (86.7% right at 257).
+
+After this: the speaker engine's tests, "776 tests run: 776 passed"; the whole suite, twice,
+"2342 tests run: 2342 passed, 78 skipped"; both lint forms pass; 55 undo changes, each
+failing at least one test. Every test written by the four reviewers passes, three of them
+changed to say what the rule does on purpose.
+
+Still open, in this order: the benches on this code; a sixth reviewer; the run through the
+app once more; the 24 short runs that need vendor captures; the gates; the pull request.
+
