@@ -3023,16 +3023,11 @@ mod uplink_replay {
         }
     }
 
-    /// LUM-0335. Soniox ends a managed key's session after 60 minutes. That is
-    /// not a refusal: the app asks for a new key and connects again. Its
-    /// sentence says "limit exceeded", though, and read as a full account it
-    /// made every meeting longer than an hour wait ten seconds or more at each
-    /// hour mark, with the audio the ring could not hold dropped unsent.
-    ///
-    /// The real reconnect loop against a vendor that ends the first session
-    /// the way Soniox does: the second session must open well inside the
-    /// capacity wait. Half of that wait is the bar, so a slow machine does not
-    /// fail this and today's ordinary first step (500 ms) passes it easily.
+    /// LUM-0335: the real reconnect loop against a vendor that ends the first
+    /// session the way Soniox ends a managed key's hour. The second session
+    /// must open well inside the capacity wait. Half of that wait is the bar, so
+    /// a slow machine does not fail this and the ordinary first step (500 ms)
+    /// passes it easily.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_session_the_vendor_ends_is_reopened_without_the_capacity_wait() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3043,10 +3038,11 @@ mod uplink_replay {
             let mut ws = tokio_tungstenite::accept_async(stream)
                 .await
                 .expect("first handshake");
-            // The app's opening configuration, then the vendor's own words.
+            // The app's opening configuration, then the vendor's own frame as
+            // its reference gives it (status 403).
             let _ = ws.next().await;
             let ended = serde_json::json!({
-                "error_code": 408,
+                "error_code": 403,
                 "error_type": "temp_api_key_session_expired",
                 "error_message": "Temporary API key session duration limit exceeded. Create a new temporary API key to start a new session.",
             })
@@ -3116,15 +3112,13 @@ mod uplink_replay {
         )
         .await;
         vendor.abort();
-        let waited = stopper
-            .await
-            .expect("stopper")
-            .expect("the session was never opened again");
+        let waited = stopper.await.expect("stopper");
 
         assert!(
             matches!(result, Ok(Ok(()))),
             "the stream must end cleanly at Stop, got {result:?}"
         );
+        let waited = waited.expect("the session was never opened again");
         let capacity_wait =
             Duration::from_millis(crate::transcription::live_common::CAPACITY_MIN_BACKOFF_MS);
         assert!(
