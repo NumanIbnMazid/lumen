@@ -11,8 +11,10 @@
  * reads the list publishes the whole order here, and every view numbers from it.
  *
  * Plain module state, written while rendering, like the sticky order itself: every write
- * for the same list gives the same value, and a view always reads it after the hook above
- * it (or in it) has written. A hook publishes only a list it has loaded: one that has just
+ * for the same list gives the same value, and a view reads it after the hook above it (or
+ * in it) has written. With two readers of one meeting a view can for one render number from
+ * the other reader's newer list; they agree again when its own load lands. A hook publishes
+ * only a list it has loaded: one that has just
  * mounted has nothing to say yet, and its empty list must not replace the order another
  * reader of the same meeting already published. An order lives as long as something reads
  * the meeting's speakers.

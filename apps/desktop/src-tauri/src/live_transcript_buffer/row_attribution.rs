@@ -1379,4 +1379,88 @@ mod tests {
             "under the floor and silent for two minutes, but it never had a number"
         );
     }
+
+    #[test]
+    fn at_stop_the_save_alone_tells_the_views_a_resting_speaker_is_hidden_for_good() {
+        // `ipc/recording.rs` drains, saves, then asks `speakers_changed_at_stop`. No view has
+        // to read the list in between, so the read for saving must leave the mark itself.
+        let b = LiveTranscriptBuffer::new("m".into());
+        b.set_local_first(true);
+        b.enable_row_attribution();
+        let early = line(&b, 0, 3_000);
+        let brief = attributor_speaker_on(&b, &[early]);
+        assert_eq!(roster_source(&b, &brief), "unknown");
+        long_meeting(&b, 10_000, 400);
+        assert_eq!(roster_source(&b, &brief), "resting");
+
+        assert!(b.drain_embedding_pipeline(std::time::Duration::from_millis(50)));
+        assert!(
+            !b.speakers_changed_at_stop(),
+            "nothing has read the finished list yet"
+        );
+        let saved = crate::db::transcript_document::transcript_json_from_live_buffer_with_budget(
+            &b, "test", 20,
+        )
+        .unwrap()
+        .expect("a document");
+        let speaker = saved
+            .speakers
+            .iter()
+            .find(|s| s.id == brief)
+            .expect("saved");
+        assert_eq!(speaker.match_source, "provisional");
+        assert!(
+            b.speakers_changed_at_stop(),
+            "the read for saving is the only one Stop is sure to make"
+        );
+    }
+
+    #[test]
+    fn a_silent_speaker_whose_library_name_is_withdrawn_rests_at_once() {
+        // Named early with 5 s against a 2 s floor, then silent for ten minutes. While it is
+        // named it does not rest. When the name goes it is small, silent and once numbered.
+        let b = LiveTranscriptBuffer::new("m".into());
+        b.set_local_first(true);
+        b.enable_row_attribution();
+        b.load_profile_names(vec![("vp-a".into(), "Synthetic A".into())]);
+        let early = line(&b, 0, 5_000);
+        let named = attributor_speaker_on(&b, &[early]);
+        assert!(b.name_row_attribution_speaker(&named, Some("vp-a")));
+        assert_eq!(roster_source(&b, &named), "voice_library");
+        long_meeting(&b, 10_000, 600);
+        assert_eq!(
+            roster_source(&b, &named),
+            "voice_library",
+            "a named speaker does not rest"
+        );
+
+        assert!(b.name_row_attribution_speaker(&named, None));
+        assert_eq!(roster_source(&b, &named), "resting");
+    }
+
+    #[test]
+    fn the_views_are_told_when_a_speaker_starts_or_stops_resting() {
+        // LUM-0329. A rest begins when two minutes run out, on nobody's line, and while one
+        // person talks on in one turn nothing sends a speaker event: the recording loop asks
+        // this every ten seconds and sends one when the answer is yes.
+        let b = LiveTranscriptBuffer::new("m".into());
+        b.set_local_first(true);
+        b.enable_row_attribution();
+        let early = line(&b, 0, 3_000);
+        let brief = attributor_speaker_on(&b, &[early]);
+        assert_eq!(roster_source(&b, &brief), "unknown");
+        assert!(!b.resting_speakers_changed(), "nobody rests yet");
+
+        long_meeting(&b, 10_000, 400);
+        assert_eq!(roster_source(&b, &brief), "resting");
+        assert!(b.resting_speakers_changed(), "it began to rest");
+        assert!(!b.resting_speakers_changed(), "told once");
+
+        // Its next line shows it again, and the views are told that too.
+        let back = line(&b, 411_000, 412_000);
+        show(&b, &brief, &[&back]);
+        assert_eq!(roster_source(&b, &brief), "unknown");
+        assert!(b.resting_speakers_changed(), "it is back");
+        assert!(!b.resting_speakers_changed());
+    }
 }

@@ -2086,7 +2086,9 @@ fn model_transcript_lines(
 /// Assistant "who said that?" used to answer "Unidentified speaker 2" — a row
 /// that exists in the transcript and belongs to somebody else (gap hunt,
 /// 2026-08-07). `speakers_with_speech` keeps the roster equal to the one the UI
-/// numbers over, where a voice profile enrolled but never heard is hidden.
+/// numbers over, where a voice profile enrolled but never heard is hidden. A speaker
+/// the live views are resting keeps its place and shows no number (LUM-0329); the recap
+/// reads saved speakers, which are never resting.
 fn assistant_speaker_labels(speakers: &[SpeakerRow]) -> HashMap<&str, String> {
     let mut labels = HashMap::with_capacity(speakers.len());
     let mut visible_position = 0usize;
@@ -3668,5 +3670,38 @@ mod tests {
         assert_eq!(labels["first"], "Unidentified speaker 1");
         assert_eq!(labels["second"], "Unidentified speaker");
         assert_eq!(labels["third"], "Unidentified speaker 3");
+    }
+
+    #[test]
+    fn the_assistant_numbers_around_resting_speakers_as_the_live_views_do() {
+        // The app numbers over the shown and the resting speakers in order of first
+        // appearance: a resting one holds a place, a provisional one holds none.
+        let row = |id: &str, name: Option<&str>, match_source: &str| crate::db::SpeakerRow {
+            id: id.into(),
+            meeting_id: "meeting-1".into(),
+            label: id.into(),
+            name: name.map(str::to_string),
+            voice_profile_id: None,
+            match_source: match_source.into(),
+            created_at: 0,
+            updated_at: None,
+        };
+        let speakers = vec![
+            row("resting-first", None, "resting"),
+            row("a", None, "unknown"),
+            row("never-numbered", None, "provisional"),
+            row("resting-two", None, "resting"),
+            row("resting-three", None, "Resting"),
+            row("rina", Some("Rina"), "manual"),
+            row("b", None, "unknown"),
+        ];
+        let labels = assistant_speaker_labels(&speakers);
+        assert_eq!(labels["resting-first"], "Unidentified speaker");
+        assert_eq!(labels["a"], "Unidentified speaker 2");
+        assert_eq!(labels["never-numbered"], "Unidentified speaker");
+        assert_eq!(labels["resting-two"], "Unidentified speaker");
+        assert_eq!(labels["resting-three"], "Unidentified speaker");
+        assert_eq!(labels["rina"], "Rina");
+        assert_eq!(labels["b"], "Unidentified speaker 6");
     }
 }

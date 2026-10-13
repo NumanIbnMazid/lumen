@@ -2718,6 +2718,9 @@ pub struct LiveTranscriptBuffer {
     /// than the whole meeting's floor (LUM-0318), or a quiet speaker the floor hid kept as a
     /// speaker (LUM-0326). Stop then tells the views to read the speakers again.
     speakers_changed_at_stop: AtomicBool,
+    /// The speakers the live views were last told are resting (LUM-0329; see
+    /// [`Self::resting_speakers_changed`]).
+    resting_last_told: Mutex<std::collections::BTreeSet<String>>,
     /// Session-frozen advance between rolling acoustic contexts, resolved from
     /// signed managed config at recording start. Freezing it avoids a dashboard
     /// edit changing evidence scheduling in the middle of a meeting.
@@ -2827,6 +2830,7 @@ impl LiveTranscriptBuffer {
             audio_clock_contexts_active: AtomicBool::new(false),
             acoustic_finalized: AtomicBool::new(false),
             speakers_changed_at_stop: AtomicBool::new(false),
+            resting_last_told: Mutex::new(std::collections::BTreeSet::new()),
             local_context_advance_ms: local_context_advance_ms
                 .clamp(MIN_LOCAL_CONTEXT_ADVANCE_MS, MAX_LOCAL_CONTEXT_ADVANCE_MS),
             uplink_backlog_ms: AtomicI64::new(-1),
@@ -6305,6 +6309,33 @@ impl LiveTranscriptBuffer {
     /// (LUM-0318, LUM-0326), so the views must read the speakers again.
     pub fn speakers_changed_at_stop(&self) -> bool {
         self.speakers_changed_at_stop.load(Ordering::Relaxed)
+    }
+
+    /// Whether the set of resting speakers differs from the one this was last asked about
+    /// (LUM-0329), so the views must read the speakers again. A rest begins when a small
+    /// speaker's two minutes run out, and that is nobody's line: nothing else sends an
+    /// event for it, and while one person talks on in a single turn nothing sends any. The
+    /// recording loop asks every ten seconds, which bounds how long a chip outlives its rest.
+    pub fn resting_speakers_changed(&self) -> bool {
+        let resting: std::collections::BTreeSet<String> = self
+            .snapshot_speakers_for_ui()
+            .into_iter()
+            .filter(|speaker| {
+                speaker
+                    .match_source
+                    .eq_ignore_ascii_case(crate::db::SPEAKER_SOURCE_RESTING)
+            })
+            .map(|speaker| speaker.id)
+            .collect();
+        let mut told = self
+            .resting_last_told
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if *told == resting {
+            return false;
+        }
+        *told = resting;
+        true
     }
 
     pub fn meeting_id(&self) -> &str {

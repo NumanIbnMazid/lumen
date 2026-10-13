@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import { act, createElement, useLayoutEffect, useMemo } from 'react';
+import { StrictMode, act, createElement, useLayoutEffect, useMemo } from 'react';
 import { type Root, createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -958,5 +958,97 @@ describe('useSpeakers listener and meeting isolation', () => {
     expect(speakerRequests.length).toBe(2); // the late reader has asked and not been answered
     expect(publishedSpeakerNumberingOrder('meeting-n')).toEqual(all);
     expect(seen[seen.length - 1]).toEqual({ tick: 1, order: all });
+  });
+
+  it('under StrictMode a late reader counted in, out and in again keeps the published order', async () => {
+    resetSpeakerNumberingSourceForTests();
+    resetStickySpeakerNumberingForTests();
+    function Reader() {
+      useSpeakers('meeting-n');
+      return null;
+    }
+    function Page({ late }: { late: boolean }) {
+      return createElement(
+        StrictMode,
+        null,
+        createElement(Reader, { key: 'first' }),
+        late ? createElement(Reader, { key: 'late' }) : null
+      );
+    }
+    const all = ['first', 'second', 'third'];
+    const rows: Speaker[] = all.map((id, index) => ({
+      ...mk(id),
+      meeting_id: 'meeting-n',
+      created_at: (index + 1) * 10,
+    }));
+
+    await act(async () => {
+      root.render(createElement(Page, { late: false }));
+    });
+    await flushSpeakerHarness();
+    await act(async () => speakerRequests[speakerRequests.length - 1]?.resolve(rows));
+    await flushSpeakerHarness();
+    expect(publishedSpeakerNumberingOrder('meeting-n')).toEqual(all);
+
+    // The late reader's mount effects run, are undone, and run again.
+    await act(async () => {
+      root.render(createElement(Page, { late: true }));
+    });
+    await flushSpeakerHarness();
+    expect(publishedSpeakerNumberingOrder('meeting-n')).toEqual(all);
+
+    await act(async () => {
+      root.render(createElement(Page, { late: false }));
+    });
+    await flushSpeakerHarness();
+    expect(publishedSpeakerNumberingOrder('meeting-n')).toEqual(all);
+
+    await act(async () => root.unmount());
+    mounted = false;
+    expect(publishedSpeakerNumberingOrder('meeting-n')).toBeUndefined();
+  });
+
+  it('a reader moved to another meeting and back keeps and forgets the right orders', async () => {
+    resetSpeakerNumberingSourceForTests();
+    resetStickySpeakerNumberingForTests();
+    function Reader({ meetingId }: { meetingId: string }) {
+      useSpeakers(meetingId);
+      return null;
+    }
+    const all = ['first', 'second'];
+    const rows: Speaker[] = all.map((id, index) => ({
+      ...mk(id),
+      meeting_id: 'meeting-a',
+      created_at: (index + 1) * 10,
+    }));
+
+    await act(async () => {
+      root.render(createElement(Reader, { meetingId: 'meeting-a' }));
+    });
+    await flushSpeakerHarness();
+    await act(async () => speakerRequests[speakerRequests.length - 1]?.resolve(rows));
+    await flushSpeakerHarness();
+    expect(publishedSpeakerNumberingOrder('meeting-a')).toEqual(all);
+
+    // To meeting B, whose list never arrives: A has no reader left, B has nothing loaded.
+    await act(async () => {
+      root.render(createElement(Reader, { meetingId: 'meeting-b' }));
+    });
+    await flushSpeakerHarness();
+    expect(publishedSpeakerNumberingOrder('meeting-a')).toBeUndefined();
+    expect(publishedSpeakerNumberingOrder('meeting-b')).toBeUndefined();
+
+    // Back to A before B loaded. The hook still holds A's list, so it publishes in the
+    // render, before the effects count it out as B's reader and in as A's.
+    await act(async () => {
+      root.render(createElement(Reader, { meetingId: 'meeting-a' }));
+    });
+    await flushSpeakerHarness();
+    expect(publishedSpeakerNumberingOrder('meeting-a')).toEqual(all);
+    expect(publishedSpeakerNumberingOrder('meeting-b')).toBeUndefined();
+
+    await act(async () => root.unmount());
+    mounted = false;
+    expect(publishedSpeakerNumberingOrder('meeting-a')).toBeUndefined();
   });
 });
