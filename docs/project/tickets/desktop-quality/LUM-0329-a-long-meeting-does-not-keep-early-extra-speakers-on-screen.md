@@ -296,3 +296,46 @@ Still to do: the whole suites and the gates on `main`; the newcomer's wait on th
 move); a run through the app on a long public meeting; an independent review; the pull
 request.
 
+2026-10-13 (after midnight): An independent review of this form, and its answers. A fresh
+reviewer read the change against `main` without building it and wrote six tests. Run as
+written on what it read (commit 2bd563c4), five failed as it said and the sixth, which
+guards a rule that was already right, passed. What it found and what was done:
+
+- A second reader of the same meeting's speakers blanked every number. The hook that reads
+  the list published its order while rendering, also on its first render, when it has loaded
+  nothing: an empty order replaced the one another reader had published, and every unnamed
+  speaker read "Unknown speaker" until something rendered again. That happens when a
+  recording finishes with the transcript open, because the header's avatars then mount with
+  a reader of their own. Now a reader publishes only a list it has loaded, and an order is
+  kept for as long as the meeting has a reader and forgotten with the last one. (The limit of
+  four remembered meetings is gone with that: the sessions list mounts a reader for each
+  row.)
+- `resting` could be saved. When Stop does not get the last speaker pass back in time it
+  saves what it has, and it read the same list the views read. The save, and the two older
+  repair paths, now read the list without the resting state, so what is saved is what was
+  saved before this ticket. Resting is a state of the live views only.
+- The meeting assistant numbered speakers differently from the screen: a resting speaker
+  took no place there but keeps its place in the app, so "Speaker 3" on screen was "speaker
+  2" to the assistant. A resting speaker now keeps its place there too, without a number.
+- Over the cap on listed speakers a resting speaker could lose its place to a fragment that
+  never had a number. A resting speaker is drawn nowhere, so it now needs no slot.
+- Nothing told the open views when a resting speaker was hidden for good at Stop, so some
+  views kept the gap in the numbering. They are told now.
+- The avatars counted speakers they cannot draw in their "+N". They no longer do.
+
+Two things the reviewer noted about the rule itself, not as faults, recorded here because
+an operator will see them. The two minutes run on the meeting's lines: after a pause of two
+minutes or more, the first line from anybody rests every small speaker at once, also one who
+spoke just before the pause. And a person who says a second every three minutes is shown for
+two minutes and rested for one, through the whole meeting.
+
+After the answers, on `main` alone: the Rust tests in the groups touched, "578 tests run:
+578 passed"; the whole Rust suite, "2310 tests run: 2310 passed, 78 skipped"; both lint forms
+pass; the app tests in the three files touched, 58 passed; the desktop app typechecks. Each
+of the reviewer's five failing tests passes, and none was changed.
+
+Still to do: the gates on `main` (`pnpm ci:parity`); the newcomer's wait on the short runs; a
+run through the app on a long public meeting, which also has to show when a view learns that
+a speaker rests (no event is sent for it; the next speaker event carries it); a second
+reviewer on these answers; the pull request.
+
