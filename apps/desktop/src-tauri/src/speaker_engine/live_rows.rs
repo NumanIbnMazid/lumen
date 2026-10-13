@@ -31,9 +31,12 @@ pub(crate) mod engine_ops;
 pub(crate) mod quiet_speakers;
 pub(crate) mod runtime;
 pub(crate) mod stable_ids;
+pub(crate) mod stop_capture;
 
 #[cfg(test)]
 mod eval;
+#[cfg(test)]
+mod stop_capture_eval;
 
 use std::collections::{BTreeMap, HashMap};
 
