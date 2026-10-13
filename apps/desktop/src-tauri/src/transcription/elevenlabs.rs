@@ -288,10 +288,16 @@ async fn stream_with_reconnect<R: tauri::Runtime>(
                     break Err(err);
                 }
                 last_error_class = classify_live_error(&err);
-                if last_error_class == LiveErrorClass::Capacity {
-                    log::warn!("[elevenlabs] at concurrency limit; backing off: {err}");
-                } else {
-                    log::warn!("[elevenlabs] live stream dropped: {err}");
+                match last_error_class {
+                    LiveErrorClass::Capacity => {
+                        log::warn!("[elevenlabs] at concurrency limit; backing off: {err}");
+                    }
+                    LiveErrorClass::SessionEnded => {
+                        log::info!(
+                            "[elevenlabs] the vendor ended the session at its allowed length; reconnecting: {err}"
+                        );
+                    }
+                    _ => log::warn!("[elevenlabs] live stream dropped: {err}"),
                 }
             }
         }

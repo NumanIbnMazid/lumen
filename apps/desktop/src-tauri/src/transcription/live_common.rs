@@ -1763,17 +1763,38 @@ pub enum LiveErrorClass {
     /// The account is at its concurrent-session limit. Retrying might fix it,
     /// but only slowly, and hammering makes it worse.
     Capacity,
+    /// The vendor closed a session that had run for as long as its key allows.
+    /// Nothing is refused: the next connection, with a new key, does not have
+    /// to wait as a full account does (LUM-0335).
+    SessionEnded,
     /// Anything else: a dropped socket, a timeout, a transient server fault.
     Transient,
 }
 
 /// Classify a vendor error string.
 ///
-/// Checked in this order deliberately: a message can carry both a status code
-/// and a capacity phrase, and being wrong about auth is worse — it would retry
-/// a bad key forty times.
+/// Checked in this order deliberately. An ended session is read first, by the
+/// vendors' own names for it and nothing looser, because Soniox sends it as a
+/// 403 and its sentence says "limit exceeded": read later it is a bad key or a
+/// full account. Then auth before capacity: a message can carry both a status
+/// code and a capacity phrase, and being wrong about auth is worse: it would
+/// retry a bad key forty times.
 pub fn classify_live_error(err: &str) -> LiveErrorClass {
     let lower = err.to_ascii_lowercase();
+
+    // A managed Soniox key allows one session of 60 minutes. Soniox then closes
+    // the stream with status 403, type `temp_api_key_session_expired` (or
+    // `permission_denied`) and the sentence "Temporary API key session duration
+    // limit exceeded. Create a new temporary API key to start a new session."
+    // Read as a full account, that cost ten seconds or more of waiting at every
+    // hour mark, and the audio the ring could not hold was dropped unsent
+    // (LUM-0335). ElevenLabs names the same event `session_time_limit_exceeded`.
+    let session_ended = lower.contains("temp_api_key_session_expired")
+        || lower.contains("session duration limit exceeded")
+        || lower.contains("session_time_limit_exceeded");
+    if session_ended {
+        return LiveErrorClass::SessionEnded;
+    }
 
     // `not_authorised` is Speechmatics' own spelling, and the classifiers that
     // predate this only tested the American `not authorized` with a space —
@@ -1815,7 +1836,9 @@ pub fn classify_live_error(err: &str) -> LiveErrorClass {
 pub fn backoff_for_class(class: LiveErrorClass, budget_backoff_ms: u64) -> u64 {
     match class {
         LiveErrorClass::Capacity => budget_backoff_ms.max(CAPACITY_MIN_BACKOFF_MS),
-        _ => budget_backoff_ms,
+        LiveErrorClass::SessionEnded | LiveErrorClass::Transient | LiveErrorClass::Auth => {
+            budget_backoff_ms
+        }
     }
 }
 
@@ -2146,6 +2169,66 @@ mod tests {
                 "{message}"
             );
         }
+    }
+
+    /// What Soniox sends when a managed key's hour is up, as soniox.rs builds it
+    /// from the frame's `error_type` and `error_message`.
+    const SONIOX_SESSION_ENDED: &str = "soniox error temp_api_key_session_expired: Temporary API key session duration limit exceeded. Create a new temporary API key to start a new session.";
+
+    /// LUM-0335: the vendor ending a session at its allowed length is neither a
+    /// full account nor a bad key, whatever else its message holds.
+    #[test]
+    fn a_session_the_vendor_ended_at_its_allowed_length_is_its_own_class() {
+        for message in [
+            SONIOX_SESSION_ENDED,
+            // Each half of what Soniox says is enough: its type, its sentence.
+            "soniox error temp_api_key_session_expired: unknown",
+            // Soniox documents `permission_denied` as the other type of this event.
+            "soniox error permission_denied: Temporary API key session duration limit exceeded. Create a new temporary API key to start a new session.",
+            // The frame's status is 403. soniox.rs puts the number in the text only
+            // when the type is missing; it must not then read as a bad key, which
+            // is never retried and would end captions for the meeting.
+            "soniox error 403: Temporary API key session duration limit exceeded. Create a new temporary API key to start a new session.",
+            // ElevenLabs' name for the same event, as elevenlabs.rs builds it from
+            // a frame without a message.
+            "elevenlabs session_time_limit_exceeded: session_time_limit_exceeded",
+        ] {
+            assert_eq!(
+                classify_live_error(message),
+                LiveErrorClass::SessionEnded,
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_reconnect_after_an_ended_session_does_not_wait_the_capacity_time() {
+        assert_eq!(
+            backoff_for_class(classify_live_error(SONIOX_SESSION_ENDED), 500),
+            500
+        );
+    }
+
+    /// Only the vendors' own names for an ended session count. A key that is
+    /// refused, expired or missing is not one, even when its message talks of a
+    /// session or of creating a new temporary key.
+    #[test]
+    fn a_refused_or_expired_key_is_not_an_ended_session() {
+        for message in [
+            "401 Unauthorized: session expired",
+            "soniox error 403: The API key does not have permission for this product.",
+            "soniox error unauthenticated: Invalid or expired temporary API key. Create a new temporary API key and retry.",
+        ] {
+            assert_ne!(
+                classify_live_error(message),
+                LiveErrorClass::SessionEnded,
+                "{message}"
+            );
+        }
+        assert_eq!(
+            classify_live_error("401 Unauthorized: session expired"),
+            LiveErrorClass::Auth
+        );
     }
 
     /// Auth is checked before capacity on purpose: being wrong about auth means
