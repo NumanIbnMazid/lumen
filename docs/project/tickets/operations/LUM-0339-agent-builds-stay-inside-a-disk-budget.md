@@ -28,8 +28,9 @@ Nothing in the product is affected.
   and that run takes four minutes on the development Mac. A second folder buys nothing that is
   worth its space: every use can share one, one after another.
 - A build folder grows without limit when it is reused. Each rebuild of the app's own crate
-  leaves the previous test binary and its object files behind, a few hundred megabytes at a
-  time. One reused folder had reached 56 GB.
+  writes a full new set of object files (256 files, about 450 MB) beside the old one, under
+  the same build name, and nothing reads the old set again. Measured on 2026-10-13: nine sets,
+  4 GB, after nine rebuilds in half an hour. One reused folder had reached 56 GB.
 - The local CI gate (`pnpm ci:parity`) builds inside its temporary worktree unless
   `CARGO_TARGET_DIR` is set, so every run starts from nothing and an interrupted run leaves its
   worktree in the system temporary folder.
@@ -58,14 +59,15 @@ Nothing in the product is affected.
 
 ## Acceptance criteria
 
-1. `pnpm agents:disk` prints the size of each watched folder, the total against the cap and
-   the free space, and exits non-zero when the total is over the cap or when a folder it does
-   not know sits in the build root.
-2. `pnpm agents:disk --prune` keeps the newest builds of the app's own crate and deletes older
-   ones, deletes incremental folders not written for a day and temporary worktrees left by an
-   interrupted run of the local CI gate, and deletes nothing else. Tests pin each of these,
-   including that another crate whose name starts the same way and an unknown folder are never
-   touched.
+1. `pnpm agents:disk` prints the size of each watched place, the total against the cap and
+   the free space, and exits non-zero when the total is over the cap or when it finds a stray:
+   a folder in the build root that the rule does not name, a build folder inside a worktree,
+   or a worktree of the local CI gate left behind.
+2. `pnpm agents:disk --prune` deletes the object files a later rebuild replaced, builds of the
+   app's own crate nothing has written for a week, incremental folders not written for a day
+   and what a finished run of the local CI gate left in the temporary folder, and deletes
+   nothing else. It never deletes a stray and never follows a symbolic link. Tests pin each of
+   these, including that another crate whose name starts the same way is never touched.
 3. The agent workflow states the cap (40 GB unless the owner names another), the one build
    folder per kind, and the moments the tool must be run, and the session digest points at it.
 4. The tool's tests run in the same CI job as the other repository-rule tests, and the local
@@ -86,6 +88,43 @@ and after a full run of the local CI gate; `pnpm ci:parity`.
 - Capabilities selected: none of the listed skills fits a shell-and-node chore; the work is
   done inline, with one independent reviewer at review time. The reviewer's brief forbids
   sub-agents.
+- 2026-10-13: independent review, by a fresh reviewer that did not write the change: request
+  changes. It was right on every point that mattered, and the first is the one that would have
+  made the tool useless:
+  - Blocking: the first form pruned by build name and kept the newest three. A rebuild keeps
+    its build name and leaves a new set of object files under it, so on the real folder the
+    tool had nothing to delete while 4 GB of replaced object files sat there. Now every set
+    but the newest of each build goes (the reviewer checked with `nm` that the binary reads
+    only its own set). Run for real after the change: "pruned 3.99 GB in 2304 items".
+  - Blocking: two cache marker files of the Swift package manager, made in the worktree by a
+    tool I have not identified, were committed by a careless `git add -A`. Removed, and
+    `.build/` is ignored.
+  - An empty folder setting was read as the current folder, so `--prune` would have cleaned
+    `./target` wherever it was run. Empty now means the default and a relative path is refused.
+  - The delete path followed symbolic links and the measuring path did not. Neither follows
+    one now; a linked folder is reported and skipped.
+  - Reached through a path with a link in it (the macOS temporary folder is one), the tool did
+    nothing and exited 0. It compares real paths now.
+  - "Keep three" counted configurations, so a fourth current build was deleted on every
+    prune. A build now goes only when nothing has written it for a week.
+  - A gate worktree somebody kept on purpose was deleted after six hours, edits included. The
+    tool now removes such a folder only when git no longer lists it as a worktree, and reports
+    one git still lists.
+  - A file in the build root (Finder leaves one) was a stray on every run; only folders are.
+  - One file that could not be deleted crashed the run. It is reported, the rest still goes,
+    and the exit status says so.
+  - A build folder inside a worktree was invisible. It is counted and reported as a stray.
+  - Smaller: `--also` with no value, a cap of infinity or a mistyped cap are refused; a file
+    with two names is counted once; the cache folder follows `XDG_CACHE_HOME`; a build under a
+    target triple is pruned too; the rule text names the folders, the settings and what to do
+    when pruning is not enough.
+  - The tests: the reviewer listed ten wrong forms of the tool that still passed all twelve
+    tests. There are 23 tests now, and 30 small changes that each undo one rule, including
+    those ten, each make at least one test fail.
+  - Not taken: taking cargo's lock while pruning. The tool is run between builds, and a file
+    deleted under a running build is rebuilt.
 - Since 2026-10-13 the run that caused this keeps to the rule by hand with a first form of the
   tool (one `target` folder, pruned after each heavy step). Three full runs of the local CI
-  gate and one of the speaker harness left 6.2 GB in the build folder and 7.9 GB in all.
+  gate and one of the speaker harness left 6.2 GB in the build folder and 7.9 GB in all. That
+  first form did not delete replaced object files either, which is how the review's finding
+  was confirmed on a real folder.

@@ -6,6 +6,8 @@ dist/
 
 # Rust / Cargo
 target/
+# Swift Package Manager's build folder; the native-lane scripts are Swift.
+.build/
 # Cargo.lock is committed for binary crates
 
 # Python

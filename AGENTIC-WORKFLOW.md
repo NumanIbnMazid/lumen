@@ -300,31 +300,41 @@ One run made a build folder for each review, lab and undo check: 24 of them,
 about 530 GB, until the owner had to free the disk by hand and the cleanup
 took the run's working record with it (LUM-0339).
 
-- **A written cap.** Everything agent work keeps outside git stays under
-  40 GB in total, unless the owner names another figure: the build root
+- **A written cap.** What agent work keeps outside git stays under 40 GB in
+  total, unless the owner names another figure. Counted: the build root
   (`~/.cache/lumen-agent-build`), the public audio cache (`~/.cache/lumen`),
-  what the local CI gate leaves in the temporary folder, and the session's
-  scratch folder.
-- **One build folder per kind, and no others.** `target` for tests, lint, the
-  local CI gate and the speaker harness; `target-opt` for an optimized bench
-  binary. Reviews, labs and undo checks reuse them one after another. Set
-  `CARGO_TARGET_DIR` to the first for `pnpm ci:parity` too, or it builds from
-  nothing inside its temporary worktree every time. Never keep a build folder
-  inside a worktree.
+  what the local CI gate leaves in the temporary folder, a build folder
+  inside any worktree, and the session's scratch folder. Another figure is
+  passed as `--cap-gb <n>` or set in `LUMEN_AGENT_DISK_CAP_GB`, and written
+  in the run's journal with the owner's words.
+- **One build folder per kind, and no others.** Under the build root:
+  `target` for tests, lint, the local CI gate and the speaker harness, and
+  `target-opt` for an optimized bench binary. Reviews, labs and undo checks
+  reuse them one after another. Run every cargo command, and
+  `pnpm ci:parity` too, with
+  `CARGO_TARGET_DIR="$HOME/.cache/lumen-agent-build/target"`: without it
+  cargo builds inside the checkout, and the gate builds from nothing in its
+  temporary worktree every time. The build root may also hold `bin` (copied
+  binaries), `runs` (data of driven runs) and `logs`. Anything else there,
+  and any build folder inside a worktree, is a stray.
 - **Measure before and after every heavy step** (a build, a bench queue, a
-  driven run through the app) with `pnpm agents:disk --prune --also
-  <scratch folder>`, and write the total into the journal. The command
-  deletes old builds of the app's own crate, stale incremental folders and
-  gate worktrees left by an interrupted run. It exits non-zero over the cap
-  or when the build root holds a folder it does not know, and it never
-  deletes such a folder.
+  driven run through the app) with
+  `pnpm agents:disk --prune --also <scratch folder>`, and write the total
+  into the journal. A rebuild of the app leaves about 450 MB of replaced
+  object files behind each time; `--prune` deletes those, incremental
+  folders not written for a day, builds nothing has written for a week, and
+  what a finished gate run left in the temporary folder. It exits 2 over
+  the cap and 3 on a stray. It never deletes a stray and never follows a
+  symbolic link. When pruning is not enough, delete `target` or
+  `target-opt` whole: a full rebuild takes minutes.
 - **Delete run data once it is read.** A driven run's data folder, its app
   build and any copied test binary go as soon as the small results (lines,
   captures, clocks) are copied into the run directory.
 - **Remove a worktree when its pull request merges.**
-- Over the cap, or a build tool failing for lack of space: stop heavy work,
-  free what is yours, and if that is not enough raise an A2. Never delete
-  what you did not create.
+- Over the cap, or a build tool failing for lack of space: stop heavy work
+  and free what is yours (prune, then the build folders, then run data you
+  have already read). If that is not enough, raise an A2. Never delete what
+  you did not create.
 
 ---
 

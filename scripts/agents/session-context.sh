@@ -85,8 +85,8 @@ MANDATORY, EVERY SESSION (read from disk, never from memory):
 - Underspecified prompt: refine it per .rules/prompt-refinement.mdc before
   spending tokens on implementation.
 - Disk is a budget: one build folder per kind, 40 GB in all. Run
-  `pnpm agents:disk --prune` before and after every heavy step
-  (AGENTIC-WORKFLOW.md 7.4).
+  `pnpm agents:disk --prune --also <scratch folder>` before and after
+  every heavy step (AGENTIC-WORKFLOW.md 7.4).
 EOF
 
   if [ "$mode" != "regular" ] && [ "$watchdog" != "off" ]; then
