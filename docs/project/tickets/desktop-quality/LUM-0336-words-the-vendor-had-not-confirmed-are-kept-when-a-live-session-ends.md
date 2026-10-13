@@ -31,10 +31,11 @@ vendor's session limit shortened to five minutes:
   a run of 28 of the reference's words, 10.9 seconds long, has no saved line over it. That is
   the audio dropped while the app waited (3.4 seconds by the app's own count) together with
   the words not yet confirmed before it.
-- The app with LUM-0335: the session ended 304 seconds in, no audio was dropped, and a run of
-  16 words, 7.7 seconds long, still has no saved line. It starts 7.3 seconds before the end.
-  In the ten seconds before the end the saved lines cover 10 of the reference's 26 words; in
-  the twenty seconds before that they cover 56 of 57.
+- The app with LUM-0335, two runs: the session ended 303 to 304 seconds in, no audio was
+  dropped, and a run of 16 words over 7.7 seconds (17 words over 7.9 seconds in the second
+  run) still has no saved line. It starts 6 to 7 seconds before the end. In the ten seconds
+  before the end the saved lines cover 10 of the reference's 26 words (14 of 27); in the
+  twenty seconds before that they cover 56 of 57 (52 of 57).
 
 In these runs the vendor confirmed half of the words within 1.8 seconds of hearing them and
 nine in ten within 5.5 to 6.8 seconds. That delay is the size of the hole.
@@ -89,3 +90,10 @@ Out of scope:
 - 2026-10-13: opened from LUM-0335. Its independent review pointed out that fixing the dropped
   audio would not bring back words the vendor had not confirmed; the driven runs then measured
   it. Nothing has been changed yet.
+- 2026-10-13, two more things from the same runs to look at here. With LUM-0335 nothing was
+  sent for about 7 seconds at the session end (half a second of waiting, the rest getting a new
+  key and connecting), against a buffer of 10, so a slow network there could still drop audio.
+  And in both runs the app's clock fitted about 0.35 seconds less ahead of the played file
+  after the end than before it; the ranges overlap and the app counted no dropped audio, so
+  that measurement could not say whether the times of the new session's words are a little
+  off.

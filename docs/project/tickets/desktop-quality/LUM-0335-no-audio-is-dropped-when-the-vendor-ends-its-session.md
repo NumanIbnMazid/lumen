@@ -181,3 +181,43 @@ Out of scope:
 - 2026-10-13, undo checks on the reviewed code, six of six caught: the new class never
   returned (today's behaviour; three tests fail), the check moved back behind the bad-key
   check, the class given the capacity wait, and each of the three phrases dropped in turn.
+- 2026-10-13, gates at commit 051558f5 (the reviewed code): `cargo fmt --check` clean; `cargo
+  clippy --workspace --all-targets` exit 0 with the 26 warnings `main` has, none in a changed
+  file; `cargo clippy -- -D warnings` exit 0; `cargo nextest run --bin lumen`: "2214 tests run:
+  2214 passed, 77 skipped". Criteria 1, 2, 3 and 5 are met.
+- 2026-10-13, the driven run for criterion 4 (driven native lane, background variant; builds
+  run from source; managed Soniox; the registered public ES2004b meeting, stopped after 450
+  seconds because only the session end matters here; a fresh data folder per run; a test API
+  whose session limit was shortened to 300 seconds in a scratch copy that was never
+  committed):
+
+  | | App from `main` (commit aa97f277) | This branch (commit 051558f5) |
+  | --- | --- | --- |
+  | The vendor ended the session | 303 s in | 303 s in |
+  | The app's log | `at concurrency limit; backing off` | `the vendor ended the session at its allowed length; reconnecting with a new key` |
+  | The app's saved record of the stream | incomplete; 3.4 s of audio dropped; signals `soniox:temp_api_key_session_expired` and `soniox_uplink_hard_limit` | complete; nothing dropped; one signal, `soniox:temp_api_key_session_expired` |
+  | Most audio held back at once | 10.0 s (the limit) | 7.2 s |
+  | The app's clock ahead of the played file, before and after | 3.8 s and 0.0 s | 3.8 s and 3.5 s |
+  | First confirmed words after the end | 19 s later | 10 s later |
+  | Longest run of the reference's words with no saved line | 28 words, 10.9 s | 17 words, 7.9 s |
+
+  A run of the first form of the change (commit f0f831fb) read the same: complete, nothing
+  dropped, 7.2 s held back, 3.96 s and 3.60 s, 9 s, 16 words over 7.7 s. So no audio is
+  dropped, the meeting is saved as complete, and the captions resume in about half the time.
+  Criterion 4 is met.
+
+  Three things the run also shows:
+  - The words still missing are the ones the vendor had not confirmed when it ended the
+    session: the run with no saved line starts 6 to 7 seconds before the end. That is
+    LUM-0336.
+  - The pause is not short. Nothing was sent for about 7 seconds (the wait is half a second;
+    the rest is getting a new key and connecting), and the audio buffer holds 10. A slow
+    network at that moment could still drop audio. Ending the session before the vendor does,
+    which LUM-0336 weighs, would remove that too.
+  - In both runs of the change the clock fits about 0.35 seconds less after the end than
+    before it. The two ranges overlap, the log's own lines say 0.1 to 0.2, and the app counted
+    no dropped audio, so this measurement cannot say whether it is real. It is noted in
+    LUM-0336, which will look at the same moment again.
+- A first try of the driven run was thrown away: that build had been made without the key that
+  verifies the test account's plan, so captions were blocked from the start
+  (`live captions blocked: subscription_inactive`) and the run proved nothing.
