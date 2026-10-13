@@ -282,6 +282,15 @@ pub const OVERLAP_DOMINANCE: f32 = 10.0;
 /// speech under the right speaker while recording back to what the full window shows.
 pub const EARLIER_LINES: usize = 6;
 
+/// Units a live pass regroups once the meeting no longer fits one pass ([`Opts::recent_units`],
+/// LUM-0330): about four minutes of a meeting as a speech service cuts it. With each speaker's
+/// earlier lines in the pass, the recent lines are enough to keep everybody as one speaker, and
+/// regrouping fewer of them changes fewer lines under the reader's eyes: on two-hour public
+/// meetings a pass over these showed as much speech under the right speaker as a pass over 700,
+/// with a third of the line changes, at a tenth of the cost. It is also the smallest window the
+/// runtime shrinks to when passes run slow, so a slow machine and a fast one show the same.
+pub const RECENT_UNITS: usize = 120;
+
 /// How many same-speaker readings between two neighbourhoods a live pass needs before they can
 /// outvote the turn model's separations there ([`Opts::live_min_turn_agreements`], LUM-0322).
 ///
@@ -574,9 +583,9 @@ pub struct Opts {
     /// engine's passes before Stop read it.
     pub earlier_lines: usize,
     /// Once a live pass can no longer take the whole meeting, the most units its window holds
-    /// from then on (LUM-0330; see `LiveRowAttributor::run`). `0` leaves the window as large as
-    /// a pass admits, sliding over the meeting, as before. Only the live engine's passes before
-    /// Stop read it.
+    /// from then on ([`RECENT_UNITS`], LUM-0330; see `LiveRowAttributor::run`). `0` leaves the
+    /// window as large as a pass admits, sliding over the meeting, as it was before. Only the
+    /// live engine's passes before Stop read it.
     pub recent_units: usize,
 }
 
@@ -612,7 +621,7 @@ impl Default for Opts {
             show_quiet_speakers: true,
             window_rows: MEETING_WINDOW_ROWS,
             earlier_lines: EARLIER_LINES,
-            recent_units: 0,
+            recent_units: RECENT_UNITS,
         }
     }
 }

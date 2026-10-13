@@ -447,6 +447,7 @@ fn the_pass_at_stop_from_an_engine_capture() {
             quiet_speakers: Vec::new(),
             final_covered_all: true,
             final_pass: std::time::Duration::ZERO,
+            live_passes: Vec::new(),
         };
         let s = score(&scoring_lines, &truth, &replay, &[]);
         println!(

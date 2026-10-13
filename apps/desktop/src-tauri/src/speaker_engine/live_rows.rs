@@ -3955,6 +3955,19 @@ mod tests {
         // A cap under the setting is still the cap.
         let mut slow = meeting(41, 60);
         assert_eq!(pass(&mut slow), 1);
+
+        // As shipped: a meeting one pass no longer admits is regrouped `RECENT_UNITS` at a
+        // time, at the full cap too.
+        let units = MAX_WINDOW_UNITS + 60;
+        let mut shipped = long_meeting_of(units, 700, 2, |i| i / 4 % 2, |_| None);
+        shipped.opts.earlier_lines = 0;
+        shipped
+            .pass(i64::MAX / 2, nobody(), &[], &[], &[], &|| false, minter())
+            .expect("live pass");
+        assert_eq!(
+            shipped.last_window_first,
+            units - row_attribution::RECENT_UNITS
+        );
     }
 
     /// LUM-0330. Sixty lines of 3 s: the first eight are two people by turns whose voices the
