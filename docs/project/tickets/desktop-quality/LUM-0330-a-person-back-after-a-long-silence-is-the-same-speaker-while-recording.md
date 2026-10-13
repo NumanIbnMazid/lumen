@@ -288,3 +288,70 @@ need the vendor captures taken again (10.7 minutes of public audio through three
 pass time from one quiet single run, because the times above were taken with eight replays at
 once; the run through the app; the review's list on how the acceptance criteria are worded;
 a second review; the gates; the pull request.
+
+2026-10-13 (night): A second review asked for changes, and it was right. A fresh reviewer read
+the whole change without building it and wrote five tests for what it doubted. Run as
+written on the reviewed code (commit 4e188788), three of them failed as it said they would:
+
+- Two people who sound alike, one of them quiet. The quiet one's earlier lines stood for all
+  of their history. Put in one group with the lines of the one who was talking, they took the
+  group, and every line the talker said came up under the quiet one's speaker. A change of
+  voice heard between the two only stopped the fold of one speaker into the other, not this
+  vote. The existing test covered the case where the quiet one had said less than the talker.
+- The same pair with both quiet, one of them coming back under a new speaker: the new speaker
+  was folded into whichever of the two had said more, so the return could be put under the
+  wrong person, where today's live view leaves it as a second speaker.
+- One line of a return showing a speaker the reader had named was enough to make the
+  returning person's earlier lines weigh only as themselves, so the speaker given on the
+  return took the group and the forty lines before it changed speaker.
+
+All three are a wrong speaker on a person's lines while recording, which is the error this
+work exists to remove. What was done (commit 369dc2e7):
+
+- Speakers the engine has heard change from one to the other are two people for every part
+  of a live pass that takes earlier lines. A group that holds earlier lines of two of them is
+  parted: each keeps their own earlier lines, and every other line of the group goes with the
+  one whose earlier lines it sounds most like. A group the voice library named is left whole.
+- In the vote for whose a group is, a speaker's earlier lines weigh only as themselves when
+  the lines the pass decides in that group mostly show a speaker heard apart from theirs
+  (four fifths of the line time that shows anybody). This covers the case where the talker
+  has no earlier lines in the pass to part the group by. Those lines then keep the speaker
+  they show, as they do today.
+- The same share is asked of a name the reader gave before an unnamed speaker's earlier
+  lines give way to it, so one stray line decides nothing.
+- A fold between two speakers heard apart is still refused, from the same reading.
+
+The cost, not yet measured: one person shown as two speakers, between whom the engine once
+heard a change of voice by mistake, is no longer brought together line by line while
+recording when one half has gone quiet. The pass at Stop still does it. The benches below
+will show how often that happens.
+
+The review's smaller points are taken too: a test whose name claimed a case the code never
+reaches is replaced by one in the shape the app builds (an earlier line the pass took and
+placed nowhere); two missing size checks; three comments that said more than the test under
+them; the two figures of 120 (the size of a pass after a meeting outgrows one, and the
+smallest window a slow machine shrinks to) are now tied by a check at build time; the reasons
+for two constants are written down, with the admission that neither was measured; the
+runbook says a pass is 120 turns in all with at least 80 recent ones, that the switch holds
+for the rest of the recording, and what look-alikes should show. Its reading of the other
+claims found them sound: a meeting that fits one pass is decided as before, the pass at Stop
+is untouched, the test switches cannot reach a shipped build, and nothing in a pass grows
+faster than the meeting does.
+
+Found on the way: the stricter lint (`cargo clippy -- -D warnings`) failed on this branch as
+committed, on two over-long tuple types from the first commit. It had not been run here
+since. Fixed with a small struct; both lint forms pass.
+
+Tests after the fix: the reviewer's five are kept (one strengthened to say where the return
+goes), with four more that pin each new rule by itself. The speaker engine's tests: "759
+tests run: 759 passed". The whole suite: "2325 tests run: 2325 passed, 78 skipped". Undo
+checks: 45 small changes that each undo one rule of this ticket, the new ones among them,
+each make at least one test fail (36 before).
+
+Every figure for "this change" in the notes above was measured before this fix and has to be
+measured again. The bench queues were stopped and started again from nothing on the fixed
+code: the short runs first (they hold the look-alike meetings), then the lines the app saved,
+then the long legs. Still open after those: a pass time from one quiet single run; the 24
+short runs that need vendor captures; the run through the app; a third reviewer on what
+changed since the second, this time able to run the tests; the gates; the pull request.
+
