@@ -73,7 +73,7 @@ fn join(planned: &[Planned], edit: impl FnOnce(&mut [RowVerdict])) -> Vec<RowVer
 fn join_with(
     planned: &[Planned],
     edit: impl FnOnce(&mut [RowVerdict]),
-    reader_rows: &[bool],
+    reader_rows: &[ReaderRow],
     separations: &local_separation::CorroboratedSeparations,
 ) -> Vec<RowVerdict> {
     let rows: Vec<AttributionRow> = planned
@@ -275,8 +275,8 @@ fn a_small_group_holding_a_readers_decision_never_moves() {
     });
     assert_eq!(locked[20].cluster, Some(2));
     // The live engine hands the pass a reader's corrections as ordinary rows.
-    let mut reader_rows = vec![false; 21];
-    reader_rows[20] = true;
+    let mut reader_rows: Vec<ReaderRow> = vec![None; 21];
+    reader_rows[20] = Some("named".to_string());
     let marked = join_with(
         &meeting(vec![small(near_first(0.8, 5))]),
         |_| {},
@@ -463,7 +463,7 @@ fn the_saved_pass_leaves_a_small_speaker_the_reader_named_where_it_is() {
             voices: Vec::new(),
         })
     };
-    let saved = |reader_rows: &[bool]| {
+    let saved = |reader_rows: &[ReaderRow]| {
         attribute_saved_rows(
             &rows,
             LibraryEvidence {
@@ -484,8 +484,8 @@ fn the_saved_pass_leaves_a_small_speaker_the_reader_named_where_it_is() {
         unmarked[0].cluster, unmarked[2].cluster,
         "unmarked, the lone line joins"
     );
-    let mut marked = vec![false; rows.len()];
-    marked[0] = true;
+    let mut marked: Vec<ReaderRow> = vec![None; rows.len()];
+    marked[0] = Some("named".to_string());
     let named = saved(&marked);
     assert_ne!(
         named[0].cluster, named[2].cluster,

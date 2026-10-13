@@ -42,7 +42,7 @@ pub(super) fn join_small_groups(
     rows: &[AttributionRow],
     observed: &[Observed],
     verdicts: &mut [RowVerdict],
-    reader_rows: &[bool],
+    reader_rows: &[super::ReaderRow],
     separations: &local_separation::CorroboratedSeparations,
     work: &mut AttributionWork<'_>,
 ) -> Result<std::collections::BTreeSet<usize>, String> {
@@ -76,7 +76,7 @@ pub(super) fn join_small_groups(
         .filter(|(i, v)| {
             v.reason == Reason::Locked
                 || v.speaker.is_some()
-                || reader_rows.get(*i).copied().unwrap_or(false)
+                || reader_rows.get(*i).is_some_and(Option::is_some)
         })
         .filter_map(|(_, v)| v.cluster)
         .collect();

@@ -821,16 +821,44 @@ heard so far is re-grouped about once a second. What an operator should see:
 - Somebody who stays quiet for a long stretch (beyond the roughly 700 turns
   one pass re-groups — fewer with a large voice library or on a machine where
   passes run slow) comes back under the same speaker, recognised by their
-  voice, rather than as a new "Speaker N".
+  voice, rather than as a new "Speaker N". When that recognition misses while
+  recording, they show as a second speaker until Stop. The pass at Stop looks
+  at the whole meeting and joins the two (LUM-0328), so one person saved as
+  two speakers that each hold minutes of speech is worth recording in the
+  evidence. A development build runs these passes about 30 times slower than
+  an optimised one, so it re-groups fewer turns at a time and shows this more
+  often while recording.
 - Renaming a speaker during the meeting keeps their later lines under the new
   name. Moving a line to another speaker by hand is never undone by an
   automatic merge.
-- At Stop, the final pass runs before the transcript is saved. When it landed
-  in time, covered the whole meeting and no line arrived after it, the log says
-  `post-stop speaker pass skipped … the live row attributor's final pass already
-  decided every row`, and the saved transcript shows the speakers the live view
-  showed last. Otherwise the older post-stop pass runs as the safety net and
-  says so.
+- At Stop, the final pass runs before the transcript is saved, over the whole
+  meeting however long it is. A meeting too long for one pass (more than
+  about 700 turns, about 24 minutes) is decided in overlapping stretches
+  that are then tied together (LUM-0328), so lines from any part of a long
+  meeting can change speaker at Stop, and two speakers that were one person
+  become one. A speaker you renamed is kept when that happens. The lines the
+  rename fixed say whose voice the name is: when most of them (four fifths of
+  their time) turn out to be one person's together with an unnamed speaker's,
+  and the name would otherwise be left with nothing better, the unnamed one
+  joins the named one. Lines that only show the name, or that you moved to it
+  one by one, count like any other line. A named speaker heard in two distant
+  parts of a long meeting stays one speaker, as an unnamed one does, even when
+  a line here and there shows another name. Two speakers you named differently
+  are not joined across distant parts of a meeting; within one stretch, lines
+  you did not fix can still move to whichever of the two holds more. When
+  the pass landed in time and no line arrived after it, the log says
+  `post-stop speaker pass skipped … the live
+  row attributor's final pass already decided every row`, and the saved
+  transcript shows the speakers the live view showed last. Otherwise the
+  older post-stop pass runs as the safety net and says so.
+- `post-stop speaker pass … did not run (attribution_limit)` used to be the
+  normal ending of any meeting past about 24 minutes. It is now expected in
+  four cases only. The safety net (also the manual action that works speakers
+  out again) reads the whole recording into memory, so it refuses a meeting
+  whose lines run past 3 hours. A meeting of more than 65,536 lines is refused. So is
+  a voice library too large for any pass. And one stretch of an unusually
+  dense meeting can run past the pass's work budget, which refuses the whole
+  meeting. Anything else is a defect worth recording.
 - The final pass at Stop can also take a `Speaker N` away: a group whose long
   lines each had at least 40% of their speech heard as two people talking at
   once is not kept as a speaker (LUM-0311). The lines of a group taken away

@@ -301,13 +301,20 @@ pub(super) fn decode_recording(path: &std::path::Path) -> Result<Vec<i16>, Reder
         path.to_path_buf()
     };
 
+    // Each copy is let go as soon as the next exists: a long recording is hundreds of megabytes
+    // an hour at the capture rate, and the saved pass now takes long meetings (LUM-0328).
     let bytes =
         std::fs::read(&wav_path).map_err(|error| unreadable(&format!("read failed: {error}")))?;
     let Some((samples, rate, channels)) = crate::audio::wav_slice::read_wav_pcm16(&bytes) else {
         return Err(unreadable("WAV decode failed"));
     };
-    let mono = crate::audio::wav_slice::downmix_to_mono(&samples, channels);
-    Ok(crate::audio::resample_to_16k(&mono, rate)
+    drop(bytes);
+    let resampled = {
+        let mono = crate::audio::wav_slice::downmix_to_mono(&samples, channels);
+        crate::audio::resample_to_16k(&mono, rate)
+    };
+    drop(samples);
+    Ok(resampled
         .into_iter()
         .map(|sample| (sample.clamp(-1.0, 1.0) * 32_767.0) as i16)
         .collect())

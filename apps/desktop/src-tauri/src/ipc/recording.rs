@@ -619,13 +619,14 @@ pub fn stop_recording(
             // leaves the live engine's answer in place, which is exactly what
             // shipped before this existed.
             // Skipped only when the live row attributor's final pass landed
-            // while Stop waited, re-clustered every row of the meeting, and no
-            // row arrived after it. The saved rows are then what the reader
-            // watched at Stop, decided by the same decision function over the
-            // whole meeting (with turn-sized units rather than one per row);
+            // while Stop waited and no row arrived after it. That pass decides
+            // every row of the meeting, a long one in overlapping windows
+            // (LUM-0328). The saved rows are then what the reader watched at
+            // Stop, decided by the same decision function over the whole
+            // meeting (with turn-sized units rather than one per row);
             // re-deriving here would silently change them after the fact. A
-            // failed, late or windowed final pass, or a row committed after
-            // it, leaves this pass as the safety net it has always been.
+            // failed or late final pass, or a row committed after it, leaves
+            // this pass as the safety net it has always been.
             let saved_by_live_rows = live_transcript.row_attribution_finished();
             if saved_by_live_rows {
                 log::info!(
