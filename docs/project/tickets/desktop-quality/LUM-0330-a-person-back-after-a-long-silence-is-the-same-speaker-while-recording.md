@@ -1,6 +1,6 @@
 # LUM-0330: A person back after a long silence is the same speaker while recording
 
-**Status:** In Progress
+**Status:** Blocked
 **Issue:** #532
 **Created:** 2026-10-11
 **Updated:** 2026-10-13
@@ -204,3 +204,15 @@ One thing a development build will show that it did not show before: on a short 
 the full window merges two people who sound alike, the small window now shows that merge too,
 as an optimised build already does and as Stop saves it. Today's small window keeps such a
 pair apart only because it splits everybody.
+
+2026-10-13: Blocked. The build cache and the public evaluation audio this work is measured
+with were removed from the machine while a run was in progress, together with the run's local
+record and bench tools. Who removed them is not known; the owner has been asked. No code is
+lost: the branch holds everything, including the answers to an independent review that asked
+for changes (the last small commit is not compiled yet). What cannot be done until the cache
+and the audio are back, and until the owner says how much disk may be used: building and
+testing the last commit, the undo checks again, every bench again with the reviewed code (the
+tables above were measured before the review's changes), the run through the app in a
+development build, and the pull request. The review's own list of what the acceptance criteria
+still ask for (the window before and after, the measure criterion 2 names, the look-alike legs
+at a small window, the longest pass) is also still open.
