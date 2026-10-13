@@ -1,6 +1,6 @@
 # LUM-0329: A long meeting does not keep early extra speakers on screen
 
-**Status:** In Progress
+**Status:** Blocked
 **Issue:** #531
 **Created:** 2026-10-11
 **Updated:** 2026-10-12
@@ -211,3 +211,12 @@ they speak; the test LUM-0326 uses at Stop for a voice that is clearly its own c
 and that the other speakers keep their numbers when one is hidden. The other option in scope,
 joining a small silent group to the speaker its voice matches, needs the voices and an engine
 run. The playback tool and its outputs are in the run's evidence folder.
+
+2026-10-13: Blocked with LUM-0330. The build cache and the public evaluation audio were
+removed from the machine while a run was in progress, and this ticket's build sits on top of
+that one's. The owner has been asked how much disk may be used to rebuild. Measured since the
+last note, on the lines the app saved for a two-hour public meeting (LUM-0333's clock applied):
+hiding a speaker who is under the bar and has been silent for two minutes, and showing them
+again when they speak, brings the list on screen from 6 to 8 speakers to the 4 people for most
+of the meeting, at a cost of 0.2 to 0.4 points of speech under the right speaker. Nothing is
+built yet.
