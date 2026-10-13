@@ -119,11 +119,17 @@ pub(crate) fn read_local_evidence(
     } else {
         heard_samples - heard_samples % row_attribution::LOCAL_SEPARATION_HOP_SAMPLES
     };
-    // No pass re-clusters more than its largest window of the newest units,
-    // so an older unit could only pair with units no pass uses. Leaving them
-    // out keeps each pass's scan the size of a window, however long the
-    // meeting runs.
-    let first = units.len().saturating_sub(super::MAX_WINDOW_UNITS);
+    // No live pass re-clusters more than its largest window of the newest
+    // units, so an older unit could only pair with units no live pass uses.
+    // Leaving them out keeps each live pass's scan the size of a window,
+    // however long the meeting runs. The pass at Stop decides every unit
+    // (LUM-0328), so it reads them all: the windows of an hour-long meeting
+    // were read while it ran and come from the cache.
+    let first = if final_pass {
+        0
+    } else {
+        units.len().saturating_sub(super::MAX_WINDOW_UNITS)
+    };
     let rows: Vec<row_attribution::AttributionRow> = units[first..]
         .iter()
         .enumerate()
@@ -249,6 +255,9 @@ impl Session {
     /// One pass over the units, or the final one at Stop, with the voice changes
     /// `segment` hears in the audio so far (LUM-0303). Without a segmenter the
     /// pass clusters on voices alone. Audio counts as heard as [`heard_samples`] says.
+    /// `cancelled` stops the pass with nothing changed: the pass at Stop on a long
+    /// meeting is several passes, and nobody is waiting for it once Stop has given up.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn attribute(
         &mut self,
         now_ms: i64,
@@ -256,6 +265,7 @@ impl Session {
         final_pass: bool,
         library: LibraryEvidence<'_>,
         segment: Option<&mut ReadWindow>,
+        cancelled: &dyn Fn() -> bool,
         mint: impl FnMut() -> String,
     ) -> Result<PassOutcome, PassRefused> {
         let evidence = match segment {
@@ -276,7 +286,7 @@ impl Session {
                 &evidence.separations,
                 &evidence.agreements,
                 &evidence.voices,
-                &|| false,
+                cancelled,
                 mint,
             )
         } else {
@@ -286,7 +296,7 @@ impl Session {
                 &evidence.separations,
                 &evidence.agreements,
                 &evidence.voices,
-                &|| false,
+                cancelled,
                 mint,
             )
         };
@@ -662,11 +672,14 @@ fn run(
                 &embedder,
                 segmenter.as_ref(),
                 false,
+                &|| false,
             ) {
                 publish(&buf, &outcome);
             }
             continue;
         };
+        // Once Stop has given up waiting, the pass has nobody to answer to.
+        let gave_up = || !*request.waiting.lock().unwrap_or_else(|e| e.into_inner());
         let result = match tick(
             &mut session,
             &buf,
@@ -674,6 +687,7 @@ fn run(
             &embedder,
             segmenter.as_ref(),
             true,
+            &gave_up,
         ) {
             Tick::Idle => FinalPass::Whole,
             Tick::Refused => FinalPass::Missed,
@@ -683,14 +697,8 @@ fn run(
                     return;
                 }
                 publish(&buf, &outcome);
-                // Rows before a bounded window kept what they showed; the
-                // whole-meeting pass after Stop still has something to add.
-                let result = if session.attributor.last_pass_covered_all() {
-                    FinalPass::Whole
-                } else {
-                    FinalPass::Partial
-                };
-                let _ = request.done.send(result);
+                // The pass at Stop decides every row of the meeting (LUM-0328).
+                let _ = request.done.send(FinalPass::Whole);
                 return;
             }
         };
@@ -716,6 +724,7 @@ fn tick(
     embedder: &SpeakerEmbedder,
     segmenter: Option<&PyannoteSegmenter>,
     final_pass: bool,
+    cancelled: &dyn Fn() -> bool,
 ) -> Tick {
     let now_ms = tap.stream_end_ms();
     for commit in buffer.take_row_attribution_commits() {
@@ -768,11 +777,16 @@ fn tick(
         final_pass,
         evidence,
         segment.as_mut().map(|segment| segment as &mut ReadWindow),
+        cancelled,
         mint,
     );
     session.mark_pass(now_ms);
     match outcome {
         Ok(outcome) => Tick::Pass(outcome),
+        Err(refused) if refused.0 == "cancelled" => {
+            log::info!("[live-rows] the pass at Stop was stopped: Stop had given up waiting");
+            Tick::Refused
+        }
         Err(refused) => {
             log::warn!("[live-rows] pass refused: {}", refused.0);
             Tick::Refused
@@ -1057,7 +1071,7 @@ mod tests {
 
         let mut live = session();
         for now in [22_000, 23_000, 24_000] {
-            live.attribute(now, 22_000, false, no_library(), None, minter())
+            live.attribute(now, 22_000, false, no_library(), None, &|| false, minter())
                 .unwrap();
         }
         assert!(shown(&live, "g1").is_some());
@@ -1069,8 +1083,16 @@ mod tests {
         );
 
         let mut done = session();
-        done.attribute(22_000, 22_000, true, no_library(), None, minter())
-            .unwrap();
+        done.attribute(
+            22_000,
+            22_000,
+            true,
+            no_library(),
+            None,
+            &|| false,
+            minter(),
+        )
+        .unwrap();
         assert!(shown(&done, "g1").is_some());
         assert_eq!(
             shown(&done, "r"),
@@ -1103,6 +1125,7 @@ mod tests {
             true,
             no_library(),
             Some(&mut change),
+            &|| false,
             minter(),
         )
         .unwrap();
@@ -1114,8 +1137,16 @@ mod tests {
         // Without the segmentation model, or when it hears one voice throughout,
         // the look-alikes are one speaker.
         let mut s = look_alike_lines();
-        s.attribute(20_000, 20_000, true, no_library(), None, minter())
-            .unwrap();
+        s.attribute(
+            20_000,
+            20_000,
+            true,
+            no_library(),
+            None,
+            &|| false,
+            minter(),
+        )
+        .unwrap();
         assert!(shown(&s, "a").is_some());
         assert_eq!(shown(&s, "a"), shown(&s, "c"));
         let mut s = look_alike_lines();
@@ -1126,6 +1157,7 @@ mod tests {
             true,
             no_library(),
             Some(&mut one_voice),
+            &|| false,
             minter(),
         )
         .unwrap();
@@ -1184,6 +1216,7 @@ mod tests {
             true,
             no_library(),
             Some(&mut read),
+            &|| false,
             minter(),
         )
         .unwrap();
@@ -1236,6 +1269,7 @@ mod tests {
             false,
             no_library(),
             Some(&mut read),
+            &|| false,
             minter(),
         )
         .unwrap();
@@ -1260,6 +1294,7 @@ mod tests {
             true,
             no_library(),
             Some(&mut record),
+            &|| false,
             minter(),
         )
         .unwrap();
@@ -1278,6 +1313,7 @@ mod tests {
             true,
             no_library(),
             Some(&mut record),
+            &|| false,
             minter(),
         )
         .unwrap();
@@ -1299,6 +1335,7 @@ mod tests {
             false,
             no_library(),
             Some(&mut slow),
+            &|| false,
             minter(),
         )
         .unwrap();
@@ -1315,8 +1352,16 @@ mod tests {
             std::thread::sleep(PASS_BUDGET + Duration::from_millis(30));
             "S1".to_string()
         };
-        s.attribute(20_000, 20_000, false, no_library(), None, slow_mint)
-            .unwrap();
+        s.attribute(
+            20_000,
+            20_000,
+            false,
+            no_library(),
+            None,
+            &|| false,
+            slow_mint,
+        )
+        .unwrap();
         assert!(s.window_cap < super::super::MAX_WINDOW_UNITS);
     }
 
@@ -1336,20 +1381,68 @@ mod tests {
         assert!(s.windows.failed);
     }
 
-    #[test]
-    fn only_the_newest_units_a_pass_can_use_are_scanned() {
-        // Units older than the largest live window are never paired: their audio is
-        // not read, and pairs keep the units' own indices.
+    /// A meeting fifty units longer than the largest live window: a unit every 3 s, 2.5 s long.
+    fn longer_than_the_window(older: usize) -> (Session, usize) {
         let mut s = Session::default();
-        let older = 50;
         for i in 0..older + super::super::MAX_WINDOW_UNITS {
             let start = i as i64 * 3_000;
             s.attributor.push_unit(start, start + 2_500);
         }
         let heard = (older + super::super::MAX_WINDOW_UNITS) * 3 * row_attribution::SAMPLE_RATE;
+        (s, heard)
+    }
+
+    #[test]
+    fn the_pass_at_stop_reads_every_unit() {
+        // LUM-0328: the pass at Stop decides the whole meeting, so it is told what the
+        // segmentation model heard under every unit, not only the newest window's.
+        let older = 50;
+        let (mut s, heard) = longer_than_the_window(older);
+        let evidence = s.local_evidence(heard, true, |start, end| {
+            let mut reading = two_voices((end - start) / 2, end - start);
+            reading.voices = vec![segmentation::StrictMaskRun {
+                start: 0,
+                end: end - start,
+                mask: 0b001,
+            }];
+            Some(Ok(reading))
+        });
+        assert_eq!(
+            evidence.voices.len(),
+            older + super::super::MAX_WINDOW_UNITS
+        );
+        assert!(evidence.voices.iter().all(|v| v.one > 0));
+        assert!(evidence
+            .separations
+            .iter()
+            .any(|&(a, b)| a < older && b < older));
+        assert!(evidence
+            .agreements
+            .iter()
+            .any(|&(a, b)| a < older && b < older));
+    }
+
+    #[test]
+    fn a_pass_at_stop_that_stop_gave_up_on_is_refused() {
+        // LUM-0328: the pass at Stop on a long meeting is several passes. Once Stop has given
+        // up waiting it is told to stop, and comes back refused with nothing to publish.
+        let (mut s, _) = longer_than_the_window(50);
+        let refused = s
+            .attribute(0, 0, true, no_library(), None, &|| true, minter())
+            .map(|_| ())
+            .expect_err("a stopped pass is refused");
+        assert_eq!(refused.0, "cancelled");
+    }
+
+    #[test]
+    fn only_the_newest_units_a_live_pass_can_use_are_scanned() {
+        // Units older than the largest live window are never paired while the meeting runs:
+        // their audio is not read, and pairs keep the units' own indices.
+        let older = 50;
+        let (mut s, heard) = longer_than_the_window(older);
         let first_kept_ms = older as i64 * 3_000;
         let mut earliest = usize::MAX;
-        let evidence = s.local_evidence(heard, true, |start, end| {
+        let evidence = s.local_evidence(heard, false, |start, end| {
             earliest = earliest.min(start);
             let mut reading = two_voices((end - start) / 2, end - start);
             reading.voices = vec![segmentation::StrictMaskRun {

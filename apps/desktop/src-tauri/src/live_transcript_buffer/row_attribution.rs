@@ -71,9 +71,7 @@ pub(crate) struct RowAttributionApply {
 pub(crate) enum FinalPass {
     /// It did not land while Stop waited, or no attributor could run it.
     Missed,
-    /// It landed, but re-clustered only the recent part of a long meeting.
-    Partial,
-    /// It landed and decided every row of the meeting.
+    /// It landed and decided every row of the meeting, however long (LUM-0328).
     Whole,
 }
 
@@ -213,13 +211,12 @@ impl LiveTranscriptBuffer {
             .unwrap_or_else(|e| e.into_inner()) = Some(stop);
     }
 
-    /// Run the attributor's final pass. `true` when it landed (whole or
-    /// windowed), or when no attributor is attached to this session: the
-    /// acoustic drain is then complete. Only a pass over the whole meeting
-    /// marks the session finished, which is what lets Stop skip the post-stop
-    /// pass. Decided here, on the thread that is waiting, never by the
-    /// attributor: a final pass that finishes after Stop gave up must not
-    /// count.
+    /// Run the attributor's final pass. `true` when it landed, or when no
+    /// attributor is attached to this session: the acoustic drain is then
+    /// complete. A pass that landed decided the whole meeting and marks the
+    /// session finished, which is what lets Stop skip the post-stop pass.
+    /// Decided here, on the thread that is waiting, never by the attributor:
+    /// a final pass that finishes after Stop gave up must not count.
     pub(crate) fn finish_row_attribution(&self, timeout: std::time::Duration) -> bool {
         let stop = {
             let mut slot = self
@@ -236,7 +233,6 @@ impl LiveTranscriptBuffer {
                     self.row_attribution.finished.store(true, Ordering::Release);
                     true
                 }
-                FinalPass::Partial => true,
                 FinalPass::Missed => false,
             },
             None => true,
@@ -1095,18 +1091,6 @@ mod tests {
             vec![early.id.as_str(), late.id.as_str()],
             "every row reaches the attributor, oldest first, once"
         );
-    }
-
-    #[test]
-    fn a_windowed_final_pass_completes_the_drain_but_keeps_the_post_stop_pass() {
-        let b = LiveTranscriptBuffer::new("m".into());
-        b.set_local_first(true);
-        assert!(b.install_row_attribution(Box::new(|_| FinalPass::Partial)));
-        assert!(
-            b.finish_row_attribution(std::time::Duration::from_millis(1)),
-            "the drain is complete: a long meeting is not a failed Stop"
-        );
-        assert!(!b.row_attribution_finished());
     }
 
     #[test]

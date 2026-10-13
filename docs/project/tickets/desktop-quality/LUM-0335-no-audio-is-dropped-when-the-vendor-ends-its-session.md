@@ -1,6 +1,6 @@
 # LUM-0335: No audio is dropped when the vendor ends its session after an hour
 
-**Status:** Blocked
+**Status:** In Progress
 **Issue:** #538
 **Created:** 2026-10-13
 **Updated:** 2026-10-13
@@ -128,6 +128,11 @@ Out of scope:
   written authorization that names that pull request. The same checks are run locally at its
   commit (`pnpm ci:parity`) and recorded in the pull request. All five acceptance criteria are
   met; nothing else is waiting.
+- 2026-10-13: No longer blocked. Asked about pull requests #537 and #542 by number, the
+  owner answered in writing: "Merge everything to main." The branch takes in `main` as it
+  is after #537 (commit 2c587ee6; the only overlap was the status board) and the local run
+  of the CI gates is repeated at the new head before the merge, because the evidence has to
+  be for the commit that merges.
 - 2026-10-13: found while working on LUM-0333. Scores of long driven runs did not add up, and
   the cause was that the app's line times and the played file's times are not one clock. Part
   of the difference is a test artefact (the app streams while the file loads). The steps of
