@@ -226,6 +226,10 @@ and after a full run of the local CI gate; `pnpm ci:parity`.
   head never deletes a file the approved commit kept, and deletes fewer in 81,456. No further
   review round follows for that reason: the reviewed version deleted everything this one
   deletes. 46 tests; 106 undo changes, each failing at least one.
+- 2026-10-13: pull request #546 is open. It waits for a run of the local CI gate at its head,
+  held while the development machine is in use, and then for the owner's written word naming
+  it: hosted CI cannot run (account billing), and the three merges of this day were
+  authorized one by one, not this one.
 - Since 2026-10-13 the run that caused this keeps to the rule by hand with a first form of the
   tool (one `target` folder, pruned after each heavy step). Three full runs of the local CI
   gate and one of the speaker harness left 6.2 GB in the build folder and 7.9 GB in all. That
