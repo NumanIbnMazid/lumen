@@ -190,10 +190,24 @@ pub(crate) struct LiveRowAttributor {
     /// Per row, the reason and score the last pass placed its first unit by.
     #[cfg(test)]
     pub(crate) debug_verdicts: HashMap<String, (&'static str, f32)>,
-    /// Live passes so far in which an earlier line said nothing, and how many such lines in
-    /// all (`silent_earlier_lines`), for the bench.
+    /// For the bench: the live passes so far in which an earlier line said nothing, and how
+    /// many such lines by reason, in the order of [`Silent`] (`silent_earlier_lines`).
     #[cfg(test)]
-    pub(crate) left_to_window: (usize, usize),
+    pub(crate) left_to_window: (usize, [usize; 4]),
+}
+
+/// Why an earlier line says nothing in a pass (`LiveRowAttributor::silent_earlier_lines`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Silent {
+    /// Its group is not its speaker's home.
+    NoHome,
+    /// Its speaker's home is also home to a speaker heard apart from them.
+    SharedHome,
+    /// The window's lines in the group mostly show a speaker heard apart from its own.
+    Outranked,
+    /// The window's lines in the group fit the remembered voice of a speaker heard apart
+    /// from its own.
+    RivalVoice,
 }
 
 /// Passes that must agree before a shown name becomes a different name.
@@ -994,10 +1008,56 @@ impl LiveRowAttributor {
         // Earlier lines that say nothing in this pass: a line outside its speaker's home, and
         // any that would decide between two speakers heard apart. There the window decides
         // alone, as it does today.
-        let silent =
-            self.silent_earlier_lines(&decided, &in_pass, &row_cluster, &shown_ms_in, &heard_apart);
+        let window_voices = if final_pass || earlier.is_empty() {
+            Vec::new()
+        } else {
+            self.cluster_centroids(clusters, verdicts, |unit| unit >= first_unit)
+        };
+        let silent = self.silent_earlier_lines(
+            &decided,
+            &in_pass,
+            &row_cluster,
+            &shown_ms_in,
+            &window_voices,
+            &heard_apart,
+        );
         #[cfg(test)]
-        let silenced = silent.iter().filter(|silent| **silent).count();
+        let silenced = [
+            Silent::NoHome,
+            Silent::SharedHome,
+            Silent::Outranked,
+            Silent::RivalVoice,
+        ]
+        .map(|why| silent.iter().filter(|silent| **silent == Some(why)).count());
+        // The lines that take part in the pass: those it decides, and the earlier lines that
+        // say something. An earlier line that is silent, or that the pass placed in no group,
+        // is left out altogether, as its unit is left out of its group's voice: with it in,
+        // its speaker would count as present in the pass, and a speaker who is present is not
+        // looked for among the remembered voices (`recall`). Lines a reader fixed stay in:
+        // they hold their speaker in place.
+        let counted: Vec<bool> = self
+            .rows
+            .iter()
+            .enumerate()
+            .map(|(at, row)| {
+                decided[at]
+                    || (in_pass[at]
+                        && (row.locked.is_some()
+                            || (row_cluster[at].is_some() && silent[at].is_none())))
+            })
+            .collect();
+        let mut unit_counts: Vec<bool> = (0..self.units.len())
+            .map(|unit| final_pass || unit >= first_unit)
+            .collect();
+        for (row, counted) in self.rows.iter().zip(&counted) {
+            if *counted {
+                for &(unit, _) in &row.units {
+                    if let Some(counts) = unit_counts.get_mut(unit) {
+                        *counts = true;
+                    }
+                }
+            }
+        }
         // A speaker's earlier lines stand in for everything they said before the pass, so in
         // the vote for which speaker a group is they weigh as much as all of it. Weighed only
         // as themselves, a speaker with an hour of lines would lose their group to a second
@@ -1017,7 +1077,7 @@ impl LiveRowAttributor {
             let Some(id) = row.display.displayed.as_deref() else {
                 continue;
             };
-            if !*inside || *silent {
+            if !*inside || silent.is_some() {
                 *outside_ms.entry(id).or_default() += line_ms(row);
             } else if !*decided && cluster.is_some() {
                 *standing_ms.entry(id).or_default() += line_ms(row);
@@ -1056,15 +1116,12 @@ impl LiveRowAttributor {
             .rows
             .iter()
             .zip(&row_cluster)
-            .zip(&in_pass)
+            .zip(&counted)
             .zip(&decided)
-            .zip(&silent)
-            .filter(|(((_, inside), _), _)| **inside)
-            .map(|((((row, cluster), _), decided), silent)| PassRow {
+            .filter(|((_, counted), _)| **counted)
+            .map(|(((row, cluster), _), decided)| PassRow {
                 weight: line_ms(row) * stands_for(row, *cluster, *decided),
-                // A silent earlier line is in no group as far as the vote goes: it gives the
-                // group no speaker, and a group that holds nothing else is nobody's.
-                cluster: if *silent || (row.locked.is_some() && !row.lock_votes) {
+                cluster: if row.locked.is_some() && !row.lock_votes {
                     None
                 } else {
                     *cluster
@@ -1107,7 +1164,9 @@ impl LiveRowAttributor {
                 .collect();
             pass_rows.extend(pins);
         }
-        let centroids = self.cluster_centroids(clusters, verdicts);
+        let centroids = self.cluster_centroids(clusters, verdicts, |unit| {
+            unit_counts.get(unit).copied().unwrap_or(false)
+        });
         let recall = self.recall(&centroids, &cluster_profiles, first_unit);
         let shown_anywhere: std::collections::HashSet<&str> = self
             .rows
@@ -1245,9 +1304,11 @@ impl LiveRowAttributor {
             });
         }
         #[cfg(test)]
-        if silenced > 0 {
+        if silenced.iter().any(|lines| *lines > 0) {
             self.left_to_window.0 += 1;
-            self.left_to_window.1 += silenced;
+            for (all, lines) in self.left_to_window.1.iter_mut().zip(silenced) {
+                *all += lines;
+            }
         }
         self.minted_ids.extend(mapping.minted.iter().cloned());
         let absorbed_into: HashMap<&str, &str> = mapping
@@ -1423,32 +1484,37 @@ impl LiveRowAttributor {
         outcome
     }
 
-    /// The earlier lines of a pass that say nothing in it (LUM-0330): one flag for every line,
-    /// set for the lines the pass decides nothing by.
+    /// The earlier lines of a pass that say nothing in it, and why (LUM-0330): one entry for
+    /// every line, set for the lines the pass decides nothing by.
     ///
     /// A speaker's earlier lines stand for all that speaker said before the pass, so the
     /// group they are in is that speaker's against almost anything. That is only safe where
     /// the lines are sure to be the speaker's own and no other speaker has as good a claim.
-    /// An earlier line says something only when all three hold:
+    /// An earlier line says something only when all four hold:
     ///
-    /// - Its group is its speaker's home: the group holds at least two of the speaker's
-    ///   earlier lines and [`row_attribution::TIE_SHARE`] of the line time of all the
-    ///   earlier lines of theirs the pass took, placed in a group or not. A line that strays
-    ///   into another person's group (a line shown under the wrong speaker long ago) would
-    ///   otherwise bring its speaker's whole history with it.
+    /// - Its group is its speaker's home: the group holds earlier lines of theirs over at
+    ///   least two units (the lines of one turn share a unit), with
+    ///   [`row_attribution::TIE_SHARE`] of the line time of all the earlier lines the pass
+    ///   took for them, placed in a group or not. A line that strays into another person's
+    ///   group (a line shown under the wrong speaker long ago) would otherwise bring its
+    ///   speaker's whole history with it.
     /// - That group is not also home to a speaker heard apart from its own. The two may be
     ///   people the speaker model takes for one, and then a pass cannot tell whose a new line
-    ///   is, only who has said more: a return that shows nobody yet, or shows a new speaker,
-    ///   is not handed to whichever of the two has the longer history.
+    ///   is, only who has said more.
     /// - The speaker that the window's lines in the group mostly show (the one with the most
     ///   line time there) was not heard apart from its own. A quiet speaker's earlier lines
     ///   do not take the lines somebody else is saying.
+    /// - The window's lines in the group do not fit the voice the engine remembers for a
+    ///   speaker heard apart from its own (`voices_fit`). That is the look-alike who has no
+    ///   home in the pass: too little said before the window to have earlier lines, or
+    ///   lines that are scattered. A second speaker given on a return was never heard apart
+    ///   from the first, so its remembered voice, which does fit, keeps nothing out.
     ///
-    /// Where a line says nothing, its group is decided on the lines of the window alone,
-    /// exactly as in a pass that takes no earlier lines. Nearly every two people in a meeting
-    /// have been heard apart, so the last two rules act often; like the first they can only
-    /// give up what the earlier lines would have added, never show something a pass without
-    /// earlier lines would not. What they give up is the mirror of each case, which a pass
+    /// Where a line says nothing it is no part of the pass at all: its group is decided on
+    /// the lines of the window alone, with the remembered voices, exactly as in a pass that
+    /// takes no earlier lines. Nearly every two people in a meeting have been heard apart, so
+    /// the last three rules act often; like the first they can only give up what the earlier
+    /// lines would have added. What they give up is the mirror of each case, which a pass
     /// cannot tell from it: a return that came up under a wrong speaker heard apart from the
     /// right one, and one person shown as two speakers between whom a change of voice was
     /// heard by mistake, both stay as they are until Stop.
@@ -1461,9 +1527,10 @@ impl LiveRowAttributor {
         in_pass: &[bool],
         row_cluster: &[Option<usize>],
         shown_ms_in: &[HashMap<&str, f64>],
+        window_voices: &[Option<(Vec<f32>, u32)>],
         heard_apart: &dyn Fn(&str, &str) -> bool,
-    ) -> Vec<bool> {
-        let mut silent = vec![false; self.rows.len()];
+    ) -> Vec<Option<Silent>> {
+        let mut silent = vec![None; self.rows.len()];
         // The earlier lines whose audio is their speaker's: line, speaker, group.
         let earlier: Vec<(usize, &str, Option<usize>)> = self
             .rows
@@ -1489,11 +1556,11 @@ impl LiveRowAttributor {
             })
             .collect();
         // Per speaker: the line time of all their earlier lines, and for each group the line
-        // time and the number of those placed in it.
+        // time and the units of those placed in it.
         #[derive(Default)]
         struct Taken {
             ms: f64,
-            in_group: BTreeMap<usize, (f64, usize)>,
+            in_group: BTreeMap<usize, (f64, std::collections::BTreeSet<usize>)>,
         }
         let mut taken: BTreeMap<&str, Taken> = BTreeMap::new();
         for &(at, id, group) in &earlier {
@@ -1502,42 +1569,92 @@ impl LiveRowAttributor {
             if let Some(group) = group {
                 let held = theirs.in_group.entry(group).or_default();
                 held.0 += line_ms(at);
-                held.1 += 1;
+                held.1
+                    .extend(self.rows[at].units.iter().map(|&(unit, _)| unit));
             }
         }
         let mut at_home: BTreeMap<usize, Vec<&str>> = BTreeMap::new();
         for (&id, theirs) in &taken {
-            for (&group, &(ms, lines)) in &theirs.in_group {
-                if lines >= 2 && ms >= row_attribution::TIE_SHARE * theirs.ms {
+            for (&group, (ms, units)) in &theirs.in_group {
+                if units.len() >= 2 && *ms >= row_attribution::TIE_SHARE * theirs.ms {
                     at_home.entry(group).or_default().push(id);
                 }
             }
         }
+        // Whether the window's lines in a group fit the voice remembered for a speaker heard
+        // apart from `id`, asked once for each group and speaker.
+        let mut rival: HashMap<(usize, &str), bool> = HashMap::new();
+        let mut rival_voice = |group: usize, id: &'_ str| -> bool {
+            let Some(Some((voice, _))) = window_voices.get(group) else {
+                return false;
+            };
+            self.id_voices
+                .iter()
+                .filter(|(other, _)| heard_apart(id, other))
+                .any(|(other, remembered)| {
+                    *rival
+                        .entry((group, other.as_str()))
+                        .or_insert_with(|| self.voices_fit(voice, remembered))
+                })
+        };
         for &(at, id, group) in &earlier {
             let Some(group) = group else {
                 continue;
             };
             let home = at_home.get(&group).filter(|ids| ids.contains(&id));
-            let contested = home.is_some_and(|ids| ids.iter().any(|other| heard_apart(id, other)));
+            let shared = home.is_some_and(|ids| ids.iter().any(|other| heard_apart(id, other)));
             let outranked = most_shown
                 .get(group)
                 .copied()
                 .flatten()
                 .is_some_and(|shown| heard_apart(id, shown));
-            silent[at] = home.is_none() || contested || outranked;
+            silent[at] = if home.is_none() {
+                Some(Silent::NoHome)
+            } else if shared {
+                Some(Silent::SharedHome)
+            } else if outranked {
+                Some(Silent::Outranked)
+            } else if rival_voice(group, id) {
+                Some(Silent::RivalVoice)
+            } else {
+                None
+            };
         }
         silent
     }
 
+    /// Whether two voices could be one person's: the normalised score a pass asks before it
+    /// founds a group on two long lines ([`Opts::found_z`]), which `recall` asks of a
+    /// remembered voice too. `recall` also asks a floor on the plain cosine and a margin
+    /// over the next best. Neither is asked here, where saying yes too easily only leaves a
+    /// group to the window.
+    fn voices_fit(&self, voice: &[f32], remembered: &[f32]) -> bool {
+        if voice.len() != remembered.len() {
+            return false;
+        }
+        let cohort =
+            super::reference_cohort::reference_cohort_for(super::embedder::EMBEDDING_MODEL_TAG);
+        let stats =
+            |v: &[f32]| row_attribution::cohort_stats(v, cohort, row_attribution::COHORT_TOP_N);
+        let cos = super::gates::cosine_similarity(voice, remembered);
+        row_attribution::asnorm(cos, stats(voice), stats(remembered)) >= self.opts.found_z
+    }
+
     /// Each cluster's voice this pass: the voiced-weighted mean of its units'
-    /// embeddings, normalised, with how many units it came from.
+    /// embeddings, normalised, with how many units it came from. `counts` says
+    /// which units take part: all the pass decides, and the earlier ones that
+    /// say something (LUM-0330).
     fn cluster_centroids(
         &self,
         clusters: usize,
         verdicts: &[RowVerdict],
+        counts: impl Fn(usize) -> bool,
     ) -> Vec<Option<(Vec<f32>, u32)>> {
         let mut sums: Vec<(Vec<f32>, f32, u32)> = vec![(Vec::new(), 0.0, 0); clusters];
-        for (unit, verdict) in self.units.iter().zip(verdicts) {
+        for (index, (unit, verdict)) in self.units.iter().zip(verdicts).enumerate() {
+            if !counts(index) {
+                continue;
+            }
             let (Some(c), Some(obs)) = (verdict.cluster, unit.observation.as_ref()) else {
                 continue;
             };
@@ -4415,7 +4532,7 @@ mod tests {
         // their own, so the pass holds nothing to part the two by, and makes one group of the
         // first one's earlier lines and the second one's lines. Every decided line of that
         // group shows a speaker heard apart from the first, so the first one's earlier lines
-        // weigh only as themselves there and the talker keeps the lines.
+        // say nothing there and the talker keeps the lines.
         let who = |i: usize| usize::from(i >= 43);
         let meeting = || look_alikes(60, who, |i| Some(format!("S-{}", who(i))), 20);
         let mut a = meeting();
@@ -4510,7 +4627,7 @@ mod tests {
         assert!(first.absorbed.is_empty() && second.absorbed.is_empty());
         // With a third of their earlier lines in somebody else's group the quiet speaker has
         // no home: none of the three said anything, in either pass.
-        assert_eq!(a.left_to_window, (2, 6));
+        assert_eq!(a.left_to_window, (2, [6, 0, 0, 0]));
     }
 
     #[test]
@@ -4645,6 +4762,9 @@ mod tests {
             assert_eq!(shows.as_deref(), Some("S-1"), "line {line}");
         }
         assert_eq!(after[4].as_deref(), Some("S-0"));
+        // The group is home to both, so in each of the six passes the four earlier lines
+        // said nothing.
+        assert_eq!(a.left_to_window, (6, [0, 24, 0, 0]));
     }
 
     #[test]
@@ -4685,12 +4805,14 @@ mod tests {
             assert_eq!(shows.as_deref(), Some("S-b"), "line {line}");
         }
         assert!(first.minted.is_empty() && second.minted.is_empty());
+        assert_eq!(a.left_to_window, (2, [0, 8, 0, 0]));
     }
 
     #[test]
     fn a_look_alike_with_three_lines_shown_and_one_just_said_keeps_them() {
-        // LUM-0330. The mirror of the second half of
-        // `a_return_mostly_shown_under_a_speaker_heard_apart_stays_there_until_stop`. Lines 0
+        // LUM-0330. The mirror of
+        // `a_return_shown_under_a_speaker_heard_apart_is_as_today_and_put_right_at_stop` with
+        // three lines shown. Lines 0
         // to 9 show the quiet look-alike, "S-0" (8 and 9 are the two earlier lines the pass
         // took). Lines 10 and 11 show the other look-alike, "S-1": six seconds, too little to
         // have earlier lines, and a change of voice was heard between lines 9 and 10. S-1 is
@@ -4728,7 +4850,7 @@ mod tests {
     }
 
     #[test]
-    fn earlier_lines_say_nothing_where_they_would_decide_between_speakers_heard_apart() {
+    fn an_earlier_line_says_something_only_at_home_and_unrivalled() {
         // LUM-0330. `silent_earlier_lines` by itself. Each line is (speaker shown, length in
         // ms, group, decided by the pass); the lines not decided are earlier lines.
         type Line = (&'static str, i64, Option<usize>, bool);
@@ -4763,6 +4885,7 @@ mod tests {
                 &vec![true; lines.len()],
                 &groups,
                 &shown_ms_in,
+                &[],
                 apart,
             )
         };
@@ -4770,6 +4893,11 @@ mod tests {
         let as_one = |_: &str, _: &str| false;
         let earlier = |id: &'static str, ms: i64, group: usize| (id, ms, Some(group), false);
         let window = |id: &'static str, ms: i64, group: usize| (id, ms, Some(group), true);
+        let (no_home, shared, outranked) = (
+            Some(Silent::NoHome),
+            Some(Silent::SharedHome),
+            Some(Silent::Outranked),
+        );
 
         // A group that is home to two speakers heard apart: every earlier line in it is
         // silent. Not heard apart, they all count.
@@ -4779,8 +4907,8 @@ mod tests {
             earlier("S-b", 3_000, 0),
             earlier("S-b", 3_000, 0),
         ];
-        assert_eq!(silent(&two_at_home, &apart, None), [true; 4]);
-        assert_eq!(silent(&two_at_home, &as_one, None), [false; 4]);
+        assert_eq!(silent(&two_at_home, &apart, None), [shared; 4]);
+        assert_eq!(silent(&two_at_home, &as_one, None), [None; 4]);
         // One line is not a home, however long: the stray line says nothing, heard apart or
         // not, and the speaker whose home it is in loses nothing by it.
         let one_stray = [
@@ -4788,13 +4916,13 @@ mod tests {
             earlier("S-a", 3_000, 0),
             earlier("S-b", 9_000, 0),
         ];
-        assert_eq!(silent(&one_stray, &apart, None), [false, false, true]);
-        assert_eq!(silent(&one_stray, &as_one, None), [false, false, true]);
+        assert_eq!(silent(&one_stray, &apart, None), [None, None, no_home]);
+        assert_eq!(silent(&one_stray, &as_one, None), [None, None, no_home]);
         // A line the reader moved to a speaker is not one of that speaker's earlier lines:
         // the other line is then alone, and no home.
         assert_eq!(
             silent(&two_at_home, &apart, Some(3)),
-            [false, false, true, false]
+            [None, None, no_home, None]
         );
         // Four fifths of a speaker's earlier line time is a home. The fifth line, in another
         // group, is outside it.
@@ -4806,18 +4934,18 @@ mod tests {
         };
         assert_eq!(
             home(2_000, Some(1)),
-            [false, false, false, false, true, false, false]
+            [None, None, None, None, no_home, None, None]
         );
         // Under four fifths by time, although four lines of five: the speaker has no home,
         // and none of their lines says anything. The other speaker's still do.
         assert_eq!(
             home(2_500, Some(1)),
-            [true, true, true, true, true, false, false]
+            [no_home, no_home, no_home, no_home, no_home, None, None]
         );
         // A line the pass placed nowhere counts in what a home is a share of.
         assert_eq!(
             home(8_000, None),
-            [true, true, true, true, false, false, false]
+            [no_home, no_home, no_home, no_home, None, None, None]
         );
 
         // The window's lines in the group mostly show a speaker heard apart: the first
@@ -4831,9 +4959,9 @@ mod tests {
         ];
         assert_eq!(
             silent(&talker, &apart, None),
-            [true, true, false, false, false]
+            [outranked, outranked, None, None, None]
         );
-        assert_eq!(silent(&talker, &as_one, None), [false; 5]);
+        assert_eq!(silent(&talker, &as_one, None), [None; 5]);
         // Shown the same amount, the window shows neither "mostly": by name the first.
         let level = [
             earlier("S-a", 3_000, 0),
@@ -4841,7 +4969,298 @@ mod tests {
             window("S-b", 3_000, 0),
             window("S-a", 3_000, 0),
         ];
-        assert_eq!(silent(&level, &apart, None), [false; 4]);
+        assert_eq!(silent(&level, &apart, None), [None; 4]);
+    }
+
+    #[test]
+    fn two_lines_of_one_turn_are_not_a_home() {
+        // LUM-0330. "S-a" has two earlier lines. One 8 s turn shown as two lines of "S-b"
+        // (they share a unit, as the runtime builds them) sits in the same group: one turn
+        // is one piece of audio, and no home, so it does not make the group a shared one.
+        let mut a = LiveRowAttributor::new(Opts::default());
+        for (line, (start, end)) in [(0, 3_000), (3_000, 6_000)].into_iter().enumerate() {
+            let unit = a.push_unit(start, end);
+            a.commit_row(
+                &format!("a{line}"),
+                start,
+                end,
+                vec![(unit, end - start)],
+                end,
+                Some("S-a".to_string()),
+            );
+        }
+        let turn = a.push_unit(6_000, 14_000);
+        for (line, (start, end)) in [(6_000, 10_000), (10_000, 14_000)].into_iter().enumerate() {
+            a.commit_row(
+                &format!("b{line}"),
+                start,
+                end,
+                vec![(turn, end - start)],
+                end,
+                Some("S-b".to_string()),
+            );
+        }
+        let nothing_shown: Vec<HashMap<&str, f64>> = vec![HashMap::new()];
+        let apart = |x: &str, y: &str| x != y;
+        let silent = a.silent_earlier_lines(
+            &[false; 4],
+            &[true; 4],
+            &[Some(0); 4],
+            &nothing_shown,
+            &[],
+            &apart,
+        );
+        let no_home = Some(Silent::NoHome);
+        assert_eq!(silent, [None, None, no_home, no_home]);
+    }
+
+    #[test]
+    fn a_return_that_shows_nobody_is_recalled_with_earlier_lines_as_without() {
+        // LUM-0330. The meeting of `a_person_back_after_the_window_moved_on`. No line
+        // of the return shows anybody yet, and the engine remembers the first speaker's voice.
+        // Line 0, the longest of the first speaker's lines (3.4 s), is somebody else's voice
+        // shown under "S-0" by an old mistake. The pass takes five earlier lines for S-0: line
+        // 0, which it groups apart, and four in the return's group (12 s of 15.4 s, under four
+        // fifths). S-0 has no home, so all five say nothing.
+        let after = |earlier_lines: usize| {
+            let mut a = a_person_back_after_the_window_moved_on(earlier_lines, |_| None);
+            let remembered = a.units[1]
+                .observation
+                .as_ref()
+                .expect("heard")
+                .embedding
+                .clone();
+            a.id_voices.insert("S-0".to_string(), remembered);
+            a.units[0].end_ms = 3_400;
+            a.rows[0].end_ms = 3_400;
+            a.units[0].observation = Some(RowObservation {
+                embedding: voice(250),
+                voiced: 48_000,
+            });
+            let outcome = live_pass(&mut a, minter());
+            (outcome.minted, shown(&a)[120..].to_vec())
+        };
+        let today = after(0);
+        assert!(today.0.is_empty());
+        assert!(today.1.iter().all(|line| line.as_deref() == Some("S-0")));
+        assert_eq!(after(row_attribution::EARLIER_LINES), today);
+    }
+
+    #[test]
+    fn a_speaker_whose_earlier_lines_say_nothing_is_still_recalled_by_voice() {
+        // LUM-0330. `settle_pass` with the groups handed to it. Lines 0 to 2 show
+        // "S-q", quiet since; lines 3 and 4 are new, in the same voice, and show nobody. With
+        // earlier lines, two of S-q's three sit in the return's group (6 s of 9 s: no home) and
+        // the pass placed the third nowhere.
+        let after = |earlier: &[usize]| {
+            let mut a = attributor(&[
+                (0, 3_000),
+                (3_000, 6_000),
+                (6_000, 9_000),
+                (600_000, 603_000),
+                (603_000, 606_000),
+            ]);
+            observed(&mut a, &voice(7));
+            a.opts.earlier_lines = if earlier.is_empty() {
+                0
+            } else {
+                row_attribution::EARLIER_LINES
+            };
+            for line in 0..3 {
+                a.rows[line].display.displayed = Some("S-q".to_string());
+            }
+            a.id_voices.insert("S-q".to_string(), voice(7));
+            let groups: Vec<RowVerdict> = (0..5)
+                .map(|unit| match unit {
+                    0 | 1 if !earlier.is_empty() => verdict(Some(0), None),
+                    3 | 4 => verdict(Some(0), None),
+                    _ => verdict(None, None),
+                })
+                .collect();
+            let outcome = a.settle_pass(610_000, false, 3, earlier, &groups, minter());
+            (outcome.minted, shown(&a))
+        };
+        let today = after(&[]);
+        assert!(today.0.is_empty());
+        assert_eq!(today.1[3].as_deref(), Some("S-q"));
+        assert_eq!(after(&[0, 1, 2]), today);
+    }
+
+    #[test]
+    fn a_return_whose_first_line_came_up_under_somebody_else_makes_no_speaker() {
+        // LUM-0330. The same meeting. The first line of the return shows "S-2", heard
+        // apart from the first speaker between lines 3 and 44; the other nine show nobody. The
+        // engine remembers the first speaker's voice.
+        let run = |earlier_lines: usize| {
+            let back = |i: usize| (i == 120).then(|| "S-2".to_string());
+            let mut a = a_person_back_after_the_window_moved_on(earlier_lines, back);
+            let remembered = a.units[0]
+                .observation
+                .as_ref()
+                .expect("heard")
+                .embedding
+                .clone();
+            a.id_voices.insert("S-0".to_string(), remembered);
+            let mut mint = minter();
+            let mut pass = |engine: &mut LiveRowAttributor| {
+                engine
+                    .pass(
+                        460_000,
+                        nobody(),
+                        &[(3, 44)],
+                        &[],
+                        &[],
+                        &|| false,
+                        &mut mint,
+                    )
+                    .expect("live pass")
+            };
+            let first = pass(&mut a);
+            let after_one = shown(&a)[121..].to_vec();
+            let second = pass(&mut a);
+            (first.minted, second.absorbed, after_one)
+        };
+        let today = run(0);
+        assert!(today.0.is_empty() && today.1.is_empty());
+        assert!(today.2.iter().all(|line| line.as_deref() == Some("S-0")));
+        assert_eq!(run(row_attribution::EARLIER_LINES), today);
+    }
+
+    #[test]
+    fn a_look_alike_with_no_home_is_not_put_under_the_quiet_one() {
+        // LUM-0330. Two look-alikes. The second speaks lines 5, 15 and 25 of the first forty
+        // (nine seconds: no earlier lines of their own), and a change of voice was heard
+        // between lines 4 and 5. Sixty lines nobody is heard in, then the second is back for
+        // ten lines that show nobody yet. The engine remembers a voice for each of the two,
+        // as it does for every speaker it has shown. The return groups with the first one's
+        // earlier lines, whose home it is, and nothing in the pass speaks for the second: but
+        // the return fits the voice remembered for the second, heard apart from the first,
+        // so the first one's earlier lines say nothing and the return is decided as today.
+        let who = |i: usize| usize::from(i >= 100 || matches!(i, 5 | 15 | 25));
+        let after = |earlier_lines: usize, window: usize| {
+            let mut a = look_alikes(
+                110,
+                who,
+                |i| (i < 40).then(|| format!("S-{}", who(i))),
+                window,
+            );
+            a.opts.earlier_lines = earlier_lines;
+            for (id, unit) in [("S-0", 0), ("S-1", 5)] {
+                let remembered = a.units[unit]
+                    .observation
+                    .as_ref()
+                    .expect("heard")
+                    .embedding
+                    .clone();
+                a.id_voices.insert(id.to_string(), remembered);
+            }
+            for unit in 40..100 {
+                a.units[unit].observation = None;
+            }
+            let mut mint = minter();
+            for _ in 0..3 {
+                a.pass(390_000, nobody(), &[(4, 5)], &[], &[], &|| false, &mut mint)
+                    .expect("live pass");
+            }
+            (shown(&a)[100..].to_vec(), a.left_to_window)
+        };
+        let (one_pass, _) = after(row_attribution::EARLIER_LINES, MAX_WINDOW_UNITS);
+        let (today, _) = after(0, 30);
+        let (with_earlier_lines, left_out) = after(row_attribution::EARLIER_LINES, 30);
+        assert!(one_pass.iter().all(|line| line.as_deref() == Some("S-1")));
+        assert!(today.iter().all(|line| line.as_deref() != Some("S-0")));
+        assert_eq!(with_earlier_lines, today);
+        // The first one was at home there alone: what kept their earlier lines out was the
+        // remembered voice, and, once lines of the return showed the second, those lines.
+        assert!(left_out.1[3] > 0);
+        assert_eq!(left_out.1[..2], [0; 2]);
+    }
+
+    #[test]
+    fn a_talkers_remembered_voice_is_their_own_with_earlier_lines_as_without() {
+        // LUM-0330. The meeting of
+        // `a_talker_with_no_earlier_lines_keeps_their_lines_from_a_look_alike_heard_apart`.
+        let who = |i: usize| usize::from(i >= 43);
+        let mut talker = vec![0.0f32; 256];
+        talker[200] = 0.62;
+        talker[201] = (1.0f32 - 0.62 * 0.62).sqrt();
+        for earlier_lines in [0, row_attribution::EARLIER_LINES] {
+            let mut a = look_alikes(60, who, |i| Some(format!("S-{}", who(i))), 20);
+            a.opts.earlier_lines = earlier_lines;
+            a.pass(
+                215_000,
+                nobody(),
+                &[(42, 43)],
+                &[],
+                &[],
+                &|| false,
+                minter(),
+            )
+            .expect("live pass");
+            let voice = a.id_voices.get("S-1").expect("the talker's voice");
+            let alike: f32 = voice.iter().zip(&talker).map(|(x, y)| x * y).sum();
+            assert!(alike > 0.999, "earlier lines: {earlier_lines}, {alike}");
+        }
+    }
+
+    #[test]
+    fn the_remembered_voice_of_a_speaker_never_heard_apart_keeps_no_earlier_line_out() {
+        // LUM-0330. The return of `a_person_back_after_a_long_silence_is_grouped_with_their_
+        // own_earlier_lines`: two lines of it already show a second speaker, and the engine
+        // remembers that speaker's voice, which is the return's own. The second speaker was
+        // never heard apart from the first, so it is no rival: the first speaker's earlier
+        // lines count, and the second is folded into the first.
+        let back = |i: usize| (i < 122).then(|| "S-again".to_string());
+        let mut a = a_person_back_after_the_window_moved_on(row_attribution::EARLIER_LINES, back);
+        for (id, unit) in [("S-0", 0), ("S-again", 120)] {
+            let remembered = a.units[unit]
+                .observation
+                .as_ref()
+                .expect("heard")
+                .embedding
+                .clone();
+            a.id_voices.insert(id.to_string(), remembered);
+        }
+        let outcome = live_pass(&mut a, minter());
+        assert_eq!(
+            outcome.absorbed,
+            vec![("S-again".to_string(), "S-0".to_string())]
+        );
+        assert_eq!(a.left_to_window, (0, [0; 4]));
+    }
+
+    #[test]
+    fn a_remembered_voice_that_does_not_fit_keeps_no_earlier_line_out() {
+        // LUM-0330. The meeting of `a_person_back_after_the_window_moved_on`: three people who
+        // do not sound alike, each heard apart from the others, and the engine remembers a
+        // voice for each. The first is back and no line of the return shows anybody yet. The
+        // return fits only the first speaker's remembered voice, so nobody has as good a
+        // claim to it: the earlier lines count, and the return comes up under the first.
+        let mut a =
+            a_person_back_after_the_window_moved_on(row_attribution::EARLIER_LINES, |_| None);
+        for (id, unit) in [("S-0", 0), ("S-1", 4), ("S-2", 44)] {
+            let remembered = a.units[unit]
+                .observation
+                .as_ref()
+                .expect("heard")
+                .embedding
+                .clone();
+            a.id_voices.insert(id.to_string(), remembered);
+        }
+        let outcome = a
+            .pass(
+                460_000,
+                nobody(),
+                &[(3, 4), (3, 44), (43, 44)],
+                &[],
+                &[],
+                &|| false,
+                minter(),
+            )
+            .expect("live pass");
+        assert!(outcome.minted.is_empty());
+        assert_eq!(shown(&a)[129].as_deref(), Some("S-0"));
+        assert_eq!(a.left_to_window, (0, [0; 4]));
     }
 
     #[test]
@@ -4874,7 +5293,7 @@ mod tests {
         let outcome = a.settle_pass(34_000, false, 6, &[1, 2, 3, 4], &groups, minter());
         assert!(outcome.absorbed.is_empty());
         assert!(outcome.minted.is_empty());
-        assert_eq!(a.left_to_window, (1, 4));
+        assert_eq!(a.left_to_window, (1, [0, 4, 0, 0]));
     }
 
     #[test]
@@ -4909,7 +5328,7 @@ mod tests {
         let outcome = a.settle_pass(94_000, false, 5, &[0, 1, 2, 3], &groups, minter());
         assert!(outcome.absorbed.is_empty());
         // Nothing was silent: this is the vote itself, not the earlier lines' rules.
-        assert_eq!(a.left_to_window, (0, 0));
+        assert_eq!(a.left_to_window, (0, [0; 4]));
     }
 
     #[test]
