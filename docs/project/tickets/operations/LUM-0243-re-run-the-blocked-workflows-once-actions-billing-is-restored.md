@@ -94,3 +94,11 @@ The evidence for each is on its pull request and in the comments on #305.
 and on commit 64627996 (PR #527, LUM-0222 and LUM-0327, tests and test-only seams); both merged on
 recorded local verification with the owner's written authorization and `local-parity-pass` at
 their exact trees. The evidence is on each pull request and in the comments on #305.
+
+2026-10-13: three more merges landed on recorded local verification under the same block, each
+with the owner's written authorization and `local-parity-pass` at its exact tree. Re-run PR
+Checks and Speaker harness on commit 2c587ee6 (PR #537, LUM-0328, the pass at Stop over a whole
+long meeting) and on commit ba1009d8 (PR #543, LUM-0333, a development-only capture and the
+replay bench), and PR Checks on commit 987f4905 (PR #542, LUM-0335, the live reconnect loop).
+The speaker harness passed locally at the first two. The evidence is on each pull request and
+in the comments on #305.
