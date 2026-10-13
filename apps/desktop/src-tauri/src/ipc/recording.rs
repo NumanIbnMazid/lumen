@@ -353,6 +353,9 @@ pub async fn start_recording(
                         // A small speaker that has gone silent rests without anybody's line
                         // saying so (LUM-0329): tell the views when the resting ones change.
                         if buffer.resting_speakers_changed() {
+                            log::info!(
+                                "[live-rest] the resting speakers changed for {meeting_hb}; views told"
+                            );
                             let _ = app_clone.emit("speaker-updated", meeting_hb.clone());
                         }
                     }
