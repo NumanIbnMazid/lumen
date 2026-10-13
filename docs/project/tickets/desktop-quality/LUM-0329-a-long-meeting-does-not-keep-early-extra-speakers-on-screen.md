@@ -339,3 +339,29 @@ run through the app on a long public meeting, which also has to show when a view
 a speaker rests (no event is sent for it; the next speaker event carries it); a second
 reviewer on these answers; the pull request.
 
+2026-10-13 (later after midnight): A second reviewer, on the answers and on the whole change
+again: approve, with small points. It checked each of the six answers on the code and found
+them sound, and wrote six tests; five were expected to pass and pass as written (they are in
+the code), the sixth records a limit that is now in the runbook instead. Its points:
+
+- A rest reached the screen only with the next speaker event, and nothing sends an event
+  for a rest: it begins when two minutes run out, on nobody's line. While one person talked
+  on in a single turn the chip of a rested speaker stayed until somebody else spoke, which
+  is the very case this ticket is for. Taken: the recording loop, which already looks at the
+  speakers every ten seconds, now tells the views when the set of resting speakers changed.
+  A chip outlives its rest by ten seconds at most. Pinned by a test.
+- When Stop saves before the last speaker pass comes back, the save is right but the open
+  views are not told. Left as it is, and recorded: the page reads the saved speakers when it
+  is opened again.
+- Over a full cap on listed speakers a small speaker that comes back can lose its place. Not
+  a step back from `main`, which cut the same speaker earlier. The runbook says so.
+- Corners of publishing the order while rendering, none of which it could make visible.
+  The comment in the source says what can happen with two readers.
+
+Its view of the two notes on the rule (a pause, and a person who says a second every few
+minutes): neither should hold the change back; the second is worth counting on a real run.
+Both are in the runbook as things an operator will see.
+
+Now: the Rust tests in the groups touched, "586 tests run: 586 passed"; the app tests in the
+three files, 60 passed. The gates and the run through the app come next, on this head.
+

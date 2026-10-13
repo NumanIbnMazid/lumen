@@ -798,10 +798,18 @@ heard so far is re-grouped about once a second. What an operator should see:
   meeting of four showed nine or more speakers. A speaker that holds the bar
   is never taken off, however long they are silent, nor one the voice library
   named or one a reader corrected. The clock for the two minutes is the
-  meeting's lines: with nobody speaking, nothing changes. A defect is any of
-  these: another speaker's number or colour changing when one leaves or comes
-  back, a returning speaker getting a new number, or a speaker over the bar
-  leaving the list.
+  meeting's lines: with nobody speaking, nothing changes, and after a pause of
+  two minutes or more (Pause counts) the first line from anybody takes every
+  small speaker off at once, also one who spoke just before the pause. The
+  list follows within about ten seconds of a rest beginning. A person who says
+  a second every few minutes is taken off and put back each time; note how
+  often that happens. Places are held only under the cap on listed speakers
+  (20 unless the reader lowered it): over it, a small speaker that comes back
+  can lose its place. A defect is any of these: another speaker's number or
+  colour changing when one leaves or comes back, a returning speaker getting a
+  new number while the list is under the cap, a speaker over the bar leaving
+  the list, or a chip still on the list more than about ten seconds after its
+  lines began to read `Unknown speaker`.
 - A line shows its first speaker only after two passes in a row agree on it
   (about a second; at Stop, at once), so a new person's opening words wait
   as `Unknown speaker` rather than appear under the voice they sound most like
