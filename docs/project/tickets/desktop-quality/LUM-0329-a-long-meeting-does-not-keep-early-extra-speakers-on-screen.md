@@ -1,9 +1,9 @@
 # LUM-0329: A long meeting does not keep early extra speakers on screen
 
-**Status:** Blocked
+**Status:** In Progress
 **Issue:** #531
 **Created:** 2026-10-11
-**Updated:** 2026-10-12
+**Updated:** 2026-10-13
 **Owner:** Numan Ibn Mazid
 **Track:** desktop-quality
 **Priority:** P1
@@ -145,15 +145,6 @@ every unit, and which of the two is nearer a real meeting is not known (LUM-0333
 of this ticket waits for LUM-0333. The part about speakers on screen while recording does not: it
 is the 2026-10-11 report as the reader saw it.
 
-2026-10-13: Correction to the notes of 2026-10-12 above. The replays of app captures they quote
-(extra small speakers at Stop: 9 shown for 4 people on one capture, 6 to 9 on others) heard the
-wrong audio: the app's line times run a few seconds ahead of the audio file, and the replays
-read the file at the app's times (LUM-0333). Replayed on the file's clock, all five captures
-end with 4 speakers shown for the 4 people. So there is no evidence left here of extra
-speakers at Stop after LUM-0328. What remains is the live view: on the same captures the list
-on screen grows from 7 to between 9 and 12 while a two-hour meeting records, and the app
-itself had 14 speakers on its lines just before Stop.
-
 2026-10-12: Started, with the part about speakers on screen while recording, on a branch stacked
 on LUM-0330. LUM-0330's first results say why this ticket is still needed: giving each live pass
 the speakers' earlier lines brings speech under the right speaker back, and does not lower the
@@ -212,6 +203,15 @@ and that the other speakers keep their numbers when one is hidden. The other opt
 joining a small silent group to the speaker its voice matches, needs the voices and an engine
 run. The playback tool and its outputs are in the run's evidence folder.
 
+2026-10-13: Correction to the notes of 2026-10-12 above. The replays of app captures they quote
+(extra small speakers at Stop: 9 shown for 4 people on one capture, 6 to 9 on others) heard the
+wrong audio: the app's line times run a few seconds ahead of the audio file, and the replays
+read the file at the app's times (LUM-0333). Replayed on the file's clock, all five captures
+end with 4 speakers shown for the 4 people. So there is no evidence left here of extra
+speakers at Stop after LUM-0328. What remains is the live view: on the same captures the list
+on screen grows from 7 to between 9 and 12 while a two-hour meeting records, and the app
+itself had 14 speakers on its lines just before Stop.
+
 2026-10-13: Blocked with LUM-0330. The build cache and the public evaluation audio were
 removed from the machine while a run was in progress, and this ticket's build sits on top of
 that one's. The owner has been asked how much disk may be used to rebuild. Measured since the
@@ -220,3 +220,15 @@ hiding a speaker who is under the bar and has been silent for two minutes, and s
 again when they speak, brings the list on screen from 6 to 8 speakers to the 4 people for most
 of the meeting, at a cost of 0.2 to 0.4 points of speech under the right speaker. Nothing is
 built yet.
+
+2026-10-13 (later): No longer blocked: the owner said to continue, and LUM-0330's branch, which
+this one sits on, is back on `main` and being measured again. The rule for the list while
+recording is built in the gate that decides which speakers the views show
+(`live_transcript_buffer.rs`): a speaker nobody named or corrected that holds less than the
+floor as it stands and has had no line for two minutes is not shown, and its next line shows it
+again at once. Tests pin it, with the two-minute edge to the millisecond, the speakers it must
+never hide (one that holds the floor, one the library named, one a reader corrected), and what
+the open views are told at Stop. Still to do: the list numbers speakers by their place among
+those shown, so hiding one renumbers the rest and a returning one gets a new number; the
+numbering has to hold a resting speaker's place. Then the bench, a run through the app, the
+runbook, a review.
