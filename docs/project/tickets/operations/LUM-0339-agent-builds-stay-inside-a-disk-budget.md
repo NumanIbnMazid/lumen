@@ -192,19 +192,19 @@ and after a full run of the local CI gate; `pnpm ci:parity`.
   - After a build that fails at its link step, the newest set of object files is the failed
     build's, and the tool deleted the one the binary on disk reads; the cost is file and line
     numbers in backtraces. Taken: the two newest sets of each build now stay, counted by
-    distinct time, so neither a failed or stopped build nor a tie decides which goes. This
-    only makes the tool delete less.
-  - A file dated in the future still beat a current set. Taken: such a file says nothing
-    about its set.
-  - A file with holes in it was counted at its length, not at what it occupies. Found by the
-    test written for the reviewer's "apparent size" remark. Fixed.
+    distinct time, so one failed or stopped build, or a tie, no longer decides which goes.
+    Two failed builds in a row still can. This only makes the tool delete less.
+  - A file dated in the future still beat a current set. Taken, in two steps: see the check
+    of the difference below.
+  - A file that is all hole was counted at its length, not at the nothing it occupies. Found
+    by the test written for the reviewer's "apparent size" remark. Fixed.
   - `LUMEN_AGENT_WORKTREES` set but empty hid every worktree. Taken: empty means ask git.
   - A folder that can be listed and not entered counted as empty. Taken: it is named as not
     measured.
   - Tests the reviewer's own undo changes passed: unreadable places other than the audio
     cache, size on disk, how git is asked, the start of the name pattern, the cut of a long
-    dry-run list. Taken: 45 tests, 103 undo changes, each failing at least one. Left: a test
-    that a fault inside the tool exits 70, which would need a fault put into it on purpose.
+    dry-run list. Taken. Left: a test that a fault inside the tool exits 70, which would need
+    a fault put into it on purpose.
   - Wording: the rule now says that the run straight after a build does not prune that
     folder, and names exit 64 and 70; the "left alone" line no longer blames a build alone.
   - Left as they are, stated here: folder identities are read as ordinary numbers; the tests
@@ -212,6 +212,20 @@ and after a full run of the local CI gate; `pnpm ci:parity`.
     while a gate run starts for the same commit could disturb that run.
   Because the first two of these change which files are kept, the difference since the
   approved commit is given to one more reviewer before the pull request.
+- 2026-10-13: the difference since the approved commit, checked by one more fresh reviewer:
+  approve with nits. It found the two newest sets, the sizes, the unreadable folders and the
+  empty setting sound (old and new compared on 20,000 random listings: the new one deleted a
+  subset every time). Its one real point was my first handling of future dates, which
+  ignored such a file: after a wrong clock that could delete the set in use, or a whole
+  just-rebuilt build by the week rule, where the approved version kept them. Now a file dated
+  in the future is never a reason to delete anything: its build counts as written now, and
+  its set stays and takes none of the two places. Also taken: a listed worktree that does not
+  exist is refused instead of counting as empty; a date before 1970 is an old date.
+  With that, the rule for what is deleted is a subset of the approved one in every case, and I
+  checked it the same way: on 100,000 random listings, half of them with future dates, the
+  head never deletes a file the approved commit kept, and deletes fewer in 81,456. No further
+  review round follows for that reason: the reviewed version deleted everything this one
+  deletes. 46 tests; 106 undo changes, each failing at least one.
 - Since 2026-10-13 the run that caused this keeps to the rule by hand with a first form of the
   tool (one `target` folder, pruned after each heavy step). Three full runs of the local CI
   gate and one of the speaker harness left 6.2 GB in the build folder and 7.9 GB in all. That

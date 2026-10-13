@@ -67,6 +67,9 @@ function sandbox(t) {
     tmp: join(dir, 'tmp'),
   };
   for (const path of [places.root, places.audio, places.tmp]) mkdirSync(path, { recursive: true });
+  // Named as the only worktree when the command runs, so that git is not asked about the
+  // real repository. It holds nothing.
+  mkdirSync(join(dir, 'no-worktree-here'));
   return places;
 }
 
@@ -172,31 +175,70 @@ test('an object file named any other way has no generation, so it is never taken
   assert.deepEqual(staleFiles(entries, NOW), []);
 });
 
-test('a file dated in the future says nothing about its set', () => {
-  // A clock that was wrong once must not make an old set the newest for ever, nor cost the
-  // current one its place. The old set has one file dated an hour ahead.
-  const entries = [
-    { name: `${BUILD}.unit0aa.oldest.rcgu.o`, mtimeMs: NOW - 9 * HOUR },
-    { name: `${BUILD}.unit1bb.oldest.rcgu.o`, mtimeMs: NOW + HOUR },
-    { name: `${BUILD}.unit0aa.before.rcgu.o`, mtimeMs: NOW - 2 * HOUR },
+test('a file dated in the future is never a reason to delete anything', () => {
+  // A clock that was wrong once. The set holding such a file cannot be placed among the
+  // others: it stays, and takes none of the places. Here it is an old set.
+  const skewed = [
+    { name: `${BUILD}.unit0aa.skewed.rcgu.o`, mtimeMs: NOW - 9 * HOUR },
+    { name: `${BUILD}.unit1bb.skewed.rcgu.o`, mtimeMs: NOW + HOUR },
+  ];
+  const placed = [
     { name: `${BUILD}.unit0aa.current.rcgu.o`, mtimeMs: NOW - 5 * MINUTE },
-  ];
-  for (const order of orders(entries)) {
-    assert.deepEqual(staleFiles(order, NOW), [
-      `${BUILD}.unit0aa.oldest.rcgu.o`,
-      `${BUILD}.unit1bb.oldest.rcgu.o`,
-    ]);
-  }
-  // A set with nothing but future dates cannot be placed: it counts as written now, and stays.
-  const unplaced = [
-    { name: `${BUILD}.unit0aa.ahead.rcgu.o`, mtimeMs: NOW + HOUR },
     { name: `${BUILD}.unit0aa.before.rcgu.o`, mtimeMs: NOW - 2 * HOUR },
-    { name: `${BUILD}.unit0aa.oldest.rcgu.o`, mtimeMs: NOW - 9 * HOUR },
+    { name: `${BUILD}.unit0aa.older.rcgu.o`, mtimeMs: NOW - 9 * HOUR },
   ];
-  assert.deepEqual(staleFiles(unplaced, NOW), [`${BUILD}.unit0aa.oldest.rcgu.o`]);
-  // Nor does a build whose every file is dated ahead go by the week rule.
-  const whole = [BUILD, `${BUILD}.d`].map((name) => ({ name, mtimeMs: NOW + 900 * HOUR }));
-  assert.deepEqual(staleFiles(whole, NOW), []);
+  for (const order of orders([...skewed, ...placed])) {
+    assert.deepEqual(staleFiles(order, NOW), [`${BUILD}.unit0aa.older.rcgu.o`]);
+  }
+  // Without the skewed set the same three are placed the same way.
+  assert.deepEqual(staleFiles(placed, NOW), [`${BUILD}.unit0aa.older.rcgu.o`]);
+
+  // The current set itself was written with the clock ahead: it stays, and so do the two
+  // before it.
+  const daily = [
+    { name: `${BUILD}.unit0aa.pp.rcgu.o`, mtimeMs: NOW - 3 * HOUR },
+    { name: `${BUILD}.unit1bb.pp.rcgu.o`, mtimeMs: NOW - 9 * HOUR },
+    { name: `${BUILD}.unit0aa.p.rcgu.o`, mtimeMs: NOW - 2 * HOUR },
+    { name: `${BUILD}.unit1bb.p.rcgu.o`, mtimeMs: NOW - 9 * HOUR },
+    { name: `${BUILD}.unit0aa.cur.rcgu.o`, mtimeMs: NOW + 55 * MINUTE },
+    { name: `${BUILD}.unit1bb.cur.rcgu.o`, mtimeMs: NOW - 9 * HOUR },
+  ];
+  assert.deepEqual(staleFiles(daily, NOW), []);
+
+  // A set with nothing but future dates beside a failed build's set and two tied ones:
+  // nothing goes, because the unplaced set takes no place from them.
+  const crowded = [
+    { name: `${BUILD}.unit0aa.ahead.rcgu.o`, mtimeMs: NOW + 30 * MINUTE },
+    { name: `${BUILD}.unit0aa.failed.rcgu.o`, mtimeMs: NOW - 3 * MINUTE },
+    { name: `${BUILD}.unit0aa.cur.rcgu.o`, mtimeMs: NOW - HOUR },
+    { name: `${BUILD}.unit0aa.prev.rcgu.o`, mtimeMs: NOW - HOUR },
+  ];
+  assert.deepEqual(staleFiles(crowded, NOW), []);
+
+  // A build idle for eight days, rebuilt with the clock an hour ahead: the future dates
+  // make it a build written now, not one to delete by the week rule.
+  const idle = BUILD_MAX_AGE_MS + 24 * HOUR;
+  const rebuilt = [
+    { name: BUILD, mtimeMs: NOW + 55 * MINUTE },
+    { name: `${BUILD}.d`, mtimeMs: NOW + 55 * MINUTE },
+    { name: `${BUILD}.unit0aa.cur.rcgu.o`, mtimeMs: NOW + 55 * MINUTE },
+    { name: `${BUILD}.unit1bb.cur.rcgu.o`, mtimeMs: NOW - idle },
+    { name: `${BUILD}.unit0aa.p.rcgu.o`, mtimeMs: NOW - idle },
+    { name: `${BUILD}.unit1bb.p.rcgu.o`, mtimeMs: NOW - idle },
+  ];
+  assert.deepEqual(staleFiles(rebuilt, NOW), []);
+  // The same files with honest dates are a build nobody has written for a week.
+  const honest = rebuilt.map((entry) => ({ ...entry, mtimeMs: NOW - idle }));
+  assert.equal(staleFiles(honest, NOW).length, 6);
+});
+
+test('a date before 1970 is an old date, not an unknown one', () => {
+  const entries = [
+    { name: `${BUILD}.unit0aa.ancient.rcgu.o`, mtimeMs: -5 },
+    { name: `${BUILD}.unit0aa.older.rcgu.o`, mtimeMs: NOW - 2 * HOUR },
+    { name: `${BUILD}.unit0aa.current.rcgu.o`, mtimeMs: NOW - HOUR },
+  ];
+  assert.deepEqual(staleFiles(entries, NOW), [`${BUILD}.unit0aa.ancient.rcgu.o`]);
 });
 
 test('a very large old build is listed without failing', () => {
@@ -1154,6 +1196,7 @@ test('bad usage is refused before anything is touched', (t) => {
     [['--prune'], { LUMEN_AGENT_AUDIO_CACHE: './audio' }],
     [['--prune'], { LUMEN_AGENT_TMPDIR: 'tmp' }],
     [['--prune'], { LUMEN_AGENT_WORKTREES: 'a-relative-worktree' }],
+    [['--prune'], { LUMEN_AGENT_WORKTREES: join(places.dir, 'no-such-worktree') }],
     [['--prune'], { XDG_CACHE_HOME: 'cache' }],
     // No temporary folder named and a relative one in the environment.
     [['--prune'], { LUMEN_AGENT_TMPDIR: '', TMPDIR: 'relative-tmp' }],
@@ -1221,11 +1264,13 @@ test("the command asks git for the worktrees, and leaves out only the main check
     [join(linked, MAIN_CHECKOUT_BUILD_DIR), join(main, '.qa-fixtures', 'a-target')]
   );
   assert.deepEqual(report.unmeasured, []);
-  // An empty setting is no setting: git is asked, as for every other setting.
-  const empty = run(places, ['--json'], {
-    env: { ...fakeGit(places, listing), LUMEN_AGENT_WORKTREES: '' },
-  });
-  assert.equal(JSON.parse(empty.stdout).strays.length, 2);
+  // A setting that lists nothing is no setting: git is asked, as for every other setting.
+  for (const nothing of ['', ':', '::']) {
+    const empty = run(places, ['--json'], {
+      env: { ...fakeGit(places, listing), LUMEN_AGENT_WORKTREES: nothing },
+    });
+    assert.equal(JSON.parse(empty.stdout).strays.length, 2, JSON.stringify(nothing));
+  }
 });
 
 test('when git cannot list the worktrees the command says so and does not exit 0', (t) => {

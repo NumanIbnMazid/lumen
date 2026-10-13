@@ -26,8 +26,10 @@
  *      two newest sets of each build are kept, and every set tied with either. This is what
  *      makes a reused build folder grow without limit. Two, because the newest set is not
  *      always the one the binary on disk reads: a build that failed at its link step, or
- *      was stopped, leaves a newer one. The price: a binary copied out earlier loses file
- *      and line information in its backtraces once its set is gone.
+ *      was stopped, leaves a newer one. Two such builds in a row can still cost the set
+ *      in use. A set holding a file dated in the future is never deleted. The price of
+ *      pruning: a binary copied out earlier loses file and line information in its
+ *      backtraces once its set is gone.
  *   2. In the same `deps` folders: every file of a build of the own crate that nothing has
  *      written for a week, a configuration nobody builds any more.
  *   3. Incremental-compilation folders there not written for a day.
@@ -115,7 +117,8 @@ const UNREADABLE = 'could not be read: what it holds is not counted';
  *   `<build>.<crate>.<generation>-cgu.<n>.rcgu.o`     (non-incremental builds)
  * In an incremental build every rebuild has a new token, which is what leaves the old sets
  * behind. In a non-incremental build the token stays the same from one rebuild to the next,
- * so there is one set and nothing to prune. Only these two shapes have one. An object file named any other way (an older compiler
+ * so there is one set and nothing to prune. Only these two shapes have one. An object file
+ * named any other way (an older compiler
  * wrote `<build>.<unit>.rcgu.o`) has none, like the binary, `.d`, `.rmeta` and `.rlib`,
  * which a rebuild overwrites in place: a file with no generation is never taken for a
  * replaced one.
@@ -137,39 +140,54 @@ export function ownArtifact(name, crates = OWN_CRATES) {
  * the `KEEP_SETS` newest generations of object files stay and the older ones go; a
  * generation is as new as its newest file, and generations with the same newest time count
  * as one. So a tie never decides which set goes: a rebuild that recompiles nothing gives
- * the unchanged files new names without touching their times. A file dated in the future
- * says nothing about its set, and a set with no other file counts as written now.
+ * the unchanged files new names without touching their times.
+ *
+ * A file dated in the future (a clock that was wrong when it was written) is never a reason
+ * to delete anything. Its build counts as written now. Its set cannot be placed among the
+ * others, so it stays and takes none of the places; once the clock has passed its date it
+ * is placed like any other.
  */
 export function staleFiles(entries, now, crates = OWN_CRATES) {
   const builds = new Map();
-  const later = (newest, entry) => (entry.mtimeMs > now ? newest : Math.max(newest, entry.mtimeMs));
   for (const entry of entries) {
     const artifact = ownArtifact(entry.name, crates);
     if (!artifact) continue;
-    const build = builds.get(artifact.build) ?? { newest: -1, names: [], generations: new Map() };
-    build.newest = later(build.newest, entry);
+    const ahead = entry.mtimeMs > now;
+    const at = ahead ? now : entry.mtimeMs;
+    const build = builds.get(artifact.build) ?? {
+      newest: Number.NEGATIVE_INFINITY,
+      names: [],
+      generations: new Map(),
+    };
+    build.newest = Math.max(build.newest, at);
     build.names.push(entry.name);
     if (artifact.generation !== null) {
-      const generation = build.generations.get(artifact.generation) ?? { newest: -1, names: [] };
-      generation.newest = later(generation.newest, entry);
+      const generation = build.generations.get(artifact.generation) ?? {
+        newest: Number.NEGATIVE_INFINITY,
+        ahead: false,
+        names: [],
+      };
+      generation.newest = Math.max(generation.newest, at);
+      generation.ahead = generation.ahead || ahead;
       generation.names.push(entry.name);
       build.generations.set(artifact.generation, generation);
     }
     builds.set(artifact.build, build);
   }
-  const known = (newest) => (newest < 0 ? now : newest);
   const stale = [];
   for (const build of builds.values()) {
-    if (now - known(build.newest) > BUILD_MAX_AGE_MS) {
+    if (now - build.newest > BUILD_MAX_AGE_MS) {
       for (const name of build.names) stale.push(name);
       continue;
     }
     const times = new Set();
-    for (const generation of build.generations.values()) times.add(known(generation.newest));
-    const kept = [...times].sort((a, b) => b - a).slice(0, KEEP_SETS);
-    const oldestKept = kept.length === 0 ? 0 : kept[kept.length - 1];
     for (const generation of build.generations.values()) {
-      if (known(generation.newest) < oldestKept) {
+      if (!generation.ahead) times.add(generation.newest);
+    }
+    const kept = [...times].sort((a, b) => b - a).slice(0, KEEP_SETS);
+    const oldestKept = kept.length === 0 ? Number.NEGATIVE_INFINITY : kept[kept.length - 1];
+    for (const generation of build.generations.values()) {
+      if (!generation.ahead && generation.newest < oldestKept) {
         for (const name of generation.names) stale.push(name);
       }
     }
@@ -540,22 +558,23 @@ function settings(argv) {
   const home = absolute(homedir(), 'the home folder');
   const cache = place('XDG_CACHE_HOME', join(home, '.cache'));
   const envCap = process.env.LUMEN_AGENT_DISK_CAP_GB;
-  // Empty means the default here as for every other setting: ask git.
-  const listed = process.env.LUMEN_AGENT_WORKTREES || undefined;
-  const fromGit = listed === undefined ? gitWorktrees() : null;
+  // Nothing listed means the default here, as for every other setting: ask git. A listed
+  // worktree that is not there is a mistake to say, not a worktree with nothing in it.
+  const listed = (process.env.LUMEN_AGENT_WORKTREES ?? '')
+    .split(delimiter)
+    .filter((path) => path)
+    .map((path) => absolute(path, 'LUMEN_AGENT_WORKTREES'));
+  for (const path of listed) {
+    if (!exists(path)) throw new UsageError(`LUMEN_AGENT_WORKTREES ${path}: no such path`);
+  }
+  const fromGit = listed.length === 0 ? gitWorktrees() : null;
   return {
     ...args,
     home,
     root: place('LUMEN_AGENT_BUILD_ROOT', join(cache, 'lumen-agent-build')),
     audio: place('LUMEN_AGENT_AUDIO_CACHE', join(cache, 'lumen')),
     tmp: place('LUMEN_AGENT_TMPDIR', tmpdir()),
-    worktrees:
-      listed === undefined
-        ? (fromGit?.worktrees ?? null)
-        : listed
-            .split(delimiter)
-            .filter((path) => path)
-            .map((path) => absolute(path, 'LUMEN_AGENT_WORKTREES')),
+    worktrees: listed.length === 0 ? (fromGit?.worktrees ?? null) : listed,
     mainCheckout: fromGit?.mainCheckout ?? null,
     capGb:
       args.capGb ??
