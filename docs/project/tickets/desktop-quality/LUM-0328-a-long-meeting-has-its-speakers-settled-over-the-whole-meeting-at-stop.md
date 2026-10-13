@@ -3,7 +3,7 @@
 **Status:** Blocked
 **Issue:** #530
 **Created:** 2026-10-11
-**Updated:** 2026-10-12
+**Updated:** 2026-10-13
 **Owner:** Numan Ibn Mazid
 **Track:** desktop-quality
 **Priority:** P1
@@ -101,8 +101,9 @@ and a person the live view split in two is one speaker again.
 - A speaker nobody named who stays split when two or more others are named (LUM-0332).
 - A person left in two because their later speech is a little nearer a sliver split off them
   (LUM-0334): the rule that mends it joins look-alikes, measured in the Notes.
-- Making a replay of an app capture reproduce what the app saved (LUM-0333); acceptance
-  criterion 5 is judged without it and its second half is recorded as not met.
+- Making a replay of an app capture reproduce what the app saved (LUM-0333). It found the
+  cause on 2026-10-13 (the app's clock and the audio file's are not one clock), and acceptance
+  criterion 5 is judged again with it in the Notes.
 - Short replies that show no speaker (LUM-0305, Deferred), recap section times (LUM-0321), and
   the speech vendor's 60-minute session limit.
 - Any recognition threshold. A meeting inside one window is decided exactly as before when
@@ -135,7 +136,7 @@ and a person the live view split in two is one speaker again.
    saved speakers match a replay of the same capture.
 6. Tests pin the behaviour and an independent review approves.
 
-Where each criterion stands is listed at the end of the Notes. Criterion 5 is half met.
+Where each criterion stands is listed at the end of the Notes, as corrected on 2026-10-13.
 
 ## Verification
 
@@ -148,12 +149,85 @@ captured.
 
 ## Notes
 
-2026-10-12: Blocked on the owner. The change is pull request #537. Hosted CI cannot run on it
+2026-10-13: Blocked on the owner. The change is pull request #537. Hosted CI cannot run on it
 (account billing: every job stops in seconds with no step run), so the merge needs a written
-authorization that names that pull request; the same checks passed locally at its commit
-(`pnpm ci:parity`: `local-parity-pass`; the speaker harness: PASS). Also needed: a choice for
-acceptance criterion 5, which is half met: reword it and close this ticket, or keep the
-ticket open until LUM-0333. Nothing else is waiting.
+authorization that names that pull request; the same checks are run locally at its commit
+(`pnpm ci:parity`) and recorded in the pull request. Nothing else is waiting: the choice about
+acceptance criterion 5 that this note asked for on 2026-10-12 is no longer needed, because the
+criterion can now be judged (next note).
+
+2026-10-13: Correction. The app runs in these Notes were scored on the wrong clock, and the
+change does more than they say.
+
+In a driven run the app's line times are not the audio file's times. The app is already
+streaming while it loads the file, so every line sits later than its audio (about 4 seconds on
+the 39-minute meeting, about 6 on the two-hour one), and it lost about 4 seconds of audio each
+time the speech vendor ended its 60-minute session (a fault of its own, LUM-0335). The scorer
+compared those lines with a reference that keeps the file's time, and the replays of app
+captures read the file at the app's times and heard whoever spoke a few seconds later.
+LUM-0333 found this from the app's own capture of a two-hour run and measured the clock two
+ways that agree within 0.2 seconds; its notes have the method.
+
+What each build saved, read on the file's clock (speech under the right speaker, a wrong one,
+nobody; speakers shown for the 4 people). These replace the table of 2026-10-12 and every
+figure quoted from it:
+
+| Meeting | `main` (commit aa97f277) | This branch |
+| --- | --- | --- |
+| ES2004b, 39 min | 91.1 / 5.5 / 3.4, 4 shown | 91.1 / 5.2 / 3.6, 4 shown (commit 88e8dfae) |
+| ES2004 a to d, 132 min | 42.4 / 52.9 / 4.6, 4 shown | 88.9 / 6.2 / 4.9, 4 shown (commit d3130409) |
+| ES2004 a to d, 132 min, at the head | | 88.4 / 6.3 / 5.3, 5 shown (commit dfa64f5f) |
+
+On the two-hour meeting `main` saved one speaker of 2,971 seconds that is 44% one person, and
+one of the four people has no speaker. The branch saved each person as one speaker that is 92
+to 95% theirs. The third row is new: the head of this pull request with LUM-0333's
+development-only capture switch on top, which changes no speaker decision. It shows a fifth
+speaker of 25 seconds that is 95% one person, and 13 more under the bar holding 9 seconds or
+less. So a two-hour meeting has now been through the app at the head, which the note of
+2026-10-12 said had not happened.
+
+The replays of app captures, run again on lines moved onto the file's clock, `main`'s
+behaviour against the head at the full live window:
+
+| Lines saved by | `main`'s behaviour | The head |
+| --- | --- | --- |
+| The branch, two hours (commit d3130409) | 85.6 / 5.8 / 8.5, 4 shown | 87.7 / 6.2 / 6.1, 4 shown |
+| `main`, two hours | 84.5 / 8.1 / 7.4, 6 shown | 88.0 / 6.1 / 5.9, 4 shown |
+| The head, two hours (commit dfa64f5f) | 85.5 / 5.6 / 8.9, 4 shown | 87.6 / 5.9 / 6.4, 4 shown |
+| The branch, ES2004b (commit 88e8dfae) | 90.1 / 5.1 / 4.8, 4 shown | 90.9 / 5.1 / 4.0, 4 shown |
+| `main`, ES2004b | 90.1 / 5.1 / 4.8, 4 shown | 90.8 / 5.3 / 3.9, 4 shown |
+
+The head has more speech under the right speaker on all five (0.7 to 3.5 points) and shows 4
+speakers for the 4 people on all five, where `main`'s behaviour shows 6 on one. Wrong speech
+is within 0.4 points on four of them and 2.0 points lower on the fifth; the three that go the
+other way by 0.2 to 0.4 points (the two-hour lines of the branch and of the head, and
+ES2004b's `main` lines) do so because 0.9 to 2.5 points of speech that had no speaker now have
+one.
+
+What this changes in what the Notes say:
+
+- The note "A real capture through the app" and the paragraphs after its first: the replays of
+  the three captures, their extra small speakers (five of 68 to 20 seconds on the first, and
+  so on) and "the results that go the other way" came from hearing the wrong audio. On the
+  file's clock none of the extras appears.
+- The note "The app itself, `main` against the branch": the table, the figures by session, and
+  the paragraph about criterion 5 (1,272 of 1,563 seconds; "a replay is a close stand-in, not
+  a copy") are replaced by this note.
+- The note "The leftover and the telling": five of its 56 runs were replays of app captures
+  and do not count. The four runs that gained more than a point are reference-timed and
+  sequential runs and stand.
+- Acceptance criterion 2, the part about captures through the app, was recorded as not met. It
+  is met (table above).
+- Acceptance criterion 5, second half (the saved speakers match a replay of the same capture),
+  was recorded as not met. A whole replay of the app's own capture of the two-hour run at the
+  head, hearing the file on the file's clock, ends under the same speaker as the app on 96.3%
+  of the line time (179 of 4,892 seconds differ) and shows the same 4 people. It reads 87.6%
+  right and 5.9% wrong where the app has 88.4% and 6.3%. About half of the difference is the
+  app and the bench hearing slightly different voices in the same audio; LUM-0333 records the
+  rest. The criterion is met within those 3.7 points.
+- Nothing in the code, the tests, the undo checks, the sequential and reference-timed legs,
+  the small-window runs, the enrolled runs or the 72-run bench used an app clock. They stand
+  as written.
 
 2026-10-11: Opened after the 2026-10-11 report. The cause was located in the app's own log lines
 and the code, with no meeting content read. Capabilities selected: the replay harness
@@ -432,7 +506,8 @@ one of them. That fault is on `main` and is not fixed here. An earlier version o
 on this branch made it worse (42.2% right, where any one line refusing a name dropped the name
 for the whole speaker); the rule described under "Names" brought it back level.
 
-2026-10-12: A real capture through the app. The four ES2004 sessions joined (132.5 minutes, four
+2026-10-12 (corrected on 2026-10-13, second note above: the scores here and the replays of
+captures below were on the wrong clock): A real capture through the app. The four ES2004 sessions joined (132.5 minutes, four
 people) were played as the microphone into a development build of the branch (driven native
 lane, background variant; managed Soniox; nobody enrolled; a fresh disposable data root). The
 app made 4,471 lines under 3,971 turn keys, 30 turns a minute, none overlapping. At Stop the
@@ -484,7 +559,8 @@ group or the tie veto switched off one at a time, the first capture still ends w
 speakers. A speaker is shown once it holds 20 seconds, which is 0.4% of this meeting's line
 time; whether that bar should grow with the meeting is LUM-0329.
 
-2026-10-12: The app itself, `main` against the branch. Two public meetings were played as the
+2026-10-12 (corrected on 2026-10-13, second note above: this table, the figures by session and
+the paragraph on criterion 5 are replaced): The app itself, `main` against the branch. Two public meetings were played as the
 microphone into development builds of both (driven native lane, background variant; managed
 Soniox; nobody enrolled; a fresh disposable data root each time). What each build saved:
 
@@ -736,21 +812,21 @@ worker thread with the models loaded (the two layers under it are tested).
 2026-10-12: Where each acceptance criterion stands.
 
 1. Met. The long legs are on the bench and `main` is recorded on them, whole and by part.
-2. Met on the long legs as a speech service gives lines: more speech under the right speaker
+2. Met. On the long legs as a speech service gives lines: more speech under the right speaker
    on six of the seven meetings and the same on the seventh (it fits one pass), no more wrong
    speech and no more shown speakers; the two single runs that go the other way are named,
-   and so is the one small-window run that shows a speaker more. Not met on the replays of
-   the three captures through the app at the full live window: two or three more speakers
-   shown on each, and 2.0 points less right speech on ES2004b. Those extras have not shown in
-   a meeting the app saved (LUM-0333, LUM-0329). The reference-timed result is recorded: ahead
-   on single sessions, behind on three joined meetings.
+   and so is the one small-window run that shows a speaker more. On the captures through the
+   app, read on the file's clock (corrected 2026-10-13): more right speech on all five, never
+   more shown speakers, wrong speech within 0.4 points on four and 2.0 lower on one. The
+   reference-timed result is recorded: ahead on single sessions, behind on three joined
+   meetings.
 3. Met when the reader has named no speaker: 72, 48 and 54 runs, none differs. With a named
    speaker a meeting inside one window can change at Stop, by design.
 4. Met. In the optimised test build the pass at Stop took 16 to 769 ms over 56 long runs on a
    busy machine (median 134 ms), against the 45 second drain. In a development build the
    whole of Stop took about 2 seconds on a 39-minute meeting and about 6 on a two-hour one.
-5. Half met. The refused pass is gone from the log. The saved speakers do not match a replay
-   of the same capture, and LUM-0333 is opened for that. This ticket is not closed as Done
-   while the criterion stands as written.
+5. Met (corrected 2026-10-13). The refused pass is gone from the log. The saved speakers of
+   the two-hour run match a whole replay of its own capture on 96.3% of the line time, with
+   the same 4 people shown; the 3.7 points left are recorded in LUM-0333.
 6. Met. Tests pin the rules (97 undo checks, all caught). Six reviews asked for changes and
    each was answered; the seventh approved with nits, which are made here.

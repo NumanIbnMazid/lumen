@@ -144,3 +144,12 @@ the app saved. A replay is given the saved lines with made-up arrival times and 
 every unit, and which of the two is nearer a real meeting is not known (LUM-0333). The Stop part
 of this ticket waits for LUM-0333. The part about speakers on screen while recording does not: it
 is the 2026-10-11 report as the reader saw it.
+
+2026-10-13: Correction to the notes of 2026-10-12 above. The replays of app captures they quote
+(extra small speakers at Stop: 9 shown for 4 people on one capture, 6 to 9 on others) heard the
+wrong audio: the app's line times run a few seconds ahead of the audio file, and the replays
+read the file at the app's times (LUM-0333). Replayed on the file's clock, all five captures
+end with 4 speakers shown for the 4 people. So there is no evidence left here of extra
+speakers at Stop after LUM-0328. What remains is the live view: on the same captures the list
+on screen grows from 7 to between 9 and 12 while a two-hour meeting records, and the app
+itself had 14 speakers on its lines just before Stop.
