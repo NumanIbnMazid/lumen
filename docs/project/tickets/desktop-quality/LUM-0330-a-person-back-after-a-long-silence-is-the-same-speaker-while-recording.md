@@ -547,3 +547,76 @@ changed to say what the rule does on purpose.
 Still open, in this order: the benches on this code; a sixth reviewer; the run through the
 app once more; the 24 short runs that need vendor captures; the gates; the pull request.
 
+2026-10-13 (midnight): A sixth review. Not ready, and the next step is a change of shape.
+
+The sixth reviewer read the code as it stands (commit ba348de0) and wrote six tests; run as
+written, all six failed as it said. What it found:
+
+1. A fault brought in by the last answer: an earlier line the reader had fixed (every line a
+   speaker has when the reader renames them) was exempt from the four conditions. It still
+   voted, still made its speaker count as present, and stayed in its group's voice. A look-
+   alike's return was put under a quiet speaker the reader had named.
+2. Earlier lines that count can take their own speaker off the lines that speaker is saying.
+   When a talker's earlier lines form a group apart from their lines in the window, that
+   group weighs as the talker's whole history, the speaker goes to it, and the lines being
+   said get a new speaker. No condition looks at this, because nobody else is involved. The
+   fourth review had named it for the parting; the guard was never added.
+3. The earlier lines come out of the window's share, so a pass with them decides up to a
+   third fewer lines. A speaker whose last lines sit in that share is matched by those lines
+   today; with earlier lines that are silent, only the remembered voice is left, and for two
+   people who sound alike that cannot tell them apart. So "as today" is not exact.
+4. The remembered-voice condition asks a higher score than the grouping asks before it puts
+   a short line in a group, so a short first line of a returning look-alike can slip between
+   the two.
+5. The grouping and the library's names are made before any line is left out, with every
+   earlier line in them. A line left out afterwards can still have joined two groups of the
+   window, or changed which group a short line went to.
+
+Its closing point is the one to act on. Six rounds have each found a way round a list of
+exceptions to "earlier lines stand for a history". The property wanted (never worse than a
+pass without earlier lines) holds by construction if the order is turned round: decide the
+window first, exactly as today, and then let earlier lines do only two things:
+
+- give a speaker to a group of the window that would otherwise be recalled by a remembered
+  voice or get a new speaker;
+- fold into an older speaker a speaker first shown after that older one went quiet.
+
+A look-alike who was in the meeting while the quiet speaker still talked is never such a
+speaker, so this needs no "heard apart" test at all, and no line that shows anybody can be
+moved by an earlier line. It gives up joining two long-standing halves of one person while
+recording, which the present conditions mostly give up as well.
+
+That is a rewrite of how a pass with earlier lines settles its groups, and it is not
+written. The branch as pushed (code at commit ba348de0) is NOT fit to merge: it has the five
+open points above, the first of them a plain fault. No pull request is opened.
+
+What the measurements on commit ba348de0 say all the same, because the redesign has to keep
+them. The lines the app saved for the two-hour public meeting, on the file's clock; speech
+under the right speaker, a wrong one and nobody while recording, and lines that changed
+speaker:
+
+| Window | Today | This code |
+| --- | --- | --- |
+| 700 | 87.9 / 5.8 / 6.3, 1,959 changes | 87.1 / 5.6 / 7.4, 634 |
+| 257 | 63.3 / 30.2 / 6.6, 1,360 | 86.6 / 5.5 / 7.8, 449 |
+| 120 | 21.2 / 72.8 / 6.1, 1,883 | 86.7 / 5.4 / 7.8, 432 |
+| 60 | 25.0 / 68.4 / 6.6, 1,921 | 87.5 / 5.6 / 6.9, 230 |
+
+Saved at Stop: 87.3% right and 4 speakers in all eight runs. Acceptance criterion 2 by its
+own measure (minutes of 133 in which a person is shown as two speakers of a minute or more
+each; in brackets with a bar of 20 seconds): today 1 (69), 4 (25), 91 (96) and 110 (121) at
+the four windows; this code 0 (6), 0 (0), 0 (0) and 0 (2). Earlier lines left out, of 7,941
+live passes at the full window: in 6,010 passes, 33,274 for no home and 42,162 for a rival's
+remembered voice; never for a shared home or for the window's lines. So on four people who
+do not sound alike the remembered-voice condition acts in three passes of four and costs
+nothing that shows in these figures. Whose remembered voices set it off is not established.
+
+The other long meetings and the short runs on this code were still running when this note
+was written; the run's journal has them.
+
+Still open, in this order: the rewrite described above, keeping every test the six reviewers
+wrote (those that record a behaviour given up on purpose stay as they are); its own review;
+the benches on it, with a leg in which the reader renames a speaker, which no bench has; the
+run through the app; the 24 short runs that need vendor captures; the gates; the pull
+request.
+
