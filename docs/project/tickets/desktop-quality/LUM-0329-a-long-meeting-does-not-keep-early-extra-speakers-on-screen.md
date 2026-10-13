@@ -232,3 +232,26 @@ the open views are told at Stop. Still to do: the list numbers speakers by their
 those shown, so hiding one renumbers the rest and a returning one gets a new number; the
 numbering has to hold a resting speaker's place. Then the bench, a run through the app, the
 runbook, a review.
+
+2026-10-13 (evening): The numbering is built, so the rule can be used. What had to be decided:
+the views cannot tell a resting speaker from one hidden for good at Stop by looking at the list
+(both are "provisional" there, and the views still read the live list after Stop), so the
+backend marks a resting speaker with its own value, `resting`, only while the meeting runs and
+only for a speaker that had a number. Everything that keeps a provisional speaker off a list or
+out of a count treats a resting one the same way (the two older repair paths, the cap on shown
+speakers, the recap's and the assistant's speaker labels, the two filters over saved speakers).
+In the app, the one hook that reads a meeting's speaker list publishes the order the numbers
+run over, the shown speakers and the resting ones, and all six views number from it, whatever
+speakers they were handed; before, each view built the order from the speakers on show, two of
+them from a list passed down to them, and all six share one order. A resting speaker reads
+`Unknown speaker` and keeps its place and colour; one hidden at Stop is not resting, so the
+numbers close up at Stop as they do today.
+
+Tests: in Rust, the group of the live buffer, the recap labels, the assistant labels and the
+database: 573 pass. In the app, the four test files touched: 98 pass, one of them through the
+real hooks (the second of three speakers rests, returns, and is then hidden for good). The
+desktop app typechecks. The whole suites have not been run yet: the owner was using the machine
+to try the app. The runbook says what an operator sees and what counts as a defect.
+
+Still to do: the measurements of acceptance criterion 1 with the built rule, a run through the
+app on a long public meeting, an independent review, the gates.

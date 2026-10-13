@@ -787,6 +787,21 @@ heard so far is re-grouped about once a second. What an operator should see:
   the bar still reading `Unknown speaker` well past the two-pass wait below is
   LUM-0299 or LUM-0318 returning. Record the time to the first name in the
   evidence.
+- While a meeting runs, a `Speaker N` that nobody has named or corrected,
+  that holds less than the bar as it now stands, and that has had no line for
+  two minutes is taken off the speaker list (LUM-0329). Its lines read
+  `Unknown speaker` until it speaks again; its next line puts it back at
+  once, with the number and the colour it had. The other speakers keep their
+  numbers, so the list can read `Speaker 1`, `Speaker 2`, `Speaker 4` for a
+  while. Before this, every fragment numbered in a meeting's first minutes,
+  when the bar is only a few seconds, stayed on the list until Stop, and a
+  meeting of four showed nine or more speakers. A speaker that holds the bar
+  is never taken off, however long they are silent, nor one the voice library
+  named or one a reader corrected. The clock for the two minutes is the
+  meeting's lines: with nobody speaking, nothing changes. A defect is any of
+  these: another speaker's number or colour changing when one leaves or comes
+  back, a returning speaker getting a new number, or a speaker over the bar
+  leaving the list.
 - A line shows its first speaker only after two passes in a row agree on it
   (about a second; at Stop, at once), so a new person's opening words wait
   as `Unknown speaker` rather than appear under the voice they sound most like
