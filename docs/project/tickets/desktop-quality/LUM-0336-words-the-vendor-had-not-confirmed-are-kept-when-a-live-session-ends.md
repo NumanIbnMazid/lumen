@@ -1,0 +1,99 @@
+# LUM-0336: Words the vendor had not confirmed are kept when a live session ends
+
+**Status:** Todo
+**Issue:** #539
+**Created:** 2026-10-13
+**Updated:** 2026-10-13
+**Owner:** Numan Ibn Mazid
+**Track:** desktop-quality
+**Priority:** P1
+**Type:** bug
+**Related:** LUM-0335
+
+## Problem
+
+When a live speech session ends in the middle of a meeting, the last few seconds of speech
+before the end never reach the transcript. With a managed Soniox key this happens at every
+hour mark, because the vendor ends each session after 60 minutes (LUM-0335). It also happens
+at any other reconnect: a network drop, a vendor fault.
+
+The reason is how a live transcript is built. The vendor first sends words as provisional, and
+confirms them a few seconds later. The app saves only confirmed words. When the session ends,
+the words that were still provisional are thrown away with it, and the next session starts
+from the audio that had not been sent yet. The audio in between was sent, heard and never
+written down.
+
+LUM-0335 removed the other loss at the same moment (audio dropped unsent while the app waited
+to reconnect). What is left was measured in its driven runs, on a public meeting with the
+vendor's session limit shortened to five minutes:
+
+- The app built from `main`: the vendor ended the session 303 seconds in. Around that moment
+  a run of 28 of the reference's words, 10.9 seconds long, has no saved line over it. That is
+  the audio dropped while the app waited (3.4 seconds by the app's own count) together with
+  the words not yet confirmed before it.
+- The app with LUM-0335, two runs: the session ended 303 to 304 seconds in, no audio was
+  dropped, and a run of 16 words over 7.7 seconds (17 words over 7.9 seconds in the second
+  run) still has no saved line. It starts 6 to 7 seconds before the end. In the ten seconds
+  before the end the saved lines cover 10 of the reference's 26 words (14 of 27); in the
+  twenty seconds before that they cover 56 of 57 (52 of 57).
+
+In these runs the vendor confirmed half of the words within 1.8 seconds of hearing them and
+nine in ten within 5.5 to 6.8 seconds. That delay is the size of the hole.
+
+## Goals
+
+- A meeting loses no words when a live session ends and the next one begins, at the hour mark
+  and at any other reconnect the app survives.
+
+## Scope
+
+In scope, to be chosen by measurement:
+
+- For the session limit, which the app can see coming: end the session properly a little
+  before the vendor does. The app already knows how to ask the vendor to confirm everything it
+  has heard (it does so at Stop); doing that first and then opening the next session leaves
+  nothing provisional behind. The app needs to know the limit: the API sets it
+  (`SONIOX_SESSION_MAX_SECONDS` in `apps/api/src/providers/live-provisioning.ts`) and would
+  have to pass it along with the key.
+- For an end the app cannot see coming: send the next session the audio from the last
+  confirmed word onward, taken from the audio the app still holds (it keeps the last two
+  minutes for speaker voices), with the times of the new session's words placed accordingly;
+  or save the provisional words as they stood. Each has a cost to weigh: the first needs care
+  not to write words twice, the second keeps words the vendor might have corrected.
+- Tests with a local vendor that ends a session with provisional words outstanding.
+- A driven run through the app that shows the words around the end are all there.
+
+Out of scope:
+
+- The audio dropped unsent while waiting (LUM-0335).
+- Vendors other than Soniox, unless the chosen change is in code they share.
+
+## Acceptance criteria
+
+1. In a driven run where the vendor's session limit is reached, the saved lines cover the
+   reference's words around the end as well as they cover the rest of the meeting, and the
+   run is compared with the same run before the change.
+2. Nothing is written twice: no saved line repeats words of the line before it across the
+   session change.
+3. A reconnect after a dropped connection is measured the same way, and the result recorded,
+   whether or not it is changed here.
+4. Tests pin the behaviour, Rust gates pass, and an independent review approves.
+
+## Verification
+
+- Loop tests with a local vendor; a driven run with the session limit shortened on a test API
+  (as LUM-0335 did), read with the reference's word times.
+- `pnpm tickets:issues` and `pnpm tickets:check` for the ticket files.
+
+## Notes
+
+- 2026-10-13: opened from LUM-0335. Its independent review pointed out that fixing the dropped
+  audio would not bring back words the vendor had not confirmed; the driven runs then measured
+  it. Nothing has been changed yet.
+- 2026-10-13, two more things from the same runs to look at here. With LUM-0335 nothing was
+  sent for about 7 seconds at the session end (half a second of waiting, the rest getting a new
+  key and connecting), against a buffer of 10, so a slow network there could still drop audio.
+  And in both runs the app's clock fitted about 0.35 seconds less ahead of the played file
+  after the end than before it; the ranges overlap and the app counted no dropped audio, so
+  that measurement could not say whether the times of the new session's words are a little
+  off.
