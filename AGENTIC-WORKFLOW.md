@@ -304,7 +304,7 @@ took the run's working record with it (LUM-0339).
   total, unless the owner names another figure. Counted: the build root
   (`~/.cache/lumen-agent-build`), the public audio cache (`~/.cache/lumen`),
   what the local CI gate leaves in the temporary folder, a build folder
-  inside any linked worktree, and the session's scratch folder (the folder
+  inside any worktree, and the session's scratch folder (the folder
   a tool gives the session for temporary files). Another figure is passed
   as `--cap-gb <n>` or set in `LUMEN_AGENT_DISK_CAP_GB`, and written in the
   run's journal with the owner's words.
@@ -326,16 +326,26 @@ took the run's working record with it (LUM-0339).
   object files behind each time; `--prune` deletes those, incremental
   folders not written for a day, builds nothing has written for a week, and
   what a finished gate run left in the temporary folder. It follows no
-  symbolic link. When pruning is not enough, delete `target` or
-  `target-opt` whole: a full rebuild takes minutes.
+  symbolic link, and `--dry-run` lists what it would delete. Never prune
+  while a build runs in the same folder: a build's new object files start
+  out as old files under new names, and deleting those breaks its link
+  step. The tool leaves a build folder written in the last two minutes
+  alone and says so, which narrows that risk and does not remove it. When
+  pruning is not enough, delete `target` or `target-opt` whole: a full
+  rebuild takes minutes.
 - **Read the exit status.** 0: inside the budget. 2: over the cap, so stop
   and free space. 1: something could not be deleted; the report names it.
-  3: a stray, which the tool never deletes: a folder in the build root that
-  is not one of the five above, a build folder inside a linked worktree, a
-  worktree of the local CI gate left behind, or a watched place that is a
-  symbolic link. If the stray is yours, move what you need out of it and
-  remove it. If it is not, tell the owner and carry on. The main checkout's
-  own build folder is the owner's and is not looked at.
+  3: a stray, which the tool never deletes, or a part it could not
+  measure. A stray is a folder in the build root that is not one of the
+  five above, a build folder inside a worktree, a worktree of the local CI
+  gate left behind, or a watched place that is a symbolic link. If the
+  stray is yours, move what you need out of it and remove it. If it is
+  not, tell the owner and carry on. Not measured means a folder the tool
+  may not read, or the worktrees when git cannot list them: the total is
+  then too low. In the main checkout one folder is not looked at, its own
+  build folder `apps/desktop/src-tauri/target`, where the repository's
+  cargo setting puts the owner's build; any other build folder there is a
+  stray like any other.
 - **Delete run data once it is read.** A driven run's data folder, its app
   build and any copied test binary go as soon as the small results (lines,
   captures, clocks) are copied into the run directory.

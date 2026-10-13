@@ -10,13 +10,14 @@
  *   - the agent build root     $XDG_CACHE_HOME/lumen-agent-build   (LUMEN_AGENT_BUILD_ROOT)
  *   - the public audio cache   $XDG_CACHE_HOME/lumen               (LUMEN_AGENT_AUDIO_CACHE)
  *   - folders the local CI gate left in the temporary folder       (LUMEN_AGENT_TMPDIR)
- *   - a Rust build folder anywhere in the top levels of a linked git worktree of this
+ *   - a Rust build folder anywhere in the top four levels of a git worktree of this
  *     repository. Git is asked for the worktrees; LUMEN_AGENT_WORKTREES, a path list,
- *     replaces its answer. The main checkout is left out: its build folder is where the
- *     repository's cargo setting puts a person's own build.
+ *     replaces its answer. One folder is left out: the main checkout's
+ *     `apps/desktop/src-tauri/target`, where the repository's cargo setting puts a person's
+ *     own build.
  *   - any path given with --also (a session scratch folder, for example)
  *   $XDG_CACHE_HOME defaults to ~/.cache. A size is what the files occupy on disk, each file
- *   and folder is counted once however it is reached, and GB here means 2^30 bytes.
+ *   and folder is counted once however it is reached or spelled, and GB here means 2^30 bytes.
  *
  * What `--prune` deletes, and nothing else:
  *   1. In `deps` of `target` and `target-opt` under the build root: object files of the
@@ -31,7 +32,13 @@
  *   4. In the temporary folder: what a finished run of the local CI gate left behind, a
  *      folder named like its worktrees, older than six hours, that is no longer a git
  *      worktree (it has no `.git`).
- *   Dependencies are never touched.
+ *   Dependencies are never touched. `--dry-run` lists what `--prune` would delete and
+ *   deletes nothing.
+ *
+ * Never prune while a build runs in the same folder: a build's new set of object files
+ * starts out as old files under new names, and deleting those breaks the link step. The
+ * tool leaves alone any build folder whose `deps` was written in the last two minutes, by
+ * a build or by itself, and says so; that narrows the risk, it does not remove it.
  *
  * What it only reports, as a stray, and never deletes:
  *   - a folder under the build root that the rule does not name (one build folder per kind);
@@ -40,12 +47,16 @@
  *     interrupted run leaves one, and so does `--keep-worktree`, with whatever was edited;
  *   - a watched place that is a symbolic link. No link is followed, to measure or to delete,
  *     so what is behind it is not in the total.
+ * It also says when a part could not be measured: a folder it may not read, or the
+ * worktrees when git cannot list them.
  *
  * Exit status: 0 inside the budget; 1 something could not be deleted; 2 over the cap;
- * 3 a stray; 64 bad usage. Over the cap wins over the others, then 1, then 3.
+ * 3 a stray, or a part that could not be measured; 64 bad usage; 70 the tool itself failed.
+ * Over the cap wins over the others, then 1, then 3.
  *
  * Usage:
- *   node scripts/agents/disk-budget.mjs [--prune] [--cap-gb <n>] [--also <path>]... [--json]
+ *   node scripts/agents/disk-budget.mjs [--prune | --dry-run] [--cap-gb <n>]
+ *                                       [--also <path>]... [--json]
  */
 import { execFileSync } from 'node:child_process';
 import { lstatSync, readdirSync, realpathSync, rmSync, statfsSync } from 'node:fs';
@@ -63,11 +74,15 @@ export const OWN_CRATES = ['lumen'];
 export const WORKTREE_SEARCH_DEPTH = 4;
 /** Folders of a worktree that are never searched: they are large and hold no build folder. */
 export const WORKTREE_SKIP = ['.git', 'node_modules'];
+/** The main checkout's own build folder (`.cargo/config.toml`): a person's, not agent work. */
+export const MAIN_CHECKOUT_BUILD_DIR = 'apps/desktop/src-tauri/target';
 export const DEFAULT_CAP_GB = 40;
 export const BUILD_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 export const INCREMENTAL_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 export const GATE_WORKTREE_MAX_AGE_MS = 6 * 60 * 60 * 1000;
 export const GATE_WORKTREE_PREFIX = 'lumen-ci-parity-';
+/** A build folder whose `deps` was written this recently may have a build running in it. */
+export const BUILD_QUIET_MS = 2 * 60 * 1000;
 
 const GIB = 1024 ** 3;
 const REPO_ROOT = resolve(fileURLToPath(new URL('../..', import.meta.url)));
@@ -78,6 +93,8 @@ const STRAY = {
   link: 'a symbolic link: not followed, so what is behind it is not counted',
 };
 const GATE_DEBRIS = 'left by a finished run of the local CI gate: --prune removes it';
+const NO_WORKTREES = 'git could not list the worktrees: build folders inside them are not counted';
+const UNREADABLE = 'could not be read: what it holds is not counted';
 
 /**
  * What a file in a `deps` folder is, when it belongs to a build of one of our own crates.
@@ -89,15 +106,17 @@ const GATE_DEBRIS = 'left by a finished run of the local CI gate: --prune remove
  * An object file also carries the rebuild that wrote it, here called its generation:
  *   `<build>.<unit>.<generation>.rcgu.o`              (incremental builds)
  *   `<build>.<crate>.<generation>-cgu.<n>.rcgu.o`     (non-incremental builds)
- * Every other artifact (the binary, `.d`, `.rmeta`, `.rlib`) has no generation: a rebuild
- * overwrites it in place.
+ * Only these two shapes have one. An object file named any other way (an older compiler
+ * wrote `<build>.<unit>.rcgu.o`) has none, like the binary, `.d`, `.rmeta` and `.rlib`,
+ * which a rebuild overwrites in place: a file with no generation is never taken for a
+ * replaced one.
  */
 export function ownArtifact(name, crates = OWN_CRATES) {
   const match = /^(?:lib)?([A-Za-z0-9_]+)-([0-9a-f]{16})(?:\.(.+))?$/.exec(name);
   if (!match || !crates.includes(match[1])) return null;
   const rest = match[3] ?? '';
-  const whole = /(?:^|\.)([0-9a-z]+)-cgu\.\d+\.rcgu\.o$/.exec(rest);
-  const incremental = /(?:^|\.)([0-9a-z]+)\.rcgu\.o$/.exec(rest);
+  const whole = /^[A-Za-z0-9_]+\.([0-9a-z]+)-cgu\.\d+\.rcgu\.o$/.exec(rest);
+  const incremental = /^[0-9a-z]+\.([0-9a-z]+)\.rcgu\.o$/.exec(rest);
   const generation = whole ? whole[1] : incremental ? incremental[1] : null;
   return { crate: match[1], build: `${match[1]}-${match[2]}`, generation };
 }
@@ -109,19 +128,20 @@ export function ownArtifact(name, crates = OWN_CRATES) {
  * every generation of object files older than the newest goes; a generation is as new as its
  * newest file. Generations tied for newest all stay: a rebuild that recompiles nothing gives
  * the unchanged files new names without touching their times, and which of the tied sets the
- * binary reads cannot be told from here.
+ * binary reads cannot be told from here. A time in the future counts as now.
  */
 export function staleFiles(entries, now, crates = OWN_CRATES) {
   const builds = new Map();
   for (const entry of entries) {
     const artifact = ownArtifact(entry.name, crates);
     if (!artifact) continue;
+    const at = Math.min(entry.mtimeMs, now);
     const build = builds.get(artifact.build) ?? { newest: 0, names: [], generations: new Map() };
-    build.newest = Math.max(build.newest, entry.mtimeMs);
+    build.newest = Math.max(build.newest, at);
     build.names.push(entry.name);
     if (artifact.generation !== null) {
       const generation = build.generations.get(artifact.generation) ?? { newest: 0, names: [] };
-      generation.newest = Math.max(generation.newest, entry.mtimeMs);
+      generation.newest = Math.max(generation.newest, at);
       generation.names.push(entry.name);
       build.generations.set(artifact.generation, generation);
     }
@@ -130,13 +150,15 @@ export function staleFiles(entries, now, crates = OWN_CRATES) {
   const stale = [];
   for (const build of builds.values()) {
     if (now - build.newest > BUILD_MAX_AGE_MS) {
-      stale.push(...build.names);
+      for (const name of build.names) stale.push(name);
       continue;
     }
-    const generations = [...build.generations.values()];
-    const newest = Math.max(0, ...generations.map((generation) => generation.newest));
-    for (const generation of generations) {
-      if (generation.newest < newest) stale.push(...generation.names);
+    let newest = 0;
+    for (const generation of build.generations.values()) {
+      newest = Math.max(newest, generation.newest);
+    }
+    for (const generation of build.generations.values()) {
+      if (generation.newest < newest) for (const name of generation.names) stale.push(name);
     }
   }
   return stale.sort();
@@ -156,6 +178,19 @@ function stat(path) {
   }
 }
 
+/**
+ * Whether something is at `path`. When it cannot be told (no permission to look), the answer
+ * is yes: the callers ask before deleting, and "cannot tell" must never read as "not there".
+ */
+function exists(path) {
+  try {
+    lstatSync(path);
+    return true;
+  } catch (error) {
+    return error.code !== 'ENOENT' && error.code !== 'ENOTDIR';
+  }
+}
+
 /** True for a real folder. A symbolic link to a folder is not one. */
 function isRealDir(path) {
   return stat(path)?.isDirectory() ?? false;
@@ -165,11 +200,13 @@ function isLink(path) {
   return stat(path)?.isSymbolicLink() ?? false;
 }
 
-function entriesOf(dir) {
+/** The entries of a folder. A folder that exists and cannot be listed is added to `unreadable`. */
+function entriesOf(dir, unreadable = null) {
   let names = [];
   try {
     names = readdirSync(dir);
-  } catch {
+  } catch (error) {
+    if (unreadable && error.code !== 'ENOENT' && error.code !== 'ENOTDIR') unreadable.push(dir);
     return [];
   }
   const entries = [];
@@ -189,22 +226,24 @@ function entriesOf(dir) {
 
 /**
  * Bytes a path occupies on disk. A symbolic link counts as the link, never as what it points
- * at. With a shared `seen`, a folder is counted the first time it is reached and a file with
- * several names (cargo links object files out of its incremental folder) the first time one
- * of its names is.
+ * at. With a shared `seen`, a folder is counted the first time it is reached, by whatever
+ * spelling of its path, and a file with several names (cargo links object files out of its
+ * incremental folder) the first time one of its names is.
  */
-export function sizeOf(path, seen = new Set()) {
+export function sizeOf(path, seen = new Set(), unreadable = null) {
   const info = stat(path);
   if (!info) return 0;
+  const key = `${info.dev}:${info.ino}`;
   if (info.isDirectory()) {
-    if (seen.has(`d:${path}`)) return 0;
-    seen.add(`d:${path}`);
+    if (seen.has(key)) return 0;
+    seen.add(key);
     let total = 0;
-    for (const entry of entriesOf(path)) total += sizeOf(join(path, entry.name), seen);
+    for (const entry of entriesOf(path, unreadable)) {
+      total += sizeOf(join(path, entry.name), seen, unreadable);
+    }
     return total;
   }
   if (info.nlink > 1) {
-    const key = `f:${info.dev}:${info.ino}`;
     if (seen.has(key)) return 0;
     seen.add(key);
   }
@@ -228,18 +267,26 @@ function profileDirs(buildDir, skipped) {
 }
 
 /**
- * The folders in `tmp` named like the local CI gate's worktrees. One that still has a `.git`
- * is a worktree, of this checkout or another, and may hold somebody's edits. One without is
- * what the gate left after removing its worktree.
+ * What a folder in the temporary folder is to the local CI gate, or `null` when it is not
+ * one of its folders. One that still has a `.git` is a worktree, of this checkout or
+ * another, and may hold somebody's edits. One without is what the gate left after removing
+ * its worktree.
  */
-function gateFolders(tmp, now) {
-  return entriesOf(tmp)
-    .filter((entry) => entry.isDir && entry.name.startsWith(GATE_WORKTREE_PREFIX))
-    .map((entry) => ({
-      path: join(tmp, entry.name),
-      old: now - entry.mtimeMs > GATE_WORKTREE_MAX_AGE_MS,
-      worktree: stat(join(tmp, entry.name, '.git')) !== null,
-    }));
+function gateFolder(tmp, name, now) {
+  const path = join(tmp, name);
+  const info = stat(path);
+  if (!info?.isDirectory() || !name.startsWith(GATE_WORKTREE_PREFIX)) return null;
+  return {
+    path,
+    old: now - info.mtimeMs > GATE_WORKTREE_MAX_AGE_MS,
+    worktree: exists(join(path, '.git')),
+  };
+}
+
+function gateFolders(tmp, now, unreadable = null) {
+  return entriesOf(tmp, unreadable)
+    .map((entry) => gateFolder(tmp, entry.name, now))
+    .filter((folder) => folder !== null);
 }
 
 /** Whether a folder is the top of a cargo build folder. */
@@ -255,10 +302,10 @@ function isBuildDir(path) {
  * Cargo build folders in the top `WORKTREE_SEARCH_DEPTH` levels of a worktree, wherever a
  * script or a setting put them. A build folder found is not searched further.
  */
-export function buildDirsIn(worktree) {
+export function buildDirsIn(worktree, unreadable = null) {
   const found = [];
   const visit = (dir, depth) => {
-    for (const entry of entriesOf(dir)) {
+    for (const entry of entriesOf(dir, unreadable)) {
       if (!entry.isDir || WORKTREE_SKIP.includes(entry.name)) continue;
       const path = join(dir, entry.name);
       if (isBuildDir(path)) found.push(path);
@@ -270,17 +317,24 @@ export function buildDirsIn(worktree) {
 }
 
 /**
- * Deletes what a build no longer needs under `root`, and gate leftovers in `tmp`. Returns
- * what it deleted, what it could not delete, and the symbolic links it refused to walk.
+ * Deletes what a build no longer needs under `root`, and gate leftovers in `tmp`. With
+ * `dryRun` it deletes nothing and `removed` is what it would have deleted. Returns that,
+ * what it could not delete, the symbolic links it refused to walk, and the build folders it
+ * left alone because they were written in the last `BUILD_QUIET_MS`.
  */
-export function prune({ root, tmp = null, now = Date.now() }) {
+export function prune({ root, tmp = null, now = Date.now(), dryRun = false }) {
   const removed = [];
   const failed = [];
   const skipped = [];
+  const busy = [];
   const remove = (path) => {
+    if (dryRun) {
+      removed.push(path);
+      return;
+    }
     try {
       rmSync(path, { recursive: true, force: true });
-      if (stat(path)) throw new Error('still there');
+      if (exists(path)) throw new Error('still there');
       removed.push(path);
     } catch (error) {
       failed.push({ path, reason: error.code ?? error.message });
@@ -291,17 +345,26 @@ export function prune({ root, tmp = null, now = Date.now() }) {
     return isRealDir(path);
   };
   if (tmp !== null) {
-    for (const folder of gateFolders(tmp, now)) {
-      if (folder.old && !folder.worktree) remove(folder.path);
+    for (const entry of entriesOf(tmp)) {
+      // Looked at again at the moment of deleting: a gate run may just have made it.
+      const folder = gateFolder(tmp, entry.name, now);
+      if (folder?.old && !folder.worktree) remove(folder.path);
     }
   }
-  if (!realDir(root)) return { removed, failed, skipped };
+  if (!realDir(root)) return { removed, failed, skipped, busy };
   for (const name of BUILD_DIRS) {
     const buildDir = join(root, name);
     if (!realDir(buildDir)) continue;
     for (const profile of profileDirs(buildDir, skipped)) {
       const deps = join(profile, 'deps');
-      if (realDir(deps)) {
+      const depsIsReal = realDir(deps);
+      // A build adds and renames files in `deps` all the time it runs, which moves the
+      // folder's own time. One written this recently is left for the next run.
+      if (depsIsReal && now - (stat(deps)?.mtimeMs ?? now) < BUILD_QUIET_MS) {
+        busy.push(profile);
+        continue;
+      }
+      if (depsIsReal) {
         for (const stale of staleFiles(entriesOf(deps), now)) remove(join(deps, stale));
       }
       const incremental = join(profile, 'incremental');
@@ -312,22 +375,36 @@ export function prune({ root, tmp = null, now = Date.now() }) {
       }
     }
   }
-  return { removed, failed, skipped };
+  return { removed, failed, skipped, busy };
 }
 
 /**
- * Everything counted against the cap. A row's `stray` says why it is one and is `null` for
- * what the rule allows; `note` carries anything else worth a line.
+ * Everything counted against the cap.
+ *
+ * `worktrees` are searched whole for build folders; `mainCheckout` too, except for its own
+ * configured build folder. `worktrees: null` means git could not list them. A row's `stray`
+ * says why it is one and is `null` for what the rule allows; `note` carries anything else
+ * worth a line. `unmeasured` lists what could not be counted, and why.
  */
-export function measure({ root, audio, tmp, also = [], worktrees = [], now = Date.now() }) {
+export function measure({
+  root,
+  audio,
+  tmp,
+  also = [],
+  worktrees = [],
+  mainCheckout = null,
+  now = Date.now(),
+}) {
   const seen = new Set();
+  const unreadable = [];
   const rows = [];
   const add = (path, stray = null, note = null) => {
     const link = isLink(path);
-    rows.push({ path, bytes: sizeOf(path, seen), stray: link ? STRAY.link : stray, note });
+    const bytes = sizeOf(path, seen, unreadable);
+    rows.push({ path, bytes, stray: link ? STRAY.link : stray, note });
   };
   if (isRealDir(root)) {
-    const entries = entriesOf(root).sort((a, b) => (a.name < b.name ? -1 : 1));
+    const entries = entriesOf(root, unreadable).sort((a, b) => (a.name < b.name ? -1 : 1));
     const unnamed = new Set(strayNames(entries.filter((e) => e.isDir).map((e) => e.name)));
     for (const entry of entries) {
       add(join(root, entry.name), unnamed.has(entry.name) ? STRAY.unnamed : null);
@@ -336,54 +413,61 @@ export function measure({ root, audio, tmp, also = [], worktrees = [], now = Dat
     add(root);
   }
   add(audio);
-  for (const folder of gateFolders(tmp, now)) {
+  for (const folder of gateFolders(tmp, now, unreadable)) {
     if (!folder.old) add(folder.path);
     else if (folder.worktree) add(folder.path, STRAY.gateWorktree);
     else add(folder.path, null, GATE_DEBRIS);
   }
-  for (const worktree of worktrees) {
-    for (const path of buildDirsIn(worktree)) add(path, STRAY.worktreeBuild);
+  const unmeasured = [];
+  if (worktrees === null) unmeasured.push({ path: null, reason: NO_WORKTREES });
+  for (const worktree of worktrees ?? []) {
+    for (const path of buildDirsIn(worktree, unreadable)) add(path, STRAY.worktreeBuild);
+  }
+  if (mainCheckout !== null) {
+    const own = join(mainCheckout, MAIN_CHECKOUT_BUILD_DIR);
+    for (const path of buildDirsIn(mainCheckout, unreadable)) {
+      if (path !== own) add(path, STRAY.worktreeBuild);
+    }
   }
   for (const path of [...new Set(also)]) add(path);
+  for (const path of [...new Set(unreadable)]) unmeasured.push({ path, reason: UNREADABLE });
   const strays = rows.filter((row) => row.stray !== null);
   const totalBytes = rows.reduce((sum, row) => sum + row.bytes, 0);
-  return { rows, strays, totalBytes };
-}
-
-/** 0 inside the budget, 1 a failed delete, 2 over the cap, 3 a stray. Order: 2, then 1, then 3. */
-export function exitCode({ totalBytes, strays }, capGb, failed = []) {
-  if (totalBytes > capGb * GIB) return 2;
-  if (failed.length > 0) return 1;
-  if (strays.length > 0) return 3;
-  return 0;
+  return { rows, strays, unmeasured, totalBytes };
 }
 
 /**
- * The linked worktrees in what `git worktree list --porcelain` prints: every worktree but the
- * first, which is the main checkout. The main checkout's build folder is where the
- * repository's own cargo setting puts a person's build; it is not agent work, so it is
- * neither counted nor reported.
+ * 0 inside the budget, 1 a failed delete, 2 over the cap, 3 a stray or a part that could not
+ * be measured. Order: 2, then 1, then 3.
  */
-export function linkedWorktrees(porcelain) {
+export function exitCode({ totalBytes, strays, unmeasured = [] }, capGb, failed = []) {
+  if (totalBytes > capGb * GIB) return 2;
+  if (failed.length > 0) return 1;
+  if (strays.length > 0 || unmeasured.length > 0) return 3;
+  return 0;
+}
+
+/** The worktrees in what `git worktree list --porcelain` prints: the main checkout first. */
+export function parseWorktrees(porcelain) {
   return porcelain
     .split('\n')
     .filter((line) => line.startsWith('worktree '))
-    .map((line) => line.slice('worktree '.length))
-    .slice(1);
+    .map((line) => line.slice('worktree '.length));
 }
 
-/** The linked worktrees of this repository, by asking git. None when git cannot say. */
+/** The worktrees of this repository, by asking git, or `null` when git cannot say. */
 function gitWorktrees() {
   try {
-    return linkedWorktrees(
+    const all = parseWorktrees(
       execFileSync('git', ['-C', REPO_ROOT, 'worktree', 'list', '--porcelain'], {
         encoding: 'utf8',
         stdio: ['ignore', 'pipe', 'ignore'],
         timeout: 10_000,
       })
     );
+    return all.length === 0 ? null : { mainCheckout: all[0], worktrees: all.slice(1) };
   } catch {
-    return [];
+    return null;
   }
 }
 
@@ -410,21 +494,23 @@ function cap(text, source) {
 }
 
 function parseArgs(argv) {
-  const args = { prune: false, json: false, also: [], capGb: null };
+  const args = { prune: false, dryRun: false, json: false, also: [], capGb: null };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === '--prune') args.prune = true;
+    else if (arg === '--dry-run') args.dryRun = true;
     else if (arg === '--json') args.json = true;
     else if (arg === '--also' || arg === '--cap-gb') {
       const value = argv[++i];
-      if (value === undefined || value.startsWith('--')) {
+      if (value === undefined || value === '' || value.startsWith('--')) {
         throw new UsageError(`${arg} needs a value`);
       }
       if (arg === '--cap-gb') args.capGb = cap(value, '--cap-gb');
-      else if (!stat(resolve(value))) throw new UsageError(`--also ${value}: no such path`);
+      else if (!exists(resolve(value))) throw new UsageError(`--also ${value}: no such path`);
       else args.also.push(resolve(value));
     } else throw new UsageError(`unknown argument ${arg}`);
   }
+  if (args.prune && args.dryRun) throw new UsageError('--prune and --dry-run exclude each other');
   return args;
 }
 
@@ -434,6 +520,7 @@ function settings(argv) {
   const cache = place('XDG_CACHE_HOME', join(home, '.cache'));
   const envCap = process.env.LUMEN_AGENT_DISK_CAP_GB;
   const listed = process.env.LUMEN_AGENT_WORKTREES;
+  const fromGit = listed === undefined ? gitWorktrees() : null;
   return {
     ...args,
     home,
@@ -442,11 +529,12 @@ function settings(argv) {
     tmp: place('LUMEN_AGENT_TMPDIR', tmpdir()),
     worktrees:
       listed === undefined
-        ? gitWorktrees()
+        ? (fromGit?.worktrees ?? null)
         : listed
             .split(delimiter)
             .filter((path) => path)
             .map((path) => absolute(path, 'LUMEN_AGENT_WORKTREES')),
+    mainCheckout: fromGit?.mainCheckout ?? null,
     capGb:
       args.capGb ??
       (envCap === undefined || envCap === ''
@@ -476,23 +564,32 @@ function main(argv) {
     if (!(error instanceof UsageError)) throw error;
     console.error(`disk-budget: ${error.message}`);
     console.error(
-      'usage: disk-budget.mjs [--prune] [--cap-gb <n>] [--also <path>]... [--json]\n' +
+      'usage: disk-budget.mjs [--prune | --dry-run] [--cap-gb <n>] [--also <path>]... [--json]\n' +
         'Reports what agent work holds on disk against the cap in AGENTIC-WORKFLOW.md 7.4.'
     );
     return 64;
   }
   const { home, capGb } = config;
+  const act = config.prune || config.dryRun;
   // What was freed is the difference of two measurements: object files share their data
   // with other names, so the sizes of the deleted names add up to more than what came back.
   const before = config.prune ? measure(config).totalBytes : 0;
-  const pruned = config.prune ? prune(config) : { removed: [], failed: [], skipped: [] };
+  const pruned = act ? prune(config) : { removed: [], failed: [], skipped: [], busy: [] };
   const measured = measure(config);
   const freedBytes = config.prune ? Math.max(0, before - measured.totalBytes) : 0;
   const code = exitCode(measured, capGb, pruned.failed);
   const free = freeBytes(home);
 
   if (config.json) {
-    const report = { capGb, free, freedBytes, ...pruned, ...measured, exitCode: code };
+    const report = {
+      capGb,
+      free,
+      dryRun: config.dryRun,
+      freedBytes,
+      ...pruned,
+      ...measured,
+      exitCode: code,
+    };
     console.log(JSON.stringify(report, null, 2));
     return code;
   }
@@ -505,7 +602,15 @@ function main(argv) {
   }
   const freeText = free === null ? '' : `; free on the home disk ${Math.round(free / GIB)} GB`;
   console.log(`  ${gb(measured.totalBytes).padStart(7)} GB  total, cap ${capGb} GB${freeText}`);
-  if (pruned.removed.length > 0) {
+  if (config.dryRun && pruned.removed.length === 0) {
+    console.log('  --prune would delete nothing');
+  } else if (config.dryRun) {
+    console.log(`  --prune would delete ${pruned.removed.length} items:`);
+    for (const path of pruned.removed.slice(0, 20)) console.log(`    ${short(path)}`);
+    if (pruned.removed.length > 20) {
+      console.log(`    and ${pruned.removed.length - 20} more (--json lists them all)`);
+    }
+  } else if (pruned.removed.length > 0) {
     console.log(`  pruned ${pruned.removed.length} items, ${gb(freedBytes)} GB freed`);
   }
   for (const item of pruned.failed) {
@@ -513,6 +618,12 @@ function main(argv) {
   }
   for (const path of pruned.skipped) {
     console.log(`  SKIPPED a symbolic link, not followed: ${short(path)}`);
+  }
+  for (const path of pruned.busy) {
+    console.log(`  LEFT ALONE, written in the last two minutes: ${short(path)}`);
+  }
+  if (pruned.busy.length > 0) {
+    console.log('  A build may be running there. Prune again when it has been quiet.');
   }
   for (const row of measured.strays) {
     console.log(`  STRAY ${gb(row.bytes)} GB  ${short(row.path)}: ${row.stray}`);
@@ -524,6 +635,10 @@ function main(argv) {
   if (measured.strays.length > 0) {
     console.log('  A stray is never deleted here. If it is yours, move what you need out of it');
     console.log('  and remove it by hand. If it is not, tell the owner and carry on.');
+  }
+  for (const item of measured.unmeasured) {
+    const where = item.path === null ? '' : `${short(item.path)} `;
+    console.log(`  NOT MEASURED ${where}${item.reason}`);
   }
   if (code === 2) {
     const over = (measured.totalBytes / GIB - capGb).toFixed(1);
@@ -544,5 +659,10 @@ function invokedDirectly() {
 if (invokedDirectly()) {
   // Not process.exit: output through a pipe is written after this returns, and exiting now
   // would cut a long report short.
-  process.exitCode = main(process.argv.slice(2));
+  try {
+    process.exitCode = main(process.argv.slice(2));
+  } catch (error) {
+    console.error(`disk-budget: failed: ${error.stack ?? error}`);
+    process.exitCode = 70;
+  }
 }

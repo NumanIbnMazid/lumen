@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import {
+  chmodSync,
   existsSync,
   linkSync,
   mkdirSync,
@@ -19,16 +20,18 @@ import { fileURLToPath } from 'node:url';
 import {
   BUILD_DIRS,
   BUILD_MAX_AGE_MS,
+  BUILD_QUIET_MS,
   DEFAULT_CAP_GB,
   GATE_WORKTREE_MAX_AGE_MS,
   INCREMENTAL_MAX_AGE_MS,
+  MAIN_CHECKOUT_BUILD_DIR,
   OTHER_DIRS,
   WORKTREE_SEARCH_DEPTH,
   buildDirsIn,
   exitCode,
-  linkedWorktrees,
   measure,
   ownArtifact,
+  parseWorktrees,
   prune,
   sizeOf,
   staleFiles,
@@ -41,6 +44,8 @@ const HOUR = 60 * MINUTE;
 const MIB = 1024 * 1024;
 const NOW = Date.UTC(2026, 9, 13, 12, 0, 0);
 const BUILD = 'lumen-0123456789abcdef';
+/** Root may write and read anything, so the tests about permissions say nothing for it. */
+const AS_ROOT = process.getuid?.() === 0;
 
 /**
  * A private folder holding a build root, an audio cache and a temporary folder. `cache` is
@@ -73,10 +78,22 @@ function put(path, ageMs = 0, bytes = 16, now = NOW) {
   age(path, ageMs, now);
 }
 
-/** The object files of one rebuild of `build`: two units, named as an incremental build does. */
+/**
+ * Makes a `deps` folder look untouched for ten minutes. Writing into a folder moves the
+ * folder's own time, and a prune leaves a build folder written in the last two minutes alone.
+ */
+function quiet(deps, now = NOW) {
+  age(deps, 10 * MINUTE, now);
+}
+
+/**
+ * The object files of one rebuild of `build`: two units, named as an incremental build does.
+ * The folder is left quiet.
+ */
 function generation(deps, build, token, ageMs, bytes = 16, now = NOW) {
   const names = [`${build}.unit0aa.${token}.rcgu.o`, `${build}.unit1bb.${token}.rcgu.o`];
   for (const name of names) put(join(deps, name), ageMs, bytes, now);
+  quiet(deps, now);
   return names;
 }
 
@@ -89,12 +106,15 @@ function orders(list) {
 }
 
 test('the cap and the ages are the ones the rule states', () => {
-  // AGENTIC-WORKFLOW.md 7.4 quotes these figures. Change both or neither.
+  // The tool's header states every one of these, and AGENTIC-WORKFLOW.md 7.4 the cap, the
+  // day, the week and the two minutes. Change them together or not at all.
   assert.equal(DEFAULT_CAP_GB, 40);
   assert.equal(BUILD_MAX_AGE_MS, 7 * 24 * HOUR);
   assert.equal(INCREMENTAL_MAX_AGE_MS, 24 * HOUR);
   assert.equal(GATE_WORKTREE_MAX_AGE_MS, 6 * HOUR);
   assert.equal(WORKTREE_SEARCH_DEPTH, 4);
+  assert.equal(BUILD_QUIET_MS, 2 * MINUTE);
+  assert.equal(MAIN_CHECKOUT_BUILD_DIR, 'apps/desktop/src-tauri/target');
 });
 
 test('an artifact of an own crate is read by its build and its generation', () => {
@@ -128,6 +148,40 @@ test('nothing that is not a build of an own crate is read as one', () => {
   assert.equal(ownArtifact('lumen-0123456789ABCDEF'), null);
   assert.equal(ownArtifact('lumen'), null);
   assert.equal(ownArtifact('lumen.d'), null);
+});
+
+test('an object file named any other way has no generation, so it is never taken for a replaced one', () => {
+  // An older compiler wrote one token where today's writes the unit and the rebuild. Read as
+  // a generation, every unit would be its own set and all but the newest would go.
+  assert.equal(ownArtifact(`${BUILD}.unit0aa.rcgu.o`).generation, null);
+  assert.equal(ownArtifact(`${BUILD}.rcgu.o`).generation, null);
+  assert.equal(ownArtifact(`${BUILD}.a.b.c.rcgu.o`).generation, null);
+  assert.equal(ownArtifact(`${BUILD}.lumen.abc-cgu.x.rcgu.o`).generation, null);
+  assert.equal(ownArtifact(`${BUILD}.unit0aa.gen.rcgu.o.tmp`).generation, null);
+  const entries = ['unit0aa', 'unit1bb', 'unit2cc'].map((unit, index) => ({
+    name: `${BUILD}.${unit}.rcgu.o`,
+    mtimeMs: NOW - index * HOUR,
+  }));
+  assert.deepEqual(staleFiles(entries, NOW), []);
+});
+
+test('a time in the future counts as now', () => {
+  // A file dated ahead (a clock that was wrong) must not make its set the newest for ever.
+  const entries = [
+    { name: `${BUILD}.unit0aa.skewed.rcgu.o`, mtimeMs: NOW + 900 * HOUR },
+    { name: `${BUILD}.unit0aa.current.rcgu.o`, mtimeMs: NOW },
+    { name: `${BUILD}.unit0aa.older.rcgu.o`, mtimeMs: NOW - HOUR },
+  ];
+  // Tied with the current set at "now": both stay, the older one goes.
+  assert.deepEqual(staleFiles(entries, NOW), [`${BUILD}.unit0aa.older.rcgu.o`]);
+});
+
+test('a very large old build is listed without failing', () => {
+  const entries = [];
+  for (let unit = 0; unit < 200_000; unit += 1) {
+    entries.push({ name: `${BUILD}.u${unit}.gen.rcgu.o`, mtimeMs: NOW - BUILD_MAX_AGE_MS - 1 });
+  }
+  assert.equal(staleFiles(entries, NOW).length, 200_000);
 });
 
 test('every generation of object files but the newest is stale, in whatever order they are listed', () => {
@@ -240,6 +294,7 @@ test('prune deletes replaced object files and stale incremental folders, in both
     put(join(deps, 'lumen_core-fedcba9876543210.core.x-cgu.0.rcgu.o'), 900 * HOUR);
     kept.push(join(deps, 'libserde-fedcba9876543210.rlib'));
     kept.push(join(deps, 'lumen_core-fedcba9876543210.core.x-cgu.0.rcgu.o'));
+    quiet(deps);
     // The same names directly in the profile folder are not build leftovers: cargo puts the
     // finished binary there.
     put(join(profile, BUILD), 900 * HOUR);
@@ -251,8 +306,11 @@ test('prune deletes replaced object files and stale incremental folders, in both
     age(join(incremental, 'lumen-stale'), INCREMENTAL_MAX_AGE_MS + MINUTE);
     put(join(incremental, 'lumen-fresh', 's-2', 'dep-graph.bin'), 0);
     age(join(incremental, 'lumen-fresh'), INCREMENTAL_MAX_AGE_MS - MINUTE);
+    // Age decides for a plain file there too, not what kind of entry it is.
+    put(join(incremental, 'a-fresh-file'), INCREMENTAL_MAX_AGE_MS - MINUTE);
     expected.push(join(incremental, 'lumen-stale'));
     kept.push(join(incremental, 'lumen-fresh', 's-2', 'dep-graph.bin'));
+    kept.push(join(incremental, 'a-fresh-file'));
   }
   // A build folder two levels below a target triple is not a profile: it is not walked.
   const deep = join(places.root, 'target', 'a', 'b', 'debug', 'deps');
@@ -280,6 +338,54 @@ test('prune deletes replaced object files and stale incremental folders, in both
   assert.deepEqual(skipped, []);
   for (const path of expected) assert.ok(!existsSync(path), `still there: ${path}`);
   for (const path of kept) assert.ok(existsSync(path), `gone: ${path}`);
+});
+
+test('a build folder written in the last two minutes is left alone', (t) => {
+  const places = sandbox(t);
+  const profile = join(places.root, 'target', 'debug');
+  const deps = join(profile, 'deps');
+  const old = generation(deps, BUILD, 'old', 3 * HOUR).map((name) => join(deps, name));
+  generation(deps, BUILD, 'new', 5 * MINUTE);
+  const incremental = join(profile, 'incremental', 'lumen-stale');
+  put(join(incremental, 'dep-graph.bin'), 0);
+  age(incremental, 900 * HOUR);
+
+  // A build adds files to `deps` while it runs, which moves the folder's own time. One
+  // millisecond inside the two minutes: nothing in this profile is touched.
+  age(deps, BUILD_QUIET_MS - 1);
+  assert.deepEqual(prune({ root: places.root, now: NOW }), {
+    removed: [],
+    failed: [],
+    skipped: [],
+    busy: [profile],
+  });
+  for (const path of [...old, incremental]) assert.ok(existsSync(path));
+  // A folder dated ahead of the clock is as recent as can be.
+  age(deps, -HOUR);
+  assert.deepEqual(prune({ root: places.root, now: NOW }).busy, [profile]);
+
+  // Two minutes to the millisecond: quiet.
+  age(deps, BUILD_QUIET_MS);
+  const quieted = prune({ root: places.root, now: NOW });
+  assert.deepEqual([...quieted.removed].sort(), [...old, incremental].sort());
+  assert.deepEqual(quieted.busy, []);
+});
+
+test('a dry run names what a prune would delete and deletes nothing', (t) => {
+  const places = sandbox(t);
+  const deps = join(places.root, 'target', 'debug', 'deps');
+  const old = generation(deps, BUILD, 'old', 3 * HOUR).map((name) => join(deps, name));
+  generation(deps, BUILD, 'new', 5 * MINUTE);
+  const left = join(places.tmp, 'lumen-ci-parity-finished0000');
+  put(join(left, 'leftover'), 0);
+  age(left, GATE_WORKTREE_MAX_AGE_MS + MINUTE);
+
+  const planned = prune({ ...places, now: NOW, dryRun: true });
+  assert.deepEqual([...planned.removed].sort(), [...old, left].sort());
+  for (const path of [...old, left]) assert.ok(existsSync(path));
+  // And it is exactly what the prune then deletes.
+  assert.deepEqual([...prune({ ...places, now: NOW }).removed].sort(), [...old, left].sort());
+  for (const path of [...old, left]) assert.ok(!existsSync(path));
 });
 
 test('of the gate folders in the temporary folder only old leftovers go', (t) => {
@@ -324,6 +430,61 @@ test('of the gate folders in the temporary folder only old leftovers go', (t) =>
   );
 });
 
+test(
+  'a gate folder is known by its whole prefix, and any kind of `.git` makes it a worktree',
+  { skip: AS_ROOT },
+  (t) => {
+    const places = sandbox(t);
+    const old = (path) => age(path, 900 * HOUR);
+    // Other tools' folders in the temporary folder, however like the gate's they are named.
+    const others = ['lumen-other-tool', 'lumen-ci-parit', 'xlumen-ci-parity-aaaaaaaaaaaa'].map(
+      (name) => join(places.tmp, name)
+    );
+    for (const path of others) {
+      put(join(path, 'file'), 0);
+      old(path);
+    }
+    const gate = (name) => join(places.tmp, `lumen-ci-parity-${name}`);
+    // A worktree's `.git` is a file; a clone's is a folder; a broken one may be a link to
+    // nowhere. All three are somebody's.
+    put(join(gate('gitfile00000'), '.git'), 0);
+    put(join(gate('gitfolder000'), '.git', 'HEAD'), 0);
+    mkdirSync(gate('gitlink00000'));
+    symlinkSync(join(places.dir, 'nowhere'), join(gate('gitlink00000'), '.git'));
+    // One that may not be looked into: whether it has a `.git` cannot be told, so it stays.
+    put(join(gate('closed000000'), '.git'), 0);
+    for (const name of ['gitfile00000', 'gitfolder000', 'gitlink00000', 'closed000000']) {
+      old(gate(name));
+    }
+    chmodSync(gate('closed000000'), 0o000);
+    let result;
+    let measured;
+    try {
+      result = prune({ root: places.root, tmp: places.tmp, now: NOW });
+      measured = measure({ ...places, now: NOW });
+    } finally {
+      chmodSync(gate('closed000000'), 0o755);
+    }
+
+    assert.deepEqual(result.removed, []);
+    assert.deepEqual(result.failed, []);
+    for (const path of others) assert.ok(existsSync(join(path, 'file')));
+    for (const name of ['gitfile00000', 'gitfolder000', 'gitlink00000', 'closed000000']) {
+      assert.ok(existsSync(gate(name)), name);
+    }
+    // The others are not counted either; the four are strays.
+    assert.deepEqual(
+      measured.rows
+        .map((row) => [row.path, row.stray])
+        .filter(([path]) => path.startsWith(places.tmp)),
+      ['closed000000', 'gitfile00000', 'gitfolder000', 'gitlink00000'].map((name) => [
+        gate(name),
+        'a worktree of the local CI gate left behind',
+      ])
+    );
+  }
+);
+
 test('an old leftover of the gate is named as what --prune removes, and is not a stray', (t) => {
   const places = sandbox(t);
   const left = join(places.tmp, 'lumen-ci-parity-finished0000');
@@ -335,6 +496,10 @@ test('an old leftover of the gate is named as what --prune removes, and is not a
     [[null, 'left by a finished run of the local CI gate: --prune removes it']]
   );
   assert.deepEqual(measured.strays, []);
+  // It goes even on a machine where nothing was ever built: the gate needs no build root.
+  rmSync(places.root, { recursive: true });
+  assert.deepEqual(prune({ ...places, now: NOW }).removed, [left]);
+  assert.ok(!existsSync(left));
 });
 
 test('prune does not follow a symbolic link, at any level', (t) => {
@@ -425,8 +590,6 @@ function whileReadOnly(folder, work) {
   }
 }
 
-const AS_ROOT = process.getuid?.() === 0;
-
 test(
   'a file that cannot be deleted is reported and the rest still goes',
   { skip: AS_ROOT },
@@ -445,7 +608,12 @@ test(
 test('prune on a machine with nothing built deletes nothing and does not fail', (t) => {
   const places = sandbox(t);
   rmSync(places.root, { recursive: true });
-  assert.deepEqual(prune({ ...places, now: NOW }), { removed: [], failed: [], skipped: [] });
+  assert.deepEqual(prune({ ...places, now: NOW }), {
+    removed: [],
+    failed: [],
+    skipped: [],
+    busy: [],
+  });
   assert.equal(measure({ ...places, now: NOW }).totalBytes, 0);
 });
 
@@ -477,6 +645,14 @@ test('a size is what a path holds on disk, counted once', (t) => {
   const fresh = new Set();
   assert.ok(sizeOf(join(places.dir, 'outer'), fresh) >= MIB);
   assert.equal(sizeOf(join(places.dir, 'outer', 'inner'), fresh), 0);
+
+  // The same folder under another spelling of its path is still the same folder. The
+  // temporary folder on macOS has two spellings, and git prints the other one.
+  symlinkSync(places.dir, join(places.dir, 'other-spelling'));
+  const spelled = new Set();
+  assert.ok(sizeOf(join(places.dir, 'outer'), spelled) >= MIB);
+  assert.equal(sizeOf(join(places.dir, 'other-spelling', 'outer'), spelled), 0);
+  assert.equal(sizeOf(join(places.dir, 'other-spelling', 'outer', 'inner'), spelled), 0);
 });
 
 test('a build folder is found wherever it sits in the top levels of a worktree', (t) => {
@@ -495,11 +671,14 @@ test('a build folder is found wherever it sits in the top levels of a worktree',
   mark(join(worktree, '.qa-fixtures', 'meeting-replay-target'), 'info');
   mark(join(worktree, 'target'), 'release');
   mark(join(worktree, 'a', 'b', 'c', 'deep-target'), 'info');
-  // Not found: five levels down; inside node_modules or .git; a build folder inside a
-  // build folder; a folder with only one of the two marks; a link to a build folder.
+  // Not found: five levels down; inside node_modules (at any level) or .git; a build
+  // folder inside a build folder; a folder with only one of the two marks, or with a
+  // folder where the mark file should be; a link to a build folder.
   mark(join(worktree, 'a', 'b', 'c', 'd', 'too-deep'), 'info');
   mark(join(worktree, 'node_modules', 'pkg', 'target'), 'info');
+  mark(join(worktree, 'apps', 'web', 'node_modules', 'target'), 'info');
   mark(join(worktree, '.git', 'target'), 'info');
+  put(join(worktree, 'docs', 'not-a-build', '.rustc_info.json', 'a-file-inside'), 0);
   mark(join(worktree, 'target', 'nested'), 'info');
   put(join(worktree, 'docs', 'CACHEDIR.TAG'), 0);
   put(join(worktree, 'tools', 'debug', 'x'), 0);
@@ -516,9 +695,7 @@ test('a build folder is found wherever it sits in the top levels of a worktree',
   assert.deepEqual(buildDirsIn(join(places.dir, 'linked-wt')), []);
 });
 
-test('the main checkout is not one of the worktrees searched', () => {
-  // What `git worktree list --porcelain` prints: the main checkout first, then the linked
-  // ones, a detached one and a bare-looking line included.
+test('the list git prints is read whole, the main checkout first', () => {
   const porcelain = [
     'worktree /repo/lumen',
     'HEAD 1111111111111111111111111111111111111111',
@@ -533,12 +710,67 @@ test('the main checkout is not one of the worktrees searched', () => {
     'detached',
     '',
   ].join('\n');
-  assert.deepEqual(linkedWorktrees(porcelain), [
+  assert.deepEqual(parseWorktrees(porcelain), [
+    '/repo/lumen',
     '/repo/lumen-worktrees/a fix',
     '/private/var/folders/x/T/lumen-ci-parity-333333333333',
   ]);
-  assert.deepEqual(linkedWorktrees('worktree /repo/lumen\nHEAD 1\n'), []);
-  assert.deepEqual(linkedWorktrees(''), []);
+  assert.deepEqual(parseWorktrees(''), []);
+});
+
+test('in the main checkout only its own configured build folder is left out', (t) => {
+  const places = sandbox(t);
+  const main = join(places.dir, 'main');
+  // The repository's cargo setting puts a person's build here: not agent work.
+  put(join(main, MAIN_CHECKOUT_BUILD_DIR, '.rustc_info.json'), 0, MIB);
+  // A script that builds somewhere else in the main checkout is as much a stray there as
+  // in any worktree.
+  put(join(main, '.qa-fixtures', 'meeting-replay-target', '.rustc_info.json'), 0, MIB);
+  const linked = join(places.dir, 'linked');
+  put(join(linked, MAIN_CHECKOUT_BUILD_DIR, '.rustc_info.json'), 0, MIB);
+
+  const measured = measure({ ...places, worktrees: [linked], mainCheckout: main, now: NOW });
+
+  assert.deepEqual(
+    measured.strays.map((row) => [row.path, row.stray]),
+    [
+      [join(linked, MAIN_CHECKOUT_BUILD_DIR), 'a build folder inside a worktree'],
+      [join(main, '.qa-fixtures', 'meeting-replay-target'), 'a build folder inside a worktree'],
+    ]
+  );
+  assert.ok(measured.totalBytes >= 2 * MIB && measured.totalBytes < 3 * MIB);
+  // Named as an ordinary worktree, the same folder is searched whole.
+  const asWorktree = measure({ ...places, worktrees: [main], now: NOW });
+  assert.equal(asWorktree.strays.length, 2);
+});
+
+test('what cannot be measured is said, and is not a clean result', { skip: AS_ROOT }, (t) => {
+  const places = sandbox(t);
+  // Git could not list the worktrees.
+  const blind = measure({ ...places, worktrees: null, now: NOW });
+  assert.deepEqual(blind.unmeasured, [
+    {
+      path: null,
+      reason: 'git could not list the worktrees: build folders inside them are not counted',
+    },
+  ]);
+  assert.equal(exitCode(blind, 40), 3);
+  assert.equal(exitCode(measure({ ...places, now: NOW }), 40), 0);
+
+  // A folder that may not be read holds an unknown amount.
+  const closed = join(places.audio, 'closed');
+  put(join(closed, 'big'), 0, MIB);
+  chmodSync(closed, 0o000);
+  let measured;
+  try {
+    measured = measure({ ...places, now: NOW });
+  } finally {
+    chmodSync(closed, 0o755);
+  }
+  assert.deepEqual(measured.unmeasured, [
+    { path: closed, reason: 'could not be read: what it holds is not counted' },
+  ]);
+  assert.equal(exitCode(measured, 40), 3);
 });
 
 test('the total counts every watched place once, and says which are strays', (t) => {
@@ -617,7 +849,7 @@ test('a watched place that is a link is a stray, and is not measured through', (
       [places.audio, why],
     ]
   );
-  assert.ok(measured.totalBytes < 8192, `${measured.totalBytes}`);
+  assert.ok(measured.totalBytes < 64 * 1024, `${measured.totalBytes}`);
   assert.equal(exitCode(measured, 40), 3);
 
   // The build root itself as a link.
@@ -626,7 +858,7 @@ test('a watched place that is a link is a stray, and is not measured through', (
   symlinkSync(join(places.dir, 'real-root'), places.root);
   const linked = measure({ ...places, now: NOW });
   assert.deepEqual([linked.rows[0].path, linked.rows[0].stray], [places.root, why]);
-  assert.ok(linked.totalBytes < 8192, `${linked.totalBytes}`);
+  assert.ok(linked.totalBytes < 64 * 1024, `${linked.totalBytes}`);
 });
 
 test('over the cap is 2, a failed delete 1, a stray 3, in that order', () => {
@@ -647,15 +879,29 @@ function run(places, args = [], { env = {}, cwd = places.dir, script = SCRIPT } 
     encoding: 'utf8',
     cwd,
     maxBuffer: 64 * MIB,
-    env: {
-      PATH: process.env.PATH,
-      HOME: places.dir,
-      XDG_CACHE_HOME: places.cache,
-      LUMEN_AGENT_TMPDIR: places.tmp,
-      LUMEN_AGENT_WORKTREES: '',
-      ...env,
-    },
+    // A value of `undefined` takes the setting out of the environment.
+    env: Object.fromEntries(
+      Object.entries({
+        PATH: process.env.PATH,
+        HOME: places.dir,
+        XDG_CACHE_HOME: places.cache,
+        LUMEN_AGENT_TMPDIR: places.tmp,
+        LUMEN_AGENT_WORKTREES: '',
+        ...env,
+      }).filter(([, value]) => value !== undefined)
+    ),
   });
+}
+
+/** A `git` that prints `listing` for any command, or fails when `listing` is null. */
+function fakeGit(places, listing) {
+  const bin = join(places.dir, 'bin');
+  mkdirSync(bin, { recursive: true });
+  const script =
+    listing === null ? '#!/bin/sh\nexit 128\n' : `#!/bin/sh\ncat '${join(bin, 'listing')}'\n`;
+  writeFileSync(join(bin, 'git'), script, { mode: 0o755 });
+  if (listing !== null) writeFileSync(join(bin, 'listing'), listing);
+  return { PATH: `${bin}:/bin:/usr/bin`, LUMEN_AGENT_WORKTREES: undefined };
 }
 
 test('the command reports each place, the total, the cap and the free space', (t) => {
@@ -723,6 +969,7 @@ test('the command prunes only when asked, and says what came back', (t) => {
   const reused = join(deps, `${BUILD}.unit9zz.old.rcgu.o`);
   put(reused, HOUR, MIB, real);
   linkSync(reused, join(deps, `${BUILD}.unit9zz.new.rcgu.o`));
+  quiet(deps, real);
 
   assert.equal(run(places).status, 0);
   for (const path of [...old, ...fresh, reused]) assert.ok(existsSync(path));
@@ -810,6 +1057,8 @@ test('bad usage is refused before anything is touched', (t) => {
     [['--prune', '--cap-gb', ' 40 '], {}],
     [['--prune', '--cap-gb'], {}],
     [['--prune', '--also'], {}],
+    [['--prune', '--also', ''], {}],
+    [['--prune', '--dry-run'], {}],
     [['--also', '--prune'], {}],
     // A value never starts with two dashes, even when a folder of that name exists.
     [['--prune', '--also', '--json'], {}],
@@ -864,4 +1113,141 @@ test('the command works when it is reached through a link', (t) => {
   const result = run(places, [], { script: link });
   assert.equal(result.status, 0, result.stdout + result.stderr);
   assert.match(result.stdout, /total, cap 40 GB/);
+});
+
+test("the command asks git for the worktrees, and leaves out only the main checkout's own build folder", (t) => {
+  const places = sandbox(t);
+  const main = join(places.dir, 'main');
+  const linked = join(places.dir, 'linked');
+  put(join(main, MAIN_CHECKOUT_BUILD_DIR, '.rustc_info.json'), 0, MIB);
+  put(join(main, '.qa-fixtures', 'a-target', '.rustc_info.json'), 0, MIB);
+  put(join(linked, MAIN_CHECKOUT_BUILD_DIR, '.rustc_info.json'), 0, MIB);
+  const listing = `worktree ${main}\nHEAD 1\nbranch refs/heads/main\n\nworktree ${linked}\nHEAD 2\ndetached\n`;
+
+  const result = run(places, ['--json'], { env: fakeGit(places, listing) });
+
+  assert.equal(result.status, 3, result.stdout + result.stderr);
+  const report = JSON.parse(result.stdout);
+  assert.deepEqual(
+    report.strays.map((row) => row.path),
+    [join(linked, MAIN_CHECKOUT_BUILD_DIR), join(main, '.qa-fixtures', 'a-target')]
+  );
+  assert.deepEqual(report.unmeasured, []);
+});
+
+test('when git cannot list the worktrees the command says so and does not exit 0', (t) => {
+  const places = sandbox(t);
+  put(join(places.root, 'target', 'debug', 'deps', 'a'), 0, MIB);
+  const result = run(places, [], { env: fakeGit(places, null) });
+  assert.equal(result.status, 3, result.stdout + result.stderr);
+  assert.match(
+    result.stdout,
+    /NOT MEASURED git could not list the worktrees: build folders inside them are not counted/
+  );
+  // An empty answer is no answer either: a repository always has its main checkout.
+  const empty = run(places, [], { env: fakeGit(places, '') });
+  assert.equal(empty.status, 3);
+  assert.match(empty.stdout, /NOT MEASURED git could not list the worktrees/);
+});
+
+test('the command counts and prunes each place it is pointed at', (t) => {
+  const places = sandbox(t);
+  const real = Date.now();
+  // A build root given by name, not the default one.
+  const root = join(places.dir, 'another-root');
+  const deps = join(root, 'target', 'debug', 'deps');
+  const old = generation(deps, BUILD, 'old', HOUR, MIB, real).map((name) => join(deps, name));
+  generation(deps, BUILD, 'new', 5 * MINUTE, MIB, real);
+  // The default build root holds the same and must not be touched or counted.
+  const defaults = join(places.root, 'target', 'debug', 'deps');
+  const untouched = generation(defaults, BUILD, 'old', HOUR, MIB, real).map((n) =>
+    join(defaults, n)
+  );
+  generation(defaults, BUILD, 'new', 5 * MINUTE, MIB, real);
+  // The temporary folder: a leftover to delete, a young gate folder to count.
+  const left = join(places.tmp, 'lumen-ci-parity-finished0000');
+  put(join(left, 'leftover'), 0, MIB, real);
+  age(left, GATE_WORKTREE_MAX_AGE_MS + MINUTE, real);
+  const young = join(places.tmp, 'lumen-ci-parity-inprogress00');
+  put(join(young, 'file'), 0, MIB, real);
+  // The audio cache and a scratch folder.
+  put(join(places.audio, 'meeting.wav'), 0, MIB, real);
+  const scratch = join(places.dir, 'scratch');
+  put(join(scratch, 'notes'), 0, MIB, real);
+  const env = { LUMEN_AGENT_BUILD_ROOT: root };
+
+  const before = JSON.parse(run(places, ['--json', '--also', scratch], { env }).stdout);
+  assert.deepEqual(
+    before.rows.map((row) => row.path),
+    [join(root, 'target'), places.audio, left, young, scratch]
+  );
+  // Four megabytes of object files, and one each of leftover, young folder, audio, scratch.
+  assert.ok(before.totalBytes >= 8 * MIB && before.totalBytes < 9 * MIB, `${before.totalBytes}`);
+  const without = JSON.parse(run(places, ['--json'], { env }).stdout);
+  assert.ok(without.totalBytes >= 7 * MIB && without.totalBytes < 8 * MIB, `${without.totalBytes}`);
+
+  const pruned = run(places, ['--prune', '--json', '--also', scratch], { env });
+  assert.equal(pruned.status, 0, pruned.stdout + pruned.stderr);
+  const after = JSON.parse(pruned.stdout);
+  assert.deepEqual([...after.removed].sort(), [...old, left].sort());
+  assert.ok(after.freedBytes >= 3 * MIB && after.freedBytes < 4 * MIB, `${after.freedBytes}`);
+  for (const path of [...old, left]) assert.ok(!existsSync(path));
+  for (const path of [...untouched, join(young, 'file'), join(scratch, 'notes')]) {
+    assert.ok(existsSync(path), path);
+  }
+});
+
+test('the command leaves a build folder written just now alone and says so', (t) => {
+  const places = sandbox(t);
+  const deps = join(places.root, 'target', 'debug', 'deps');
+  const real = Date.now();
+  const old = generation(deps, BUILD, 'old', HOUR, 16, real).map((name) => join(deps, name));
+  generation(deps, BUILD, 'new', 5 * MINUTE, 16, real);
+  // Something has just written into the folder: a build may be running.
+  put(join(deps, 'a-new-file'), 0, 16, real);
+
+  const result = run(places, ['--prune']);
+
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  for (const path of old) assert.ok(existsSync(path));
+  assert.match(result.stdout, /LEFT ALONE, written in the last two minutes: .*target\/debug$/m);
+  assert.match(result.stdout, /A build may be running there\./);
+  assert.doesNotMatch(result.stdout, /pruned/);
+});
+
+test("the command's dry run lists and deletes nothing", (t) => {
+  const places = sandbox(t);
+  const deps = join(places.root, 'target', 'debug', 'deps');
+  const real = Date.now();
+  const old = generation(deps, BUILD, 'old', HOUR, 16, real).map((name) => join(deps, name));
+  generation(deps, BUILD, 'new', 5 * MINUTE, 16, real);
+
+  const text = run(places, ['--dry-run']);
+  assert.equal(text.status, 0, text.stdout + text.stderr);
+  assert.match(text.stdout, /--prune would delete 2 items:/);
+  assert.match(text.stdout, /unit0aa\.old\.rcgu\.o$/m);
+  assert.doesNotMatch(text.stdout, /pruned/);
+  const json = JSON.parse(run(places, ['--dry-run', '--json']).stdout);
+  assert.equal(json.dryRun, true);
+  assert.equal(json.freedBytes, 0);
+  assert.deepEqual([...json.removed].sort(), [...old].sort());
+  for (const path of old) assert.ok(existsSync(path));
+  // With nothing to delete it says that, in words.
+  rmSync(join(places.root, 'target'), { recursive: true });
+  assert.match(run(places, ['--dry-run']).stdout, /--prune would delete nothing$/m);
+});
+
+test('the command says what it could not read', { skip: AS_ROOT }, (t) => {
+  const places = sandbox(t);
+  const closed = join(places.audio, 'closed');
+  put(join(closed, 'big'), 0, MIB);
+  chmodSync(closed, 0o000);
+  let result;
+  try {
+    result = run(places);
+  } finally {
+    chmodSync(closed, 0o755);
+  }
+  assert.equal(result.status, 3, result.stdout + result.stderr);
+  assert.match(result.stdout, /NOT MEASURED .*lumen\/closed could not be read/);
 });

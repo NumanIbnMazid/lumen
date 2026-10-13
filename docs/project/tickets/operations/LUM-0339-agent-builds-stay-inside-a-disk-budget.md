@@ -29,8 +29,10 @@ Nothing in the product is affected.
   worth its space: every use can share one, one after another.
 - A build folder grows without limit when it is reused. Each rebuild of the app's own crate
   writes a full new set of object files (256 files, about 450 MB) beside the old one, under
-  the same build name, and nothing reads the old set again. Measured on 2026-10-13: nine sets,
-  4 GB, after nine rebuilds in half an hour. One reused folder had reached 56 GB.
+  the same build name. The new binary reads only its own set; an old set is read again only
+  for file and line numbers in the backtraces of a binary that was copied out before the
+  rebuild. Measured on 2026-10-13: nine sets, 4 GB, after nine rebuilds in half an hour. One
+  reused folder had reached 56 GB.
 - The local CI gate (`pnpm ci:parity`) builds inside its temporary worktree unless
   `CARGO_TARGET_DIR` is set, so every run starts from nothing and an interrupted run leaves its
   worktree in the system temporary folder.
@@ -60,10 +62,10 @@ Nothing in the product is affected.
 ## Acceptance criteria
 
 1. `pnpm agents:disk` prints the size of each watched place, the total against the cap and
-   the free space, and exits non-zero when the total is over the cap or when it finds a stray:
-   a folder in the build root that the rule does not name, a build folder inside a linked
-   worktree, a worktree of the local CI gate left behind, or a watched place that is a
-   symbolic link.
+   the free space, and exits non-zero when the total is over the cap, when it finds a stray
+   (a folder in the build root that the rule does not name, a build folder inside a worktree,
+   a worktree of the local CI gate left behind, a watched place that is a symbolic link), or
+   when a part could not be measured.
 2. `pnpm agents:disk --prune` deletes the object files a later rebuild replaced, builds of the
    app's own crate nothing has written for a week, incremental folders not written for a day
    and what a finished run of the local CI gate left in the temporary folder, and deletes
@@ -123,8 +125,9 @@ and after a full run of the local CI gate; `pnpm ci:parity`.
   - The tests: the reviewer listed ten wrong forms of the tool that still passed all twelve
     tests. There are 23 tests now, and 30 small changes that each undo one rule, including
     those ten, each make at least one test fail.
-  - Not taken: taking cargo's lock while pruning. The tool is run between builds, and a file
-    deleted under a running build is rebuilt.
+  - Not taken then: taking cargo's lock while pruning. My reason, "a file deleted under a
+    running build is rebuilt", was wrong; the third review showed a prune beside a build makes
+    the build fail at its link step. See the third review below.
 - 2026-10-13: second review, by another fresh reviewer: request changes, nothing blocking.
   It confirmed the two blocking findings of the first round fixed and found six things, each
   with a concrete input:
@@ -154,6 +157,30 @@ and after a full run of the local CI gate; `pnpm ci:parity`.
   - Known and left: `scripts/build-meeting-evidence-capture.sh` sets its own build folder
     inside the checkout, whatever the caller passes. The tool reports that folder as a
     stray; changing the script is not part of this ticket.
+- 2026-10-13: third review, by another fresh reviewer: request changes, nothing blocking. It
+  found no input that makes `--prune` delete anything outside the list in the tool's header,
+  and judged the two mechanisms replaced after the second review sound (gate folders told
+  apart by their `.git`; the search of worktrees: 26 real worktrees in 0.28 s). Five things:
+  - A prune beside a running build breaks that build: for a few milliseconds the build's new
+    set of object files holds only reused files with old times, the tool took them for a
+    replaced set, and the link step failed. The tool now leaves alone any build folder whose
+    `deps` was written in the last two minutes, by a build or by itself, and says so. That
+    narrows the risk and does not remove it, and the rule text says never to prune while a
+    build runs in the folder.
+  - One folder reached by two spellings of its path was counted twice, which is the normal
+    case for the temporary folder on macOS. Folders are now told apart by what they are on
+    disk, not by how their path is written.
+  - When git could not list the worktrees, their build folders dropped out of the total with
+    no word. The tool now says so and does not exit 0. An empty answer counts as no answer.
+  - Fifteen of the reviewer's own undo changes passed the tests. There are 45 tests now, and
+    90 undo changes, the reviewer's among them, each failing at least one.
+  - The whole main checkout was left out where the reason given covers one folder. Now only
+    its own configured build folder is; any other build folder there is reported.
+  - Smaller: a folder that cannot be read is named as not measured; `--also ""` is refused; a
+    `.git` that cannot be looked at counts as there; an object file named any other way than
+    the two known shapes is never taken for a replaced one; a file dated in the future no
+    longer pins its set; a very large old build no longer crashes the tool, and a crash has
+    its own exit status; `--dry-run` lists what `--prune` would delete.
 - Since 2026-10-13 the run that caused this keeps to the rule by hand with a first form of the
   tool (one `target` folder, pruned after each heavy step). Three full runs of the local CI
   gate and one of the speaker harness left 6.2 GB in the build folder and 7.9 GB in all. That
