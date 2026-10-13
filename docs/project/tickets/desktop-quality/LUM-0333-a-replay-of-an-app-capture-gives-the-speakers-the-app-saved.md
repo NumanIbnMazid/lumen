@@ -384,3 +384,10 @@ After these: the capture tests pass (12), the swap test passes on the two-hour c
 both repeats at 0 seconds, `cargo fmt --check` clean, both clippy forms exit 0 with no warning
 in a changed file, and `cargo nextest run --bin lumen`: "2297 tests run: 2297 passed, 78
 skipped".
+
+2026-10-13: Authorized. Asked about the open pull requests (#537 and #542 by number, this one
+described as able to merge only after #537), the owner answered in writing: "Merge everything
+to main." #537 merged as commit 2c587ee6 and #542 as commit 987f4905. This branch was replayed
+onto `main` as it is after both (its own change is the same, checked line for line outside
+the status board) and the local run of the CI gates and the speaker harness is repeated at the
+new head before the merge, because the evidence has to be for the commit that merges.
