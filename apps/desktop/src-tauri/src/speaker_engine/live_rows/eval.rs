@@ -554,9 +554,9 @@ pub(super) struct Replay {
     /// that no pass decided: `flips` counts a line only when a pass decides it.
     pub folds: usize,
     pub fold_moves: usize,
-    /// Live passes that parted a group of two speakers heard apart, and the units those put
-    /// in a new group (LUM-0330).
-    pub parted: (usize, usize),
+    /// Live passes in which an earlier line said nothing because it would have decided
+    /// between two speakers heard apart, and how many such lines in all (LUM-0330).
+    pub left_to_window: (usize, usize),
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -773,7 +773,7 @@ pub(super) fn replay(
         live_passes,
         folds,
         fold_moves,
-        parted: a.parted,
+        left_to_window: a.left_to_window,
     }
 }
 
@@ -1172,7 +1172,7 @@ fn a_group_shows_only_once_it_holds_the_floor_and_stays_shown() {
         live_passes: Vec::new(),
         folds: 0,
         fold_moves: 0,
-        parted: (0, 0),
+        left_to_window: (0, 0),
     };
     apply_show_floor(&mut replay, &rows, ShowFloor::Fixed(5_000));
     let pass = |i: usize, row: usize| replay.snapshots[i].1[&row].clone();
@@ -1247,7 +1247,7 @@ fn floor_meeting(quiet: &[&str]) -> (Vec<ReplayRow>, Replay, ShowFloor) {
         live_passes: Vec::new(),
         folds: 0,
         fold_moves: 0,
-        parted: (0, 0),
+        left_to_window: (0, 0),
     };
     let floor = ShowFloor::Growing {
         pct: 25.0,
@@ -1468,7 +1468,7 @@ fn score_counts_returns_and_wrong_first_names() {
         live_passes: Vec::new(),
         folds: 0,
         fold_moves: 0,
-        parted: (0, 0),
+        left_to_window: (0, 0),
     };
     let s = score(&rows, &truth, &replay, &[]);
     assert_eq!(s.returns, 1);
@@ -1803,8 +1803,8 @@ fn live_row_attribution_replay() {
         result.folds, result.fold_moves
     );
     println!(
-        "LRA {label} parted: {} live passes parted a group, putting {} units in a new group",
-        result.parted.0, result.parted.1
+        "LRA {label} left to the window: {} live passes with an earlier line that said nothing, {} such lines in all",
+        result.left_to_window.0, result.left_to_window.1
     );
     println!(
         "LRA-JSON {}",
