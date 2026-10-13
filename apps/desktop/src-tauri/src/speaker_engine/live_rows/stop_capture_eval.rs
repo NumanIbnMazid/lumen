@@ -13,6 +13,13 @@
 //! each line showed before Stop. A line the pass cannot place keeps it, and which group takes a
 //! speaker's name goes by the line time each group holds of each shown speaker.
 //!
+//! The app and the file do not keep one clock in a driven run. The app is already streaming
+//! while it loads the file, so its lines sit later than their audio (by 4 to 6 s for a long
+//! file), and it loses a few seconds whenever the vendor ends a session and it has to wait to
+//! reconnect. Read at the app's times, the file gives the voices of whoever spoke seconds
+//! later, and the reference is scored against the wrong lines. So the clock is an input here
+//! (`LUMEN_LRA_CLOCK`), and the scan finds it from the voices alone.
+//!
 //! The units themselves are not swapped here: a replay of saved lines cuts its own, and only a
 //! whole replay can show what that changes (`LUMEN_LRA_CAPTURE` with the app's capture cuts
 //! the app's units and fails if it does not).
@@ -21,10 +28,17 @@
 //! LUMEN_LRA_ENGINE_CAPTURE=… the file the app wrote (speaker-engine-at-stop.json)
 //! LUMEN_LRA_WAV=…            the audio that played as the microphone, 16 kHz mono
 //! LUMEN_LRA_TRUTH=…          [{start,end,speaker}] reference segments (seconds)
-//! LUMEN_LRA_OFFSET_MS=…      where the file holds the audio of the tap's time t: t + offset
-//!                            (default 0)
-//! LUMEN_LRA_OFFSET_SCAN=1    print how alike the app's voices and the file's are at offsets
-//!                            around that one, to find the offset
+//! LUMEN_LRA_CLOCK=…          how far the app's clock ran ahead of the audio file: `<lead_ms>`,
+//!                            or `<from_ms>:<lead_ms>,…` when it changed during the run
+//!                            (default: one clock). The capture is moved onto the file's
+//!                            clock before anything else
+//! LUMEN_LRA_CLOCK_SCAN=1     print, for every ten minutes of the meeting, the lead at which
+//!                            the app's voices and the file's are most alike, to find the
+//!                            clock or to check the one given
+//! LUMEN_LRA_REPLAY_CAPTURE=… optional: what a whole replay of this capture held at Stop (its
+//!                            `LUMEN_LRA_ENGINE_CAPTURE_OUT`, run with the same clock). Adds
+//!                            an arm that also gives the pass the replay's live history, and
+//!                            says how far that ends like the replay itself
 //! LUMEN_LRA_LABEL=…          free-text label printed with every line
 //! ```
 
@@ -49,13 +63,13 @@ const STOP_FLOOR: ShowFloor = ShowFloor::Growing {
 };
 
 /// The capture's lines in its own order, for scoring.
-fn lines(capture: &StopCapture, offset_ms: i64) -> Vec<ReplayRow> {
+fn lines(capture: &StopCapture) -> Vec<ReplayRow> {
     capture
         .rows
         .iter()
         .map(|row| ReplayRow {
-            start_ms: row.start_ms + offset_ms,
-            end_ms: row.end_ms + offset_ms,
+            start_ms: row.start_ms,
+            end_ms: row.end_ms,
             arrival_ms: row.committed_ms,
             turn: None,
         })
@@ -98,7 +112,7 @@ fn finish(
 /// Every line of a speaker the pass folded into another shows the other, as the app's
 /// transcript does once the pass is on it. A line the pass could not place keeps the speaker
 /// it showed, so without this it would still show the one that is gone.
-fn fold(shown: &mut [Option<String>], absorbed: &[(String, String)]) {
+pub(super) fn fold(shown: &mut [Option<String>], absorbed: &[(String, String)]) {
     for (from, into) in absorbed {
         for id in shown.iter_mut().flatten() {
             if id == from {
@@ -160,17 +174,12 @@ fn voices_from_file(
     capture: &StopCapture,
     embedder: &SpeakerEmbedder,
     opts: Opts,
-    offset_ms: i64,
 ) -> Vec<Option<RowObservation>> {
     capture
         .units
         .iter()
         .map(|unit| {
-            let samples = row_attribution::row_samples(
-                pcm,
-                unit.start_ms + offset_ms,
-                unit.end_ms + offset_ms,
-            );
+            let samples = row_attribution::row_samples(pcm, unit.start_ms, unit.end_ms);
             row_attribution::observe_row_samples(samples, embedder, opts)
                 .filter(|heard| crate::speaker_engine::is_usable_embedding(&heard.embedding))
         })
@@ -183,16 +192,12 @@ fn evidence_from_file(
     pcm: &[f32],
     a: &LiveRowAttributor,
     segmenter: &PyannoteSegmenter,
-    offset_ms: i64,
 ) -> LocalEvidence {
-    let shift = offset_ms * SAMPLE_RATE as i64 / 1000;
-    let moved = |sample: usize| usize::try_from(sample as i64 + shift).ok();
     let stream_end_ms = i64::try_from(pcm.len() * 1000 / SAMPLE_RATE).unwrap_or(i64::MAX);
-    let heard = super::runtime::heard_samples(a.units(), stream_end_ms - offset_ms);
+    let heard = super::runtime::heard_samples(a.units(), stream_end_ms);
     let mut windows = super::runtime::WindowCache::default();
     super::runtime::read_local_evidence(a.units(), heard, true, &mut windows, |start, end| {
-        pcm.get(moved(start)?..moved(end)?)
-            .map(|pcm| segmenter.read_context(pcm))
+        pcm.get(start..end).map(|pcm| segmenter.read_context(pcm))
     })
 }
 
@@ -282,9 +287,12 @@ fn pairs(found: &[(usize, usize)]) -> BTreeSet<(usize, usize)> {
 #[ignore = "needs the installed speaker models, an engine capture and its audio; see module docs"]
 fn the_pass_at_stop_from_an_engine_capture() {
     let label = env("LUMEN_LRA_LABEL").unwrap_or_default();
-    let capture = StopCapture::read(Path::new(
+    let clock = super::eval::file_clock();
+    // As the app wrote it, for the clock scan; everything else reads it on the file's clock.
+    let as_written = StopCapture::read(Path::new(
         &env("LUMEN_LRA_ENGINE_CAPTURE").expect("LUMEN_LRA_ENGINE_CAPTURE"),
     ));
+    let capture = as_written.clone().onto(&clock);
     let pcm = crate::speaker_engine::der_eval::load_16k(Path::new(
         &env("LUMEN_LRA_WAV").expect("LUMEN_LRA_WAV"),
     ))
@@ -293,7 +301,6 @@ fn the_pass_at_stop_from_an_engine_capture() {
         &std::fs::read(env("LUMEN_LRA_TRUTH").expect("LUMEN_LRA_TRUTH")).expect("truth"),
     )
     .expect("truth segments");
-    let offset_ms: i64 = env("LUMEN_LRA_OFFSET_MS").map_or(0, |v| v.parse().expect("offset"));
     let embedder =
         SpeakerEmbedder::load(&embedder::embedding_model_path().expect("embedding model"))
             .expect("load embedder");
@@ -327,7 +334,7 @@ fn the_pass_at_stop_from_an_engine_capture() {
     for id in capture.named_by_reader.keys() {
         named.entry(id.clone()).or_default();
     }
-    let scoring_lines = lines(&capture, offset_ms);
+    let scoring_lines = lines(&capture);
     let mut app: Vec<Option<String>> = capture
         .rows
         .iter()
@@ -344,14 +351,111 @@ fn the_pass_at_stop_from_an_engine_capture() {
         ms as f64 / 1000.0
     };
     println!(
-        "ECR {label} capture: {} units, {} lines ({:.0} s of lines), stream end {} ms, live window {} units, the app's pass took {} ms, offset {offset_ms} ms",
+        "ECR {label} capture: {} units, {} lines ({:.0} s of lines), stream end {} ms, live window {} units, the app's pass took {} ms, clock {}",
         capture.units.len(),
         capture.rows.len(),
         line_s(&|_| true),
         capture.stream_end_ms,
         capture.live_window_units,
-        capture.result.pass_ms
+        capture.result.pass_ms,
+        env("LUMEN_LRA_CLOCK").unwrap_or_else(|| "as the app's".into())
     );
+
+    // While the meeting ran: speakers on lines about every ten minutes, and how many of them
+    // the reader saw, counting a speaker from the moment its lines first held the floor as it
+    // stood then (the roster keeps a number once given). Then the window and the pass time.
+    if !capture.live.is_empty() {
+        let mut promoted: BTreeSet<&str> = BTreeSet::new();
+        let mut marks: Vec<String> = Vec::new();
+        let mut next_mark = 0i64;
+        for sample in &capture.live {
+            let lines: i64 = sample.shown.iter().map(|(_, ms)| ms).sum::<i64>() + sample.nobody_ms;
+            let floor = (lines * row_attribution::SPEAKER_FLOOR_SHARE_PERCENT / 100).clamp(
+                row_attribution::SPEAKER_FLOOR_MIN_MS,
+                row_attribution::SPEAKER_FLOOR_MAX_MS,
+            );
+            for (id, ms) in &sample.shown {
+                if *ms >= floor {
+                    promoted.insert(id.as_str());
+                }
+            }
+            if sample.at_ms >= next_mark {
+                let seen = sample
+                    .shown
+                    .iter()
+                    .filter(|(id, _)| promoted.contains(id.as_str()))
+                    .count();
+                marks.push(format!(
+                    "{}min:{}/{} w{} {}ms",
+                    sample.at_ms / 60_000,
+                    seen,
+                    sample.shown.len(),
+                    sample.window_units,
+                    sample.pass_ms
+                ));
+                next_mark = sample.at_ms + 600_000;
+            }
+        }
+        let mut pass_ms: Vec<u64> = capture.live.iter().map(|sample| sample.pass_ms).collect();
+        pass_ms.sort_unstable();
+        let windows: Vec<usize> = capture
+            .live
+            .iter()
+            .map(|sample| sample.window_units)
+            .collect();
+        println!(
+            "ECR {label} while recording ({} samples; minute:seen/on lines, window, pass): {}",
+            capture.live.len(),
+            marks.join(" | ")
+        );
+        println!(
+            "ECR {label} live window: smallest {} units, at the end {}; a sampled pass took {} ms in the middle and {} ms at most",
+            windows.iter().min().copied().unwrap_or(0),
+            windows.last().copied().unwrap_or(0),
+            pass_ms[pass_ms.len() / 2],
+            pass_ms.last().copied().unwrap_or(0)
+        );
+    }
+
+    // What the lines showed just before Stop, every speaker counted: the live view as the
+    // meeting ended.
+    {
+        let before: Vec<Option<String>> = capture
+            .rows
+            .iter()
+            .map(|row| row.shown_before.clone())
+            .collect();
+        let line_ms: Vec<i64> = scoring_lines
+            .iter()
+            .map(|line| (line.end_ms - line.start_ms).max(0))
+            .collect();
+        let (same, total) = agreement(&line_ms, &app, &before);
+        let speakers = before.iter().flatten().collect::<BTreeSet<_>>().len();
+        let replay = Replay {
+            snapshots: Vec::new(),
+            verdicts: Vec::new(),
+            names: Vec::new(),
+            arrival: scoring_lines.iter().map(|line| line.arrival_ms).collect(),
+            final_display: before,
+            final_names: std::collections::HashMap::new(),
+            flips: 0,
+            passes: 0,
+            refused: 0,
+            absorbed: Vec::new(),
+            units: Vec::new(),
+            quiet_speakers: Vec::new(),
+            final_covered_all: true,
+            final_pass: std::time::Duration::ZERO,
+        };
+        let s = score(&scoring_lines, &truth, &replay, &[]);
+        println!(
+            "ECR {label} just before Stop: {speakers} speakers on lines | right {:.1}% wrong {:.1}% nobody {:.1}% with every speaker counted | {:.1}% of line time under the speaker the pass at Stop then gave it",
+            s.final_correct_pct,
+            s.final_wrong_pct,
+            s.final_unnamed_pct,
+            100.0 * same as f64 / total.max(1) as f64
+        );
+    }
 
     // The app's own result, scored as every arm is.
     let mut arms = vec![judge(
@@ -424,8 +528,8 @@ fn the_pass_at_stop_from_an_engine_capture() {
     ));
 
     // What the bench would have heard for the same units.
-    let file_voices = voices_from_file(&pcm, &capture, &embedder, opts, offset_ms);
-    let file_evidence = evidence_from_file(&pcm, &capture.attributor(opts), &segmenter, offset_ms);
+    let file_voices = voices_from_file(&pcm, &capture, &embedder, opts);
+    let file_evidence = evidence_from_file(&pcm, &capture.attributor(opts), &segmenter);
 
     let app_has = |unit: usize| capture.units[unit].voice.is_some();
     let file_has = |unit: usize| file_voices[unit].is_some();
@@ -469,35 +573,64 @@ fn the_pass_at_stop_from_an_engine_capture() {
         alike.len(),
         shorter
     );
-    if env("LUMEN_LRA_OFFSET_SCAN").as_deref() == Some("1") {
-        let sample: Vec<usize> = (0..capture.units.len())
-            .filter(|&u| app_has(u) && capture.units[u].end_ms - capture.units[u].start_ms >= 2_000)
-            .collect();
-        let step = (sample.len() / 80).max(1);
-        let sample: Vec<usize> = sample.into_iter().step_by(step).collect();
-        for delta in (-8..=8).map(|i| i * 100) {
-            let mut sum = 0.0;
-            let mut n = 0usize;
-            for &u in &sample {
-                let unit = &capture.units[u];
+    if env("LUMEN_LRA_CLOCK_SCAN").as_deref() == Some("1") {
+        // Ten minutes at a time, on the app's clock: the lead at which the voices the app
+        // heard under its longer units are most like the file's, found coarse to fine.
+        const STRETCH_MS: i64 = 600_000;
+        const SAMPLED: usize = 24;
+        let alike = |units: &[usize], lead_ms: i64| -> f32 {
+            let (mut sum, mut heard) = (0.0, 0usize);
+            for &u in units {
+                let unit = &as_written.units[u];
                 let samples = row_attribution::row_samples(
                     &pcm,
-                    unit.start_ms + offset_ms + delta,
-                    unit.end_ms + offset_ms + delta,
+                    unit.start_ms - lead_ms,
+                    unit.end_ms - lead_ms,
                 );
                 if let (Some(app_voice), Some(file)) = (
                     &unit.voice,
                     row_attribution::observe_row_samples(samples, &embedder, opts),
                 ) {
                     sum += cosine(app_voice, &file.embedding);
-                    n += 1;
+                    heard += 1;
                 }
             }
-            println!(
-                "ECR {label} offset {} ms: mean cosine {:.4} over {n} units",
-                offset_ms + delta,
-                sum / n.max(1) as f32
-            );
+            sum / heard.max(1) as f32
+        };
+        let mut from_ms = 0;
+        while from_ms < as_written.stream_end_ms {
+            let stretch: Vec<usize> = (0..as_written.units.len())
+                .filter(|&u| {
+                    let unit = &as_written.units[u];
+                    unit.voice.is_some()
+                        && (from_ms..from_ms + STRETCH_MS).contains(&unit.start_ms)
+                        && unit.end_ms - unit.start_ms >= 2_000
+                })
+                .collect();
+            let sample: Vec<usize> = stretch
+                .iter()
+                .copied()
+                .step_by(stretch.len().div_ceil(SAMPLED).max(1))
+                .collect();
+            if !sample.is_empty() {
+                let best = |leads: &mut dyn Iterator<Item = i64>| -> (f32, i64) {
+                    leads
+                        .map(|lead| (alike(&sample, lead), lead))
+                        .max_by(|a, b| a.0.total_cmp(&b.0))
+                        .expect("leads to try")
+                };
+                let (_, coarse) = best(&mut (-12..=12).map(|k| k * 1_000));
+                let (_, nearer) = best(&mut (-4..=4).map(|k| coarse + k * 200));
+                let (cosine_there, lead) = best(&mut (-3..=3).map(|k| nearer + k * 50));
+                let given = clock.lead_at(from_ms);
+                println!(
+                    "ECR {label} clock from {:>3} min: the app's voices are most like the file's with the app {lead} ms ahead (mean cosine {cosine_there:.3} over {} units; {:.3} at the {given} ms given)",
+                    from_ms / 60_000,
+                    sample.len(),
+                    alike(&sample, given)
+                );
+            }
+            from_ms += STRETCH_MS;
         }
     }
     let (app_apart, file_apart) = (
@@ -562,6 +695,58 @@ fn the_pass_at_stop_from_an_engine_capture() {
         let (shown, quiet) = swapped(&*voices, evidence);
         arms.push(judge(
             arm,
+            &label,
+            &scoring_lines,
+            &truth,
+            &named,
+            &app,
+            shown,
+            quiet,
+        ));
+    }
+    // The one input a whole replay has that no arm above gives the pass: its own live history.
+    // With the file's voices, the file's speaker changes and what the replay's lines showed
+    // before Stop, the pass on the app's capture should end as the replay ended.
+    if let Some(path) = env("LUMEN_LRA_REPLAY_CAPTURE") {
+        let replay = StopCapture::read(Path::new(&path));
+        // A replay commits the app's lines in order of arrival (`engine_capture_rows`).
+        let mut order: Vec<usize> = (0..capture.rows.len()).collect();
+        order.sort_by_key(|&line| capture.rows[line].committed_ms);
+        assert_eq!(
+            replay.rows.len(),
+            order.len(),
+            "the replay's capture holds other lines"
+        );
+        let mut with_its_history = capture.clone();
+        let mut replay_ended: Vec<Option<String>> = vec![None; order.len()];
+        for (&line, theirs) in order.iter().zip(&replay.rows) {
+            let mine = &capture.rows[line];
+            assert_eq!(
+                (mine.start_ms, mine.end_ms),
+                (theirs.start_ms, theirs.end_ms),
+                "the replay's capture is not a replay of this capture on this clock"
+            );
+            with_its_history.rows[line].shown_before = theirs.shown_before.clone();
+            replay_ended[line] = theirs.shown_after.clone();
+        }
+        fold(&mut replay_ended, &replay.result.absorbed);
+        let mut a = with_its_history.attributor(opts);
+        for (unit, voice) in file_voices.iter().enumerate() {
+            a.units[unit].observation = voice.clone();
+        }
+        let (shown, quiet) = finish(&mut a, &with_its_history, &file_evidence);
+        let line_ms: Vec<i64> = scoring_lines
+            .iter()
+            .map(|line| (line.end_ms - line.start_ms).max(0))
+            .collect();
+        let (same, total) = agreement(&line_ms, &replay_ended, &shown);
+        println!(
+            "ECR {label} the replay's history: the pass with the file's voices, the file's speaker changes and what the replay's lines showed before Stop ends like the replay on {:.1}% of line time ({:.0} s differ)",
+            100.0 * same as f64 / total.max(1) as f64,
+            (total - same) as f64 / 1000.0
+        );
+        arms.push(judge(
+            "file-voices-speaker-changes-and-the-replays-history",
             &label,
             &scoring_lines,
             &truth,

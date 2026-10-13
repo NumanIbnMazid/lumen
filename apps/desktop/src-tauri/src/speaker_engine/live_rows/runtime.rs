@@ -39,6 +39,8 @@ const TAP_GRACE_MS: i64 = 50;
 const PASS_BUDGET: Duration = Duration::from_millis(120);
 /// The live window never shrinks below this many units.
 const MIN_WINDOW_UNITS: usize = 120;
+/// How often the development-only capture samples what the lines show (LUM-0333).
+const LIVE_SAMPLE_EVERY_MS: i64 = 60_000;
 /// A thread waiting for the speaker model to be fetched looks this often, and
 /// gives up (leaving the grid in charge) after the download's own timeout.
 const MODEL_POLL: Duration = Duration::from_millis(500);
@@ -211,6 +213,10 @@ pub(crate) struct Session {
     stop_capture_path: Option<std::path::PathBuf>,
     /// What the pass at Stop was given and reported, until the thread writes it.
     stop_capture: Option<(stop_capture::Before, PassOutcome, Duration)>,
+    /// What the lines showed about once a minute while the meeting ran, for the same capture.
+    live_samples: Vec<stop_capture::LiveSample>,
+    /// The audio-clock time the next sample is due.
+    next_live_sample_ms: i64,
 }
 
 impl Default for Session {
@@ -227,6 +233,8 @@ impl Default for Session {
             windows: WindowCache::default(),
             stop_capture_path: stop_capture::for_new_recording(),
             stop_capture: None,
+            live_samples: Vec::new(),
+            next_live_sample_ms: 0,
         }
     }
 }
@@ -319,7 +327,20 @@ impl Session {
             )
         };
         if !final_pass {
-            self.adapt_window(started.elapsed());
+            let took = started.elapsed();
+            if self.stop_capture_path.is_some()
+                && outcome.is_ok()
+                && now_ms >= self.next_live_sample_ms
+            {
+                self.live_samples.push(stop_capture::LiveSample::take(
+                    &self.attributor,
+                    now_ms,
+                    self.window_cap,
+                    took,
+                ));
+                self.next_live_sample_ms = now_ms + LIVE_SAMPLE_EVERY_MS;
+            }
+            self.adapt_window(took);
         }
         if let (Some(before), Ok(outcome)) = (before, &outcome) {
             self.stop_capture = Some((before, outcome.clone(), started.elapsed()));
@@ -336,7 +357,9 @@ impl Session {
         else {
             return;
         };
-        stop_capture::write(path, &before.capture(&self.attributor, &outcome, took));
+        let mut capture = before.capture(&self.attributor, &outcome, took);
+        capture.live = std::mem::take(&mut self.live_samples);
+        stop_capture::write(path, &capture);
     }
 
     /// Put a committed final into its unit: rows sharing a turn key share a
@@ -1243,6 +1266,45 @@ mod tests {
         )
         .unwrap();
         assert!(s.stop_capture.is_none());
+        // A live pass leaves a sample of what the lines show, at most one a minute.
+        assert_eq!(s.live_samples.len(), 1);
+        assert_eq!(s.live_samples[0].at_ms, 20_000);
+        assert_eq!(
+            s.live_samples[0].window_units,
+            crate::speaker_engine::live_rows::MAX_WINDOW_UNITS
+        );
+        let on_lines: i64 = s.live_samples[0].shown.iter().map(|(_, ms)| ms).sum();
+        assert_eq!(on_lines + s.live_samples[0].nobody_ms, 12_000);
+        for now in [21_000, 79_999] {
+            s.attribute(now, 20_000, false, no_library(), None, &|| false, minter())
+                .unwrap();
+        }
+        assert_eq!(s.live_samples.len(), 1);
+        s.attribute(
+            80_000,
+            20_000,
+            false,
+            no_library(),
+            None,
+            &|| false,
+            minter(),
+        )
+        .unwrap();
+        assert_eq!(s.live_samples.len(), 2);
+        // Without a place to write, nothing is sampled.
+        let mut off = look_alike_lines();
+        off.stop_capture_path = None;
+        off.attribute(
+            20_000,
+            20_000,
+            false,
+            no_library(),
+            None,
+            &|| false,
+            minter(),
+        )
+        .unwrap();
+        assert!(off.live_samples.is_empty());
     }
 
     #[test]
@@ -1279,6 +1341,12 @@ mod tests {
 
         let capture = stop_capture::StopCapture::read(&path);
         assert_eq!(capture.stream_end_ms, 20_000);
+        // The live passes before Stop ran within a minute, so they left one sample: the first
+        // pass, with all four lines counted, under a speaker or under nobody.
+        assert_eq!(capture.live.len(), 1);
+        assert_eq!(capture.live[0].at_ms, 20_000);
+        let on_lines: i64 = capture.live[0].shown.iter().map(|(_, ms)| ms).sum();
+        assert_eq!(on_lines + capture.live[0].nobody_ms, 12_000);
         assert_eq!(capture.units.len(), 4);
         assert!(capture.units.iter().all(|unit| unit.voice.is_some()));
         // The last unit was still open when Stop asked.

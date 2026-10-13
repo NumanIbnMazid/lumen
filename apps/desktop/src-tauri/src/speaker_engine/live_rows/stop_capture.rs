@@ -92,6 +92,54 @@ pub(crate) struct StopCapture {
     pub library: Vec<LibraryProfile>,
     pub library_negatives: Vec<LibraryProfile>,
     pub result: CapturedResult,
+    /// What the lines showed while the meeting ran, about once a minute. Empty in a file
+    /// written before this was recorded.
+    #[serde(default)]
+    pub live: Vec<LiveSample>,
+}
+
+/// The lines as they stood after one live pass: how much line time each speaker showed, the
+/// window the pass was allowed and how long its clustering took.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct LiveSample {
+    /// The tap's clock when the pass ran.
+    pub at_ms: i64,
+    /// Units the pass was allowed to re-cluster.
+    pub window_units: usize,
+    pub pass_ms: u64,
+    /// Line time under each speaker shown, by speaker id.
+    pub shown: Vec<(String, i64)>,
+    /// Line time under no speaker.
+    pub nobody_ms: i64,
+}
+
+impl LiveSample {
+    pub(crate) fn take(
+        attributor: &LiveRowAttributor,
+        at_ms: i64,
+        window_units: usize,
+        took: Duration,
+    ) -> Self {
+        let mut shown: BTreeMap<&str, i64> = BTreeMap::new();
+        let mut nobody_ms = 0;
+        for row in &attributor.rows {
+            let line_ms = (row.end_ms - row.start_ms).max(0);
+            match row.display.displayed.as_deref() {
+                Some(id) => *shown.entry(id).or_default() += line_ms,
+                None => nobody_ms += line_ms,
+            }
+        }
+        Self {
+            at_ms,
+            window_units,
+            pass_ms: u64::try_from(took.as_millis()).unwrap_or(u64::MAX),
+            shown: shown
+                .into_iter()
+                .map(|(id, ms)| (id.to_owned(), ms))
+                .collect(),
+            nobody_ms,
+        }
+    }
 }
 
 /// One span of audio the pass listened to.
@@ -257,6 +305,7 @@ impl Before {
                 quiet_speakers: outcome.quiet_speakers.clone(),
                 pass_ms: u64::try_from(took.as_millis()).unwrap_or(u64::MAX),
             },
+            live: Vec::new(),
         }
     }
 }
@@ -283,8 +332,73 @@ pub(crate) fn write(path: &Path, capture: &StopCapture) {
     }
 }
 
+/// How far the app's clock ran ahead of the audio file a driven run played, from each of the
+/// app's times on. A driven run is already streaming while it loads the file, so every line
+/// sits later than its audio by the loading time (a few seconds for a long file). And the
+/// stream loses whatever the app sheds while it waits to reconnect after the vendor ends a
+/// session, so later lines sit that much earlier again. The bench and the reference keep the
+/// file's time.
+#[cfg(test)]
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct FileClock(Vec<(i64, i64)>);
+
+#[cfg(test)]
+impl FileClock {
+    /// `<lead_ms>` for one lead through the whole run, or `<from_ms>:<lead_ms>,…` with each
+    /// lead holding from that time of the app's clock until the next. Nothing: one clock.
+    pub(crate) fn parse(text: &str) -> Self {
+        let mut steps: Vec<(i64, i64)> = text
+            .split(',')
+            .map(str::trim)
+            .filter(|step| !step.is_empty())
+            .map(|step| {
+                let number = |text: &str| -> i64 { text.trim().parse().expect("clock ms") };
+                match step.split_once(':') {
+                    Some((from, lead)) => (number(from), number(lead)),
+                    None => (0, number(step)),
+                }
+            })
+            .collect();
+        steps.sort_unstable();
+        Self(steps)
+    }
+
+    /// The lead at `app_ms` of the app's clock.
+    pub(crate) fn lead_at(&self, app_ms: i64) -> i64 {
+        self.0
+            .iter()
+            .take_while(|(from, _)| *from <= app_ms)
+            .last()
+            .map_or(0, |(_, lead)| *lead)
+    }
+}
+
 #[cfg(test)]
 impl StopCapture {
+    /// The same capture with every time on the audio file's clock. A unit and a line each move
+    /// whole, by the lead at their own start, so each keeps its length and its place in the
+    /// order; what the app heard before the file began ends at the file's start.
+    pub(crate) fn onto(mut self, clock: &FileClock) -> Self {
+        let moved = |ms: i64, anchor_ms: i64| (ms - clock.lead_at(anchor_ms)).max(0);
+        for unit in &mut self.units {
+            let anchor = unit.start_ms;
+            unit.start_ms = moved(unit.start_ms, anchor);
+            unit.end_ms = moved(unit.end_ms, anchor);
+            unit.heard_to_ms = unit.heard_to_ms.map(|ms| moved(ms, anchor));
+        }
+        for row in &mut self.rows {
+            let anchor = row.start_ms;
+            row.start_ms = moved(row.start_ms, anchor);
+            row.end_ms = moved(row.end_ms, anchor);
+            row.committed_ms = moved(row.committed_ms, anchor);
+        }
+        self.stream_end_ms = moved(self.stream_end_ms, self.stream_end_ms);
+        for sample in &mut self.live {
+            sample.at_ms = moved(sample.at_ms, sample.at_ms);
+        }
+        self
+    }
+
     pub(crate) fn read(path: &Path) -> Self {
         Self::from_json(
             serde_json::from_slice(&std::fs::read(path).expect("engine capture")).expect("json"),
@@ -423,6 +537,13 @@ mod tests {
                 quiet_speakers: Vec::new(),
                 pass_ms: 12,
             },
+            live: vec![LiveSample {
+                at_ms: 5_000,
+                window_units: 700,
+                pass_ms: 3,
+                shown: vec![("speaker-1".into(), 4_000)],
+                nobody_ms: 0,
+            }],
         };
         let json = serde_json::to_value(&capture).expect("json");
         let mut found = std::collections::BTreeSet::new();
@@ -433,6 +554,7 @@ mod tests {
         let expected = [
             "absorbed",
             "agreements",
+            "at_ms",
             "closed",
             "committed_ms",
             "corrected",
@@ -443,16 +565,19 @@ mod tests {
             "id",
             "library",
             "library_negatives",
+            "live",
             "live_window_units",
             "minted",
             "named_by_library",
             "named_by_reader",
             "names",
+            "nobody_ms",
             "pass_ms",
             "quiet_speakers",
             "result",
             "rows",
             "separations",
+            "shown",
             "shown_after",
             "shown_before",
             "start_ms",
@@ -463,6 +588,7 @@ mod tests {
             "voice_model",
             "voiced",
             "voices",
+            "window_units",
         ];
         assert_eq!(
             found.iter().map(String::as_str).collect::<Vec<_>>(),
@@ -471,10 +597,14 @@ mod tests {
         // A correction to nobody and a line that shows nobody both survive the round trip.
         let back = StopCapture::from_json(json.clone());
         assert_eq!(back, capture);
-        // A file written before the voice model was recorded still reads.
+        // A file written before the voice model and the live samples were recorded still reads.
         let mut older = json;
-        older.as_object_mut().expect("object").remove("voice_model");
-        assert_eq!(StopCapture::from_json(older).voice_model, None);
+        let fields = older.as_object_mut().expect("object");
+        fields.remove("voice_model");
+        fields.remove("live");
+        let older = StopCapture::from_json(older);
+        assert_eq!(older.voice_model, None);
+        assert!(older.live.is_empty());
     }
 
     #[test]
@@ -490,6 +620,121 @@ mod tests {
         // Nothing there is not an error.
         forget_earlier(&path);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_clock_holds_each_lead_from_its_time_until_the_next() {
+        assert_eq!(FileClock::parse("").lead_at(5_000), 0);
+        let one = FileClock::parse(" 6310 ");
+        assert_eq!((one.lead_at(0), one.lead_at(7_000_000)), (6_310, 6_310));
+        // Given out of order, and a lead may be negative: the app can fall behind the file.
+        let steps = FileClock::parse("7220000:-1720, 0:6310,3610000:2510");
+        assert_eq!(steps.lead_at(0), 6_310);
+        assert_eq!(steps.lead_at(3_609_999), 6_310);
+        assert_eq!(steps.lead_at(3_610_000), 2_510);
+        assert_eq!(steps.lead_at(7_220_000), -1_720);
+        // Before the first step nothing is known, so nothing moves.
+        assert_eq!(FileClock::parse("1000:500").lead_at(999), 0);
+    }
+
+    /// Moved onto the file's clock, a unit and a line keep their length even when the lead
+    /// changes under them, a line still arrives as long after it began, and what was heard
+    /// before the file began ends at the file's start.
+    #[test]
+    fn a_capture_moved_onto_the_files_clock_keeps_every_length() {
+        let unit = |start_ms: i64, end_ms: i64| CapturedUnit {
+            start_ms,
+            end_ms,
+            closed: true,
+            heard_to_ms: Some(end_ms),
+            voiced: None,
+            voice: None,
+        };
+        let row = |id: &str, start_ms: i64, end_ms: i64, unit: usize| CapturedRow {
+            id: id.into(),
+            start_ms,
+            end_ms,
+            units: vec![(unit, end_ms - start_ms)],
+            committed_ms: end_ms + 400,
+            shown_before: None,
+            corrected: false,
+            corrected_to: None,
+            correction_votes: false,
+            shown_after: None,
+        };
+        let capture = StopCapture {
+            version: VERSION,
+            voice_model: None,
+            stream_end_ms: 40_000,
+            live_window_units: 700,
+            // The lead falls from 6 s to 2 s at 20 s: the second unit begins before that and
+            // ends after it.
+            units: vec![
+                unit(2_000, 5_000),
+                unit(18_000, 23_000),
+                unit(30_000, 33_000),
+            ],
+            rows: vec![
+                row("early", 2_000, 5_000, 0),
+                row("across", 18_000, 23_000, 1),
+                row("late", 30_000, 33_000, 2),
+            ],
+            separations: vec![(1, 2)],
+            agreements: Vec::new(),
+            voices: Vec::new(),
+            named_by_reader: BTreeMap::new(),
+            named_by_library: BTreeMap::new(),
+            library: Vec::new(),
+            library_negatives: Vec::new(),
+            result: CapturedResult {
+                minted: Vec::new(),
+                absorbed: Vec::new(),
+                names: Vec::new(),
+                quiet_speakers: Vec::new(),
+                pass_ms: 0,
+            },
+            live: vec![LiveSample {
+                at_ms: 30_000,
+                window_units: 700,
+                pass_ms: 1,
+                shown: Vec::new(),
+                nobody_ms: 0,
+            }],
+        };
+        let moved = capture.clone().onto(&FileClock::parse("0:6000,20000:2000"));
+        let spans = |c: &StopCapture| -> Vec<(i64, i64, Option<i64>)> {
+            c.units
+                .iter()
+                .map(|u| (u.start_ms, u.end_ms, u.heard_to_ms))
+                .collect()
+        };
+        assert_eq!(
+            spans(&moved),
+            vec![
+                // Began before the file did: what is left of it starts at the file's start.
+                (0, 0, Some(0)),
+                (12_000, 17_000, Some(17_000)),
+                (28_000, 31_000, Some(31_000)),
+            ]
+        );
+        let lines: Vec<(i64, i64, i64)> = moved
+            .rows
+            .iter()
+            .map(|r| (r.start_ms, r.end_ms, r.committed_ms))
+            .collect();
+        assert_eq!(
+            lines,
+            vec![
+                (0, 0, 0),
+                (12_000, 17_000, 17_400),
+                (28_000, 31_000, 31_400)
+            ]
+        );
+        assert_eq!((moved.stream_end_ms, moved.live[0].at_ms), (38_000, 28_000));
+        // Nothing but the times moves, and one clock moves nothing.
+        assert_eq!(moved.separations, capture.separations);
+        assert_eq!(moved.rows[1].units, capture.rows[1].units);
+        assert_eq!(capture.clone().onto(&FileClock::default()), capture);
     }
 
     /// What the reader did and what the library named are put back as they were: a correction
@@ -567,6 +812,7 @@ mod tests {
                 quiet_speakers: Vec::new(),
                 pass_ms: 0,
             },
+            live: Vec::new(),
         };
         let a = capture.attributor(crate::speaker_engine::row_attribution::Opts::default());
         let rows = a.rows();

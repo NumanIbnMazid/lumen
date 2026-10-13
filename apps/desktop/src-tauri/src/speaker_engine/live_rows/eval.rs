@@ -17,6 +17,10 @@
 //!                         development build wrote of what its engine held at Stop (LUM-0333:
 //!                         the app's own lines, when each arrived, and the units it cut), or
 //! LUMEN_LRA_ROWS=…        [{start_ms,end_ms}] rows; arrival = end + LUMEN_LRA_LAG_MS
+//! LUMEN_LRA_CLOCK=…       with an engine capture: how far the app's clock ran ahead of the
+//!                         audio file, `<lead_ms>` or `<from_ms>:<lead_ms>,…` when it changed
+//!                         during the run. The capture's times are moved onto the file's clock
+//!                         before anything else (default: one clock)
 //! LUMEN_LRA_TRUTH=…       [{start,end,speaker}] reference segments (seconds)
 //! LUMEN_LRA_PROFILES=…    optional {"speaker": "enrolment.wav"}; first half enrolled
 //! LUMEN_LRA_POLICY=…      rows | grouped | turnkey (default rows)
@@ -316,7 +320,9 @@ pub(super) fn load_capture_rows(path: &Path) -> Vec<ReplayRow> {
     let value: serde_json::Value = serde_json::from_slice(&bytes).expect("capture json");
     if value.get("units").is_some() {
         // What the app's engine itself held at Stop (LUM-0333), in place of saved lines.
-        return engine_capture_rows(&super::stop_capture::StopCapture::from_json(value));
+        return engine_capture_rows(
+            &super::stop_capture::StopCapture::from_json(value).onto(&file_clock()),
+        );
     }
     let events = value["events"].as_array().expect("capture events");
     let mut rows: Vec<ReplayRow> = events
@@ -359,14 +365,21 @@ pub(super) fn engine_capture_rows(capture: &super::stop_capture::StopCapture) ->
     rows
 }
 
-/// The engine capture behind `LUMEN_LRA_CAPTURE`, when that is what the file is.
+/// The engine capture behind `LUMEN_LRA_CAPTURE`, when that is what the file is, with its
+/// times on the audio file's clock: the replay hears the file, not the app's stream.
 fn engine_capture(path: &Path) -> Option<super::stop_capture::StopCapture> {
     let value: serde_json::Value =
         serde_json::from_slice(&std::fs::read(path).expect("capture evidence")).expect("json");
     value
         .get("units")
         .is_some()
-        .then(|| super::stop_capture::StopCapture::from_json(value))
+        .then(|| super::stop_capture::StopCapture::from_json(value).onto(&file_clock()))
+}
+
+/// `LUMEN_LRA_CLOCK`: how far the app's clock ran ahead of the audio file in the run an engine
+/// capture came from.
+pub(super) fn file_clock() -> super::stop_capture::FileClock {
+    super::stop_capture::FileClock::parse(&env("LUMEN_LRA_CLOCK").unwrap_or_default())
 }
 
 /// A reference cohort in `emb`'s space, built by the shipped cohort's own recipe
@@ -1607,6 +1620,27 @@ fn live_row_attribution_replay() {
             "the replay cut {} units and the app {}; {differ} differ",
             replayed.len(),
             app.len()
+        );
+        // Then how far the speakers it ends with are the app's own, line by line, with every
+        // speaker counted (the floor comes later, here and in the app).
+        let mut lines: Vec<&super::stop_capture::CapturedRow> = capture.rows.iter().collect();
+        lines.sort_by_key(|line| line.committed_ms);
+        let mut app: Vec<Option<String>> =
+            lines.iter().map(|line| line.shown_after.clone()).collect();
+        super::stop_capture_eval::fold(&mut app, &capture.result.absorbed);
+        let mut replayed = result.final_display.clone();
+        super::stop_capture_eval::fold(&mut replayed, &result.absorbed);
+        let line_ms: Vec<i64> = lines
+            .iter()
+            .map(|line| (line.end_ms - line.start_ms).max(0))
+            .collect();
+        let (same, total) = super::stop_capture_eval::agreement(&line_ms, &app, &replayed);
+        println!(
+            "LRA {} against the app: {:.1}% of line time ends under the same speaker ({:.0} s of {:.0} s differ)",
+            env("LUMEN_LRA_LABEL").unwrap_or_default(),
+            100.0 * same as f64 / total.max(1) as f64,
+            (total - same) as f64 / 1000.0,
+            total as f64 / 1000.0
         );
     }
     let enrolled: Vec<String> = library.iter().map(|(id, _)| id.clone()).collect();

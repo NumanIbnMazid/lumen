@@ -1003,10 +1003,9 @@ no replay mapping. Check the curl above first.
 
 #### Capturing what the speaker engine held at Stop (LUM-0333)
 
-A replay of the lines a meeting saved may not be given what the app's engine
-was given, and it does not end with the speakers the app saved. To compare the
-two, ask a development build to write what its engine held when Stop asked for
-the last speaker pass:
+A replay of a driven run is only a fair copy of it when the bench is given
+what the app's engine was given. To compare the two, ask a development build to
+write what its engine held when Stop asked for the last speaker pass:
 
 ```bash
 export LUMEN_TEST_SPEAKER_CAPTURE=1
@@ -1055,29 +1054,63 @@ installed:
 #    time swapped for what the bench hears from the audio file.
 LUMEN_LRA_ENGINE_CAPTURE=<root>/speaker-engine-at-stop.json \
 LUMEN_LRA_WAV=<fixture>.wav LUMEN_LRA_TRUTH=<fixture>.turn-truth.json \
-LUMEN_LRA_OFFSET_SCAN=1 \
+LUMEN_LRA_CLOCK=<clock> LUMEN_LRA_CLOCK_SCAN=1 \
   <test binary> the_pass_at_stop_from_an_engine_capture --ignored --nocapture
 
 # 2. A whole replay of the app's own lines, each arriving when the app got it
 #    and cut into the units the app cut.
 LUMEN_LRA_CAPTURE=<root>/speaker-engine-at-stop.json LUMEN_LRA_POLICY=turnkey \
 LUMEN_LRA_WAV=<fixture>.wav LUMEN_LRA_TRUTH=<fixture>.turn-truth.json \
-LUMEN_LRA_SEPARATIONS=1 LUMEN_LRA_APPLY_ABSORB=1 \
+LUMEN_LRA_CLOCK=<clock> LUMEN_LRA_SEPARATIONS=1 LUMEN_LRA_APPLY_ABSORB=1 \
   <test binary> live_row_attribution_replay --ignored --nocapture
 ```
 
 The first one fails if repeating the pass from the file does not give the
 app's speakers back: the file is then incomplete, and nothing else it prints
 can be trusted. The second one fails if it did not cut exactly the app's units,
-and refuses any policy but `turnkey`.
+and refuses any policy but `turnkey`. Its line `against the app` says on how
+much of the line time it ends under the same speaker as the app.
 
-The app's clock and the audio file do not start together. With
-`LUMEN_LRA_OFFSET_SCAN=1` the first command prints how alike the app's voices
-and the file's are at offsets from 0.8 seconds early to 0.8 seconds late; the
-offset with the highest figure is where the file holds the audio the app heard.
-Give it back as `LUMEN_LRA_OFFSET_MS=<ms>` to hear and score at that offset. On
-the synthetic five-voice fixture it was 200 ms early (`-200`). The second
-command has no such setting: it hears each line at the app's times.
+When the two still differ, the first command can say why. Give the second one
+`LUMEN_LRA_ENGINE_CAPTURE_OUT=<file>` so that the replay writes what its own
+engine held at Stop, then give that file to the first command as
+`LUMEN_LRA_REPLAY_CAPTURE=<file>` (with the same clock). It then puts the
+file's voices, the file's speaker changes and the replay's live history into
+the pass on the app's capture, and says how far that ends like the replay. On
+the two-hour meeting it ended exactly like it, which left the voices and the
+live history as the only two causes of the difference.
+
+**Give both commands the clock, or every figure is wrong.** In a driven run the
+app's clock is not the audio file's clock, for two reasons:
+
+- the app is already streaming while it loads the file, so every line sits
+  later than its audio by the loading time: nothing for a short clip, 4 to 6
+  seconds for a meeting of 40 minutes to two hours;
+- the stream loses whatever the app has to drop while it reconnects, so the
+  lines after that sit that much earlier again. LUM-0335 found about four
+  seconds at each hour of a managed Soniox session.
+
+Read on the app's clock, the file gives the voice of whoever spoke a few
+seconds later, and the reference keeps the file's time, so the score is wrong
+as well. The saved result of one two-hour public meeting read 72% of speech
+under the right speaker on the app's clock and 88% on the file's.
+
+`LUMEN_LRA_CLOCK` says how far the app's clock ran ahead of the file:
+`<lead_ms>` for one lead through the whole run, or `<from_ms>:<lead_ms>,...`
+when it changed. Each lead holds from that time of the app's clock until the
+next, and a lead may be negative. Both commands move the capture onto the
+file's clock before they do anything else.
+
+To find the clock, run the first command with `LUMEN_LRA_CLOCK_SCAN=1` and no
+clock. For every ten minutes of the meeting it prints the lead at which the
+voices the app heard are most like the file's, and the mean cosine there (0.98
+or more when the lead is right). A lead that steps from one stretch to the next
+means the stream lost audio in between: find the moment in the app's log (a
+reconnect) and give it as the next `<from_ms>`. Then run it again with the
+clock set. Every stretch should agree with the clock within about 0.2 seconds,
+and the line `voices heard by both` should show a median cosine near 0.97. On
+the synthetic five-voice fixture the lead was 200 ms; on a two-hour meeting it
+was `0:6310,3610180:2510,7220380:-1720`.
 
 #### Background replay variant (LUM-0237)
 
