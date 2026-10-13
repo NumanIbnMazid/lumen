@@ -1,6 +1,6 @@
 # LUM-0335: No audio is dropped when the vendor ends its session after an hour
 
-**Status:** In Progress
+**Status:** Blocked
 **Issue:** #538
 **Created:** 2026-10-13
 **Updated:** 2026-10-13
@@ -123,6 +123,11 @@ Out of scope:
 
 ## Notes
 
+- 2026-10-13: Blocked on the owner. The change is pull request #542. Hosted CI cannot run on
+  it (account billing: every job stops in seconds with no step run), so the merge needs a
+  written authorization that names that pull request. The same checks are run locally at its
+  commit (`pnpm ci:parity`) and recorded in the pull request. All five acceptance criteria are
+  met; nothing else is waiting.
 - 2026-10-13: found while working on LUM-0333. Scores of long driven runs did not add up, and
   the cause was that the app's line times and the played file's times are not one clock. Part
   of the difference is a test artefact (the app streams while the file loads). The steps of

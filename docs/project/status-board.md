@@ -247,7 +247,6 @@ this queue true at once.
 
 | Ticket | Title | Track | Priority | Issue |
 | --- | --- | --- | --- | --- |
-| [LUM-0335](./tickets/desktop-quality/LUM-0335-no-audio-is-dropped-when-the-vendor-ends-its-session.md) | No audio is dropped when the vendor ends its session after an hour (started 2026-10-13; found in LUM-0333: Soniox ends a managed session at 60 minutes, the app reads the error's words "limit exceeded" as a full account and waits 10 s or more, and about four seconds of audio are dropped unsent at every hour mark; measured on three driven two-hour runs) | desktop-quality | P1 | #538 |
 | [LUM-0285](./tickets/desktop-quality/LUM-0285-a-host-led-call-absorbs-a-participant.md) | Two brief speakers merge on a degraded host-led call (located: the dominant speaker is not the attractor — two low-observation clusters collapse into each other) | desktop-quality | P1 | #403 |
 | [LUM-0264](./tickets/cloud/LUM-0264-folders-and-tags-never-leave-this-device.md) | Folders and tags never leave this device (2026-09-14: PR #347 convergence repairs independently accepted; integrating onto current main; exact parity and real two-device QA pending) | cloud-platform | P1 | #334 |
 | [LUM-0269](./tickets/cloud-platform/LUM-0269-a-reinstall-loses-every-transcript.md) | A reinstall loses every transcript, and the voice library forgets everyone (root cause measured: transcript bodies have never synced since the LUM-0160 containment) | cloud-platform | P0 | #344 |
@@ -465,6 +464,7 @@ this queue true at once.
 
 | Ticket | Title | Track | Priority | Issue |
 | --- | --- | --- | --- | --- |
+| [LUM-0335](./tickets/desktop-quality/LUM-0335-no-audio-is-dropped-when-the-vendor-ends-its-session.md) | No audio is dropped when the vendor ends its session after an hour (started 2026-10-13; found in LUM-0333: Soniox ends a managed session at 60 minutes, the app reads the error's words "limit exceeded" as a full account and waits 10 s or more, and about four seconds of audio are dropped unsent at every hour mark; measured on three driven two-hour runs) BLOCKED on the owner since 2026-10-13: pull request #542 needs a written authorization to merge (hosted CI cannot run: account billing; the same checks are run locally at its commit). The change stops the dropped audio; the words the vendor had not confirmed at the session end are LUM-0336 | desktop-quality | P1 | #538 |
 | [LUM-0209](./tickets/desktop-quality/LUM-0209-the-release-gate-scores-a-threshold-nobody-ships.md) | The speaker release gate scored a threshold nobody ships | desktop-quality | P1 | #273 |
 | [LUM-0073](./tickets/desktop-quality/LUM-0073-speaker-identity-v2-local-first-cross-device.md) | Speaker identity v2: local-first diarization + cross-device recognition | desktop-quality | P0 | #212 |
 | [LUM-0101](./tickets/desktop-quality/LUM-0101-transcription-flow-deep-reverification.md) | Transcription flow: deep reverification (epic) | desktop-quality | P1 | #218 |
