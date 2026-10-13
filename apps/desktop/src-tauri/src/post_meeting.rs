@@ -66,7 +66,7 @@ fn recap_safe_speaker_labels(
     let mut visible_position = 0usize;
 
     for speaker in speakers {
-        let provisional = speaker.match_source.eq_ignore_ascii_case("provisional");
+        let provisional = crate::db::speaker_source_is_hidden(&speaker.match_source);
         let visible = !provisional && speakers_with_speech.contains(&speaker.id);
         if visible {
             visible_position += 1;
@@ -1092,6 +1092,8 @@ mod tests {
         let speakers = vec![
             speaker("provisional", "A1", Some("Wrong name"), "provisional"),
             speaker("unknown-a", "A2", None, "unknown"),
+            // LUM-0329: a speaker the live views are resting takes no number either.
+            speaker("resting", "A6", None, "resting"),
             speaker("manual", "A3", Some("Rina"), "manual"),
             speaker("unknown-b", "A4", None, "unknown"),
             speaker("library", "A5", Some("Omar"), "voice_library"),
@@ -1099,6 +1101,7 @@ mod tests {
 
         let labels = recap_safe_speaker_labels(&speakers, &all_spoke(&speakers));
         assert_eq!(labels["provisional"], "Unidentified speaker");
+        assert_eq!(labels["resting"], "Unidentified speaker");
         assert_eq!(labels["unknown-a"], "Unidentified speaker 1");
         assert_eq!(labels["manual"], "Rina");
         // Third of the four visible rows, so the transcript calls this person

@@ -7502,12 +7502,12 @@ impl LiveTranscriptBuffer {
         let projected = self.snapshot_speakers_for_ui();
         let provisional_ids: HashSet<String> = projected
             .iter()
-            .filter(|speaker| speaker.match_source == "provisional")
+            .filter(|speaker| crate::db::speaker_source_is_hidden(&speaker.match_source))
             .map(|speaker| speaker.id.clone())
             .collect();
         let durable_ids: HashSet<String> = projected
             .iter()
-            .filter(|speaker| speaker.match_source != "provisional")
+            .filter(|speaker| !crate::db::speaker_source_is_hidden(&speaker.match_source))
             .map(|speaker| speaker.id.clone())
             .collect();
         if provisional_ids.is_empty() && durable_ids.is_empty() {
@@ -7670,7 +7670,7 @@ impl LiveTranscriptBuffer {
         let provisional_ids: HashSet<String> = self
             .snapshot_speakers_for_ui()
             .into_iter()
-            .filter(|speaker| speaker.match_source == "provisional")
+            .filter(|speaker| crate::db::speaker_source_is_hidden(&speaker.match_source))
             .map(|speaker| speaker.id)
             .collect();
         // The worker drain completes before this method runs. A short vendor
@@ -8838,12 +8838,18 @@ impl LiveTranscriptBuffer {
             // forgotten: its lines keep their speaker, and its next line shows it again at
             // once, without waiting for the floor.
             let resting = rested && !meeting_finished;
-            if would_be_provisional
-                && (judged_afresh || resting || !self.cluster_was_promoted(&row.id))
-            {
+            let promoted = self.cluster_was_promoted(&row.id);
+            if would_be_provisional && (judged_afresh || resting || !promoted) {
                 // Hidden at Stop and shown until then: the open views have to read it again.
-                changed_at_stop |= judged_afresh && !rested && self.cluster_was_promoted(&row.id);
-                row.match_source = "provisional".to_string();
+                changed_at_stop |= judged_afresh && !rested && promoted;
+                // One that had a number and is resting says so, and the views keep its place
+                // in the numbering: nobody else's number moves, and it gets its own back.
+                row.match_source = if resting && promoted {
+                    crate::db::SPEAKER_SOURCE_RESTING
+                } else {
+                    crate::db::SPEAKER_SOURCE_PROVISIONAL
+                }
+                .to_string();
             }
         }
         if changed_at_stop {
@@ -8874,8 +8880,8 @@ impl LiveTranscriptBuffer {
         anonymous.sort_by(|a, b| {
             let sa = stats.get(&a.id).copied().unwrap_or_default();
             let sb = stats.get(&b.id).copied().unwrap_or_default();
-            (a.match_source == "provisional")
-                .cmp(&(b.match_source == "provisional"))
+            crate::db::speaker_source_is_hidden(&a.match_source)
+                .cmp(&crate::db::speaker_source_is_hidden(&b.match_source))
                 .then_with(|| {
                     sb.count
                         .cmp(&sa.count)

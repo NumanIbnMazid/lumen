@@ -853,7 +853,7 @@ mod tests {
         show(&b, &host, &[&tick]);
         assert_eq!(
             roster_source(&b, &brief),
-            "provisional",
+            "resting",
             "under the floor and silent for two minutes"
         );
         assert_eq!(roster_source(&b, &host), "unknown");
@@ -907,7 +907,7 @@ mod tests {
         assert_eq!(roster_source(&b, &touched), "unknown");
         assert_eq!(
             roster_source(&b, &plain),
-            "provisional",
+            "resting",
             "the one nobody vouched for rests"
         );
     }
@@ -987,7 +987,7 @@ mod tests {
         let brief = attributor_speaker_on(&b, &[early]);
         assert_eq!(roster_source(&b, &brief), "unknown");
         long_meeting(&b, 10_000, 400);
-        assert_eq!(roster_source(&b, &brief), "provisional");
+        assert_eq!(roster_source(&b, &brief), "resting");
         b.set_row_attribution_quiet_speakers(std::slice::from_ref(&brief));
 
         assert!(b.drain_embedding_pipeline(std::time::Duration::from_millis(50)));

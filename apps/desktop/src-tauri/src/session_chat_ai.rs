@@ -2092,7 +2092,7 @@ fn assistant_speaker_labels(speakers: &[SpeakerRow]) -> HashMap<&str, String> {
     let mut visible_position = 0usize;
 
     for speaker in speakers {
-        let provisional = speaker.match_source == "provisional";
+        let provisional = crate::db::speaker_source_is_hidden(&speaker.match_source);
         let visible = !provisional;
         if visible {
             visible_position += 1;
@@ -2317,6 +2317,8 @@ mod tests {
         let speakers = vec![
             row("A17", Some("Wrongly named"), "provisional"),
             row("A2", None, "unknown"),
+            // LUM-0329: asked mid-meeting, the roster can hold a speaker the views are resting.
+            row("A6", None, "resting"),
             row("A1", Some("Rina"), "manual"),
             row("A3", Some("Omar"), "voice_library"),
             row("A9", None, "unknown"),
@@ -2334,6 +2336,7 @@ mod tests {
         };
 
         assert_eq!(label_for("A17", "provisional"), "Unidentified speaker");
+        assert_eq!(label_for("A6", "resting"), "Unidentified speaker");
         assert_eq!(label_for("A1", "manual"), "Rina");
         assert_eq!(label_for("A3", "voice_library"), "Omar");
         // Ordinals are positions in the visible roster — Rina and Omar hold
