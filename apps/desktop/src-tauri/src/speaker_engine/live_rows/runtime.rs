@@ -16,6 +16,7 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
+use super::stop_capture;
 use super::{LiveRowAttributor, PassOutcome, PassRefused, Unit};
 use crate::live_transcript_buffer::{FinalPass, LiveTranscriptBuffer, RowCommit, RowOwner};
 use crate::speaker_engine::embedder::{self, SpeakerEmbedder};
@@ -38,6 +39,8 @@ const TAP_GRACE_MS: i64 = 50;
 const PASS_BUDGET: Duration = Duration::from_millis(120);
 /// The live window never shrinks below this many units.
 const MIN_WINDOW_UNITS: usize = 120;
+/// How often the development-only capture samples what the lines show (LUM-0333).
+const LIVE_SAMPLE_EVERY_MS: i64 = 60_000;
 /// A thread waiting for the speaker model to be fetched looks this often, and
 /// gives up (leaving the grid in charge) after the download's own timeout.
 const MODEL_POLL: Duration = Duration::from_millis(500);
@@ -205,6 +208,15 @@ pub(crate) struct Session {
     window_cap: usize,
     /// Windows of audio the segmentation model has already read (LUM-0303).
     windows: WindowCache,
+    /// Where to write what the pass at Stop was given: `None` unless this is a development
+    /// build on a live replay's disposable root with the capture switched on (LUM-0333).
+    stop_capture_path: Option<std::path::PathBuf>,
+    /// What the pass at Stop was given and reported, until the thread writes it.
+    stop_capture: Option<(stop_capture::Before, PassOutcome, Duration)>,
+    /// What the lines showed about once a minute while the meeting ran, for the same capture.
+    live_samples: Vec<stop_capture::LiveSample>,
+    /// The audio-clock time the next sample is due.
+    next_live_sample_ms: i64,
 }
 
 impl Default for Session {
@@ -219,6 +231,12 @@ impl Default for Session {
             turn_cap_ms: turn_unit_cap_ms(),
             window_cap: super::MAX_WINDOW_UNITS,
             windows: WindowCache::default(),
+            // Set by `run`, where a recording really starts: building a session must not
+            // touch the capture an earlier recording left (a test builds many).
+            stop_capture_path: None,
+            stop_capture: None,
+            live_samples: Vec::new(),
+            next_live_sample_ms: 0,
         }
     }
 }
@@ -275,6 +293,16 @@ impl Session {
             }
             None => LocalEvidence::default(),
         };
+        let before = (final_pass && self.stop_capture_path.is_some()).then(|| {
+            stop_capture::Before::take(
+                &self.attributor,
+                stream_end_ms,
+                self.window_cap,
+                &self.observed_end,
+                library,
+                &evidence,
+            )
+        });
         // The window caps only the clustering, so only the clustering is timed
         // against the pass budget: reading audio for the separations costs the
         // same at any window size, and charging it would shrink the window for
@@ -301,9 +329,39 @@ impl Session {
             )
         };
         if !final_pass {
-            self.adapt_window(started.elapsed());
+            let took = started.elapsed();
+            if self.stop_capture_path.is_some()
+                && outcome.is_ok()
+                && now_ms >= self.next_live_sample_ms
+            {
+                self.live_samples.push(stop_capture::LiveSample::take(
+                    &self.attributor,
+                    now_ms,
+                    self.window_cap,
+                    took,
+                ));
+                self.next_live_sample_ms = now_ms + LIVE_SAMPLE_EVERY_MS;
+            }
+            self.adapt_window(took);
+        }
+        if let (Some(before), Ok(outcome)) = (before, &outcome) {
+            self.stop_capture = Some((before, outcome.clone(), started.elapsed()));
         }
         outcome
+    }
+
+    /// Write what the pass at Stop was given and put on the lines, when the development-only
+    /// capture is on (LUM-0333). The thread calls it once Stop has its answer, so the capture
+    /// costs Stop nothing.
+    fn write_stop_capture(&mut self) {
+        let (Some(path), Some((before, outcome, took))) =
+            (self.stop_capture_path.as_ref(), self.stop_capture.take())
+        else {
+            return;
+        };
+        let mut capture = before.capture(&self.attributor, &outcome, took);
+        capture.live = std::mem::take(&mut self.live_samples);
+        stop_capture::write(path, &capture);
     }
 
     /// Put a committed final into its unit: rows sharing a turn key share a
@@ -638,6 +696,9 @@ fn run(
     install: Option<FinishHandle>,
 ) {
     let _hand_back = HandBackOnPanic(buffer.clone());
+    // First of all, so that a recording whose engine never starts still leaves no capture of
+    // an earlier one behind.
+    let stop_capture_path = stop_capture::for_new_recording();
     let Some(embedder) = embedder.or_else(|| load_model(&buffer)) else {
         return;
     };
@@ -651,7 +712,10 @@ fn run(
         }
         log::info!("[live-rows] live row attribution active");
     }
-    let mut session = Session::default();
+    let mut session = Session {
+        stop_capture_path,
+        ..Session::default()
+    };
     loop {
         let request = match rx.recv_timeout(TICK) {
             Ok(Message::Finish(request)) => Some(request),
@@ -699,6 +763,8 @@ fn run(
                 publish(&buf, &outcome);
                 // The pass at Stop decides every row of the meeting (LUM-0328).
                 let _ = request.done.send(FinalPass::Whole);
+                drop(waiting);
+                session.write_stop_capture();
                 return;
             }
         };
@@ -1162,6 +1228,196 @@ mod tests {
         )
         .unwrap();
         assert_eq!(shown(&s, "a"), shown(&s, "c"));
+    }
+
+    /// A place for a capture that is one test's own.
+    fn capture_file(test: &str) -> std::path::PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("lumen-stop-capture-{}-{test}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("capture dir");
+        dir.join(stop_capture::FILE_NAME)
+    }
+
+    #[test]
+    fn a_session_with_nowhere_to_write_keeps_nothing_of_the_pass_at_stop() {
+        // LUM-0333: without a place to write, the pass at Stop leaves nothing behind to write.
+        // A session is built with nowhere to write, whatever the environment says: only `run`,
+        // where a recording starts, gives it a place and removes an earlier capture from it.
+        let mut s = look_alike_lines();
+        assert!(s.stop_capture_path.is_none());
+        s.attribute(
+            20_000,
+            20_000,
+            true,
+            no_library(),
+            None,
+            &|| false,
+            minter(),
+        )
+        .unwrap();
+        assert!(s.stop_capture.is_none());
+        s.write_stop_capture();
+    }
+
+    #[test]
+    fn only_the_pass_at_stop_is_captured() {
+        let mut s = look_alike_lines();
+        s.stop_capture_path = Some(std::env::temp_dir().join(format!(
+            "lumen-stop-capture-{}-never-written",
+            std::process::id()
+        )));
+        s.attribute(
+            20_000,
+            20_000,
+            false,
+            no_library(),
+            None,
+            &|| false,
+            minter(),
+        )
+        .unwrap();
+        assert!(s.stop_capture.is_none());
+        // A live pass leaves a sample of what the lines show, at most one a minute.
+        assert_eq!(s.live_samples.len(), 1);
+        assert_eq!(s.live_samples[0].at_ms, 20_000);
+        assert_eq!(
+            s.live_samples[0].window_units,
+            crate::speaker_engine::live_rows::MAX_WINDOW_UNITS
+        );
+        let on_lines: i64 = s.live_samples[0].shown.iter().map(|(_, ms)| ms).sum();
+        assert_eq!(on_lines + s.live_samples[0].nobody_ms, 12_000);
+        for now in [21_000, 79_999] {
+            s.attribute(now, 20_000, false, no_library(), None, &|| false, minter())
+                .unwrap();
+        }
+        assert_eq!(s.live_samples.len(), 1);
+        s.attribute(
+            80_000,
+            20_000,
+            false,
+            no_library(),
+            None,
+            &|| false,
+            minter(),
+        )
+        .unwrap();
+        assert_eq!(s.live_samples.len(), 2);
+        // Without a place to write, nothing is sampled.
+        let mut off = look_alike_lines();
+        off.stop_capture_path = None;
+        off.attribute(
+            20_000,
+            20_000,
+            false,
+            no_library(),
+            None,
+            &|| false,
+            minter(),
+        )
+        .unwrap();
+        assert!(off.live_samples.is_empty());
+    }
+
+    #[test]
+    fn the_pass_at_stop_can_be_repeated_from_its_capture() {
+        // LUM-0333. Two look-alike voices that only the heard change of voice keeps apart
+        // (LUM-0303), so a capture that lost the speaker-change evidence repeats as one
+        // speaker. A live pass first puts every line under one speaker, and the reader names
+        // that speaker, so the capture also has to carry what the lines showed.
+        let path = capture_file("repeat");
+        let mut s = look_alike_lines();
+        s.stop_capture_path = Some(path.clone());
+        let mut mint = minter();
+        for now in [20_000, 21_000, 22_000] {
+            s.attribute(now, 20_000, false, no_library(), None, &|| false, &mut mint)
+                .unwrap();
+        }
+        let live = shown(&s, "a").expect("a live speaker");
+        assert_eq!(shown(&s, "c"), Some(live.clone()));
+        s.attributor
+            .set_manual_ids(HashMap::from([(live.clone(), None)]));
+        let mut change = voices_change_at(7_500);
+        s.attribute(
+            23_000,
+            20_000,
+            true,
+            no_library(),
+            Some(&mut change),
+            &|| false,
+            &mut mint,
+        )
+        .unwrap();
+        assert_ne!(shown(&s, "a"), shown(&s, "c"));
+        s.write_stop_capture();
+
+        let capture = stop_capture::StopCapture::read(&path);
+        assert_eq!(capture.stream_end_ms, 20_000);
+        // The live passes before Stop ran within a minute, so they left one sample: the first
+        // pass, with all four lines counted, under a speaker or under nobody.
+        assert_eq!(capture.live.len(), 1);
+        assert_eq!(capture.live[0].at_ms, 20_000);
+        let on_lines: i64 = capture.live[0].shown.iter().map(|(_, ms)| ms).sum();
+        assert_eq!(on_lines + capture.live[0].nobody_ms, 12_000);
+        assert_eq!(capture.units.len(), 4);
+        assert!(capture.units.iter().all(|unit| unit.voice.is_some()));
+        // The last unit was still open when Stop asked.
+        assert_eq!(
+            capture
+                .units
+                .iter()
+                .map(|unit| unit.closed)
+                .collect::<Vec<_>>(),
+            [true, true, true, false]
+        );
+        assert!(!capture.separations.is_empty());
+        assert!(capture
+            .rows
+            .iter()
+            .all(|row| row.shown_before.as_deref() == Some(live.as_str())));
+        assert_eq!(capture.rows[0].committed_ms, 3_100);
+        assert!(capture.named_by_reader.contains_key(&live));
+        let after = |capture: &stop_capture::StopCapture| -> Vec<Option<String>> {
+            capture
+                .rows
+                .iter()
+                .map(|row| row.shown_after.clone())
+                .collect()
+        };
+        assert_eq!(
+            after(&capture),
+            ["a", "b", "c", "d"].map(|id| shown(&s, id))
+        );
+
+        // The pass again, from the file alone: the same lines under the same speakers.
+        let mut again = capture.attributor(Opts::default());
+        let evidence = capture.local_evidence();
+        again
+            .finish(
+                no_library(),
+                &evidence.separations,
+                &evidence.agreements,
+                &evidence.voices,
+                &|| false,
+                &mut mint,
+            )
+            .unwrap();
+        let repeated: Vec<Option<String>> = again
+            .rows()
+            .iter()
+            .map(|row| row.display.displayed.clone())
+            .collect();
+        assert_eq!(
+            repeated[0],
+            Some(live),
+            "the reader's speaker keeps a and b"
+        );
+        assert_eq!(repeated[0], repeated[1]);
+        assert_eq!(repeated[2], repeated[3]);
+        assert_ne!(repeated[0], repeated[2]);
+        // The same grouping as the app's pass; the second speaker is new in both, so its id
+        // is whatever each run minted.
+        assert_eq!(after(&capture)[0], repeated[0]);
+        let _ = std::fs::remove_dir_all(path.parent().expect("capture dir"));
     }
 
     /// One window with each `(start, end, local voice)` turn, in samples from its start.

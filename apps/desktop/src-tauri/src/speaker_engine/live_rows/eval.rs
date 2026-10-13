@@ -13,8 +13,14 @@
 //!
 //! ```text
 //! LUMEN_LRA_WAV=…         16 kHz mono meeting audio
-//! LUMEN_LRA_CAPTURE=…     frozen capture evidence JSON (finals with arrival), or
+//! LUMEN_LRA_CAPTURE=…     frozen capture evidence JSON (finals with arrival), or the file a
+//!                         development build wrote of what its engine held at Stop (LUM-0333:
+//!                         the app's own lines, when each arrived, and the units it cut), or
 //! LUMEN_LRA_ROWS=…        [{start_ms,end_ms}] rows; arrival = end + LUMEN_LRA_LAG_MS
+//! LUMEN_LRA_CLOCK=…       with an engine capture: how far the app's clock ran ahead of the
+//!                         audio file, `<lead_ms>` or `<from_ms>:<lead_ms>,…` when it changed
+//!                         during the run. The capture's times are moved onto the file's clock
+//!                         before anything else (default: one clock)
 //! LUMEN_LRA_TRUTH=…       [{start,end,speaker}] reference segments (seconds)
 //! LUMEN_LRA_PROFILES=…    optional {"speaker": "enrolment.wav"}; first half enrolled
 //! LUMEN_LRA_POLICY=…      rows | grouped | turnkey (default rows)
@@ -71,6 +77,9 @@
 //!                         window move, which matters once a meeting outgrows the window (LUM-0328)
 //! LUMEN_LRA_DUMP_TRACE=off  leave the per-pass trace out of LUMEN_LRA_DUMP: on a meeting of an
 //!                         hour or more it is most of a dump of hundreds of megabytes (LUM-0328)
+//! LUMEN_LRA_ENGINE_CAPTURE_OUT=…  write what the replay's engine held at Stop, in the format a
+//!                         development build writes for its own engine, so the two can be
+//!                         compared input by input (LUM-0333)
 //! ```
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -279,7 +288,7 @@ pub(super) fn apply_show_floor(replay: &mut Replay, rows: &[ReplayRow], floor: S
     );
 }
 
-fn env(key: &str) -> Option<String> {
+pub(super) fn env(key: &str) -> Option<String> {
     std::env::var(key).ok().filter(|v| !v.trim().is_empty())
 }
 
@@ -309,6 +318,12 @@ fn display_rules_from_env() -> super::stable_ids::DisplayRules {
 pub(super) fn load_capture_rows(path: &Path) -> Vec<ReplayRow> {
     let bytes = std::fs::read(path).expect("capture evidence");
     let value: serde_json::Value = serde_json::from_slice(&bytes).expect("capture json");
+    if value.get("units").is_some() {
+        // What the app's engine itself held at Stop (LUM-0333), in place of saved lines.
+        return engine_capture_rows(
+            &super::stop_capture::StopCapture::from_json(value).onto(&file_clock()),
+        );
+    }
     let events = value["events"].as_array().expect("capture events");
     let mut rows: Vec<ReplayRow> = events
         .iter()
@@ -323,6 +338,48 @@ pub(super) fn load_capture_rows(path: &Path) -> Vec<ReplayRow> {
         .collect();
     rows.sort_by_key(|r| (r.arrival_ms, r.start_ms));
     rows
+}
+
+/// The lines of an engine capture as the replay commits them: each line when the engine was
+/// given it, and under a turn of its own unit, so that with [`Policy::TurnKey`] the replay cuts
+/// the units the app cut. The lines keep the order the app committed them in (lines of one tick
+/// share an arrival, and a unit starts where its first committed line starts), and a line of no
+/// length is kept, as the app keeps it.
+pub(super) fn engine_capture_rows(capture: &super::stop_capture::StopCapture) -> Vec<ReplayRow> {
+    let mut rows: Vec<ReplayRow> = capture
+        .rows
+        .iter()
+        .map(|row| ReplayRow {
+            start_ms: row.start_ms,
+            end_ms: row.end_ms,
+            arrival_ms: row.committed_ms,
+            turn: row
+                .units
+                .iter()
+                .max_by_key(|&&(unit, ms)| (ms, std::cmp::Reverse(unit)))
+                .map(|(unit, _)| format!("unit-{unit}")),
+        })
+        .collect();
+    // Stable: lines that arrived together stay in the order the app committed them.
+    rows.sort_by_key(|row| row.arrival_ms);
+    rows
+}
+
+/// The engine capture behind `LUMEN_LRA_CAPTURE`, when that is what the file is, with its
+/// times on the audio file's clock: the replay hears the file, not the app's stream.
+fn engine_capture(path: &Path) -> Option<super::stop_capture::StopCapture> {
+    let value: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(path).expect("capture evidence")).expect("json");
+    value
+        .get("units")
+        .is_some()
+        .then(|| super::stop_capture::StopCapture::from_json(value).onto(&file_clock()))
+}
+
+/// `LUMEN_LRA_CLOCK`: how far the app's clock ran ahead of the audio file in the run an engine
+/// capture came from.
+pub(super) fn file_clock() -> super::stop_capture::FileClock {
+    super::stop_capture::FileClock::parse(&env("LUMEN_LRA_CLOCK").unwrap_or_default())
 }
 
 /// A reference cohort in `emb`'s space, built by the shipped cohort's own recipe
@@ -536,11 +593,13 @@ pub(super) fn replay(
         while committed < rows.len() && rows[committed].arrival_ms <= now {
             let row = &rows[committed];
             let u = builder.place(&mut a, row);
+            // At least 1 ms, as the runtime gives a line of no length: such a line still sits
+            // under its unit. Only an engine capture has one; other captures leave them out.
             a.commit_row(
                 &committed.to_string(),
                 row.start_ms,
                 row.end_ms,
-                vec![(u, row.end_ms - row.start_ms)],
+                vec![(u, (row.end_ms - row.start_ms).max(1))],
                 row.arrival_ms,
                 None,
             );
@@ -578,6 +637,19 @@ pub(super) fn replay(
             None => row_attribution::LocalEvidence::default(),
         };
         let outcome = if stop {
+            let before = env("LUMEN_LRA_ENGINE_CAPTURE_OUT").map(|path| {
+                let stream_end_ms =
+                    i64::try_from(pcm.len() * 1000 / SAMPLE_RATE).unwrap_or(i64::MAX);
+                let before = super::stop_capture::Before::take(
+                    &a,
+                    stream_end_ms,
+                    a.window_cap.unwrap_or(super::MAX_WINDOW_UNITS),
+                    &observed_ends,
+                    library_evidence,
+                    &evidence,
+                );
+                (path, before)
+            });
             let started = std::time::Instant::now();
             let outcome = a.finish(
                 library_evidence,
@@ -588,6 +660,12 @@ pub(super) fn replay(
                 &mut mint,
             );
             final_pass = started.elapsed();
+            if let (Some((path, before)), Ok(outcome)) = (before, &outcome) {
+                super::stop_capture::write(
+                    Path::new(&path),
+                    &before.capture(&a, outcome, final_pass),
+                );
+            }
             outcome
         } else {
             a.pass(
@@ -1186,6 +1264,78 @@ fn the_floor_scoring_keeps_the_quiet_speakers_the_final_pass_reported() {
 }
 
 #[test]
+fn an_engine_captures_lines_are_cut_into_the_units_the_app_cut() {
+    // LUM-0333. The app's units come from turn keys the capture does not hold: lines of one
+    // turn share a unit until the turn passes the cap, two lines can reach the engine in one
+    // tick with the later one first, and a line can have no length at all.
+    use crate::live_transcript_buffer::RowCommit;
+    let commit = |id: &str, start_ms: i64, end_ms: i64, turn: &str| RowCommit {
+        id: id.into(),
+        start_ms,
+        end_ms,
+        turn_key: Some(turn.into()),
+        speaker_id: None,
+    };
+    let mut session = super::runtime::Session::default();
+    // One turn of three lines that outgrows the 8 s cap at its third line.
+    session.commit(&commit("a", 0, 3_000, "t1"), 3_200);
+    session.commit(&commit("b", 3_000, 6_000, "t1"), 6_200);
+    session.commit(&commit("c", 6_000, 9_500, "t1"), 9_600);
+    // Two turns that reached the engine in one tick, the later one committed first.
+    session.commit(&commit("e", 14_000, 15_000, "t3"), 15_400);
+    session.commit(&commit("d", 10_000, 13_000, "t2"), 15_400);
+    // A line of no length, then one more of its turn.
+    session.commit(&commit("f", 16_000, 16_000, "t4"), 16_200);
+    session.commit(&commit("g", 16_000, 18_000, "t4"), 18_200);
+    let a = &mut session.attributor;
+    let nobody = LibraryEvidence {
+        profiles: &[],
+        negatives: &[],
+    };
+    let before = super::stop_capture::Before::take(
+        a,
+        18_200,
+        super::MAX_WINDOW_UNITS,
+        &HashMap::new(),
+        nobody,
+        &row_attribution::LocalEvidence::default(),
+    );
+    let outcome = a
+        .finish(nobody, &[], &[], &[], &|| false, String::new)
+        .expect("the pass at Stop");
+    let capture = before.capture(a, &outcome, std::time::Duration::ZERO);
+    let app: Vec<(i64, i64)> = capture
+        .units
+        .iter()
+        .map(|unit| (unit.start_ms, unit.end_ms))
+        .collect();
+    assert_eq!(
+        app,
+        [
+            (0, 6_000),
+            (6_000, 9_500),
+            (14_000, 15_000),
+            (10_000, 13_000),
+            (16_000, 18_000)
+        ]
+    );
+
+    let rows = engine_capture_rows(&capture);
+    assert_eq!(rows.len(), 7);
+    let mut again = LiveRowAttributor::new(Opts::default());
+    let mut builder = UnitBuilder::new(Policy::TurnKey);
+    for row in &rows {
+        builder.place(&mut again, row);
+    }
+    let replayed: Vec<(i64, i64)> = again
+        .units()
+        .iter()
+        .map(|unit| (unit.start_ms, unit.end_ms))
+        .collect();
+    assert_eq!(replayed, app);
+}
+
+#[test]
 fn jittered_rows_are_repeatable_and_bounded() {
     let rows = || {
         (0..50)
@@ -1310,6 +1460,19 @@ fn live_row_attribution_replay() {
     )
     .expect("truth segments");
     let policy = Policy::parse(&env("LUMEN_LRA_POLICY").unwrap_or_default());
+    // The app's own lines are only cut into the app's units by their turn keys.
+    let app_capture = env("LUMEN_LRA_CAPTURE").and_then(|path| engine_capture(Path::new(&path)));
+    assert!(
+        app_capture.is_none() || policy == Policy::TurnKey,
+        "an engine capture is replayed with LUMEN_LRA_POLICY=turnkey"
+    );
+    // The app always moves a merged speaker's lines. Without that here, a speaker merged away
+    // in a live pass keeps its id free for a later group, and the comparison with the app at
+    // the end would count the two as one.
+    assert!(
+        app_capture.is_none() || env("LUMEN_LRA_APPLY_ABSORB").as_deref() == Some("1"),
+        "an engine capture is replayed with LUMEN_LRA_APPLY_ABSORB=1"
+    );
     let cadence: i64 = env("LUMEN_LRA_CADENCE_MS").map_or(1_000, |v| v.parse().expect("cadence"));
     let emb = match env("LUMEN_LRA_EMBEDDER_MODEL") {
         // A candidate embedding model (LUM-0303): its voices live in another space,
@@ -1444,6 +1607,49 @@ fn live_row_attribution_replay() {
         opts,
     );
     let elapsed = started.elapsed();
+    // An engine capture replayed as it stands (no edge moved) must be cut into the app's units:
+    // every other figure of the run rests on that.
+    if let Some(capture) = app_capture
+        .as_ref()
+        .filter(|_| env("LUMEN_LRA_JITTER_MS").is_none_or(|v| v == "0"))
+    {
+        let spans = |units: &mut dyn Iterator<Item = (i64, i64)>| units.collect::<Vec<_>>();
+        let app = spans(&mut capture.units.iter().map(|u| (u.start_ms, u.end_ms)));
+        let replayed = spans(&mut result.units.iter().map(|u| (u.start_ms, u.end_ms)));
+        let differ = app
+            .iter()
+            .zip(&replayed)
+            .filter(|(app, replayed)| app != replayed)
+            .count()
+            + app.len().abs_diff(replayed.len());
+        assert!(
+            differ == 0,
+            "the replay cut {} units and the app {}; {differ} differ",
+            replayed.len(),
+            app.len()
+        );
+        // Then how far the speakers it ends with are the app's own, line by line, with every
+        // speaker counted (the floor comes later, here and in the app).
+        let mut lines: Vec<&super::stop_capture::CapturedRow> = capture.rows.iter().collect();
+        lines.sort_by_key(|line| line.committed_ms);
+        let mut app: Vec<Option<String>> =
+            lines.iter().map(|line| line.shown_after.clone()).collect();
+        super::stop_capture_eval::fold(&mut app, &capture.result.absorbed);
+        let mut replayed = result.final_display.clone();
+        super::stop_capture_eval::fold(&mut replayed, &result.absorbed);
+        let line_ms: Vec<i64> = lines
+            .iter()
+            .map(|line| (line.end_ms - line.start_ms).max(0))
+            .collect();
+        let (same, total) = super::stop_capture_eval::agreement(&line_ms, &app, &replayed);
+        println!(
+            "LRA {} against the app: {:.1}% of line time ends under the same speaker ({:.0} s of {:.0} s differ)",
+            env("LUMEN_LRA_LABEL").unwrap_or_default(),
+            100.0 * same as f64 / total.max(1) as f64,
+            (total - same) as f64 / 1000.0,
+            total as f64 / 1000.0
+        );
+    }
     let enrolled: Vec<String> = library.iter().map(|(id, _)| id.clone()).collect();
     let mut result = result;
     let floor = env("LUMEN_LRA_SHOW_FLOOR_MS")
