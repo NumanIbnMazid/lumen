@@ -324,7 +324,7 @@ work exists to remove. What was done (commit 369dc2e7):
 The cost, not yet measured: one person shown as two speakers, between whom the engine once
 heard a change of voice by mistake, is no longer brought together line by line while
 recording when one half has gone quiet. The pass at Stop still does it. The benches below
-will show how often that happens.
+will show how often that happens. (A second cost was named by the third review, below.)
 
 The review's smaller points are taken too: a test whose name claimed a case the code never
 reaches is replaced by one in the shape the app builds (an earlier line the pass took and
@@ -354,4 +354,83 @@ code: the short runs first (they hold the look-alike meetings), then the lines t
 then the long legs. Still open after those: a pass time from one quiet single run; the 24
 short runs that need vendor captures; the run through the app; a third reviewer on what
 changed since the second, this time able to run the tests; the gates; the pull request.
+
+2026-10-13 (late): The run through the app, and a third review that again asked for changes.
+
+The run, for acceptance criterion 1. A development build, the registered public ES2004b (39
+minutes), managed Soniox, nobody enrolled, an idle machine with nobody at it. "Before" is the
+run of today's live passes recorded earlier (commit 3227cdff); "after" is the first fix
+(commit 369dc2e7), 17:44Z to 18:23Z. Scores are on the audio file's clock (the app ran 3.2 s
+ahead of it).
+
+| | Before | After |
+| --- | --- | --- |
+| Window a pass may regroup | 700 until minute 12, 220 at the lowest, 343 at the end | 700 throughout |
+| Lines a pass took | the window | up to 413, then 120 from minute 22 on |
+| A pass took: median, nine in ten under, longest | 65, 93, 123 ms | 20, 74, 99 ms |
+| Saved at Stop: right, wrong, speakers shown | 91.2%, 5.2%, 4 | 91.2%, 5.1%, 4 |
+| The lines just before Stop: right, wrong | not kept | 90.2%, 6.7% |
+| Most speakers on the lines at one time | 10 | 14 |
+
+A development build on an idle machine no longer shrinks its window, because once a meeting
+outgrows one pass a pass costs a fraction of what it did, and what was saved is unchanged.
+The 14 speakers on the lines at the end are the 4 people and 10 that hold 1 to 7 seconds
+each (33 seconds together), all under the bar for being listed. That is more small speakers
+than before, and the third review found one way the first fix made them. The run has to be
+made once more with the final code.
+
+The third review read the first fix alone, again without building, and wrote six tests. Run
+as written on commit 369dc2e7, five failed as it said:
+
+- The parting of a group fired far too easily. It asked only that a group hold earlier lines
+  of two speakers heard apart, and nearly every two people in a meeting have been heard
+  apart. So one earlier line shown under the wrong speaker long ago, which a pass rightly
+  groups with the voice it really is, was enough to part an ordinary talker's group and to
+  make a speaker nobody is. In its test a speaker "S1" appeared although nobody new spoke.
+- A line the reader had moved to another speaker made that speaker a party to the parting,
+  with the first speaker's own turn as its voice.
+- Two halves of one person, never heard apart from each other, were parted when both had been
+  heard apart from a third speaker in the group.
+- The rule in the vote gives up one case the change used to get right: a return that came up
+  under a wrong speaker who has no group of their own in the pass stays there until Stop.
+- The parting had only been tested on exact copies of two voices.
+
+What was done:
+
+- A group is parted only when it is home to two speakers heard apart: it holds four fifths of
+  the line time of the earlier lines of each that the pass placed anywhere. A stray earlier
+  line parts nothing, and a speaker whose earlier lines are scattered has no home.
+- In a parted group a line that already shows one of the two stays with that one, whatever
+  it sounds like. What a line shows was decided while the engine could hear the two apart;
+  the pass cannot, so it has nothing better to go by. Only lines that show neither (a new
+  speaker's, or nobody yet) are placed by voice. This also answers the last point: a talker's
+  lines no longer depend on sounding closer to their own six earlier lines than to the other
+  speaker's.
+- A line the reader moved says nothing in the parting. Speakers not heard apart from each
+  other share a part.
+- In the vote, "mostly" is now four fifths of all the line time the pass decides in the
+  group, not of the part of it that shows somebody, so a few lines among many that show
+  nobody yet decide nothing.
+- The case given up is kept as a test that says so: a return of which most lines show a
+  wrong speaker heard apart from the right one, where that speaker has no earlier lines in
+  the pass, keeps what it shows until Stop, as it does today. The pass cannot tell this from
+  a look-alike who is talking, and a wrong name on the look-alike's lines is the worse error.
+- The bench harness now counts the live passes that parted a group and the lines those put
+  in a new group, so the benches say how often the rule acts on meetings with and without
+  look-alikes.
+Its smaller points are taken as well (comments that claimed more than the code does, a doc
+line with a measurement that predates the fix, per-pass work that copied more than it
+needed).
+
+After this second fix: the speaker engine's tests, "766 tests run: 766 passed"; the whole
+suite, "2332 tests run: 2332 passed, 78 skipped" (one of three runs marked an untouched test
+of this file as leaky, which is not a failure; it did not come back and its cause is not
+established); both lint forms pass; 48 undo changes, each failing at least one test. The
+third reviewer's six tests are kept, the fifth the other way round as described.
+
+Still open, in this order: the benches on this code, from nothing (the short runs with the
+look-alike meetings at a small window among them, the lines the app saved, the long legs),
+each with the count of parted groups; a fourth reviewer on what changed since the third, this
+time running the tests; the run through the app once more; a pass time from one quiet single
+run; the 24 short runs that need vendor captures; the gates; the pull request.
 
