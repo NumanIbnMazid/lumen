@@ -225,3 +225,66 @@ and the speaker engine's tests pass on it ("752 tests run: 752 passed"). Still t
 order: the undo checks on the reviewed code, the public evaluation audio back in the cache,
 every bench again, the run through the app, the review's list on the acceptance criteria, a
 second review, the gates, the pull request.
+
+2026-10-13 (evening): Measured again with the reviewed code (commit 4e188788), as far as the
+machine has been free. The owner was trying the app for most of the evening, and while their
+app runs no bench of mine does.
+
+Tests and undo checks. The speaker engine's tests pass on the reviewed code ("753 tests run:
+753 passed"). Of the 36 small changes that each undo one rule, 35 made a test fail and one did
+not: counting an earlier line the pass cannot place among the lines that stand for a speaker.
+The test written for that rule never reached it. It took the voice away from the first
+person's lines, and a line with no heard audio is never taken into a pass at all. A line is in
+a pass and unplaced when the pass holds too little of it: a long line cut into units of which
+the pass takes a minority. The new test builds exactly that, and with it all 36 make a test
+fail.
+
+The app's own lines, at four windows. Only one of the three two-hour captures survived the
+removal of the cache (capture 1 above: 4,518 lines on the file's clock), so this is one run per
+cell, not three. Speech under the right speaker, a wrong one and nobody while recording, then
+how many times a line changed speaker:
+
+| Window | Today | This change |
+| --- | --- | --- |
+| 700 | 87.9 / 5.8 / 6.3, 1,959 changes | 87.2 / 5.6 / 7.2, 621 |
+| 257 | 63.3 / 30.2 / 6.6, 1,360 | 86.8 / 5.5 / 7.7, 364 |
+| 120 | 21.2 / 72.8 / 6.1, 1,883 | 86.7 / 5.8 / 7.4, 343 |
+| 60 | 25.0 / 68.4 / 6.6, 1,921 | 87.9 / 5.5 / 6.6, 166 |
+
+At Stop all eight runs end the same: 87.3% right, 5.8% or 5.9% wrong, 4 speakers for the 4
+people. The first speaker a line shows is the right one for 92.9%, 76.1%, 27.5% and 14.6% of
+speech today, and for 93.1% to 93.4% with the change. These agree with the table measured
+before the review's changes. One thing reads differently from the earlier table: at the full
+window, right speech is 0.7 points lower with the change on this capture (87.9% to 87.2%), all
+of it under nobody; wrong speech is lower.
+
+Acceptance criterion 2, by its own measure, on the same eight runs: the minutes, of 133, in
+which some person is shown as two speakers that each hold a minute or more of that person's
+speech (in brackets, with a bar of 20 seconds):
+
+| Window | Today | This change |
+| --- | --- | --- |
+| 700 | 1 (69) | 0 (6) |
+| 257 | 4 (25) | 0 (0) |
+| 120 | 91 (96) | 0 (0) |
+| 60 | 110 (121) | 0 (0) |
+
+Folds while recording (one speaker merged into another), and the lines they moved that no pass
+had decided: 97 folds moving 214 lines today at the full window, 26 moving 12 with the change;
+at 120, 79 moving 4,526 against 14 moving 4. So "lines change speaker a third as often" in the
+earlier note holds when the lines moved by folds are counted too: 2,173 against 633 at the
+full window.
+
+Acceptance criterion 1, the part before. The run of today's live passes through the app on an
+idle machine (a development build of commit 3227cdff, the 39-minute public meeting) was read
+before its capture was lost with the cache: the window was 700 until minute 12, 393 at 16, 220
+at 20 and 24, and 343 at the end; a pass took 65 ms in the middle and 123 ms at most; up to 10
+speakers were on the lines at once; the saved meeting was 91.2% right and 5.2% wrong with 4
+speakers shown. The run of the change has to be made again.
+
+Still open, in this order: the reference-timed long legs at the full window and at 60 (seven
+legs, three cuts; two legs are part done); the 72 short runs, of which 48 can run now and 24
+need the vendor captures taken again (10.7 minutes of public audio through three vendors); a
+pass time from one quiet single run, because the times above were taken with eight replays at
+once; the run through the app; the review's list on how the acceptance criteria are worded;
+a second review; the gates; the pull request.
