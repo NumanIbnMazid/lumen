@@ -282,13 +282,14 @@ pub const OVERLAP_DOMINANCE: f32 = 10.0;
 /// speech under the right speaker while recording back to what the full window shows.
 pub const EARLIER_LINES: usize = 6;
 
-/// Units a live pass regroups once the meeting no longer fits one pass ([`Opts::recent_units`],
-/// LUM-0330): about four minutes of a meeting as a speech service cuts it. With each speaker's
-/// earlier lines in the pass, the recent lines are enough to keep everybody as one speaker, and
-/// regrouping fewer of them changes fewer lines under the reader's eyes: on two-hour public
-/// meetings a pass over these showed as much speech under the right speaker as a pass over 700,
-/// with a third of the line changes, at a tenth of the cost. It is also the smallest window the
-/// runtime shrinks to when passes run slow, so a slow machine and a fast one show the same.
+/// Units a live pass takes in all once the meeting no longer fits one pass ([`Opts::recent_units`],
+/// LUM-0330): the newest lines, about four minutes of a meeting as a speech service cuts it, less
+/// the earlier lines taken beside them (a third at most). With each speaker's earlier lines in the
+/// pass, the recent lines are enough to keep everybody as one speaker, and regrouping fewer of them
+/// changes fewer lines under the reader's eyes: on two-hour public meetings a pass over these
+/// showed as much speech under the right speaker as a pass over 700, with a third of the line
+/// changes, at a tenth of the cost. It is also the smallest window the runtime shrinks to when
+/// passes run slow, so a slow machine and a fast one show the same.
 pub const RECENT_UNITS: usize = 120;
 
 /// How many same-speaker readings between two neighbourhoods a live pass needs before they can

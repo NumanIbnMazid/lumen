@@ -37,8 +37,11 @@ const TAP_GRACE_MS: i64 = 50;
 /// core: a full 700-unit pass takes about 78 ms in a release build but seconds
 /// in a debug build.
 const PASS_BUDGET: Duration = Duration::from_millis(120);
-/// The live window never shrinks below this many units.
+/// The live window never shrinks below this many units. Every pass of a meeting that has
+/// outgrown one pass is this size too (LUM-0330), which is what makes a slow machine and a fast
+/// one show the same from then on: the two figures must stay one.
 const MIN_WINDOW_UNITS: usize = 120;
+const _: () = assert!(MIN_WINDOW_UNITS == crate::speaker_engine::row_attribution::RECENT_UNITS);
 /// How often the development-only capture samples what the lines show (LUM-0333).
 const LIVE_SAMPLE_EVERY_MS: i64 = 60_000;
 /// A thread waiting for the speaker model to be fetched looks this often, and
@@ -127,8 +130,8 @@ pub(crate) fn read_local_evidence(
     // each live pass's scan the size of a window, however long the meeting
     // runs. A pass can also take a few earlier lines of each speaker
     // (LUM-0330): what was heard between those and their neighbours was read
-    // while they were among the newest, and the attributor remembers it for
-    // the check that keeps two speakers from being folded into one. The pass at Stop decides every unit
+    // while they were among the newest, and the attributor remembers which
+    // speakers were heard apart there. The pass at Stop decides every unit
     // (LUM-0328), so it reads them all: the windows of an hour-long meeting
     // were read while it ran and come from the cache.
     let first = if final_pass {
