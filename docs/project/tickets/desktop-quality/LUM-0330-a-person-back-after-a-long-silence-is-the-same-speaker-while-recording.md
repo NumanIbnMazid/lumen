@@ -1,6 +1,6 @@
 # LUM-0330: A person back after a long silence is the same speaker while recording
 
-**Status:** Blocked
+**Status:** In Progress
 **Issue:** #532
 **Created:** 2026-10-11
 **Updated:** 2026-10-13
@@ -216,3 +216,12 @@ tables above were measured before the review's changes), the run through the app
 development build, and the pull request. The review's own list of what the acceptance criteria
 still ask for (the window before and after, the measure criterion 2 names, the look-alike legs
 at a small window, the longest pass) is also still open.
+
+2026-10-13 (later): No longer blocked. The removal was the owner's, to free a disk that the
+agent's own build folders had filled (LUM-0339); the owner said to continue. LUM-0328, LUM-0333
+and LUM-0335 have merged, and this branch now sits on `main` as it is after them (its own
+change is the same, checked line for line outside the status board). The last commit compiles
+and the speaker engine's tests pass on it ("752 tests run: 752 passed"). Still to do, in this
+order: the undo checks on the reviewed code, the public evaluation audio back in the cache,
+every bench again, the run through the app, the review's list on the acceptance criteria, a
+second review, the gates, the pull request.
