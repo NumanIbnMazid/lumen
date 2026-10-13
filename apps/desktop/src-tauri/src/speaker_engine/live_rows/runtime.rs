@@ -122,10 +122,12 @@ pub(crate) fn read_local_evidence(
     } else {
         heard_samples - heard_samples % row_attribution::LOCAL_SEPARATION_HOP_SAMPLES
     };
-    // No live pass re-clusters more than its largest window of the newest
-    // units, so an older unit could only pair with units no live pass uses.
-    // Leaving them out keeps each live pass's scan the size of a window,
-    // however long the meeting runs. The pass at Stop decides every unit
+    // A live pass re-clusters at most its largest window of the newest units,
+    // so what is heard is read between those. Leaving older units out keeps
+    // each live pass's scan the size of a window, however long the meeting
+    // runs. A pass can also take a few earlier lines of each speaker
+    // (LUM-0330): what was heard between those and their neighbours was read
+    // while they were among the newest, and the attributor remembers it. The pass at Stop decides every unit
     // (LUM-0328), so it reads them all: the windows of an hour-long meeting
     // were read while it ran and come from the cache.
     let first = if final_pass {

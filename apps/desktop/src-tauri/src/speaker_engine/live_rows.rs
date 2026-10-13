@@ -162,6 +162,8 @@ pub(crate) struct LiveRowAttributor {
     minted_ids: std::collections::BTreeSet<String>,
     /// First unit the last pass re-clustered; 0 when it covered the meeting.
     last_window_first: usize,
+    /// Units the last pass took in all: its window and the earlier lines beside it.
+    last_pass_units: usize,
     /// A smaller window for live passes, set by the caller when passes run
     /// slow. `None` is [`MAX_WINDOW_UNITS`]. The final pass ignores it.
     window_cap: Option<usize>,
@@ -506,7 +508,20 @@ impl LiveRowAttributor {
                 negatives: &[],
             }
         };
+        // What the engine is told now replaces what it was told before about the units the
+        // runtime still reads (its newest `MAX_WINDOW_UNITS`): the newest audio is first read
+        // at half length, and the full reading can take a change of voice back. Readings that
+        // reach back past those units are kept for the rest of the meeting.
+        let reread_from = if final_pass {
+            0
+        } else {
+            self.units.len().saturating_sub(MAX_WINDOW_UNITS)
+        };
         let ordered = |&(a, b): &(usize, usize)| (a.min(b), a.max(b));
+        self.heard_apart
+            .retain(|&(earlier, _)| earlier < reread_from);
+        self.heard_as_one
+            .retain(|&(earlier, _)| earlier < reread_from);
         self.heard_apart.extend(separations.iter().map(ordered));
         self.heard_as_one.extend(agreements.iter().map(ordered));
         // A live pass re-clusters its newest units. The pass at Stop takes every unit: the
@@ -552,6 +567,7 @@ impl LiveRowAttributor {
         self.last_window_first = first;
         // The units this pass takes, in time order: the earlier lines, then the window.
         let taken: Vec<usize> = earlier.iter().copied().chain(first..total).collect();
+        self.last_pass_units = taken.len();
         let slot_of: HashMap<usize, usize> = taken
             .iter()
             .enumerate()
@@ -588,8 +604,21 @@ impl LiveRowAttributor {
                 .filter_map(|(a, b)| Some((*slot_of.get(a)?, *slot_of.get(b)?)))
                 .collect()
         };
-        let local_separations = in_pass(separations);
-        let local_agreements = in_pass(agreements);
+        let mut local_separations = in_pass(separations);
+        let mut local_agreements = in_pass(agreements);
+        if !earlier.is_empty() {
+            // The runtime hands a pass what was heard between its newest units only. Between
+            // an earlier line and another line the pass takes, what was heard is remembered.
+            let remembered = |pairs: &std::collections::BTreeSet<(usize, usize)>| {
+                pairs
+                    .iter()
+                    .filter(|(earlier, _)| *earlier < reread_from)
+                    .filter_map(|(a, b)| Some((*slot_of.get(a)?, *slot_of.get(b)?)))
+                    .collect::<Vec<_>>()
+            };
+            local_separations.extend(remembered(&self.heard_apart));
+            local_agreements.extend(remembered(&self.heard_as_one));
+        }
         let earlier_voices: Vec<VoiceCounts>;
         let local_voices: &[VoiceCounts] = if earlier.is_empty() || voices.is_empty() {
             voices.get(first..).unwrap_or(&[])
@@ -749,9 +778,12 @@ impl LiveRowAttributor {
     }
 
     /// Pairs of speakers the engine has heard change from one to the other (LUM-0330): the
-    /// speaker-change model heard a line of each as two people inside one stretch of audio,
-    /// more often than it heard lines of the two as one person, over the whole meeting so far.
-    /// Each pair is ordered.
+    /// speaker-change model heard a line of each as two people inside one stretch of audio at
+    /// least once in the meeting so far, and did not hear lines of the two as one person both
+    /// more often than that and often enough to count while a meeting runs
+    /// ([`Opts::live_min_turn_agreements`]). It is the rule a live pass itself keeps two
+    /// groups apart by (LUM-0322), applied to the two speakers' whole history. Each pair is
+    /// ordered.
     ///
     /// Two people whose voices the speaker model takes for one person are kept apart only by
     /// such a change of voice, heard where they met. A pass that takes the earlier lines of a
@@ -782,11 +814,20 @@ impl LiveRowAttributor {
             count
         };
         let as_one = between(&self.heard_as_one);
+        let enough = self.opts.live_min_turn_agreements.unwrap_or(0);
         between(&self.heard_apart)
             .into_iter()
-            .filter(|(pair, apart)| *apart > as_one.get(pair).copied().unwrap_or(0))
+            .filter(|(pair, apart)| {
+                let as_one = as_one.get(pair).copied().unwrap_or(0);
+                !(as_one > *apart && as_one >= enough)
+            })
             .map(|((left, right), _)| (left.to_owned(), right.to_owned()))
             .collect()
+    }
+
+    /// Units the last pass took in all: its window and the earlier lines beside it.
+    pub(crate) fn last_pass_units(&self) -> usize {
+        self.last_pass_units
     }
 
     /// First unit of the window this pass may re-cluster: the most recent
@@ -907,14 +948,65 @@ impl LiveRowAttributor {
             .zip(&in_window)
             .map(|(row, inside)| inside.then(|| dominant_cluster(row, verdicts)).flatten())
             .collect();
+        // A speaker's earlier lines stand in for everything they said before the pass, so in
+        // the vote for which speaker a group is they weigh as much as all of it. Weighed only
+        // as themselves, a speaker with an hour of lines would lose their group to a second
+        // speaker given on their return as soon as that one held more than the few lines
+        // taken, and every earlier line of theirs would change speaker at once.
+        let line_ms = |row: &Row| (row.end_ms - row.start_ms).max(1) as f64;
+        let mut outside_ms: HashMap<&str, f64> = HashMap::new();
+        let mut standing_ms: HashMap<&str, f64> = HashMap::new();
+        for (((row, cluster), inside), decided) in self
+            .rows
+            .iter()
+            .zip(&row_cluster)
+            .zip(&in_window)
+            .zip(&decided)
+        {
+            let Some(id) = row.display.displayed.as_deref() else {
+                continue;
+            };
+            if !*inside {
+                *outside_ms.entry(id).or_default() += line_ms(row);
+            } else if !*decided && cluster.is_some() {
+                *standing_ms.entry(id).or_default() += line_ms(row);
+            }
+        }
+        // Not against a speaker the reader named, though: when the lines a pass decides show a
+        // name the reader gave, an unnamed speaker's earlier lines in the same group weigh only
+        // as themselves, so the group is the named speaker's and the unnamed one is folded
+        // into the name, not the name's lines moved off it one by one.
+        let mut reader_named_in = vec![false; clusters];
+        for ((row, cluster), decided) in self.rows.iter().zip(&row_cluster).zip(&decided) {
+            if let (Some(c), true, Some(id)) = (cluster, *decided, row.display.displayed.as_deref())
+            {
+                if self.manual_ids.contains_key(id) {
+                    reader_named_in[*c] = true;
+                }
+            }
+        }
+        let stands_for = |row: &Row, cluster: Option<usize>, decided: bool| -> f64 {
+            let id = match row.display.displayed.as_deref() {
+                Some(id) if !decided => id,
+                _ => return 1.0,
+            };
+            if !self.manual_ids.contains_key(id) && cluster.is_some_and(|c| reader_named_in[c]) {
+                return 1.0;
+            }
+            match (outside_ms.get(id), standing_ms.get(id)) {
+                (Some(outside), Some(standing)) if *standing > 0.0 => 1.0 + outside / standing,
+                _ => 1.0,
+            }
+        };
         let mut pass_rows: Vec<PassRow> = self
             .rows
             .iter()
             .zip(&row_cluster)
             .zip(&in_window)
-            .filter(|(_, inside)| **inside)
-            .map(|((row, cluster), _)| PassRow {
-                weight: (row.end_ms - row.start_ms).max(1) as f64,
+            .zip(&decided)
+            .filter(|((_, inside), _)| **inside)
+            .map(|(((row, cluster), _), decided)| PassRow {
+                weight: line_ms(row) * stands_for(row, *cluster, *decided),
                 cluster: if row.locked.is_some() && !row.lock_votes {
                     None
                 } else {
@@ -928,18 +1020,14 @@ impl LiveRowAttributor {
                 locked: row.locked.is_some(),
             })
             .collect();
-        // A speaker with lines outside the pass and none of them taken into it is never folded
-        // into another on the lines the pass happens to see (LUM-0330): every line of a folded
-        // speaker moves, and the pass has not heard those. Their lines in the window still
-        // move one by one. A speaker whose earlier lines are in the pass can be folded: the
-        // pass has heard the best of what they said.
+        // A speaker with lines outside the pass and none of them placed in a group of it is
+        // never folded into another on the lines the pass happens to see (LUM-0330): every line
+        // of a folded speaker moves, and the pass has not heard those. Their lines in the
+        // window still move one by one. A speaker whose earlier lines the pass grouped can be
+        // folded: the pass has heard the best of what they said. Earlier lines too short to
+        // be placed say nothing, so they do not count.
         if !final_pass && self.opts.earlier_lines > 0 {
-            let standing: std::collections::HashSet<&str> = self
-                .rows
-                .iter()
-                .filter(|row| row.units.iter().any(|&(u, _)| earlier.contains(&u)))
-                .filter_map(|row| row.display.displayed.as_deref())
-                .collect();
+            let standing: std::collections::HashSet<&str> = standing_ms.keys().copied().collect();
             let inside: std::collections::HashSet<&str> = pass_rows
                 .iter()
                 .filter_map(|row| row.displayed.as_deref())
@@ -1172,11 +1260,21 @@ impl LiveRowAttributor {
             }
         }
 
+        // Groups the pass decides a line of. A group made only of a speaker's earlier lines is
+        // there to say which speaker a group is: it is six lines at most, and that speaker's
+        // remembered voice and library name were settled on everything they said. Neither is
+        // decided again from the handful (LUM-0330).
+        let mut decides = vec![false; clusters];
+        for (cluster, decided) in row_cluster.iter().zip(&decided) {
+            if let (Some(c), true) = (cluster, *decided) {
+                decides[*c] = true;
+            }
+        }
         for (c, centroid) in centroids.into_iter().enumerate() {
             let (Some((centroid, count)), id) = (centroid, &mapping.ids[c]) else {
                 continue;
             };
-            if id.is_empty() {
+            if id.is_empty() || !decides[c] {
                 continue;
             }
             self.id_voices.insert(id.clone(), centroid.clone());
@@ -1192,7 +1290,7 @@ impl LiveRowAttributor {
             .collect();
         let mut proposals: BTreeMap<String, Option<String>> = BTreeMap::new();
         for (c, id) in mapping.ids.iter().enumerate() {
-            if !id.is_empty() {
+            if !id.is_empty() && decides[c] {
                 proposals.insert(id.clone(), cluster_profiles[c].clone());
             }
         }
@@ -4010,56 +4108,83 @@ mod tests {
     fn a_quiet_look_alike_is_not_folded_into_the_one_still_talking() {
         // LUM-0330, LUM-0303. Nothing was heard where the two met: the pass takes the quiet
         // one's earlier lines, cannot tell them from the other's, and folds the two.
-        let mut unheard = a_look_alike_gone_quiet();
-        let folded = unheard
-            .pass(215_000, nobody(), &[], &[], &[], &|| false, minter())
-            .expect("live pass")
-            .absorbed;
-        assert_eq!(folded, vec![("S-0".to_string(), "S-1".to_string())]);
+        let pass = |apart: &[(usize, usize)], as_one: &[(usize, usize)]| {
+            let mut a = a_look_alike_gone_quiet();
+            let folded = a
+                .pass(215_000, nobody(), apart, as_one, &[], &|| false, minter())
+                .expect("live pass")
+                .absorbed;
+            (folded, shown(&a))
+        };
+        let folded = vec![("S-0".to_string(), "S-1".to_string())];
+        assert_eq!(pass(&[], &[]).0, folded);
 
-        // A change of voice was heard between them while they talked, and an early pass was
-        // told. Long after, with that moment far outside what a pass is handed, the engine
-        // still knows the two are two.
-        let mut a = a_look_alike_gone_quiet();
-        a.heard_apart.extend([(0, 1), (2, 3)]);
-        let outcome = a
-            .pass(215_000, nobody(), &[], &[], &[], &|| false, minter())
-            .expect("live pass");
-        assert!(outcome.absorbed.is_empty());
-        assert_eq!(shown(&a)[0].as_deref(), Some("S-0"));
-        assert_eq!(shown(&a)[59].as_deref(), Some("S-1"));
+        // A change of voice was heard between them while they talked. The runtime hands every
+        // pass what it heard between the meeting's newest lines, these among them, although
+        // the quiet one's lines left the pass's own window long ago: the two stay two.
+        let (absorbed, after) = pass(&[(0, 1), (2, 3)], &[]);
+        assert!(absorbed.is_empty());
+        assert_eq!(after[0].as_deref(), Some("S-0"));
+        assert_eq!(after[59].as_deref(), Some("S-1"));
+        // Once is enough, as it is for two groups inside a live pass (LUM-0322).
+        assert!(pass(&[(0, 1)], &[]).0.is_empty());
 
-        // Heard as one person at least as often as two, they are not kept apart: one wrong
-        // call must not keep a person's two halves apart for good (LUM-0320).
-        let mut b = a_look_alike_gone_quiet();
-        b.heard_apart.extend([(0, 1)]);
-        b.heard_as_one.extend([(2, 3)]);
-        let folded = b
-            .pass(215_000, nobody(), &[], &[], &[], &|| false, minter())
-            .expect("live pass")
-            .absorbed;
-        assert_eq!(folded, vec![("S-0".to_string(), "S-1".to_string())]);
+        // Heard as one person more often than as two is not enough either while there are
+        // fewer such readings than a live pass asks for; with that many, the one change of
+        // voice is taken for a wrong call and the two halves of a person come together.
+        let same: Vec<(usize, usize)> = [0, 2, 4]
+            .iter()
+            .flat_map(|&quiet| [1, 3, 5, 7].map(|other| (quiet, other)))
+            .collect();
+        let enough = row_attribution::LIVE_MIN_TURN_AGREEMENTS;
+        assert!(same.len() > enough);
+        assert!(pass(&[(6, 7)], &same[..enough - 1]).0.is_empty());
+        assert_eq!(pass(&[(6, 7)], &same[..enough]).0, folded);
+    }
+
+    #[test]
+    fn a_returning_person_keeps_the_speaker_they_had() {
+        // LUM-0330. The second speaker given on the return already holds more line time than
+        // the earlier lines the pass takes. Those lines stand for everything the first speaker
+        // said before, so the group stays the first speaker's and the second is folded into
+        // it: the lines of the return change, not the forty before them.
+        let back = |i: usize| (i < 129).then(|| "S-again".to_string());
+        let returned = vec![("S-again".to_string(), "S-0".to_string())];
+        let mut unnamed = a_person_back_after_the_window_moved_on(2, back);
+        assert_eq!(live_pass(&mut unnamed, minter()).absorbed, returned);
+        assert_eq!(shown(&unnamed)[0].as_deref(), Some("S-0"));
+
+        // The same when the reader named the first speaker: the return comes up under the name.
+        let mut a = a_person_back_after_the_window_moved_on(2, back);
+        named(&mut a, &["S-0"]);
+        assert_eq!(live_pass(&mut a, minter()).absorbed, returned);
+    }
+
+    #[test]
+    fn a_name_the_reader_gave_on_the_return_takes_the_earlier_lines_too() {
+        // LUM-0330. The reader named the speaker given on the return. The first speaker has
+        // far more line time, but a name the reader gave is not moved off its lines by a
+        // speaker nobody named: the group is the named speaker's, and the first speaker, who
+        // is the same person, is folded into the name.
+        let back = |i: usize| (i < 129).then(|| "S-again".to_string());
+        let mut a = a_person_back_after_the_window_moved_on(2, back);
+        named(&mut a, &["S-again"]);
+        assert_eq!(
+            live_pass(&mut a, minter()).absorbed,
+            vec![("S-0".to_string(), "S-again".to_string())]
+        );
     }
 
     #[test]
     fn a_speaker_the_reader_named_is_not_folded_away_on_its_earlier_lines() {
-        // LUM-0330. The returning person's first speaker was named by the reader, and the
-        // second speaker given on the return already holds more line time than the earlier
-        // lines the pass takes. By line time the second would take the group and the first
-        // would be folded into it, the name with it.
+        // LUM-0330. The reader gave the first speaker one name and the speaker given on the
+        // return another. The first has more line time and takes the group, but a speaker the
+        // reader named is not folded into another on the strength of a few earlier lines: pass
+        // after pass both stay, and the lines before the return keep the first name.
         let back = |i: usize| (i < 129).then(|| "S-again".to_string());
-        let mut unnamed = a_person_back_after_the_window_moved_on(2, back);
-        assert_eq!(
-            live_pass(&mut unnamed, minter()).absorbed,
-            vec![("S-0".to_string(), "S-again".to_string())]
-        );
-
         let mut a = a_person_back_after_the_window_moved_on(2, back);
-        named(&mut a, &["S-0"]);
+        named(&mut a, &["S-0", "S-again"]);
         let mut mint = minter();
-        // Pass after pass the group goes to the second speaker, and the earlier lines the pass
-        // takes (the first two) still show the name: they say which speaker a group is and
-        // are not themselves decided.
         for _ in 0..6 {
             assert!(live_pass(&mut a, &mut mint).absorbed.is_empty());
         }
@@ -4068,31 +4193,104 @@ mod tests {
     }
 
     #[test]
-    fn what_a_pass_is_told_was_heard_is_kept_for_the_rest_of_the_meeting() {
-        let mut a = a_look_alike_gone_quiet();
-        a.pass(
-            215_000,
-            nobody(),
-            &[(3, 2), (0, 1)],
-            &[(5, 4)],
-            &[],
-            &|| false,
-            minter(),
-        )
-        .expect("live pass");
+    fn what_was_heard_between_old_lines_is_kept_and_a_newer_reading_replaces_an_older_one() {
+        // LUM-0330. The runtime reads what was heard between the newest `MAX_WINDOW_UNITS`
+        // units and hands a pass all of it every time, so the latest reading of those replaces
+        // the one before: the newest audio is first read at half length, and the full reading
+        // can take a change of voice back. A reading that reaches back past those units is no
+        // longer handed to any pass, and is kept.
+        let who = |i: usize| i / 4 % 2;
+        let mut a = long_meeting_of(MAX_WINDOW_UNITS + 20, 700, 2, who, |i| {
+            Some(format!("S-{}", who(i)))
+        });
+        let mut pass = |apart: &[(usize, usize)], as_one: &[(usize, usize)]| {
+            a.pass(
+                i64::MAX / 2,
+                nobody(),
+                apart,
+                as_one,
+                &[],
+                &|| false,
+                minter(),
+            )
+            .expect("live pass");
+            (
+                a.heard_apart.iter().copied().collect::<Vec<_>>(),
+                a.heard_as_one.iter().copied().collect::<Vec<_>>(),
+            )
+        };
+        // Units 3 and 7 are older than the newest 700, 10 is and 40 is not, the rest are among
+        // them. Pairs are kept earlier unit first.
         assert_eq!(
-            a.heard_apart.iter().copied().collect::<Vec<_>>(),
-            [(0, 1), (2, 3)]
+            pass(&[(7, 3), (40, 10), (25, 21)], &[(30, 26)]),
+            (vec![(3, 7), (10, 40), (21, 25)], vec![(26, 30)])
         );
-        assert_eq!(a.heard_as_one.iter().copied().collect::<Vec<_>>(), [(4, 5)]);
-        // Two changes heard between the two speakers and one reading as one person.
+        // The next pass is told nothing of 21 and 25 any more, and the same of 26 and 30.
         assert_eq!(
-            a.speakers_heard_apart().into_iter().collect::<Vec<_>>(),
-            [("S-0".to_string(), "S-1".to_string())]
+            pass(&[], &[(26, 30)]),
+            (vec![(3, 7), (10, 40)], vec![(26, 30)])
         );
-        // The same count each way is no longer "apart".
-        a.heard_as_one.insert((6, 7));
-        assert!(a.speakers_heard_apart().is_empty());
+    }
+
+    #[test]
+    fn two_speakers_heard_apart_once_stay_apart_until_heard_as_one_often_enough() {
+        // LUM-0330, LUM-0322. Lines 0 to 3 are the first speaker's, 4 to 7 the second's.
+        let who = |i: usize| i / 4 % 2;
+        let mut a = long_meeting_of(16, 700, 2, who, |i| Some(format!("S-{}", who(i))));
+        let apart = |a: &LiveRowAttributor| !a.speakers_heard_apart().is_empty();
+        assert!(!apart(&a));
+        a.heard_apart.insert((3, 4));
+        assert!(apart(&a));
+        // Readings inside one speaker say nothing about the pair.
+        a.heard_as_one.extend([(0, 1), (4, 5)]);
+        assert!(apart(&a));
+        let between: Vec<(usize, usize)> = (0..4)
+            .flat_map(|first| (4..8).map(move |second| (first, second)))
+            .collect();
+        let enough = row_attribution::LIVE_MIN_TURN_AGREEMENTS;
+        a.heard_as_one.extend(between[..enough - 1].iter().copied());
+        assert!(apart(&a));
+        a.heard_as_one.insert(between[enough - 1]);
+        assert!(!apart(&a));
+        // Often enough, but no more often than they were heard apart: apart again.
+        a.heard_apart
+            .extend((8..12).flat_map(|first| (12..15).map(move |second| (first, second))));
+        assert!(apart(&a));
+    }
+
+    /// LUM-0330. 130 lines of 3 s: the first forty are the first and second person by turns,
+    /// the other ninety the second and third. Every line shows its own person's speaker. A
+    /// live window of 40 lines lost the first person long ago, and they do not come back.
+    fn a_person_gone_quiet() -> LiveRowAttributor {
+        let who = |i: usize| if i < 40 { i / 4 % 2 } else { 1 + i / 4 % 2 };
+        let mut a = long_meeting_of(130, 700, 3, who, |i| Some(format!("S-{}", who(i))));
+        a.set_window_cap(40);
+        a
+    }
+
+    #[test]
+    fn a_quiet_speaker_keeps_their_name_and_voice_while_only_their_earlier_lines_are_heard() {
+        // LUM-0330. The library named both speakers earlier in the meeting, and no library is
+        // given now, so every group a pass decides is proposed no name. The second speaker is
+        // in the window: their name is withdrawn after the passes that takes. The first is in
+        // the pass by a few earlier lines only, there to say which speaker a group is: their
+        // name and their remembered voice are not decided again from that handful.
+        let mut a = a_person_gone_quiet();
+        a.id_profiles.extend(
+            [("S-0", "p-0"), ("S-1", "p-1")].map(|(id, p)| (id.to_string(), p.to_string())),
+        );
+        let remembered = vec![0.25f32; 256];
+        a.id_voices.insert("S-0".to_string(), remembered.clone());
+        let mut mint = minter();
+        let mut evidence_for = std::collections::BTreeSet::new();
+        for _ in 0..=NAME_PASSES_TO_WITHDRAW {
+            let outcome = live_pass(&mut a, &mut mint);
+            evidence_for.extend(outcome.evidence.into_iter().map(|(id, _, _)| id));
+        }
+        assert_eq!(a.id_profiles.get("S-0").map(String::as_str), Some("p-0"));
+        assert_eq!(a.id_profiles.get("S-1"), None);
+        assert_eq!(a.id_voices.get("S-0"), Some(&remembered));
+        assert!(evidence_for.contains("S-1") && !evidence_for.contains("S-0"));
     }
 
     #[test]

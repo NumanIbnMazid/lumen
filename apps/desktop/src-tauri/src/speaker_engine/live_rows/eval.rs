@@ -550,6 +550,10 @@ pub(super) struct Replay {
     pub final_pass: std::time::Duration,
     /// How long each live pass took, in the order they ran (LUM-0330).
     pub live_passes: Vec<std::time::Duration>,
+    /// Speakers folded into another while the meeting ran, and the lines those folds moved
+    /// that no pass decided: `flips` counts a line only when a pass decides it.
+    pub folds: usize,
+    pub fold_moves: usize,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -586,6 +590,7 @@ pub(super) fn replay(
     let mut quiet_speakers: Vec<String> = Vec::new();
     let mut final_pass = std::time::Duration::ZERO;
     let mut live_passes: Vec<std::time::Duration> = Vec::new();
+    let (mut folds, mut fold_moves) = (0usize, 0usize);
     let absorb_everywhere = env("LUMEN_LRA_APPLY_ABSORB").as_deref() == Some("1");
     let first = rows.first().map_or(0, |r| r.arrival_ms);
     let last = rows.last().map_or(0, |r| r.arrival_ms);
@@ -693,6 +698,16 @@ pub(super) fn replay(
                 absorbed.extend(outcome.absorbed.iter().cloned());
                 if absorb_everywhere {
                     for (from, into) in &outcome.absorbed {
+                        // Lines the pass did not decide still show the folded speaker; the
+                        // app moves them too, and a reader sees every one of them change.
+                        if !stop {
+                            folds += 1;
+                            fold_moves += a
+                                .rows()
+                                .iter()
+                                .filter(|row| row.display.displayed.as_deref() == Some(from))
+                                .count();
+                        }
                         a.rename_id(from, into);
                     }
                 }
@@ -753,6 +768,8 @@ pub(super) fn replay(
         final_covered_all: a.last_pass_covered_all(),
         final_pass,
         live_passes,
+        folds,
+        fold_moves,
     }
 }
 
@@ -1149,6 +1166,8 @@ fn a_group_shows_only_once_it_holds_the_floor_and_stays_shown() {
         final_covered_all: true,
         final_pass: std::time::Duration::ZERO,
         live_passes: Vec::new(),
+        folds: 0,
+        fold_moves: 0,
     };
     apply_show_floor(&mut replay, &rows, ShowFloor::Fixed(5_000));
     let pass = |i: usize, row: usize| replay.snapshots[i].1[&row].clone();
@@ -1221,6 +1240,8 @@ fn floor_meeting(quiet: &[&str]) -> (Vec<ReplayRow>, Replay, ShowFloor) {
         final_covered_all: true,
         final_pass: std::time::Duration::ZERO,
         live_passes: Vec::new(),
+        folds: 0,
+        fold_moves: 0,
     };
     let floor = ShowFloor::Growing {
         pct: 25.0,
@@ -1439,6 +1460,8 @@ fn score_counts_returns_and_wrong_first_names() {
         final_covered_all: true,
         final_pass: std::time::Duration::ZERO,
         live_passes: Vec::new(),
+        folds: 0,
+        fold_moves: 0,
     };
     let s = score(&rows, &truth, &replay, &[]);
     assert_eq!(s.returns, 1);
@@ -1767,6 +1790,10 @@ fn live_row_attribution_replay() {
         at(0.9),
         at(1.0),
         live_ms.iter().filter(|ms| **ms > 120.0).count()
+    );
+    println!(
+        "LRA {label} folds: {} while recording, moving {} lines no pass decided (flips counts a line only when a pass decides it)",
+        result.folds, result.fold_moves
     );
     println!(
         "LRA-JSON {}",

@@ -249,6 +249,8 @@ fn judge(
         final_covered_all: true,
         final_pass: std::time::Duration::ZERO,
         live_passes: Vec::new(),
+        folds: 0,
+        fold_moves: 0,
     };
     // A speaker the reader or the library named is shown whatever it holds, so the floor is
     // applied with those names in place; the score then matches every speaker to a person by
@@ -387,10 +389,11 @@ fn the_pass_at_stop_from_an_engine_capture() {
                     .filter(|(id, _)| promoted.contains(id.as_str()))
                     .count();
                 marks.push(format!(
-                    "{}min:{}/{} w{} {}ms",
+                    "{}min:{}/{} w{}/{} {}ms",
                     sample.at_ms / 60_000,
                     seen,
                     sample.shown.len(),
+                    sample.pass_units,
                     sample.window_units,
                     sample.pass_ms
                 ));
@@ -405,7 +408,7 @@ fn the_pass_at_stop_from_an_engine_capture() {
             .map(|sample| sample.window_units)
             .collect();
         println!(
-            "ECR {label} while recording ({} samples; minute:seen/on lines, window, pass): {}",
+            "ECR {label} while recording ({} samples; minute:seen/on lines, units the pass took/the cap, pass time): {}",
             capture.live.len(),
             marks.join(" | ")
         );
@@ -448,6 +451,8 @@ fn the_pass_at_stop_from_an_engine_capture() {
             final_covered_all: true,
             final_pass: std::time::Duration::ZERO,
             live_passes: Vec::new(),
+            folds: 0,
+            fold_moves: 0,
         };
         let s = score(&scoring_lines, &truth, &replay, &[]);
         println!(

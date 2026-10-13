@@ -74,8 +74,9 @@ pub(crate) struct StopCapture {
     pub voice_model: Option<String>,
     /// Audio the tap had streamed when the pass ran, on the tap's clock.
     pub stream_end_ms: i64,
-    /// Units the next live pass would have re-clustered: [`super::MAX_WINDOW_UNITS`] unless slow
-    /// passes had shrunk the window.
+    /// The most units the next live pass could have re-clustered: [`super::MAX_WINDOW_UNITS`]
+    /// unless slow passes had shrunk the cap. A pass of a meeting that has outgrown one takes
+    /// fewer (see `LiveSample::pass_units`).
     pub live_window_units: usize,
     pub units: Vec<CapturedUnit>,
     pub rows: Vec<CapturedRow>,
@@ -105,8 +106,14 @@ pub(crate) struct StopCapture {
 pub(crate) struct LiveSample {
     /// The tap's clock when the pass ran.
     pub at_ms: i64,
-    /// Units the pass was allowed to re-cluster.
+    /// The most units a pass could re-cluster at that moment: the cap the runtime shrinks when
+    /// passes run slow and grows back when they do not.
     pub window_units: usize,
+    /// Units the pass took in all: its window and the earlier lines beside it. Once a meeting
+    /// has outgrown a pass this is the smaller number, whatever the cap. `0` in a file written
+    /// before this was recorded.
+    #[serde(default)]
+    pub pass_units: usize,
     pub pass_ms: u64,
     /// Line time under each speaker shown, by speaker id.
     pub shown: Vec<(String, i64)>,
@@ -133,6 +140,7 @@ impl LiveSample {
         Self {
             at_ms,
             window_units,
+            pass_units: attributor.last_pass_units(),
             pass_ms: u64::try_from(took.as_millis()).unwrap_or(u64::MAX),
             shown: shown
                 .into_iter()
@@ -550,6 +558,7 @@ mod tests {
             live: vec![LiveSample {
                 at_ms: 5_000,
                 window_units: 700,
+                pass_units: 120,
                 pass_ms: 3,
                 shown: vec![("speaker-1".into(), 4_000)],
                 nobody_ms: 0,
@@ -583,6 +592,7 @@ mod tests {
             "names",
             "nobody_ms",
             "pass_ms",
+            "pass_units",
             "quiet_speakers",
             "result",
             "rows",
@@ -706,6 +716,7 @@ mod tests {
             live: vec![LiveSample {
                 at_ms: 30_000,
                 window_units: 700,
+                pass_units: 120,
                 pass_ms: 1,
                 shown: Vec::new(),
                 nobody_ms: 0,

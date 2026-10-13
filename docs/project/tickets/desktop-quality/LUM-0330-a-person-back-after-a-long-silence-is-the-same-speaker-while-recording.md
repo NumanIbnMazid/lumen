@@ -69,6 +69,20 @@ runs, in a development build as well as an optimised one.
 - The pass at Stop (LUM-0328), the speaker bar while recording (LUM-0329), and any recognition
   threshold.
 
+## Plan
+
+1. `apps/desktop/src-tauri/src/speaker_engine/live_rows.rs`: each live pass takes a few earlier
+   lines of every speaker shown before its window (`run`, `earlier_units`, `settle_pass`), with
+   tests. Measure on the long legs.
+2. The same file and `speaker_engine/row_attribution.rs` (`Opts`): the window a pass keeps once
+   a meeting has outgrown one, chosen by measurement on the lines the app saves
+   (`speaker_engine/live_rows/eval.rs` holds the bench switches).
+3. Undo checks, the 72-run bench, the look-alike legs, the library bench, pass times.
+4. `docs/guides/11-LIVE-DESKTOP-TESTING.md`: what an operator sees in a long meeting.
+5. A driven run of a public meeting in a development build, before and after, read from the
+   capture of LUM-0333 (`speaker_engine/live_rows/stop_capture.rs`).
+6. Independent review, pull request stacked on LUM-0333.
+
 ## Acceptance criteria
 
 1. The window a development build ends with, before and after, is recorded for an idle machine.
@@ -128,15 +142,21 @@ Each live pass used to regroup the most recent turns only, and a person whose li
 left that window was recognised again by one remembered average of their voice or not at all.
 Now:
 
-- Once a meeting no longer fits one pass, every live pass regroups the most recent 120 turns
-  (about four minutes of a meeting as a speech service cuts it) together with a few earlier
-  lines of every speaker outside them: up to six each, the lines they were heard longest on,
-  dealt one speaker at a time, never more than a third of the pass. A returning person is
-  grouped with their own earlier lines by the same grouping that decides everything else.
-- A speaker who has lines the pass does not hold is never merged away by it. What the engine
-  was told was heard as two people is kept for the whole meeting, and two speakers heard apart
-  more often than as one, or a speaker the reader named, are not merged on the strength of
-  earlier lines.
+- Once a meeting no longer fits one pass, every live pass takes 120 turns in all (about four
+  minutes of a meeting as a speech service cuts it): the most recent ones, and beside them a
+  few earlier lines of every speaker shown before those. The earlier lines are up to six a
+  speaker, the lines each was heard longest on, dealt one speaker at a time, and never more
+  than a third of the pass, so a pass holds at least the 80 most recent turns. A returning
+  person is grouped with their own earlier lines by the same grouping that decides everything
+  else, and the speaker they had before keeps the group, so the lines of their return change
+  and not the hour before them.
+- A speaker with lines outside the pass and none of their earlier lines placed in it is never
+  merged away by it. Two speakers the engine heard change from one to the other at least once
+  are not merged on the strength of earlier lines, unless they were also heard as one person
+  both more often and at least ten times, which is the rule a live pass already uses inside
+  its window. Nor is a speaker the reader named merged away that way.
+- A speaker who is in a pass only by their earlier lines keeps the name the voice library gave
+  them and the voice the engine remembers for them: neither is decided again from six lines.
 - A meeting that fits one pass (about 700 turns, about 24 minutes in an optimised build) is
   decided exactly as before. The pass at Stop is untouched.
 
@@ -162,9 +182,9 @@ What the table says:
   two-hour meeting shows 25% to 73% of speech under the right speaker while it records, and up
   to 28 speakers at one time or another for the 4 people. On `main`, where the pass at Stop is
   refused for a long meeting, that is also what was saved. This is the 2026-10-11 report.
-- With the change the window no longer matters: 87% to 88% right on the two-hour lines and 92%
-  on the 39-minute lines at every size, so a development build shows what an optimised one
-  shows.
+- With the change the window no longer matters: 87% to 88% right on the two-hour lines and 91%
+  to 92% on the 39-minute lines at every size, so a development build shows what an optimised
+  one shows.
 - In an optimised build wrong speech is lower on all five (by 0.1 to 1.4 points) and lines
   change speaker a third as often on the two-hour meetings. One capture goes the other way on
   right speech: capture 3 at 700, 88.1% to 87.4%, with the difference under nobody, not under
