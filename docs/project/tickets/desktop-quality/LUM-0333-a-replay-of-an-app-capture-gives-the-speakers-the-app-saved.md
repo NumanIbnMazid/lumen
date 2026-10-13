@@ -205,14 +205,19 @@ for.
 2026-10-13: The two-hour run is in, and the answer is the clock.
 
 The capture is complete on a long run too. The speakers it says the pass put on the lines are
-the speakers the meeting saved, on all 4,524 lines, and the pass repeated from the file gives
-them back exactly.
+the speakers the meeting saved, on all 4,524 lines (compared line by line with the saved lines
+in the run's own data folder, by a script kept with the run), and the pass repeated from the
+file gives them back exactly.
+
+Two words used below. A unit is a stretch of audio the engine listens to as one: the lines of
+one turn, at most 8 seconds. The live window is how many of the most recent units a pass
+regroups while the meeting runs (700 in an optimised build, fewer when passes run slow).
 
 What made a replay differ from the app is that the two did not read the audio at the same
 place. In a driven run the app's line times are not the audio file's times:
 
 - The app is already streaming while it loads the file, so every line sits later than its
-  audio by the loading time: nothing for the 81 second clip, about 4 seconds for the 39 minute
+  audio by the loading time: about 0.2 seconds for the 81 second clip, about 4 seconds for the 39 minute
   meeting, about 6 seconds for the two-hour one.
 - The stream loses whatever the app drops while it waits to reconnect. Soniox ends a managed
   session after 60 minutes, the app waited about 14 seconds each time, and about 4 seconds of
@@ -236,21 +241,27 @@ How the clock is measured, two ways that do not use each other:
   speech time, whoever is speaking: 6.31, 2.51 and -1.72 seconds.
 - From the voices alone. For every ten minutes, the lead at which the voices the app heard are
   most like the file's (`LUMEN_LRA_CLOCK_SCAN=1`): 6.35 to 6.50, 2.55 to 2.70 and -1.60
-  seconds, with a mean of 0.98 to 0.999 alike at the best lead.
+  seconds. At the best lead the voices are 0.984 to 0.999 alike on average in every stretch
+  but one: the ten minutes that hold the second session end read 0.944, because no single
+  lead fits a stretch with a step in it (with the clock above, which steps there, they read
+  0.974).
 
 The two agree within 0.2 seconds, and moving every lead by that much changes the scores below
 by under one point.
 
 Saved results of every long driven run, read again on the file's clock (speech under the right
-speaker, a wrong one, nobody; speakers shown for the 4 people):
+speaker, a wrong one, nobody; speakers shown for the 4 people). Each run was scored by the same
+run-local script as before, with its lines first moved by that run's own clock, fitted the
+first way. A clock is written as the time on the app's clock from which a lead holds and the
+lead, both in milliseconds:
 
-| Run | As recorded before | On the file's clock |
-| --- | --- | --- |
-| Two hours, `main` (commit aa97f277) | 38.7 / 57.9 / 3.4, 4 shown | 42.4 / 52.9 / 4.6, 4 shown, one person without a speaker |
-| Two hours, LUM-0328's code (commit d3130409) | 72.1 / 24.4 / 3.5, 4 shown | 88.9 / 6.2 / 4.9, 4 shown |
-| Two hours, LUM-0328's head with this capture (commit dfa64f5f) | 71.9 / 24.0 / 4.1, 5 shown | 88.4 / 6.3 / 5.3, 5 shown |
-| 39 minutes, `main` (commit aa97f277) | 77.2 / 20.3 / 2.5, 4 shown | 91.1 / 5.5 / 3.4, 4 shown |
-| 39 minutes, LUM-0328's branch (commit 88e8dfae) | 77.4 / 19.7 / 2.9, 4 shown | 91.1 / 5.2 / 3.6, 4 shown |
+| Run | As recorded before | On the file's clock | Clock used |
+| --- | --- | --- | --- |
+| Two hours, `main` (commit aa97f277) | 38.7 / 57.9 / 3.4, 4 shown | 42.4 / 52.9 / 4.6, 4 shown, one person without a speaker | `0:6100,3610300:2410,7220560:-2600` |
+| Two hours, LUM-0328's code (commit d3130409) | 72.1 / 24.4 / 3.5, 4 shown | 88.9 / 6.2 / 4.9, 4 shown | `0:6500,3610560:2700,7220780:-1320` |
+| Two hours, LUM-0328's head with this capture (commit dfa64f5f) | 71.9 / 24.0 / 4.1, 5 shown | 88.4 / 6.3 / 5.3, 5 shown | `0:6310,3610180:2510,7220380:-1720` |
+| 39 minutes, `main` (commit aa97f277) | 77.2 / 20.3 / 2.5, 4 shown | 91.1 / 5.5 / 3.4, 4 shown | `0:3930` |
+| 39 minutes, LUM-0328's branch (commit 88e8dfae) | 77.4 / 19.7 / 2.9, 4 shown | 91.1 / 5.2 / 3.6, 4 shown | `0:3810` |
 
 With the clock given, the capture and the bench agree:
 
@@ -268,31 +279,37 @@ app's units, the file's voices, the file's speaker changes, and its own live his
 line showed before Stop). The first is the app's own. The others were put into the pass on the
 app's capture one after another:
 
-- The file's voices: 95 seconds differ from the app. The app hears its own 48 kHz mix brought
-  down to 16 kHz and the bench reads the 16 kHz file, so the same audio gives slightly
-  different voices (0.972 alike at the middle).
+- The file's voices: 95 seconds differ from the app. The app's voices and the file's are close
+  but not the same numbers: 0.972 alike at the middle with the clock above, and 0.986 with the
+  leads the voices themselves point to (6.40, 2.55 and -1.60 seconds), where 89 seconds
+  differ. Why they are not the same was not separated. What is left of the clock (one lead per
+  stretch, fitted to about a tenth of a second) and the app's audio path (it mixes at 48 kHz
+  and brings that down to 16 kHz, where the bench reads a 16 kHz file) are both candidates.
 - The file's speaker changes as well: 96 seconds.
-- The replay's live history as well: 179 seconds, and the pass then ends exactly as the replay
-  ended, on every line. So nothing else differs between the two.
+- The replay's live history as well: 179 seconds, and the pass then ends as the replay ended
+  (0 of 4,524 lines differ). So nothing else differs between the two.
 
 What the lines showed before Stop matters in two ways the review of 2026-10-12 named: a line
 with no voice under it that the pass cannot place keeps the speaker it showed, and which group
 takes which speaker goes by the line time each group holds of each shown speaker. The live
 window is not what makes the histories differ at Stop: a replay with the window the app ended
 with (257 units) and with the smallest window (120) ends like the app on the same 96.3%, and
-its own result at Stop does not move, although its live view falls to 72.6% and 28.9% right.
+its own result at Stop moves by one second of lines (5.9% to 6.0% wrong at the smallest
+window), although its live view falls to 72.6% and 28.9% right.
 
 That checks the replay itself as well. The voices a replay hears as its meeting goes by are
-exactly the voices the file gives for the same units (1.000 alike on all 1,746), and its
-speaker changes are the same 242 and 970 pairs.
+the voices the file gives for the same units (of 1,746, the lowest tenth is 1.000 alike and
+none is under 0.9), and its speaker changes are the same 242 and 970 pairs.
 
 Acceptance criterion 1 is met: the replay puts 96.3% of the line time under the app's speaker,
-and the rest is traced to two named causes, the voices (about half) and the live history (the
-other half).
+and the rest is traced to the two inputs that differ, the voices the pass is given and the live
+history. Swapped in that order they account for 95 and then 84 of the 179 seconds; the split
+depends on the order, the sum does not.
 
-The live view is where the app and a replay still differ a lot. Just before Stop the app
-showed 14 speakers on its lines with 79.9% of speech right and 16.0% wrong; the replay's live
-view of the same lines reads 87.2% and 6.8%. LUM-0330 looks at exactly that.
+The live view is where the app and a replay still differ a lot. Just before Stop the app's
+lines showed 14 speakers with 79.9% of speech right and 16.0% wrong; the replay's lines at the
+same moment also showed 14 speakers, with 87.1% right and 7.3% wrong. The app's live window had
+shrunk to 257 units by then and the replay's was 700. LUM-0330 looks at exactly that.
 
 What follows from this:
 
@@ -333,3 +350,37 @@ development-only or test-only; no speaker decision changes.
 - Gates on the branch: `cargo fmt --check` clean; `cargo clippy --workspace --all-targets` exit
   0 with the 26 warnings `main` has, none in a changed file; `cargo clippy -- -D warnings` exit
   0; `cargo nextest run --bin lumen`: "2297 tests run: 2297 passed, 78 skipped".
+
+2026-10-13: Second independent review, on what was added since the first (a separate reviewer,
+no part in writing it): two small changes asked for, and nothing wrong in what the app does.
+It confirmed that no speaker decision changes, that a release build can neither write the file
+nor take a sample, and that every first-review finding is answered in the code. What it asked
+for, and what was done:
+
+- Building the engine's session removed the capture file. That was my answer to the first
+  review's point about a stale file, and twelve tests build a session, so a test run from a
+  shell that still had the replay variables and the switch set would have deleted a capture a
+  two-hour run had just made (the reviewer showed it with a stand-in file). The session is now
+  built with nowhere to write, and the earlier file is removed where a recording really
+  starts, before anything else the engine does.
+- The notes above named the app's audio path as the reason its voices differ from the file's.
+  Nothing measured that. The swap test was run again with the leads the voices themselves
+  point to: the voices are then 0.986 alike at the middle and 89 seconds still differ, so the
+  clock I used explains a little of it and not most. The cause is now recorded as not
+  separated, with both candidates.
+- Three limits of the tools. The clock scan's figure "at the clock given" used one lead for a
+  whole ten minutes and so read low where the clock steps; it now takes each unit at its own
+  lead. Moving a capture onto the file's clock is exact for one lead and an approximation at a
+  step; the swap test now repeats the pass on the capture as written (the proof that the file
+  is complete, which needs no clock) and again on the moved capture, and fails on either with
+  the number of units and lines a step touches. A whole replay of a capture compared its
+  speakers with the app's correctly only with one harness option set; it now refuses to run
+  without it.
+- Wording: figures that were rounder than what the tool printed are restated above as
+  printed, the table of saved results gives each run's clock, the comparison of the live view
+  is like for like, and the runbook lists the once-a-minute samples among what the file holds.
+
+After these: the capture tests pass (12), the swap test passes on the two-hour capture with
+both repeats at 0 seconds, `cargo fmt --check` clean, both clippy forms exit 0 with no warning
+in a changed file, and `cargo nextest run --bin lumen`: "2297 tests run: 2297 passed, 78
+skipped".

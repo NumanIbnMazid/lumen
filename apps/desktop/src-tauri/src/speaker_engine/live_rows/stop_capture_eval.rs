@@ -469,12 +469,47 @@ fn the_pass_at_stop_from_an_engine_capture() {
         capture.result.quiet_speakers.clone(),
     )];
 
-    // The pass again on exactly what the app held. It must give the app's speakers back.
+    // The pass again on exactly what the app held, on the app's own clock. It must give the
+    // app's speakers back, or the file is incomplete; no clock comes into that.
     let app_evidence = capture.local_evidence();
+    let mut a = as_written.attributor(opts);
+    let (shown, quiet) = finish(&mut a, &as_written, &app_evidence);
+    arms.push(judge(
+        "repeat",
+        &label,
+        &scoring_lines,
+        &truth,
+        &named,
+        &app,
+        shown,
+        quiet,
+    ));
+
+    // The same on the capture moved onto the file's clock, which every swap below starts from.
+    // One lead changes nothing the pass reads; a step of the clock can (see `onto`).
+    let straddled = as_written
+        .units
+        .iter()
+        .filter(|unit| clock.lead_at(unit.start_ms) != clock.lead_at(unit.end_ms))
+        .count();
+    let split = as_written
+        .rows
+        .iter()
+        .filter(|row| {
+            row.units.iter().any(|&(unit, _)| {
+                clock.lead_at(as_written.units[unit].start_ms) != clock.lead_at(row.start_ms)
+            })
+        })
+        .count();
+    if let Some(&(first, _)) = clock.steps().first().filter(|(from, _)| *from > 0) {
+        println!(
+            "ECR {label} clock: nothing is known before {first} ms, so that stretch stays on the app's clock"
+        );
+    }
     let mut a = capture.attributor(opts);
     let (shown, quiet) = finish(&mut a, &capture, &app_evidence);
     arms.push(judge(
-        "repeat",
+        "repeat-on-the-files-clock",
         &label,
         &scoring_lines,
         &truth,
@@ -510,12 +545,12 @@ fn the_pass_at_stop_from_an_engine_capture() {
             / 1000.0,
         capture.rows.iter().filter(|row| unheard(row)).count()
     );
-    let mut nothing_shown = capture.clone();
+    let mut nothing_shown = as_written.clone();
     for row in nothing_shown.rows.iter_mut().filter(|row| !row.corrected) {
         row.shown_before = None;
     }
     let mut a = nothing_shown.attributor(opts);
-    let (shown, quiet) = finish(&mut a, &capture, &app_evidence);
+    let (shown, quiet) = finish(&mut a, &as_written, &app_evidence);
     arms.push(judge(
         "nothing-shown-before",
         &label,
@@ -578,10 +613,11 @@ fn the_pass_at_stop_from_an_engine_capture() {
         // heard under its longer units are most like the file's, found coarse to fine.
         const STRETCH_MS: i64 = 600_000;
         const SAMPLED: usize = 24;
-        let alike = |units: &[usize], lead_ms: i64| -> f32 {
+        let alike_at = |units: &[usize], lead_of: &dyn Fn(i64) -> i64| -> f32 {
             let (mut sum, mut heard) = (0.0, 0usize);
             for &u in units {
                 let unit = &as_written.units[u];
+                let lead_ms = lead_of(unit.start_ms);
                 let samples = row_attribution::row_samples(
                     &pcm,
                     unit.start_ms - lead_ms,
@@ -597,6 +633,7 @@ fn the_pass_at_stop_from_an_engine_capture() {
             }
             sum / heard.max(1) as f32
         };
+        let alike = |units: &[usize], lead_ms: i64| alike_at(units, &|_| lead_ms);
         let mut from_ms = 0;
         while from_ms < as_written.stream_end_ms {
             let stretch: Vec<usize> = (0..as_written.units.len())
@@ -622,12 +659,12 @@ fn the_pass_at_stop_from_an_engine_capture() {
                 let (_, coarse) = best(&mut (-12..=12).map(|k| k * 1_000));
                 let (_, nearer) = best(&mut (-4..=4).map(|k| coarse + k * 200));
                 let (cosine_there, lead) = best(&mut (-3..=3).map(|k| nearer + k * 50));
-                let given = clock.lead_at(from_ms);
+                // Each unit at the lead the clock gives it: a stretch can hold a step.
                 println!(
-                    "ECR {label} clock from {:>3} min: the app's voices are most like the file's with the app {lead} ms ahead (mean cosine {cosine_there:.3} over {} units; {:.3} at the {given} ms given)",
+                    "ECR {label} clock from {:>3} min: the app's voices are most like the file's with the app {lead} ms ahead (mean cosine {cosine_there:.3} over {} units; {:.3} at the clock given)",
                     from_ms / 60_000,
                     sample.len(),
-                    alike(&sample, given)
+                    alike_at(&sample, &|start_ms| clock.lead_at(start_ms))
                 );
             }
             from_ms += STRETCH_MS;
@@ -740,10 +777,37 @@ fn the_pass_at_stop_from_an_engine_capture() {
             .map(|line| (line.end_ms - line.start_ms).max(0))
             .collect();
         let (same, total) = agreement(&line_ms, &replay_ended, &shown);
+        // Lines, not line time: a line of no length weighs nothing above. Each speaker here
+        // is taken for the replay's speaker it shares most line time with.
+        let mut shared: std::collections::BTreeMap<(&str, &str), i64> = Default::default();
+        for ((ms, mine), theirs) in line_ms.iter().zip(&shown).zip(&replay_ended) {
+            if let (Some(mine), Some(theirs)) = (mine, theirs) {
+                *shared.entry((mine.as_str(), theirs.as_str())).or_default() += ms;
+            }
+        }
+        let mut taken_for: std::collections::BTreeMap<&str, (&str, i64)> = Default::default();
+        for (&(mine, theirs), &ms) in &shared {
+            let best = taken_for.entry(mine).or_insert((theirs, ms));
+            if ms > best.1 {
+                *best = (theirs, ms);
+            }
+        }
+        let lines_differing = shown
+            .iter()
+            .zip(&replay_ended)
+            .filter(|(mine, theirs)| match (mine, theirs) {
+                (None, None) => false,
+                (Some(mine), Some(theirs)) => {
+                    taken_for.get(mine.as_str()).map(|best| best.0) != Some(theirs.as_str())
+                }
+                _ => true,
+            })
+            .count();
         println!(
-            "ECR {label} the replay's history: the pass with the file's voices, the file's speaker changes and what the replay's lines showed before Stop ends like the replay on {:.1}% of line time ({:.0} s differ)",
+            "ECR {label} the replay's history: the pass with the file's voices, the file's speaker changes and what the replay's lines showed before Stop ends like the replay on {:.1}% of line time ({:.0} s differ; {lines_differing} of {} lines differ)",
             100.0 * same as f64 / total.max(1) as f64,
-            (total - same) as f64 / 1000.0
+            (total - same) as f64 / 1000.0,
+            shown.len()
         );
         arms.push(judge(
             "file-voices-speaker-changes-and-the-replays-history",
@@ -761,11 +825,16 @@ fn the_pass_at_stop_from_an_engine_capture() {
         serde_json::to_string(&serde_json::json!({"label": label, "arms": arms}))
             .expect("arms json")
     );
-    let repeat = &arms[1];
+    let (repeat, moved) = (&arms[1], &arms[2]);
     assert!(
         repeat.differs_from_app_s == 0.0,
         "the pass repeated from the capture differs from the app's on {} s of lines: the capture is incomplete",
         repeat.differs_from_app_s
+    );
+    assert!(
+        moved.differs_from_app_s == 0.0,
+        "the pass on the capture moved onto the file's clock differs from the app's on {} s of lines (a step of the clock falls inside {straddled} units; {split} lines are moved by another lead than their unit): every arm that starts from the moved capture is off by that much",
+        moved.differs_from_app_s
     );
 }
 

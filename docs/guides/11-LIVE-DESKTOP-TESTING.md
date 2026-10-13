@@ -1023,8 +1023,9 @@ run's log has it.** The file is written a moment after the line that says the
 recording stopped, so a harness that ends the app on that line can cut it off
 (what is left is a `.part` file and no capture). Nothing is written when the
 meeting had no lines, when the pass was refused, or when Stop gave up waiting
-for it. A recording that starts with the switch on removes a capture an earlier
-recording left in the same root, so a file there is always this meeting's.
+for it. A recording that starts with the switch on first removes a capture an
+earlier recording left in the same root, so a file there is this meeting's
+whenever this run's log has the line above.
 
 What the file holds, and what it does not:
 
@@ -1037,6 +1038,10 @@ What the file holds, and what it does not:
 - the speakers a reader named (ids only) and the voice library the pass was
   given: profile ids with their voiceprints, and the examples a reader
   rejected;
+- about once a minute while the meeting ran: how much line time each speaker
+  showed, how many units a pass was allowed to regroup, and how long the pass
+  took;
+- the name of the voice model the voices came from;
 - no transcript text.
 
 A voiceprint is private data. Use the switch only with registered public
@@ -1084,8 +1089,8 @@ live history as the only two causes of the difference.
 app's clock is not the audio file's clock, for two reasons:
 
 - the app is already streaming while it loads the file, so every line sits
-  later than its audio by the loading time: nothing for a short clip, 4 to 6
-  seconds for a meeting of 40 minutes to two hours;
+  later than its audio by the loading time: about 0.2 seconds for a short
+  clip, 4 to 6 seconds for a meeting of 40 minutes to two hours;
 - the stream loses whatever the app has to drop while it reconnects, so the
   lines after that sit that much earlier again. LUM-0335 found about four
   seconds at each hour of a managed Soniox session.
@@ -1103,12 +1108,14 @@ file's clock before they do anything else.
 
 To find the clock, run the first command with `LUMEN_LRA_CLOCK_SCAN=1` and no
 clock. For every ten minutes of the meeting it prints the lead at which the
-voices the app heard are most like the file's, and the mean cosine there (0.98
-or more when the lead is right). A lead that steps from one stretch to the next
+voices the app heard are most like the file's, and how alike they are there (a
+cosine: 1.000 for the same audio, 0.98 or more on average when the lead is
+right). A lead that steps from one stretch to the next
 means the stream lost audio in between: find the moment in the app's log (a
 reconnect) and give it as the next `<from_ms>`. Then run it again with the
 clock set. Every stretch should agree with the clock within about 0.2 seconds,
-and the line `voices heard by both` should show a median cosine near 0.97. On
+and the line `voices heard by both` should show a cosine of 0.97 or more at
+the middle. On
 the synthetic five-voice fixture the lead was 200 ms; on a two-hour meeting it
 was `0:6310,3610180:2510,7220380:-1720`.
 

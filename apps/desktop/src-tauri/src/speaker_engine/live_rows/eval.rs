@@ -1466,6 +1466,13 @@ fn live_row_attribution_replay() {
         app_capture.is_none() || policy == Policy::TurnKey,
         "an engine capture is replayed with LUMEN_LRA_POLICY=turnkey"
     );
+    // The app always moves a merged speaker's lines. Without that here, a speaker merged away
+    // in a live pass keeps its id free for a later group, and the comparison with the app at
+    // the end would count the two as one.
+    assert!(
+        app_capture.is_none() || env("LUMEN_LRA_APPLY_ABSORB").as_deref() == Some("1"),
+        "an engine capture is replayed with LUMEN_LRA_APPLY_ABSORB=1"
+    );
     let cadence: i64 = env("LUMEN_LRA_CADENCE_MS").map_or(1_000, |v| v.parse().expect("cadence"));
     let emb = match env("LUMEN_LRA_EMBEDDER_MODEL") {
         // A candidate embedding model (LUM-0303): its voices live in another space,

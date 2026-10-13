@@ -231,7 +231,9 @@ impl Default for Session {
             turn_cap_ms: turn_unit_cap_ms(),
             window_cap: super::MAX_WINDOW_UNITS,
             windows: WindowCache::default(),
-            stop_capture_path: stop_capture::for_new_recording(),
+            // Set by `run`, where a recording really starts: building a session must not
+            // touch the capture an earlier recording left (a test builds many).
+            stop_capture_path: None,
             stop_capture: None,
             live_samples: Vec::new(),
             next_live_sample_ms: 0,
@@ -694,6 +696,9 @@ fn run(
     install: Option<FinishHandle>,
 ) {
     let _hand_back = HandBackOnPanic(buffer.clone());
+    // First of all, so that a recording whose engine never starts still leaves no capture of
+    // an earlier one behind.
+    let stop_capture_path = stop_capture::for_new_recording();
     let Some(embedder) = embedder.or_else(|| load_model(&buffer)) else {
         return;
     };
@@ -707,7 +712,10 @@ fn run(
         }
         log::info!("[live-rows] live row attribution active");
     }
-    let mut session = Session::default();
+    let mut session = Session {
+        stop_capture_path,
+        ..Session::default()
+    };
     loop {
         let request = match rx.recv_timeout(TICK) {
             Ok(Message::Finish(request)) => Some(request),
@@ -1233,10 +1241,10 @@ mod tests {
     #[test]
     fn a_session_with_nowhere_to_write_keeps_nothing_of_the_pass_at_stop() {
         // LUM-0333: without a place to write, the pass at Stop leaves nothing behind to write.
-        // The path is set here and not read from the environment: a shell that still has the
-        // replay variables and the switch exported must not change what this test sees.
+        // A session is built with nowhere to write, whatever the environment says: only `run`,
+        // where a recording starts, gives it a place and removes an earlier capture from it.
         let mut s = look_alike_lines();
-        s.stop_capture_path = None;
+        assert!(s.stop_capture_path.is_none());
         s.attribute(
             20_000,
             20_000,
@@ -1254,7 +1262,10 @@ mod tests {
     #[test]
     fn only_the_pass_at_stop_is_captured() {
         let mut s = look_alike_lines();
-        s.stop_capture_path = Some(std::path::PathBuf::from("never-written"));
+        s.stop_capture_path = Some(std::env::temp_dir().join(format!(
+            "lumen-stop-capture-{}-never-written",
+            std::process::id()
+        )));
         s.attribute(
             20_000,
             20_000,

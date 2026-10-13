@@ -98,8 +98,9 @@ pub(crate) struct StopCapture {
     pub live: Vec<LiveSample>,
 }
 
-/// The lines as they stood after one live pass: how much line time each speaker showed, the
-/// window the pass was allowed and how long its clustering took.
+/// The lines as the engine held them after one live pass, before the transcript takes the
+/// result: how much line time each speaker showed, the window the pass was allowed and how
+/// long its clustering took.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct LiveSample {
     /// The tap's clock when the pass ran.
@@ -363,6 +364,11 @@ impl FileClock {
         Self(steps)
     }
 
+    /// Each step as `(from_ms, lead_ms)`, in order of time.
+    pub(crate) fn steps(&self) -> &[(i64, i64)] {
+        &self.0
+    }
+
     /// The lead at `app_ms` of the app's clock.
     pub(crate) fn lead_at(&self, app_ms: i64) -> i64 {
         self.0
@@ -376,8 +382,12 @@ impl FileClock {
 #[cfg(test)]
 impl StopCapture {
     /// The same capture with every time on the audio file's clock. A unit and a line each move
-    /// whole, by the lead at their own start, so each keeps its length and its place in the
-    /// order; what the app heard before the file began ends at the file's start.
+    /// whole, by the lead at their own start, so each keeps its length, and its place in the
+    /// order while leads only fall; what the app heard before the file began ends at the file's
+    /// start. With one lead nothing the pass reads changes. At a step the gap between the units
+    /// either side of it changes by the step, and a line can be moved by another lead than its
+    /// unit, so the pass can see such a pair differently: the swap test repeats the pass on the
+    /// moved capture and fails when it does.
     pub(crate) fn onto(mut self, clock: &FileClock) -> Self {
         let moved = |ms: i64, anchor_ms: i64| (ms - clock.lead_at(anchor_ms)).max(0);
         for unit in &mut self.units {
