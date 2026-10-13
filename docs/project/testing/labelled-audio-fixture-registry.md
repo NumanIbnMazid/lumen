@@ -226,7 +226,10 @@ node scripts/transcription-qa/build-paused-meeting-fixture.mjs
 - **Summary/QA source:** [QMSum](https://github.com/Yale-LILY/QMSum), MIT.
 - **Local corpus root:** `.qa-fixtures/corpora/ami/`
 - **Generated truth root:** `.qa-fixtures/generated/`
-- **Registered meetings:** `ES2002a`, `ES2004a`, and `TS3004a`.
+- **Registered meetings:** `ES2002a`, `ES2004a`, and `TS3004a`; and, for meetings longer than
+  one speaker-engine window (LUM-0328), the other three sessions of each group: `ES2002b`,
+  `ES2002c`, `ES2002d`, `ES2004b`, `ES2004c`, `ES2004d`, `TS3004b`, `TS3004c`, and `TS3004d`
+  (37 to 50 minutes each; a group's four sessions are the same four people).
 
 Uses:
 
@@ -247,6 +250,14 @@ Important scoring rules:
   temporary directories, or credentials into tickets or this registry.
 - Treat named roles in the licensed annotations as corpus labels, not voice
   enrollment permission.
+- When sessions of one group are joined into one long meeting, name speakers by
+  the corpus's global participant id (`corpusResources/meetings.xml`), not by
+  the per-session letter: `ES2002d` swaps the letters C and D against the
+  group's other sessions.
+- `ES2002d` is a weak fixture for speaker scoring: the voice model refuses most
+  of one participant's long lines (level too low), so about 40% of its speech
+  stays unnamed whatever the engine does. Use it for comparisons between two
+  builds, not as a level.
 
 Generators and scorers:
 

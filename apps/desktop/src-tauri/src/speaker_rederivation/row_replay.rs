@@ -31,10 +31,17 @@
 
 use super::{RederiveError, ReplayRequest, ReplayedRow, SpeakerReplaySource};
 use crate::speaker_engine::row_attribution::{
-    admit_attribution, attribute_rows_with_library_evidence, AttributionRow, LibraryEvidence, Opts,
-    Reason, RowVerdict, ATTRIBUTION_LIMIT, SAMPLE_RATE,
+    admit_meeting, attribute_rows_with_library_evidence, AttributionRow, LibraryEvidence, Opts,
+    ReaderRow, Reason, RowVerdict, ATTRIBUTION_LIMIT, SAMPLE_RATE,
 };
 use crate::speaker_engine::{embedder, segmentation};
+
+/// The longest meeting this pass takes, by the end of its last line. It holds the whole
+/// recording in memory: on a 143-minute recording at the capture rate that measured 2 GB for
+/// the seconds of decoding and about half that while the pass ran (LUM-0328). A longer meeting
+/// is refused, as every meeting past one window used to be. A recording that runs on after its
+/// last line is still read whole. The live pass at Stop needs no audio and has no such bound.
+pub(crate) const MAX_RECORDING_MS: i64 = 3 * 60 * 60 * 1_000;
 
 /// The offline replay.
 pub struct RowAnchoredReplay;
@@ -53,7 +60,16 @@ impl SpeakerReplaySource for RowAnchoredReplay {
             profiles: &request.profile_embeddings,
             negatives: &request.profile_negatives,
         };
-        admit_attribution(request.finals.len(), library).map_err(attribution_error)?;
+        // A meeting too long for one pass is decided in windows (LUM-0328); only one past
+        // every bound, or a library the pass cannot take at all, is refused here.
+        admit_meeting(request.finals.len(), library, Opts::default()).map_err(attribution_error)?;
+        if request
+            .finals
+            .iter()
+            .any(|row| row.end_ms > MAX_RECORDING_MS)
+        {
+            return Err(attribution_error(ATTRIBUTION_LIMIT.to_string()));
+        }
 
         let segmentation_path = segmentation::segmentation_model_path()
             .filter(|path| path.is_file())
@@ -90,6 +106,7 @@ impl SpeakerReplaySource for RowAnchoredReplay {
             ));
         }
         let pcm: Vec<f32> = pcm16.iter().map(|s| *s as f32 / 32_768.0).collect();
+        drop(pcm16);
         if pcm.len() < SAMPLE_RATE {
             return Err(RederiveError::new(
                 "audio_too_short",
@@ -143,18 +160,21 @@ impl SpeakerReplaySource for RowAnchoredReplay {
     }
 }
 
-/// Which stored rows, in the request's order, belong to a speaker the reader named.
-fn reader_named_rows(request: &ReplayRequest<'_>) -> Vec<bool> {
+/// For each stored row, in the request's order: the speaker the reader named whose line it is.
+fn reader_named_rows(request: &ReplayRequest<'_>) -> Vec<ReaderRow> {
     request
         .finals
         .iter()
         .map(|row| {
-            row.speaker_id.as_deref().is_some_and(|id| {
-                request
-                    .reader_named_speakers
-                    .iter()
-                    .any(|named| named == id)
-            })
+            row.speaker_id
+                .as_ref()
+                .filter(|id| {
+                    request
+                        .reader_named_speakers
+                        .iter()
+                        .any(|named| named == *id)
+                })
+                .cloned()
         })
         .collect()
 }
@@ -377,12 +397,15 @@ mod tests {
             profile_negatives: Vec::new(),
             reader_named_speakers: vec!["spk-named".into()],
         };
-        assert_eq!(reader_named_rows(&request), vec![true, false, false]);
+        assert_eq!(
+            reader_named_rows(&request),
+            vec![Some("spk-named".to_string()), None, None]
+        );
     }
 
     #[test]
     fn over_capacity_replay_refuses_before_models_or_recording_and_leaves_rows_unchanged() {
-        let mut finals: Vec<_> = (0..=crate::speaker_engine::row_attribution::MAX_ATTRIBUTION_ROWS)
+        let mut finals: Vec<_> = (0..=crate::speaker_engine::row_attribution::MAX_MEETING_ROWS)
             .map(|i| {
                 segment(
                     &format!("row-{i}"),
@@ -407,6 +430,58 @@ mod tests {
         assert_eq!(error.code, ATTRIBUTION_LIMIT);
         assert!(error.message.contains("unchanged"));
         assert_eq!(serde_json::to_value(&finals).unwrap(), before);
+    }
+
+    #[test]
+    fn a_meeting_longer_than_one_pass_is_not_refused_for_its_length() {
+        // LUM-0328: 1,025 lines is about 35 minutes of meeting. The saved pass refused it with
+        // the work-limit message; it now gets as far as needing the models and the recording.
+        let finals: Vec<_> = (0..=crate::speaker_engine::row_attribution::MAX_ATTRIBUTION_ROWS)
+            .map(|i| {
+                segment(
+                    &format!("row-{i}"),
+                    i as i64 * 1_000,
+                    i as i64 * 1_000 + 900,
+                )
+            })
+            .collect();
+        let request = ReplayRequest {
+            meeting_id: "synthetic-long",
+            audio_path: std::path::PathBuf::from("/nonexistent/recording.wav"),
+            finals: &finals,
+            profile_embeddings: Vec::new(),
+            profile_names: Vec::new(),
+            profile_negatives: Vec::new(),
+            reader_named_speakers: Vec::new(),
+        };
+        let error = RowAnchoredReplay.replay(&request, &|| false).unwrap_err();
+        assert_ne!(error.code, ATTRIBUTION_LIMIT);
+    }
+
+    #[test]
+    fn a_recording_longer_than_the_saved_pass_holds_is_refused_before_it_is_read() {
+        let replay = |last_end_ms: i64| {
+            let finals = vec![
+                segment("first", 0, 1_000),
+                segment("last", last_end_ms - 1_000, last_end_ms),
+            ];
+            let request = ReplayRequest {
+                meeting_id: "synthetic-long-recording",
+                audio_path: std::path::PathBuf::from("/nonexistent/recording.wav"),
+                finals: &finals,
+                profile_embeddings: Vec::new(),
+                profile_names: Vec::new(),
+                profile_negatives: Vec::new(),
+                reader_named_speakers: Vec::new(),
+            };
+            RowAnchoredReplay
+                .replay(&request, &|| false)
+                .unwrap_err()
+                .code
+        };
+        assert_eq!(replay(MAX_RECORDING_MS + 1), ATTRIBUTION_LIMIT);
+        // Up to the bound it gets as far as needing the models and the recording.
+        assert_ne!(replay(MAX_RECORDING_MS), ATTRIBUTION_LIMIT);
     }
 
     /// A row the reader corrected arrives at the pass as `locked_speaker`, so

@@ -74,6 +74,8 @@ use super::embedder::SpeakerEmbedder;
 mod linkage;
 #[path = "row_attribution/local_separation.rs"]
 mod local_separation;
+#[path = "row_attribution/long_meeting.rs"]
+mod long_meeting;
 #[path = "row_attribution/small_groups.rs"]
 mod small_groups;
 
@@ -558,6 +560,9 @@ pub struct Opts {
     /// own, so the transcript buffer keeps it (LUM-0326; see `live_rows::quiet_speakers`). Only
     /// the live engine's final pass reads it.
     pub show_quiet_speakers: bool,
+    /// Most rows one pass decides together ([`MEETING_WINDOW_ROWS`]). A meeting with more is
+    /// decided in windows of this many, half a window apart (LUM-0328; see [`long_meeting`]).
+    pub window_rows: usize,
 }
 
 impl Default for Opts {
@@ -590,6 +595,7 @@ impl Default for Opts {
             live_min_turn_agreements: Some(LIVE_MIN_TURN_AGREEMENTS),
             join_small_groups: true,
             show_quiet_speakers: true,
+            window_rows: MEETING_WINDOW_ROWS,
         }
     }
 }
@@ -619,6 +625,17 @@ pub struct LibraryEvidence<'a> {
     pub profiles: &'a [LibraryProfile],
     pub negatives: &'a [LibraryProfile],
 }
+
+/// Rows one pass decides together when a meeting is too long for a single pass (LUM-0328):
+/// what [`admit_attribution`] takes at the model's 256 dimensions with up to 24 library vectors,
+/// and the live engine's window. On the app's own recording of a public meeting 700 rows are
+/// about 24 minutes.
+pub const MEETING_WINDOW_ROWS: usize = 700;
+
+/// Most rows a meeting may have. Windows keep the work of each pass bounded however long the
+/// meeting is; this bounds the number of passes. At about thirty rows a minute it is a day and
+/// a half of meeting.
+pub const MAX_MEETING_ROWS: usize = 65_536;
 
 // These are resource limits, not recognition thresholds. A refused pass returns
 // no verdicts, so the caller cannot persist a partially analyzed meeting.
@@ -655,6 +672,15 @@ pub fn admit_attribution(rows: usize, library: LibraryEvidence<'_>) -> Result<()
         return Err(ATTRIBUTION_LIMIT.into());
     }
     Ok(())
+}
+
+/// Whether a meeting of `rows` rows can be attributed at all: in one pass, or in windows when it
+/// is too long for one (LUM-0328).
+pub fn admit_meeting(rows: usize, library: LibraryEvidence<'_>, opts: Opts) -> Result<(), String> {
+    match long_meeting::window_for(rows, library, opts) {
+        Some(_) => Ok(()),
+        None => admit_attribution(rows, library),
+    }
 }
 
 struct AttributionWork<'a> {
@@ -890,14 +916,22 @@ pub fn attribute_rows_with_local_turns(
     )
 }
 
+/// Whose decision a row sits under, when a reader made one and the row is still handed over as
+/// an ordinary row: `Some` with the id of the speaker the reader named or of the one a
+/// correction gave the row, `Some` with an empty id for a row the reader marked as nobody they
+/// can name, and `None` for a row under no decision. The small-group join leaves the groups of
+/// rows under a decision where they are (LUM-0324), and a long meeting never joins two speakers
+/// that sit under different decisions (LUM-0328).
+pub type ReaderRow = Option<String>;
+
 /// Saved attribution: retain the original row-audio algorithm, but refuse work
 /// beyond its budget and stop before returning any partial result on cancellation.
 /// The segmentation model's readings add different-speaker constraints and each
 /// row's voice counts, which can dissolve a founded group made only of two-voice
 /// rows ([`Opts::two_voice_bar`]); they never assign an owner on their own.
-/// `reader_rows[i]` says `rows[i]` is a line of a speaker the reader named: a rename marks the
-/// speaker, not its lines, so the small-group join is told which groups to leave where they are
-/// (LUM-0324). Empty means none.
+/// `reader_rows[i]` names the speaker when `rows[i]` is a line of a speaker the reader named: a
+/// rename marks the speaker, not its lines, so the small-group join is told which groups to
+/// leave where they are (LUM-0324). A list with no entries means no row is under a decision.
 #[allow(clippy::too_many_arguments)]
 pub fn attribute_rows_with_library_evidence(
     pcm16k: &[f32],
@@ -905,7 +939,7 @@ pub fn attribute_rows_with_library_evidence(
     library: LibraryEvidence<'_>,
     embedder: &SpeakerEmbedder,
     segmenter: &super::segmentation::PyannoteSegmenter,
-    reader_rows: &[bool],
+    reader_rows: &[ReaderRow],
     opts: Opts,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Vec<RowVerdict>, String> {
@@ -927,7 +961,7 @@ pub fn attribute_rows_with_library_evidence(
 fn attribute_saved_rows(
     rows: &[AttributionRow],
     library: LibraryEvidence<'_>,
-    reader_rows: &[bool],
+    reader_rows: &[ReaderRow],
     opts: Opts,
     samples: usize,
     read: impl FnMut(usize, usize) -> Result<super::segmentation::ContextReading, String>,
@@ -937,10 +971,10 @@ fn attribute_saved_rows(
     if cancelled() {
         return Err("cancelled".into());
     }
-    admit_attribution(rows.len(), library)?;
+    admit_meeting(rows.len(), library, opts)?;
     let evidence = local_separation::collect(rows, samples, read, cancelled)?;
     let observed = observe()?;
-    let verdicts = attribute_observed_rows_with_reader_rows(
+    let verdicts = attribute_meeting(
         rows,
         library,
         opts,
@@ -1002,6 +1036,7 @@ pub fn observe_row_samples(
 /// caller that segments audio as it arrives can stop at a multiple of it, so a window
 /// still growing is read once per hop rather than once per pass.
 pub(crate) use local_separation::HOP_SAMPLES as LOCAL_SEPARATION_HOP_SAMPLES;
+pub(crate) use long_meeting::TIE_SHARE;
 
 /// How much of one row the segmentation model heard as one voice and as two at once, in
 /// 16 kHz samples summed over every context that covers it (LUM-0311). Contexts overlap by
@@ -1046,10 +1081,11 @@ pub(crate) fn local_evidence(
 }
 
 /// The pass over observations computed earlier — [`attribute_rows_with_library_evidence`]
-/// without the audio. `observations[i]` belongs to `rows[i]`. `reader_rows[i]` says `rows[i]`
-/// sits under a reader's decision although it is handed over as an ordinary row (the live engine
+/// without the audio. `observations[i]` belongs to `rows[i]`. `reader_rows[i]` says whose
+/// decision `rows[i]` sits under although it is handed over as an ordinary row (the live engine
 /// lets a corrected row take part like any other, so its speaker can still form a group); the
-/// small-group join leaves the groups of such rows where they are (LUM-0324). Empty means none.
+/// small-group join leaves the groups of such rows where they are (LUM-0324). A list with no
+/// entries means no row is under a decision.
 #[allow(clippy::too_many_arguments)]
 pub fn attribute_observations(
     rows: &[AttributionRow],
@@ -1058,7 +1094,7 @@ pub fn attribute_observations(
     separations: &[(usize, usize)],
     agreements: &[(usize, usize)],
     voices: &[VoiceCounts],
-    reader_rows: &[bool],
+    reader_rows: &[ReaderRow],
     opts: Opts,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Vec<RowVerdict>, String> {
@@ -1076,7 +1112,7 @@ pub fn attribute_observations(
             })
         })
         .collect();
-    attribute_observed_rows_with_reader_rows(
+    attribute_meeting(
         rows,
         library,
         opts,
@@ -1087,6 +1123,47 @@ pub fn attribute_observations(
         reader_rows,
         cancelled,
     )
+}
+
+/// The pass for a meeting of any length: one pass when it fits one, and otherwise windows that
+/// overlap, each of them that same pass (LUM-0328; see [`long_meeting`]).
+#[allow(clippy::too_many_arguments)]
+fn attribute_meeting(
+    rows: &[AttributionRow],
+    library: LibraryEvidence<'_>,
+    opts: Opts,
+    observed: &[Observed],
+    separations: &[(usize, usize)],
+    agreements: &[(usize, usize)],
+    voices: &[VoiceCounts],
+    reader_rows: &[ReaderRow],
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Vec<RowVerdict>, String> {
+    match long_meeting::window_for(rows.len(), library, opts) {
+        Some(window) => long_meeting::attribute(
+            rows,
+            library,
+            opts,
+            observed,
+            separations,
+            agreements,
+            voices,
+            reader_rows,
+            window,
+            cancelled,
+        ),
+        None => attribute_observed_rows_with_reader_rows(
+            rows,
+            library,
+            opts,
+            observed,
+            separations,
+            agreements,
+            voices,
+            reader_rows,
+            cancelled,
+        ),
+    }
 }
 
 #[cfg(test)]
@@ -1215,10 +1292,11 @@ fn attribute_observed_rows_cancellable(
     )
 }
 
-/// The pass over observations. `reader_rows[i]` says `rows[i]` sits under a reader's decision
+/// The pass over observations. `reader_rows[i]` says whose decision `rows[i]` sits under
 /// although it is handed over as an ordinary row: a live correction (see
 /// [`attribute_observations`]) or a line of a speaker the reader named. The small-group join
-/// leaves their groups where they are (LUM-0324). Empty means none.
+/// leaves their groups where they are (LUM-0324). A list with no entries means no row is under
+/// a decision.
 #[allow(clippy::too_many_arguments)]
 fn attribute_observed_rows_with_reader_rows(
     rows: &[AttributionRow],
@@ -1228,7 +1306,7 @@ fn attribute_observed_rows_with_reader_rows(
     separations: &[(usize, usize)],
     agreements: &[(usize, usize)],
     voices: &[VoiceCounts],
-    reader_rows: &[bool],
+    reader_rows: &[ReaderRow],
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Vec<RowVerdict>, String> {
     let mut work = AttributionWork::new(cancelled);
@@ -2829,3 +2907,7 @@ mod overlap_dominance_tests;
 #[cfg(test)]
 #[path = "row_attribution/small_group_tests.rs"]
 mod small_group_tests;
+
+#[cfg(test)]
+#[path = "row_attribution/long_meeting_tests.rs"]
+mod long_meeting_tests;
