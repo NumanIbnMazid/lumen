@@ -4203,6 +4203,73 @@ mod tests {
     }
 
     #[test]
+    fn an_earlier_line_the_pass_holds_too_little_of_does_not_thin_out_the_others() {
+        // LUM-0330. The meeting of `a_person_back_after_the_window_moved_on`, except that two
+        // of the first person's lines were cut into two units, and the engine heard a voice
+        // only in the first second of each. Those two seconds are the audio the engine heard
+        // most clearly of that person, so the pass takes them, with one whole line. It cannot
+        // say whose the two cut lines are from a third of each, so they do not vote, and what
+        // the person said before the pass is stood for by the one line that does. Spread over
+        // all three, that line would weigh less than the nine lines of the return.
+        let cut = |i: usize| i == 0 || i == 8;
+        let mut a = LiveRowAttributor::new(Opts {
+            window_rows: 700,
+            earlier_lines: 3,
+            ..Opts::default()
+        });
+        a.set_display_rules(immediate_rules());
+        let mut state = 0x0328_u64;
+        let people: Vec<Vec<f32>> = (0..3).map(|_| embedding(&mut state, None)).collect();
+        for i in 0..130 {
+            let (s, e) = (i as i64 * 3_500, i as i64 * 3_500 + 3_000);
+            let shown = match i {
+                0..=119 => Some(format!("S-{}", back_after_a_silence(i))),
+                120..=128 => Some("S-again".to_string()),
+                _ => None,
+            };
+            let voice = embedding(&mut state, Some(&people[back_after_a_silence(i)]));
+            if cut(i) {
+                let (first, rest) = (a.push_unit(s, s + 1_000), a.push_unit(s + 1_000, e));
+                a.commit_row(
+                    &format!("r{i}"),
+                    s,
+                    e,
+                    vec![(first, 1_000), (rest, 2_000)],
+                    e,
+                    shown,
+                );
+                a.observe_unit(
+                    first,
+                    Some(RowObservation {
+                        embedding: voice,
+                        voiced: 96_000,
+                    }),
+                );
+            } else {
+                let unit = a.push_unit(s, e);
+                a.commit_row(&format!("r{i}"), s, e, vec![(unit, 3_000)], e, shown);
+                a.observe_unit(
+                    unit,
+                    Some(RowObservation {
+                        embedding: voice,
+                        voiced: 48_000,
+                    }),
+                );
+            }
+        }
+        a.set_window_cap(40);
+
+        let outcome = live_pass(&mut a, minter());
+        assert_eq!(
+            outcome.absorbed,
+            vec![("S-again".to_string(), "S-0".to_string())]
+        );
+        let after = shown(&a);
+        assert_eq!(after[0].as_deref(), Some("S-0"));
+        assert_eq!(after[129].as_deref(), Some("S-0"));
+    }
+
+    #[test]
     fn what_was_heard_between_old_lines_is_kept_and_a_newer_reading_replaces_an_older_one() {
         // LUM-0330. The runtime reads what was heard between the newest `MAX_WINDOW_UNITS`
         // units and hands a pass all of it every time, so the latest reading of those replaces
