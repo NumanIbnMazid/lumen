@@ -604,21 +604,12 @@ impl LiveRowAttributor {
                 .filter_map(|(a, b)| Some((*slot_of.get(a)?, *slot_of.get(b)?)))
                 .collect()
         };
-        let mut local_separations = in_pass(separations);
-        let mut local_agreements = in_pass(agreements);
-        if !earlier.is_empty() {
-            // The runtime hands a pass what was heard between its newest units only. Between
-            // an earlier line and another line the pass takes, what was heard is remembered.
-            let remembered = |pairs: &std::collections::BTreeSet<(usize, usize)>| {
-                pairs
-                    .iter()
-                    .filter(|(earlier, _)| *earlier < reread_from)
-                    .filter_map(|(a, b)| Some((*slot_of.get(a)?, *slot_of.get(b)?)))
-                    .collect::<Vec<_>>()
-            };
-            local_separations.extend(remembered(&self.heard_apart));
-            local_agreements.extend(remembered(&self.heard_as_one));
-        }
+        // The runtime hands a pass what was heard between its newest units, so a change of
+        // voice between two earlier lines older than those does not reach the grouping. It
+        // does not have to: what was heard there is remembered, and the check that keeps two
+        // speakers from being folded reads it (`speakers_heard_apart`).
+        let local_separations = in_pass(separations);
+        let local_agreements = in_pass(agreements);
         let earlier_voices: Vec<VoiceCounts>;
         let local_voices: &[VoiceCounts] = if earlier.is_empty() || voices.is_empty() {
             voices.get(first..).unwrap_or(&[])
@@ -4190,6 +4181,25 @@ mod tests {
         }
         assert_eq!(shown(&a)[0].as_deref(), Some("S-0"));
         assert_eq!(shown(&a)[1].as_deref(), Some("S-0"));
+    }
+
+    #[test]
+    fn earlier_lines_the_pass_could_not_place_do_not_stand_in_for_their_speaker() {
+        // LUM-0330. The first person is in the pass by earlier lines the engine heard no voice
+        // in, so the pass places none of them, and by one line in the window that sounds like
+        // the second person and lands in their group. Nothing the pass heard speaks for the
+        // first person's forty earlier lines: they are not folded into the second on that one
+        // line.
+        let mut a = a_person_gone_quiet();
+        for unit in (0..40).filter(|i| i / 4 % 2 == 0) {
+            a.units[unit].observation = None;
+        }
+        // Line 129 is the second or third person's; show it as the first person's.
+        let stray = 129;
+        a.rows[stray].display.displayed = Some("S-0".to_string());
+        let outcome = live_pass(&mut a, minter());
+        assert!(outcome.absorbed.is_empty());
+        assert_eq!(shown(&a)[0].as_deref(), Some("S-0"));
     }
 
     #[test]

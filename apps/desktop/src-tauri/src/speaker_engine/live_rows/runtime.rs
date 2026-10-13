@@ -127,7 +127,8 @@ pub(crate) fn read_local_evidence(
     // each live pass's scan the size of a window, however long the meeting
     // runs. A pass can also take a few earlier lines of each speaker
     // (LUM-0330): what was heard between those and their neighbours was read
-    // while they were among the newest, and the attributor remembers it. The pass at Stop decides every unit
+    // while they were among the newest, and the attributor remembers it for
+    // the check that keeps two speakers from being folded into one. The pass at Stop decides every unit
     // (LUM-0328), so it reads them all: the windows of an hour-long meeting
     // were read while it ran and come from the cache.
     let first = if final_pass {
@@ -1286,6 +1287,8 @@ mod tests {
             s.live_samples[0].window_units,
             crate::speaker_engine::live_rows::MAX_WINDOW_UNITS
         );
+        // The meeting fits one pass, so the pass took every unit there is.
+        assert_eq!(s.live_samples[0].pass_units, s.attributor.units().len());
         let on_lines: i64 = s.live_samples[0].shown.iter().map(|(_, ms)| ms).sum();
         assert_eq!(on_lines + s.live_samples[0].nobody_ms, 12_000);
         for now in [21_000, 79_999] {
