@@ -434,3 +434,73 @@ each with the count of parted groups; a fourth reviewer on what changed since th
 time running the tests; the run through the app once more; a pass time from one quiet single
 run; the 24 short runs that need vendor captures; the gates; the pull request.
 
+2026-10-13 (night, later): A fourth review, and the parting is gone.
+
+The fourth reviewer read the second fix alone and wrote six tests. Run as written on that
+fix (commit 044787d8), four failed as it said:
+
+- One earlier line placed in a group counted as its speaker's home, being all of what the
+  pass had placed for them. A person who only says short things, with one long line of
+  somebody else's voice shown under their speaker, parted that somebody's group again.
+- The parting acted before the vote and undid what the vote alone gets right. A new line of
+  a talker, showing nobody yet, was placed by voice between two voices the model takes for
+  one, and then kept there. And a part that held only a quiet speaker's earlier lines took
+  that speaker's name off the lines they were saying elsewhere in the pass, which then got a
+  new speaker.
+- Asking four fifths of everything a pass decides in a group let a look-alike with three
+  shown lines and one just said lose all four to the quiet one's history.
+
+Four rounds had each found something real in a step added to answer the round before, so the
+step was taken out instead of mended. What replaced it is one rule about when an earlier
+line says anything (commit and tests below). An earlier line counts in the vote only when:
+
+1. its group is its speaker's home: at least two of that speaker's earlier lines are there,
+   holding four fifths of the line time of all the earlier lines the pass took for them;
+2. that group is not also home to a speaker the engine has heard apart from its own;
+3. the speaker that the window's lines in the group mostly show was not heard apart from
+   its own.
+
+Where an earlier line does not count, its group is decided on the lines of the window alone,
+which is exactly what a pass does today. Nothing is split, no voices are compared outside the
+grouping, and no speaker is made. So each way the rule can be wrong ends in what `main` shows
+now, not in something new:
+
+- A stray earlier line (shown under the wrong speaker long ago) says nothing anywhere, and
+  costs the speaker whose group it is in nothing.
+- Two people who sound alike, heard apart: a return of either that shows nobody yet, or a
+  new speaker, is decided as today (it stays a second speaker until Stop). A test checks
+  this line for line against a pass without earlier lines.
+- A quiet speaker's earlier lines never take lines the window shows under a speaker heard
+  apart from them, however few those lines are.
+
+What is given up, said plainly: a return that came up under a wrong speaker heard apart from
+the right one is not put right while recording, and one person shown as two speakers between
+whom a change of voice was once heard by mistake is not brought together while recording.
+Both are today's behaviour and both are put right at Stop; a test runs the first to Stop,
+with and without earlier lines. The pass cannot tell either from the look-alike case, and a
+wrong name on a look-alike's lines is the worse error.
+
+Two protections stay, each now with a test of its own: a pass that took earlier lines never
+folds two speakers heard apart into one, and a speaker whose earlier lines all say nothing
+is not folded on the strength of their lines in the window. A name the reader gave takes a
+group when four fifths of what its lines show is the reader's names; lines that show nobody
+yet do not count against a name.
+
+The bench harness prints, for every run, how many live passes had an earlier line that said
+nothing and how many such lines in all.
+
+After this: the speaker engine's tests, "768 tests run: 768 passed"; the whole suite, "2334
+tests run: 2334 passed, 78 skipped"; both lint forms pass; 48 undo changes, each failing at
+least one test. Every test written by the three reviewers passes; two of them, which
+recorded behaviour the new rule gives up on purpose, now say what it does instead.
+
+Measured so far on the code before this last change, and to be measured again: on the 48
+short runs at the shipped window nothing differs from today, and today's passes with the two
+new settings off are `main`'s passes run for run (0 of 48 differ against `main`'s own
+binary). A single two-hour replay alone on a quiet machine: the longest live pass took 4.8
+ms against a budget of 120 (median 1.1), which is acceptance criterion 4.
+
+Still open, in this order: the benches on this code; a fifth reviewer on the rule as it now
+stands; the run through the app once more; the 24 short runs that need vendor captures; the
+gates; the pull request.
+
