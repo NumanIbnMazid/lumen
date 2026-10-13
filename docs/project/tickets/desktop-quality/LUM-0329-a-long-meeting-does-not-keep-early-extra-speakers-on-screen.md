@@ -255,3 +255,44 @@ to try the app. The runbook says what an operator sees and what counts as a defe
 
 Still to do: the measurements of acceptance criterion 1 with the built rule, a run through the
 app on a long public meeting, an independent review, the gates.
+
+2026-10-13 (midnight): This ticket now stands on `main` by itself. It was built on top of
+LUM-0330 because its first measurements were made on that work's runs, but none of its code
+uses it: the rule is in the gate that decides which speakers the views show
+(`live_transcript_buffer.rs`), with the `resting` marker and the numbering in the app.
+LUM-0330 went through six reviews and is not fit to merge yet (its ticket says why), and a
+shorter list while recording does not have to wait for it. The branch is the same eight
+commits replayed onto `main`; the code is unchanged. On `main` alone: the Rust tests in the
+groups touched, "573 tests run: 573 passed"; the app tests in the three files touched, 56
+passed; the desktop app typechecks.
+
+Acceptance criterion 1 on `main`'s own live passes. The rule decides only which speakers are
+shown, so it can be played back exactly from what each line showed in a saved bench run.
+Today's passes on seven long public meetings with the reference's line times, three cuts
+each, and the two-hour meeting's app lines (22 runs), averaged over the minutes of each
+meeting and then over the runs; four people speak in every one:
+
+| Live window | Speakers on screen, today | With the rule | Right speech hidden | Wrong speech hidden |
+| --- | --- | --- | --- | --- |
+| 700 lines (an optimised build) | 10.3 | 7.5 | 0.10 points | 0.89 points |
+| 60 lines (a slow build at its worst) | 7.0 | 5.8 | 0.03 points | 0.24 points |
+
+Speech under the right speaker while recording goes from 60.9% to 60.7% at 700 and from 48.3%
+to 48.2% at 60; under a wrong one from 25.2% to 24.3% and from 40.0% to 39.7%. So the rule
+takes about three speakers off the list of an optimised build for a tenth of a point of
+right speech, and nothing it hides was a person nobody else stood for: the number of people
+with no speaker on screen at all is 0.20 before and 0.21 after.
+
+Acceptance criterion 2 (within two of the people present after the first ten minutes) is
+not met by this rule alone, and the reason is recorded here as the criterion allows: 7.5 on
+screen for 4 people. The speakers that stay are not small and silent. They hold the bar for
+being listed, because today's live passes give a person's lines to several speakers. That is
+LUM-0330's to remove. In a slow build with a small window the rule changes almost nothing for
+the same reason (one two-hour run at a window of 120: 6.1 against 6.0 on screen, with 72% of
+speech under a wrong speaker either way).
+
+Still to do: the whole suites and the gates on `main`; the newcomer's wait on the short runs
+(criterion 3; the rule only hides a speaker that already had a number, so it should not
+move); a run through the app on a long public meeting; an independent review; the pull
+request.
+
