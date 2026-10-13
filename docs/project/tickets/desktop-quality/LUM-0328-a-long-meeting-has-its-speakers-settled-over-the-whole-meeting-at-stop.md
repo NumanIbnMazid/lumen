@@ -1,7 +1,8 @@
 # LUM-0328: A long meeting has its speakers settled over the whole meeting at Stop
 
-**Status:** Blocked
+**Status:** Done
 **Issue:** #530
+**Landed:** commit 2c587ee6 (PR #537)
 **Created:** 2026-10-11
 **Updated:** 2026-10-13
 **Owner:** Numan Ibn Mazid
@@ -148,6 +149,15 @@ the driven native lane on long public meetings in a development build, and a rep
 captured.
 
 ## Notes
+
+2026-10-13: Done. Pull request #537 merged as commit 2c587ee6 on the owner's written authorization of 2026-10-13 ("Merge everything to main.", given for #537, #542 and #543). Hosted CI could not
+run (account billing), so the merge went through the recorded local verification of
+`.rules/blocked-verification.mdc`: `pnpm ci:parity` gave `local-parity-pass` and the speaker
+harness passed at the commit that merged, and the squash commit's tree is that commit's tree.
+All six acceptance criteria are met (the correction note below judges the fifth). The hosted
+runs are owed on the merge commit and are listed in LUM-0243 (#305). What is left for a long
+meeting is the view while it records: LUM-0329 and LUM-0330. The other form of the leftover
+rule stays open as LUM-0334.
 
 2026-10-13: Blocked on the owner. The change is pull request #537. Hosted CI cannot run on it
 (account billing: every job stops in seconds with no step run), so the merge needs a written

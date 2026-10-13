@@ -1,7 +1,8 @@
 # LUM-0335: No audio is dropped when the vendor ends its session after an hour
 
-**Status:** In Progress
+**Status:** Done
 **Issue:** #538
+**Landed:** commit 987f4905 (PR #542)
 **Created:** 2026-10-13
 **Updated:** 2026-10-13
 **Owner:** Numan Ibn Mazid
@@ -122,6 +123,14 @@ Out of scope:
 - `pnpm tickets:issues` and `pnpm tickets:check` for the ticket files.
 
 ## Notes
+
+- 2026-10-13: Done. Pull request #542 merged as commit 987f4905 on the owner's written authorization of 2026-10-13 ("Merge everything to main.", given for #537, #542 and #543).
+  Hosted CI could not run (account billing), so the merge went through the recorded local
+  verification of `.rules/blocked-verification.mdc`: after #537 had merged, the branch took
+  `main` in and `pnpm ci:parity` gave `local-parity-pass` at the commit that merged (2289 Rust
+  tests passed). All five acceptance criteria are met. The hosted run is owed on the merge
+  commit and is listed in LUM-0243 (#305). The words the vendor had not confirmed when it ended
+  the session are still lost: LUM-0336.
 
 - 2026-10-13: Blocked on the owner. The change is pull request #542. Hosted CI cannot run on
   it (account billing: every job stops in seconds with no step run), so the merge needs a

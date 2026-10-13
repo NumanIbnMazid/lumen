@@ -1,7 +1,8 @@
 # LUM-0333: A replay of an app capture gives the speakers the app saved
 
-**Status:** In Progress
+**Status:** Done
 **Issue:** #535
+**Landed:** commit ba1009d8 (PR #543)
 **Created:** 2026-10-12
 **Updated:** 2026-10-13
 **Owner:** Numan Ibn Mazid
@@ -391,3 +392,14 @@ to main." #537 merged as commit 2c587ee6 and #542 as commit 987f4905. This branc
 onto `main` as it is after both (its own change is the same, checked line for line outside
 the status board) and the local run of the CI gates and the speaker harness is repeated at the
 new head before the merge, because the evidence has to be for the commit that merges.
+
+2026-10-13: Done. Pull request #543 merged as commit ba1009d8 on the owner's written authorization of 2026-10-13 ("Merge everything to main.", given for #537, #542 and #543). Hosted CI could not
+run (account billing), so the merge went through the recorded local verification of
+`.rules/blocked-verification.mdc`: `pnpm ci:parity` gave `local-parity-pass` (2301 Rust tests
+passed) and the speaker harness passed at the commit that merged. All four acceptance criteria
+are met. The hosted runs are owed on the merge commit and are listed in LUM-0243 (#305).
+
+One correction to this ticket's record: the verification comment first posted on #543 said its
+head sat on the last commit of #537's branch. It sat on that branch as it was two ticket-only
+commits earlier. The app code of the two is the same, and the evidence was run again on `main`
+before the merge.
