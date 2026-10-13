@@ -1265,4 +1265,118 @@ mod tests {
         assert!(b.finish_row_attribution(std::time::Duration::from_millis(1)));
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
+
+    #[test]
+    fn a_stop_whose_drain_gave_up_does_not_save_a_speaker_as_resting() {
+        // `ipc/recording.rs` saves what it has when `drain_embedding_pipeline` returns false.
+        // With a worker attached that path never marks the meeting finished, so the save
+        // reads the snapshot the views read while recording.
+        let b = LiveTranscriptBuffer::new("m".into());
+        b.set_local_first(true);
+        b.enable_row_attribution();
+        let early = line(&b, 0, 3_000);
+        let brief = attributor_speaker_on(&b, &[early]);
+        assert_eq!(roster_source(&b, &brief), "unknown");
+        long_meeting(&b, 10_000, 400);
+        assert_eq!(roster_source(&b, &brief), "resting");
+
+        // No drain: the meeting was never marked finished.
+        let saved = crate::db::transcript_document::transcript_json_from_live_buffer_with_budget(
+            &b, "test", 20,
+        )
+        .unwrap()
+        .expect("a document");
+        let speaker = saved
+            .speakers
+            .iter()
+            .find(|s| s.id == brief)
+            .expect("saved");
+        assert_eq!(
+            speaker.match_source, "unknown",
+            "saved as before LUM-0329; `resting` is a live-view state"
+        );
+    }
+
+    #[test]
+    fn over_the_cap_a_resting_speaker_keeps_its_place_ahead_of_one_never_numbered() {
+        let b = LiveTranscriptBuffer::new("m".into());
+        b.set_local_first(true);
+        b.enable_row_attribution();
+        let early = line(&b, 0, 3_000);
+        let brief = attributor_speaker_on(&b, &[early]);
+        assert_eq!(roster_source(&b, &brief), "unknown");
+        let host = long_meeting(&b, 10_000, 400);
+        // Two short lines late, 2 s against a floor of about 12 s: never numbered.
+        let first = line(&b, 410_000, 411_000);
+        let second = line(&b, 412_000, 413_000);
+        let fragment = attributor_speaker_on(&b, &[first]);
+        show(&b, &fragment, &[&second]);
+        assert_eq!(roster_source(&b, &brief), "resting");
+        assert_eq!(roster_source(&b, &fragment), "provisional");
+
+        let listed: Vec<String> = b
+            .snapshot_speakers_for_ui_limited(2)
+            .into_iter()
+            .map(|speaker| speaker.id)
+            .collect();
+        assert!(listed.contains(&host));
+        assert!(
+            listed.contains(&brief),
+            "the views hold a resting speaker's place only while the list carries it"
+        );
+    }
+
+    #[test]
+    fn at_stop_a_resting_speaker_that_is_not_kept_is_hidden_for_good_and_the_views_are_told() {
+        let b = LiveTranscriptBuffer::new("m".into());
+        b.set_local_first(true);
+        b.enable_row_attribution();
+        let early = line(&b, 0, 3_000);
+        let brief = attributor_speaker_on(&b, &[early]);
+        assert_eq!(roster_source(&b, &brief), "unknown");
+        long_meeting(&b, 10_000, 400);
+        assert_eq!(roster_source(&b, &brief), "resting");
+
+        assert!(b.drain_embedding_pipeline(std::time::Duration::from_millis(50)));
+        assert_eq!(
+            roster_source(&b, &brief),
+            "provisional",
+            "nothing rests after Stop"
+        );
+        let saved = crate::db::transcript_document::transcript_json_from_live_buffer_with_budget(
+            &b, "test", 20,
+        )
+        .unwrap()
+        .expect("a document");
+        assert!(saved.speakers.iter().all(|s| s.match_source != "resting"));
+        assert!(
+            b.speakers_changed_at_stop(),
+            "the views hold its place in the numbering until they read again"
+        );
+    }
+
+    #[test]
+    fn a_speaker_that_never_had_a_number_is_not_marked_resting() {
+        let b = LiveTranscriptBuffer::new("m".into());
+        b.set_local_first(true);
+        b.enable_row_attribution();
+        let host = long_meeting(&b, 0, 400);
+        let late = line(&b, 400_000, 403_000);
+        let fragment = attributor_speaker_on(&b, &[late]);
+        assert_eq!(roster_source(&b, &fragment), "provisional");
+        let more: Vec<String> = (0..13)
+            .map(|i| line(&b, 410_000 + i * 10_000, 420_000 + i * 10_000))
+            .collect();
+        show(
+            &b,
+            &host,
+            &more.iter().map(String::as_str).collect::<Vec<_>>(),
+        );
+        assert_eq!(roster_source(&b, &host), "unknown");
+        assert_eq!(
+            roster_source(&b, &fragment),
+            "provisional",
+            "under the floor and silent for two minutes, but it never had a number"
+        );
+    }
 }

@@ -3,6 +3,7 @@ import {
   publishSpeakerNumberingOrder,
   publishedSpeakerNumberingOrder,
   resetSpeakerNumberingSourceForTests,
+  retainSpeakerNumberingOrder,
 } from './speakerNumberingSource.js';
 
 describe('the published numbering order of a meeting (LUM-0329)', () => {
@@ -36,14 +37,34 @@ describe('the published numbering order of a meeting (LUM-0329)', () => {
     expect(publishedSpeakerNumberingOrder('m2')).toEqual([]);
   });
 
-  it('remembers a few meetings and lets go of the one written longest ago', () => {
-    for (const meeting of ['m1', 'm2', 'm3', 'm4']) publishSpeakerNumberingOrder(meeting, ['x']);
-    // Writing m1 again makes m2 the oldest.
-    publishSpeakerNumberingOrder('m1', ['x', 'y']);
-    publishSpeakerNumberingOrder('m5', ['x']);
+  it('keeps an order while something reads the meeting and forgets it with the last reader', () => {
+    const first = retainSpeakerNumberingOrder('m1');
+    const second = retainSpeakerNumberingOrder('m1');
+    const other = retainSpeakerNumberingOrder('m2');
+    publishSpeakerNumberingOrder('m1', ['a', 'b']);
+    publishSpeakerNumberingOrder('m2', ['x']);
+
+    first();
+    expect(publishedSpeakerNumberingOrder('m1')).toEqual(['a', 'b']);
+    // Counting the same reader out twice counts once.
+    first();
+    expect(publishedSpeakerNumberingOrder('m1')).toEqual(['a', 'b']);
+    second();
+    expect(publishedSpeakerNumberingOrder('m1')).toBeUndefined();
+    expect(publishedSpeakerNumberingOrder('m2')).toEqual(['x']);
+    other();
     expect(publishedSpeakerNumberingOrder('m2')).toBeUndefined();
-    for (const meeting of ['m1', 'm3', 'm4', 'm5']) {
-      expect(publishedSpeakerNumberingOrder(meeting)).toBeDefined();
+  });
+
+  it('keeps every meeting that has a reader, however many there are', () => {
+    // The sessions list mounts one reader for each row.
+    const meetings = Array.from({ length: 12 }, (_, index) => `m${index}`);
+    for (const meeting of meetings) {
+      retainSpeakerNumberingOrder(meeting);
+      publishSpeakerNumberingOrder(meeting, [meeting]);
+    }
+    for (const meeting of meetings) {
+      expect(publishedSpeakerNumberingOrder(meeting)).toEqual([meeting]);
     }
   });
 });

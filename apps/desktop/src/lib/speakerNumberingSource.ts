@@ -12,10 +12,13 @@
  *
  * Plain module state, written while rendering, like the sticky order itself: every write
  * for the same list gives the same value, and a view always reads it after the hook above
- * it (or in it) has written.
+ * it (or in it) has written. A hook publishes only a list it has loaded: one that has just
+ * mounted has nothing to say yet, and its empty list must not replace the order another
+ * reader of the same meeting already published. An order lives as long as something reads
+ * the meeting's speakers.
  */
-const MAX_MEETINGS = 4;
 const published = new Map<string, string[]>();
+const readers = new Map<string, number>();
 
 function sameOrder(a: string[], b: string[]): boolean {
   return a.length === b.length && a.every((id, index) => id === b[index]);
@@ -25,13 +28,28 @@ function sameOrder(a: string[], b: string[]): boolean {
 export function publishSpeakerNumberingOrder(meetingId: string, order: string[]): void {
   const previous = published.get(meetingId);
   if (previous && sameOrder(previous, order)) return;
-  published.delete(meetingId);
   published.set(meetingId, order);
-  // A few meetings at most are open at once; the oldest entry goes first.
-  for (const stale of published.keys()) {
-    if (published.size <= MAX_MEETINGS) break;
-    published.delete(stale);
-  }
+}
+
+/**
+ * Count one reader of a meeting's speakers in, and return how to count it out again. When
+ * the last reader of a meeting is gone its order is forgotten, so a view that outlives the
+ * readers numbers from what it was handed, as it did before there was a published order.
+ */
+export function retainSpeakerNumberingOrder(meetingId: string): () => void {
+  readers.set(meetingId, (readers.get(meetingId) ?? 0) + 1);
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    const left = (readers.get(meetingId) ?? 1) - 1;
+    if (left > 0) {
+      readers.set(meetingId, left);
+      return;
+    }
+    readers.delete(meetingId);
+    published.delete(meetingId);
+  };
 }
 
 /** The order last published for a meeting, or `undefined` when nothing reads its speakers. */
@@ -44,4 +62,5 @@ export function publishedSpeakerNumberingOrder(
 /** Test-only: forget every published order. */
 export function resetSpeakerNumberingSourceForTests(): void {
   published.clear();
+  readers.clear();
 }

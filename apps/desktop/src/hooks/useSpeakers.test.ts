@@ -908,4 +908,55 @@ describe('useSpeakers listener and meeting isolation', () => {
       order: ['first', 'third'],
     });
   });
+
+  it('a second reader of the same meeting, mounting later, does not blank the published order', async () => {
+    resetSpeakerNumberingSourceForTests();
+    resetStickySpeakerNumberingForTests();
+    const seen: Array<{ tick: number; order: string[] }> = [];
+    function View({ tick }: { tick: number }) {
+      const { speakers } = useSpeakers('meeting-n');
+      const shown = useMemo(() => speakerNumberingOrder(speakers), [speakers]);
+      const order = useStickySpeakerNumbering('meeting-n', shown);
+      useLayoutEffect(() => {
+        seen.push({ tick, order });
+      }, [tick, order]);
+      return null;
+    }
+    function LateReader() {
+      useSpeakers('meeting-n');
+      return null;
+    }
+    function Page({ late, tick }: { late: boolean; tick: number }) {
+      return createElement(
+        'div',
+        null,
+        late ? createElement(LateReader) : null,
+        createElement(View, { tick })
+      );
+    }
+    const all = ['first', 'second', 'third'];
+    const rows: Speaker[] = all.map((id, index) => ({
+      ...mk(id),
+      meeting_id: 'meeting-n',
+      created_at: (index + 1) * 10,
+    }));
+
+    await act(async () => {
+      root.render(createElement(Page, { late: false, tick: 0 }));
+    });
+    await flushSpeakerHarness();
+    await act(async () => speakerRequests[speakerRequests.length - 1]?.resolve(rows));
+    await flushSpeakerHarness();
+    expect(seen[seen.length - 1]).toEqual({ tick: 0, order: all });
+
+    // As when a recording finishes on the session page: the header's avatars mount with a
+    // `useSpeakers` of their own in the render in which the loaded transcript renders again.
+    await act(async () => {
+      root.render(createElement(Page, { late: true, tick: 1 }));
+    });
+    await flushSpeakerHarness();
+    expect(speakerRequests.length).toBe(2); // the late reader has asked and not been answered
+    expect(publishedSpeakerNumberingOrder('meeting-n')).toEqual(all);
+    expect(seen[seen.length - 1]).toEqual({ tick: 1, order: all });
+  });
 });

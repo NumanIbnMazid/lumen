@@ -106,7 +106,7 @@ describe('useStickySpeakerNumbering (LUM-0055 churn fix)', () => {
     expect(latest).toEqual(['a', 'b', 'c']);
     // At Stop it is no longer resting, only hidden: the published order drops it.
     publishSpeakerNumberingOrder('m1', ['a', 'c']);
-    render('m1', ['a', 'c', 'c']);
+    render('m1', ['a', 'c']);
     expect(latest).toEqual(['a', 'c']);
   });
 

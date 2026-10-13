@@ -2094,7 +2094,12 @@ fn assistant_speaker_labels(speakers: &[SpeakerRow]) -> HashMap<&str, String> {
     for speaker in speakers {
         let provisional = crate::db::speaker_source_is_hidden(&speaker.match_source);
         let visible = !provisional;
-        if visible {
+        // A speaker the live views are resting shows no number but keeps its place in the
+        // numbering there, so it keeps it here: the next speaker is "3" in both (LUM-0329).
+        let resting = speaker
+            .match_source
+            .eq_ignore_ascii_case(crate::db::SPEAKER_SOURCE_RESTING);
+        if visible || resting {
             visible_position += 1;
         }
 
@@ -2339,11 +2344,11 @@ mod tests {
         assert_eq!(label_for("A6", "resting"), "Unidentified speaker");
         assert_eq!(label_for("A1", "manual"), "Rina");
         assert_eq!(label_for("A3", "voice_library"), "Omar");
-        // Ordinals are positions in the visible roster — Rina and Omar hold
-        // slots 2 and 3 — so the Assistant says the number the transcript
-        // shows. Matches `recap_safe_speaker_labels`.
+        // Ordinals are positions in the roster the live views number over. The
+        // resting speaker holds slot 2 without showing it, Rina and Omar hold 3
+        // and 4, so the Assistant says the number the transcript shows.
         assert_eq!(label_for("A2", "unknown"), "Unidentified speaker 1");
-        assert_eq!(label_for("A9", "unknown"), "Unidentified speaker 4");
+        assert_eq!(label_for("A9", "unknown"), "Unidentified speaker 5");
 
         let rendered = labels.values().cloned().collect::<Vec<_>>().join(" ");
         for cluster in ["A17", "A2", "A9"] {
@@ -3638,5 +3643,30 @@ mod tests {
             "The plot should remain secret. [00:44-00:52]",
             source_end_s
         ));
+    }
+
+    #[test]
+    fn the_assistant_keeps_a_resting_speakers_place_as_the_live_views_do() {
+        // LUM-0329: the live views number over the shown and the resting speakers, so with
+        // the second of three resting they show the third as "Speaker 3".
+        let row = |id: &str, match_source: &str| crate::db::SpeakerRow {
+            id: id.into(),
+            meeting_id: "meeting-1".into(),
+            label: id.into(),
+            name: None,
+            voice_profile_id: None,
+            match_source: match_source.into(),
+            created_at: 0,
+            updated_at: None,
+        };
+        let speakers = vec![
+            row("first", "unknown"),
+            row("second", "resting"),
+            row("third", "unknown"),
+        ];
+        let labels = assistant_speaker_labels(&speakers);
+        assert_eq!(labels["first"], "Unidentified speaker 1");
+        assert_eq!(labels["second"], "Unidentified speaker");
+        assert_eq!(labels["third"], "Unidentified speaker 3");
     }
 }

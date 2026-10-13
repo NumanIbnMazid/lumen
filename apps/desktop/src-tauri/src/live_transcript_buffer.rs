@@ -7499,7 +7499,7 @@ impl LiveTranscriptBuffer {
             return 0;
         }
 
-        let projected = self.snapshot_speakers_for_ui();
+        let projected = self.snapshot_speakers_for_saving(usize::MAX);
         let provisional_ids: HashSet<String> = projected
             .iter()
             .filter(|speaker| crate::db::speaker_source_is_hidden(&speaker.match_source))
@@ -7668,7 +7668,7 @@ impl LiveTranscriptBuffer {
         // the conservative two-sided adjacency repair below. This does not
         // promote the weak cluster or guess across a real speaker boundary.
         let provisional_ids: HashSet<String> = self
-            .snapshot_speakers_for_ui()
+            .snapshot_speakers_for_saving(usize::MAX)
             .into_iter()
             .filter(|speaker| crate::db::speaker_source_is_hidden(&speaker.match_source))
             .map(|speaker| speaker.id)
@@ -8507,6 +8507,18 @@ impl LiveTranscriptBuffer {
     /// when the meeting has fewer real participants than Speechmatics briefly
     /// hypothesized.
     pub fn snapshot_speakers_for_ui_limited(&self, max_visible: usize) -> Vec<SpeakerRow> {
+        self.snapshot_speakers_with_evidence(max_visible, true)
+    }
+
+    /// The speakers as they are saved and as the repair paths read them: the same list
+    /// without the live views' resting state (LUM-0329). Resting is how a view shows a small
+    /// speaker that has gone silent while the meeting runs; it is never a saved value, and a
+    /// resting speaker's lines are its own.
+    pub fn snapshot_speakers_for_saving(&self, max_visible: usize) -> Vec<SpeakerRow> {
+        self.snapshot_speakers_with_evidence(max_visible, false)
+    }
+
+    fn snapshot_speakers_with_evidence(&self, max_visible: usize, rest: bool) -> Vec<SpeakerRow> {
         let evidence: HashSet<String> = {
             let g = self.segments.read().unwrap_or_else(|e| e.into_inner());
             g.iter().filter_map(|r| r.speaker_id.clone()).collect()
@@ -8837,11 +8849,12 @@ impl LiveTranscriptBuffer {
             // While the meeting runs, one that rested is not shown either. It is not
             // forgotten: its lines keep their speaker, and its next line shows it again at
             // once, without waiting for the floor.
-            let resting = rested && !meeting_finished;
+            let resting = rest && rested && !meeting_finished;
             let promoted = self.cluster_was_promoted(&row.id);
             if would_be_provisional && (judged_afresh || resting || !promoted) {
-                // Hidden at Stop and shown until then: the open views have to read it again.
-                changed_at_stop |= judged_afresh && !rested && promoted;
+                // Hidden at Stop, and until then shown or held in the numbering as resting:
+                // the open views have to read it again, or the numbers do not close up.
+                changed_at_stop |= judged_afresh && promoted;
                 // One that had a number and is resting says so, and the views keep its place
                 // in the numbering: nobody else's number moves, and it gets its own back.
                 row.match_source = if resting && promoted {
@@ -8869,14 +8882,26 @@ impl LiveTranscriptBuffer {
                     .as_ref()
                     .is_some_and(|p| !p.trim().is_empty())
                 || row.match_source == "manual";
-            if has_identity {
+            // A resting speaker is drawn nowhere, so it needs no place under the cap, and the
+            // views hold its number only while the list carries it (LUM-0329).
+            let resting = row
+                .match_source
+                .eq_ignore_ascii_case(crate::db::SPEAKER_SOURCE_RESTING);
+            if has_identity || resting {
                 protected.push(row);
             } else {
                 anonymous.push(row);
             }
         }
 
-        let slots = max_visible.saturating_sub(protected.len());
+        let held = protected
+            .iter()
+            .filter(|row| {
+                !row.match_source
+                    .eq_ignore_ascii_case(crate::db::SPEAKER_SOURCE_RESTING)
+            })
+            .count();
+        let slots = max_visible.saturating_sub(held);
         anonymous.sort_by(|a, b| {
             let sa = stats.get(&a.id).copied().unwrap_or_default();
             let sb = stats.get(&b.id).copied().unwrap_or_default();

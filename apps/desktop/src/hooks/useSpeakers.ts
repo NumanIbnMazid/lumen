@@ -6,7 +6,10 @@ import {
   speakerIdentityGapLabel,
   speakerNumberingOrder,
 } from '../lib/speakerDisplay.js';
-import { publishSpeakerNumberingOrder } from '../lib/speakerNumberingSource.js';
+import {
+  publishSpeakerNumberingOrder,
+  retainSpeakerNumberingOrder,
+} from '../lib/speakerNumberingSource.js';
 
 export interface Speaker {
   id: string;
@@ -371,12 +374,17 @@ export function useSpeakers(meetingId: string | null) {
     };
   }, [meetingId]);
 
-  const currentRows =
-    speakerSnapshot.meetingId === meetingId ? speakerSnapshot.rows : EMPTY_SPEAKERS;
+  // While this hook is mounted the meeting has a reader, and its published order is kept.
+  useEffect(() => (meetingId ? retainSpeakerNumberingOrder(meetingId) : undefined), [meetingId]);
+
+  const loaded = speakerSnapshot.meetingId === meetingId;
+  const currentRows = loaded ? speakerSnapshot.rows : EMPTY_SPEAKERS;
   return useMemo(() => {
     const projection = projectSpeakersForDisplay(currentRows);
-    // Every view of this meeting numbers its speakers from this one order (LUM-0329).
-    if (meetingId) publishSpeakerNumberingOrder(meetingId, projection.numberingOrder);
+    // Every view of this meeting numbers its speakers from this one order (LUM-0329). Only a
+    // list this hook has loaded is an order: a reader that has just mounted knows nothing
+    // yet, and must not blank the order another reader of the meeting published.
+    if (meetingId && loaded) publishSpeakerNumberingOrder(meetingId, projection.numberingOrder);
     return projection;
-  }, [currentRows, meetingId]);
+  }, [currentRows, meetingId, loaded]);
 }
