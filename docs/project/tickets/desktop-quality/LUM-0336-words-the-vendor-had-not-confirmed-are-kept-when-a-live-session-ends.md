@@ -145,3 +145,31 @@ Out of scope:
   built, as planned: ending the session before the vendor's limit, and sending the next session
   the audio the old one had not processed. Still to do: the driven runs (criterion 1), the
   review, the gate.
+- 2026-10-15: the first independent review (a fresh reader, read only) asked for changes, and it
+  was right. Its blocking finding: step 2 did not work in the app. The send side owns the only
+  sender of the finalize signal, so by the time the send side has ended that sender is gone; the
+  receive side read the closed channel as Stop's finalize, armed Stop's drain, and in that wait
+  it never listened for the signal to end, so after the half second it was aborted and the words
+  were lost as before. The test of step 2 passed only because it kept the finalize sender alive.
+  Its six tests, run as written on commit d60ebf89, came out as it said: its two tests of step 2
+  (one through the real `stream_once` and send loop against a vendor that stops reading) failed
+  with nothing saved, and its four tests of the other ends (a `finished` message, a socket
+  dropped without a close, Stop's drain running out, an error frame that also confirms the
+  window) passed.
+- What changed: a finalize sender gone without a finalize now switches that branch off instead
+  of arming Stop's drain. Stop is not affected, since `flush_and_finalize` sends the finalize on
+  every path, a wedged one included, before its sender goes. The test of step 2 now drops the
+  finalize sender as the app does. All six of the review's tests are in as written and pass;
+  eight undo checks each make a test fail, one of them putting the old reading of a gone sender
+  back. Smaller points: the grace's comment says a Stop during it waits for it (still inside
+  `WORST_CASE_STOP_HOLD_MS`) and that saving can take longer when the event emitter is
+  saturated; the log counts tokens, not words; a test comment says which empty message it means.
+  Left as they are: the repeated keep-and-flush at each end (a helper was considered; every end
+  now has a test), and the receive side's own result, which is still dropped when the send side
+  ended first, so a vendor's refusal read in that half second is not what the reconnect loop
+  classifies (that frame was never read before this change; it goes to a follow-up). 371 tests
+  of the live transcription code pass; clippy is clean in the file.
+- Corrections to the notes above: the words are kept at every end the receive side sees itself;
+  when it is aborted (after the half second, at Stop's outer bound, at the hard stop) nothing is
+  kept. Plan step 3 named tests through the reconnect loop; the review's test through
+  `stream_once` with a vendor that stops reading stands in for them.
