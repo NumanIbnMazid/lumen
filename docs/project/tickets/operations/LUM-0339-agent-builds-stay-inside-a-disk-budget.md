@@ -1,9 +1,10 @@
 # LUM-0339: Agent builds stay inside a disk budget
 
-**Status:** In Progress
+**Status:** Done
 **Issue:** #544
+**Landed:** commit f7e04fad (PR #546)
 **Created:** 2026-10-13
-**Updated:** 2026-10-13
+**Updated:** 2026-10-14
 **Owner:** Numan Ibn Mazid
 **Track:** operations
 **Priority:** P1
@@ -235,3 +236,9 @@ and after a full run of the local CI gate; `pnpm ci:parity`.
   gate and one of the speaker harness left 6.2 GB in the build folder and 7.9 GB in all. That
   first form did not delete replaced object files either, which is how the review's finding
   was confirmed on a real folder.
+- 2026-10-14: Done. Pull request #546 merged as commit f7e04fad on the owner's written
+  authorization of 2026-10-14 ("Verify , observe and merge as needed.", given for #546, #547,
+  #549 and #550). Hosted CI could not run (account billing), so the merge went through the
+  recorded local verification of `.rules/blocked-verification.mdc`: `pnpm ci:parity` gave
+  `local-parity-pass` at the commit that merged, which held `main`. All five acceptance criteria
+  are met. The hosted run is owed on the merge commit and is listed in LUM-0243 (#305).

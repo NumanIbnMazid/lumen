@@ -1,7 +1,8 @@
 # LUM-0329: A long meeting does not keep early extra speakers on screen
 
-**Status:** In Progress
+**Status:** Done
 **Issue:** #531
+**Landed:** commit e5efc24c (PR #547)
 **Created:** 2026-10-11
 **Updated:** 2026-10-14
 **Owner:** Numan Ibn Mazid
@@ -431,3 +432,13 @@ the assistant labels, the database): "587 tests run: 587 passed". With `pnpm ci:
 gates passed at commit cb591c9a, the one before this note and its test: "2314 tests run: 2314
 passed, 78 skipped" in Rust and 3,116 app tests. They run again on the head before the pull
 request.
+
+2026-10-14 (evening): Done. Pull request #547 merged as commit e5efc24c on the owner's written
+authorization of 2026-10-14 ("Verify , observe and merge as needed.", given for #546, #547, #549
+and #550). Hosted CI could not run (account billing), so the merge went through the recorded
+local verification of `.rules/blocked-verification.mdc`: after #546 had merged, the branch was
+rebased onto `main` (the status board only) and `pnpm ci:parity` gave `local-parity-pass` at the
+commit that merged ("2315 tests run: 2315 passed, 78 skipped" in Rust, 3,116 app tests). The
+criteria stand as the note above says: criterion 2 is met in the run through the app and not on
+the long replays, for the reason recorded, which is LUM-0330's ground. The hosted run is owed on
+the merge commit and is listed in LUM-0243 (#305).

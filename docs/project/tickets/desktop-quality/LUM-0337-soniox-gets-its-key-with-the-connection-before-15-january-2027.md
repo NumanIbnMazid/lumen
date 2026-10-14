@@ -1,7 +1,8 @@
 # LUM-0337: Soniox gets its key with the connection before 15 January 2027
 
-**Status:** In Progress
+**Status:** In Review
 **Issue:** #540
+**Landed:** commit efa8e996 (PR #549)
 **Created:** 2026-10-13
 **Updated:** 2026-10-14
 **Owner:** Numan Ibn Mazid
@@ -207,3 +208,14 @@ Out of scope:
   key is typed into Settings by the owner, and agents never enter credentials. The app's own
   connection code was run against Soniox with an own key instead (the latency check above), and
   the owner can repeat the run with their key in Settings if they want it through the window too.
+- 2026-10-14 (evening): landed; waiting for a release. Pull request #549 merged as
+  commit efa8e996 on the owner's written authorization of 2026-10-14 ("Verify , observe and
+  merge as needed.", given for #546, #547, #549 and #550). Hosted CI could not run (account
+  billing), so the merge went through the recorded local verification of
+  `.rules/blocked-verification.mdc`: after #546 and #547 had merged, the branch was rebased onto
+  `main` (the status board only) and `pnpm ci:parity` gave `local-parity-pass` at the commit
+  that merged ("2320 tests run: 2320 passed" in Rust). Criteria 1 to 4 are met. Criterion 5 asks
+  for a release before 15 January 2027: none has been made, and making one is the owner's. Until
+  one ships this ticket stays In Review and its issue open; if none can ship in time, the owner
+  is to be told by 18 December 2026, four weeks before the date. The hosted run is owed on the
+  merge commit and is listed in LUM-0243 (#305).

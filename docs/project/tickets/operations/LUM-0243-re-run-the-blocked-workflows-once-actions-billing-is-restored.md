@@ -6,7 +6,7 @@
 **Type:** chore
 **Owner:** Unassigned
 **Created:** 2026-08-26
-**Updated:** 2026-10-08
+**Updated:** 2026-10-14
 **Issue:** #305
 **Related:** LUM-0182
 
@@ -102,3 +102,11 @@ long meeting) and on commit ba1009d8 (PR #543, LUM-0333, a development-only capt
 replay bench), and PR Checks on commit 987f4905 (PR #542, LUM-0335, the live reconnect loop).
 The speaker harness passed locally at the first two. The evidence is on each pull request and
 in the comments on #305.
+
+2026-10-14: four more merges landed on recorded local verification under the same block, each
+with the owner's written authorization and `local-parity-pass` at its exact tree. Re-run PR
+Checks on commit f7e04fad (PR #546, LUM-0339, the agents' disk budget), commit e5efc24c (PR
+#547, LUM-0329, a small silent speaker rests while recording), commit efa8e996 (PR #549,
+LUM-0337, the Soniox key in the connection request) and commit e94f14e6 (PR #550, LUM-0338,
+vendor errors read by their own names). None of them touches the speaker engine, so the Speaker
+harness does not run on them. The evidence is on each pull request and in the comments on #305.
