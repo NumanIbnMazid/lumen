@@ -129,3 +129,19 @@ Out of scope:
   tests and mock vendors, the driven-run lane of the runbook, an independent read-only reviewer
   at review time, and the writing-for-humans skill for owner-facing text; no other skill or
   agent fits this work.
+- 2026-10-14 (evening): steps 1 and 2 of the plan are built (commit 186ce29c and
+  commit 216ca345). `receive_loop` keeps Soniox's last window of unconfirmed words and, at every
+  end but Stop's acknowledged finalize, saves them as they stood through the same path as
+  confirmed words (`take_word`, lifted out of the message loop, and `keep_unconfirmed_words`,
+  which logs how many). When the send side ends first in the middle of a session, the receive
+  side is told to save what it holds and end, with half a second before it is aborted
+  (`end_receive_side`); at Stop it is aborted at once as before, so Stop's timing and
+  `WORST_CASE_STOP_HOLD_MS` do not change. Tests: seven new, through a scripted vendor and a
+  real receive loop (a session the vendor ends at its limit, a closed connection, a revised
+  window, a control token, the finalize at Stop, a send side that ends first, and Stop
+  unchanged); 365 tests of the live transcription code pass; seven undo checks each make a new
+  test fail. One of them caught a fault in the first form: the shared check for control tokens
+  knows only `<|...|>` tokens, not Soniox's own `<end>` and `<fin>`, which are now named. Not
+  built, as planned: ending the session before the vendor's limit, and sending the next session
+  the audio the old one had not processed. Still to do: the driven runs (criterion 1), the
+  review, the gate.
