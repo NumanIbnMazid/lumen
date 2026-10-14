@@ -1842,7 +1842,7 @@ fn class_of_vendor_kind(vendor: &str, kind: &str) -> Option<LiveErrorClass> {
         ("elevenlabs", "rate_limited" | "queue_overflow" | "resource_exhausted") => Capacity,
         ("elevenlabs", "session_time_limit_exceeded") => SessionEnded,
         // `error` is ElevenLabs' catch-all and `unknown_error` Speechmatics':
-        // they name nothing, so their words decide.
+        // they name nothing, so their words decide, but never a refused key.
         (
             "elevenlabs",
             "invalid_request"
@@ -1883,10 +1883,12 @@ fn class_of_vendor_kind(vendor: &str, kind: &str) -> Option<LiveErrorClass> {
 /// vendors' own names for it and nothing looser, because Soniox sends it as a
 /// 403 and its sentence says "limit exceeded": read later it is a bad key or a
 /// full account. Then the vendor's own name for the error, when the text came
-/// from a vendor's error frame ([`vendor_error_text`]): it decides alone,
-/// whatever the vendor's text says. Only text without such a name is read by
-/// its words, auth before capacity: a message can carry both, and being wrong
-/// about auth is worse: it would retry a bad key forty times.
+/// from a vendor's error frame ([`vendor_error_text`]): it decides whatever the
+/// vendor's text says, but for two Soniox sentences read apart from their type
+/// (a key sent in a shape Soniox cannot take, and an expired temporary key).
+/// Only text without such a name is read by its words, auth before capacity: a
+/// message can carry both, and being wrong about auth is worse: it would retry
+/// a bad key forty times.
 pub fn classify_live_error(err: &str) -> LiveErrorClass {
     let lower = err.to_ascii_lowercase();
 
@@ -1915,7 +1917,9 @@ pub fn classify_live_error(err: &str) -> LiveErrorClass {
         "soniox-api-key must be sent in the websocket protocols list together with exactly one other entry",
         "the api_key in the start request does not match the api key sent with the connection",
     ];
-    if vendor_kind == Some(("soniox", "invalid_request"))
+    // soniox.rs names a frame by its status when it has no type, so each
+    // sentence is read under its status as under its type.
+    if matches!(vendor_kind, Some(("soniox", "invalid_request" | "400")))
         && SONIOX_KEY_SHAPE_REFUSALS
             .iter()
             .any(|refusal| lower.contains(refusal))
@@ -1925,7 +1929,7 @@ pub fn classify_live_error(err: &str) -> LiveErrorClass {
     // Only a managed session holds a temporary key, and its loop makes a new
     // one before every reconnect, which is what Soniox asks: "Create a new
     // temporary API key and retry." So that one refusal is retried.
-    if vendor_kind == Some(("soniox", "unauthenticated"))
+    if matches!(vendor_kind, Some(("soniox", "unauthenticated" | "401")))
         && lower.contains("invalid or expired temporary api key")
     {
         return LiveErrorClass::Transient;
@@ -2584,6 +2588,51 @@ mod tests {
             classify_live_error(&queue),
             classify_live_error(&servers),
             "{queue}"
+        );
+    }
+
+    /// soniox.rs names a frame by its status when it has no type. The two
+    /// Soniox sentences read apart from their type (the expired temporary key,
+    /// retried; a key sent in a shape Soniox cannot take, refused) must read
+    /// the same under the status as under the type.
+    #[test]
+    fn a_soniox_frame_without_a_type_reads_like_one_with_it() {
+        for (kind, status, text) in [
+            (
+                "unauthenticated",
+                "401",
+                "Invalid or expired temporary API key. Create a new temporary API key and retry. See https://soniox.com/docs/guides/temporary-api-keys for details.",
+            ),
+            (
+                "invalid_request",
+                "400",
+                "Authorization header must be \"Bearer <api_key>\".",
+            ),
+        ] {
+            let typed = vendor_error_text("soniox", kind, text);
+            let numbered = vendor_error_text("soniox", status, text);
+            assert_eq!(
+                classify_live_error(&numbered),
+                classify_live_error(&typed),
+                "{numbered}"
+            );
+        }
+    }
+
+    /// Speechmatics' catch-all `unknown_error` is read by its words only between
+    /// a full account and a passing fault, as ElevenLabs' `error` is (LUM-0338,
+    /// second review). The text is made up.
+    #[test]
+    fn a_word_in_a_speechmatics_catch_all_does_not_end_captions() {
+        let message = vendor_error_text(
+            "Speechmatics",
+            "unknown_error",
+            "Upstream answered 403 Forbidden: not authorised",
+        );
+        assert_ne!(
+            classify_live_error(&message),
+            LiveErrorClass::Auth,
+            "{message}"
         );
     }
 

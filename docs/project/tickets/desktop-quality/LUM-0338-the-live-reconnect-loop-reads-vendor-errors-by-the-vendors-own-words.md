@@ -229,3 +229,23 @@ Out of scope:
   5. Wording: acceptance criterion 1 names the two deliberate exceptions; the refusal test's
      description says which refusals it leaves out and why; the capacity class and the three
      loops' log lines now say "the vendor asked us to wait" instead of "at concurrency limit".
+- 2026-10-14, the third independent review (a fresh reader, read only): approve with nits. All
+  answers to the first two reviews were checked, and their tests are in as written. Done with its
+  four nits; its two tests are in as written:
+  1. A Soniox frame without a type is named by its status, and the two Soniox sentences read
+     apart from their type (an expired temporary key, retried; a key in a shape Soniox cannot
+     take, refused) now read the same under the status (401, 400) as under the type.
+  2. Not covered, recorded here: Speechmatics asks for at least 5 to 10 seconds before a retry
+     after 4005 `quota_exceeded`, 4013 `job_error` and 1011 `internal_error`. The first two come
+     as error messages and now wait the capacity time; 1011 comes only as a WebSocket close code,
+     which no client reads, so a session Speechmatics closes with it is retried at the ordinary
+     pace, as on `main`.
+  3. A test now pins that Speechmatics' catch-all `unknown_error` cannot end captions on a word,
+     and two comments say exactly what the rules do.
+  4. This note: the final checks on the branch head.
+- 2026-10-14, verification at the head of the branch: 353 tests of the live transcription code
+  pass (`cargo test --bin lumen -- transcription::`); 25 undo checks over the change and the
+  three reviews' answers each fail at least one test (11, then 8, 3 and 3); clippy as CI runs it
+  (`cargo clippy --workspace --all-targets`) has no warning in the changed files; rustfmt, the
+  privacy scan and the ticket checks are clean. Three independent reviews: request changes,
+  request changes, approve with nits; every finding is answered above.
