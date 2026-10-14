@@ -3,7 +3,7 @@
 **Status:** In Progress
 **Issue:** #531
 **Created:** 2026-10-11
-**Updated:** 2026-10-13
+**Updated:** 2026-10-14
 **Owner:** Numan Ibn Mazid
 **Track:** desktop-quality
 **Priority:** P1
@@ -365,3 +365,69 @@ Both are in the runbook as things an operator will see.
 Now: the Rust tests in the groups touched, "586 tests run: 586 passed"; the app tests in the
 three files, 60 passed. The gates and the run through the app come next, on this head.
 
+2026-10-14: The run through the app, the views in the app, and acceptance criterion 3.
+
+The run. A development build of this branch (commit cb591c9a) recorded a public meeting of 39
+minutes and four people on an idle machine, with nothing else running, and stopped by itself.
+The rule acts on the lines the transcription service really sends: the recording loop told the
+views ten times that the set of resting speakers had changed, the first at 4 minutes 48
+seconds. Read from the engine's once-a-minute samples of the same run:
+
+| | Speakers listed, a number once given kept (`main`) | With the rule |
+| --- | --- | --- |
+| Mean over the meeting | 5.2 | 3.8 |
+| After the first ten minutes | 5.5 | 4.1 |
+| Most at any minute | 7 | 6 |
+
+Every speaker that rested held 2 to 4 seconds. Every person who had said ten seconds kept a
+listed speaker in every sample, as without the rule. So in this run acceptance criterion 2
+holds: after the first ten minutes the list is the four people, with a fifth speaker now and
+then. The 7.5 for four people in the note of 2026-10-13 is the mean over replays of long
+meetings with the reference's line times, where today's live passes give one person several
+speakers that each hold the bar; that part is LUM-0330's.
+
+Saved at Stop: four speakers shown for the four people, 91.5% of speech under the right
+speaker and 5.8% under a wrong one; two more speakers under the bar, hidden; none saved as
+resting. No refused pass and nothing in the log that should not be there. Live passes took 61
+ms at the median and 113 ms at most, as on `main` (65 and 123 in the run of 2026-10-13).
+
+That run cannot show the views: a fresh data folder opens on the set-up page, so no page that
+lists speakers was open. A second run did. The same build and meeting for 13 minutes, the
+set-up page marked as passed in the fresh folder, the session's Transcript tab opened through
+accessibility presses, and the page read from the accessibility tree every 15 seconds (the
+speaker chips in page order, and how many lines carry each label):
+
+- At 4:49 and 4:59 of the recording three small speakers rest. The list goes from six chips to
+  `Speaker 1`, `Speaker 3`, `Speaker 5` within one reading of each log line. The other chips
+  keep their numbers, and the resting speakers' lines read `Unknown speaker`.
+- At 9:58 one of them speaks again and is back within one reading as `Speaker 6`, the number
+  it had, in the place it had in the list.
+- A speaker new a minute later is `Speaker 7`. It does not take a resting speaker's number.
+- At 12:17 `Speaker 6` rests again and its chip goes within one reading.
+- Twice the set of resting speakers changed and no chip moved: lines of two resting speakers
+  went to speakers that were shown.
+- After Stop the list reads `Speaker 1` to `Speaker 4`: the numbers close up, four speakers
+  for the four people, and nothing is saved as resting.
+
+No number of a shown speaker changed at any reading. The records of both runs are in the run's
+evidence folder.
+
+Acceptance criterion 3. The rule cannot add speech under a wrong speaker: it only stops
+showing a speaker, and those lines read `Unknown speaker`. For a newcomer's wait there is now
+a test in place of an argument. A scripted meeting of twenty minutes (a host, three people who
+say little, a fragment that never holds the bar, a newcomer from minute twelve) is read after
+every line as the views read it and as it is saved, which is the same list without the rule:
+every speaker gets its first number on the same line either way, a speaker rests only after
+it had a number, and the fragment is never marked resting. Undone on purpose (a speaker that
+never had a number may rest), the test fails. The short replay runs cannot differ at all:
+the engine is untouched, and the harness scores a number once given as kept.
+
+Where the criteria stand: 1 recorded (2026-10-13); 2 met in the run through the app and not on
+the long replays, for the reason above; 3 as just described; 4 two reviews, the tests of both
+in the code, and the runbook.
+
+The Rust tests in the groups touched (the live buffer, the recording loop, the recap labels,
+the assistant labels, the database): "587 tests run: 587 passed". With `pnpm ci:parity` the
+gates passed at commit cb591c9a, the one before this note and its test: "2314 tests run: 2314
+passed, 78 skipped" in Rust and 3,116 app tests. They run again on the head before the pull
+request.
