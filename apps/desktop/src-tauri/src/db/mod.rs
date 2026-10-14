@@ -1539,7 +1539,7 @@ fn meeting_visible_speaker_count_sql(meeting_id_col: &str) -> String {
              AND NULLIF(TRIM(visible_ts.speaker_id), '') IS NOT NULL
              AND (
                visible_s.id IS NULL
-               OR LOWER(COALESCE(visible_s.match_source, '')) <> 'provisional'
+               OR LOWER(COALESCE(visible_s.match_source, '')) NOT IN ('provisional', 'resting')
              ))",
         c = meeting_id_col,
     )
@@ -1836,6 +1836,21 @@ pub struct SpeakerRederivationRewrite {
 pub struct SpeakerRederivationApplied {
     pub rows_updated: usize,
     pub speakers_created: usize,
+}
+
+/// `match_source` of a speaker that has not earned a place on the speaker list.
+pub const SPEAKER_SOURCE_PROVISIONAL: &str = "provisional";
+/// `match_source` of a speaker that had a number and is not shown for now (LUM-0329): while
+/// a meeting runs, one that holds less than the floor as it stands and has gone silent. The
+/// views hide it like a provisional one and keep its place in the numbering, so the other
+/// speakers keep their numbers and it gets its own back with its next line. It exists only
+/// in the live snapshot of a running meeting.
+pub const SPEAKER_SOURCE_RESTING: &str = "resting";
+
+/// Whether a speaker with this `match_source` is kept off the speaker list.
+pub fn speaker_source_is_hidden(match_source: &str) -> bool {
+    match_source.eq_ignore_ascii_case(SPEAKER_SOURCE_PROVISIONAL)
+        || match_source.eq_ignore_ascii_case(SPEAKER_SOURCE_RESTING)
 }
 
 #[derive(Debug, Serialize, Clone)]
@@ -8161,8 +8176,7 @@ impl DbHandle {
         let active_ids = self.get_segment_speaker_id_set(meeting_id)?;
         let mut speakers = self.get_speakers(meeting_id)?;
         speakers.retain(|speaker| {
-            active_ids.contains(&speaker.id)
-                && !speaker.match_source.eq_ignore_ascii_case("provisional")
+            active_ids.contains(&speaker.id) && !speaker_source_is_hidden(&speaker.match_source)
         });
         Ok(speakers)
     }
@@ -12497,6 +12511,24 @@ mod overlapping_schema_migration_tests {
     }
 
     #[test]
+    fn a_hidden_speaker_source_is_provisional_or_resting_in_any_case() {
+        for hidden in ["provisional", "Provisional", "resting", "RESTING"] {
+            assert!(crate::db::speaker_source_is_hidden(hidden), "{hidden}");
+        }
+        for shown in [
+            "unknown",
+            "manual",
+            "voice_library",
+            "auto",
+            "",
+            "rest",
+            "provisional ",
+        ] {
+            assert!(!crate::db::speaker_source_is_hidden(shown), "{shown:?}");
+        }
+    }
+
+    #[test]
     fn meeting_read_models_count_only_terminal_visible_speakers() {
         // LUM-0118: meeting cards must agree with `speakers_list`/detail views.
         // Internal provisional clusters and speaker rows that never own a
@@ -12508,6 +12540,9 @@ mod overlapping_schema_migration_tests {
         let durable = db.insert_speaker(mid, "S1").unwrap();
         let provisional = db.insert_speaker(mid, "A2").unwrap();
         let _unused = db.insert_speaker(mid, "S3").unwrap();
+        // LUM-0329: "resting" is a live-view state. Should a row ever be saved with it, it is
+        // no more a visible person than a provisional one.
+        let resting = db.insert_speaker(mid, "A4").unwrap();
 
         {
             let conn = db.conn.lock().unwrap();
@@ -12516,9 +12551,15 @@ mod overlapping_schema_migration_tests {
                 params![provisional.id],
             )
             .unwrap();
+            conn.execute(
+                "UPDATE speaker SET match_source = 'Resting' WHERE id = ?1",
+                params![resting.id],
+            )
+            .unwrap();
             for (id, start_ms, speaker_id) in [
                 ("seg-durable", 0_i64, durable.id.as_str()),
                 ("seg-provisional", 1_000_i64, provisional.id.as_str()),
+                ("seg-resting", 2_000_i64, resting.id.as_str()),
             ] {
                 conn.execute(
                     "INSERT INTO transcript_segment

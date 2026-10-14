@@ -806,6 +806,15 @@ const MIN_ATTRIBUTOR_SPEECH_MS: i64 = crate::speaker_engine::row_attribution::SP
 fn attributor_speech_floor_ms(meeting_line_ms: i64) -> i64 {
     crate::speaker_engine::row_attribution::speaker_floor_ms(meeting_line_ms)
 }
+/// How long an anonymous speaker the attributor founded may go without a line, while it holds
+/// less than the floor as it stands, before the live views stop showing it (LUM-0329).
+///
+/// A speaker is numbered on the floor of the moment, which is 2 to 9 seconds in a meeting's
+/// first minutes. Until Stop it then kept its number however long the meeting ran, so a long
+/// meeting of four showed nine to seventeen speakers, most of them fragments of the four.
+/// Two minutes was measured against one and five on long public meetings: one hides no more,
+/// five leaves about half a speaker more on screen.
+const ATTRIBUTOR_REST_MS: i64 = 120_000;
 /// A local owner can still be rewritten by the next two rolling contexts.
 /// Only older spans contribute to live numbering; stop-time drain removes the
 /// delay after all queued correction evidence has completed.
@@ -2709,6 +2718,9 @@ pub struct LiveTranscriptBuffer {
     /// than the whole meeting's floor (LUM-0318), or a quiet speaker the floor hid kept as a
     /// speaker (LUM-0326). Stop then tells the views to read the speakers again.
     speakers_changed_at_stop: AtomicBool,
+    /// The speakers the live views were last told are resting (LUM-0329; see
+    /// [`Self::resting_speakers_changed`]).
+    resting_last_told: Mutex<std::collections::BTreeSet<String>>,
     /// Session-frozen advance between rolling acoustic contexts, resolved from
     /// signed managed config at recording start. Freezing it avoids a dashboard
     /// edit changing evidence scheduling in the middle of a meeting.
@@ -2818,6 +2830,7 @@ impl LiveTranscriptBuffer {
             audio_clock_contexts_active: AtomicBool::new(false),
             acoustic_finalized: AtomicBool::new(false),
             speakers_changed_at_stop: AtomicBool::new(false),
+            resting_last_told: Mutex::new(std::collections::BTreeSet::new()),
             local_context_advance_ms: local_context_advance_ms
                 .clamp(MIN_LOCAL_CONTEXT_ADVANCE_MS, MAX_LOCAL_CONTEXT_ADVANCE_MS),
             uplink_backlog_ms: AtomicI64::new(-1),
@@ -6298,6 +6311,33 @@ impl LiveTranscriptBuffer {
         self.speakers_changed_at_stop.load(Ordering::Relaxed)
     }
 
+    /// Whether the set of resting speakers differs from the one this was last asked about
+    /// (LUM-0329), so the views must read the speakers again. A rest begins when a small
+    /// speaker's two minutes run out, and that is nobody's line: nothing else sends an
+    /// event for it, and while one person talks on in a single turn nothing sends any. The
+    /// recording loop asks every ten seconds, which bounds how long a chip outlives its rest.
+    pub fn resting_speakers_changed(&self) -> bool {
+        let resting: std::collections::BTreeSet<String> = self
+            .snapshot_speakers_for_ui()
+            .into_iter()
+            .filter(|speaker| {
+                speaker
+                    .match_source
+                    .eq_ignore_ascii_case(crate::db::SPEAKER_SOURCE_RESTING)
+            })
+            .map(|speaker| speaker.id)
+            .collect();
+        let mut told = self
+            .resting_last_told
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if *told == resting {
+            return false;
+        }
+        *told = resting;
+        true
+    }
+
     pub fn meeting_id(&self) -> &str {
         &self.meeting_id
     }
@@ -7490,15 +7530,15 @@ impl LiveTranscriptBuffer {
             return 0;
         }
 
-        let projected = self.snapshot_speakers_for_ui();
+        let projected = self.snapshot_speakers_for_saving(usize::MAX);
         let provisional_ids: HashSet<String> = projected
             .iter()
-            .filter(|speaker| speaker.match_source == "provisional")
+            .filter(|speaker| crate::db::speaker_source_is_hidden(&speaker.match_source))
             .map(|speaker| speaker.id.clone())
             .collect();
         let durable_ids: HashSet<String> = projected
             .iter()
-            .filter(|speaker| speaker.match_source != "provisional")
+            .filter(|speaker| !crate::db::speaker_source_is_hidden(&speaker.match_source))
             .map(|speaker| speaker.id.clone())
             .collect();
         if provisional_ids.is_empty() && durable_ids.is_empty() {
@@ -7659,9 +7699,9 @@ impl LiveTranscriptBuffer {
         // the conservative two-sided adjacency repair below. This does not
         // promote the weak cluster or guess across a real speaker boundary.
         let provisional_ids: HashSet<String> = self
-            .snapshot_speakers_for_ui()
+            .snapshot_speakers_for_saving(usize::MAX)
             .into_iter()
-            .filter(|speaker| speaker.match_source == "provisional")
+            .filter(|speaker| crate::db::speaker_source_is_hidden(&speaker.match_source))
             .map(|speaker| speaker.id)
             .collect();
         // The worker drain completes before this method runs. A short vendor
@@ -8498,6 +8538,18 @@ impl LiveTranscriptBuffer {
     /// when the meeting has fewer real participants than Speechmatics briefly
     /// hypothesized.
     pub fn snapshot_speakers_for_ui_limited(&self, max_visible: usize) -> Vec<SpeakerRow> {
+        self.snapshot_speakers_with_evidence(max_visible, true)
+    }
+
+    /// The speakers as they are saved and as the repair paths read them: the same list
+    /// without the live views' resting state (LUM-0329). Resting is how a view shows a small
+    /// speaker that has gone silent while the meeting runs; it is never a saved value, and a
+    /// resting speaker's lines are its own.
+    pub fn snapshot_speakers_for_saving(&self, max_visible: usize) -> Vec<SpeakerRow> {
+        self.snapshot_speakers_with_evidence(max_visible, false)
+    }
+
+    fn snapshot_speakers_with_evidence(&self, max_visible: usize, rest: bool) -> Vec<SpeakerRow> {
         let evidence: HashSet<String> = {
             let g = self.segments.read().unwrap_or_else(|e| e.into_inner());
             g.iter().filter_map(|r| r.speaker_id.clone()).collect()
@@ -8511,6 +8563,8 @@ impl LiveTranscriptBuffer {
             duration_ms: i64,
             max_contiguous_ms: i64,
             first_start_ms: i64,
+            /// Where the speaker's newest line ends.
+            last_end_ms: i64,
         }
 
         let settled_before_ms = if self.local_first()
@@ -8610,6 +8664,7 @@ impl LiveTranscriptBuffer {
                     .max_contiguous_ms
                     .max(run_end.saturating_sub(run_start));
             }
+            stat.last_end_ms = covered_until.unwrap_or(stat.first_start_ms);
             stats.insert(speaker_id, stat);
         }
 
@@ -8621,6 +8676,8 @@ impl LiveTranscriptBuffer {
         // embeddings remain available for recognition/heal, but no durable
         // person is created from one acknowledgement or boundary run.
         let row_ids: Vec<String> = rows.iter().map(|row| row.id.clone()).collect();
+        // The meeting's clock for the views is its lines: where the newest one ends.
+        let meeting_end_ms = meeting_spans.iter().map(|span| span.1).max().unwrap_or(0);
         let attributor_floor_ms = attributor_speech_floor_ms(
             crate::speaker_engine::row_attribution::covered_ms(meeting_spans),
         );
@@ -8745,9 +8802,14 @@ impl LiveTranscriptBuffer {
             // unlike every shown speaker, its own turns alike.
             let quiet_speaker =
                 floor_alone && meeting_finished && self.is_row_attribution_quiet_speaker(&row.id);
+            // One numbered early that then held less than the floor as it stood and had no
+            // line for a while was not shown while the meeting ran (LUM-0329).
+            let rested = floor_alone
+                && meeting_end_ms.saturating_sub(stat.last_end_ms) >= ATTRIBUTOR_REST_MS;
             // One the floor hid while recording is new to the open views.
-            changed_at_stop |=
-                quiet_speaker && local_hypothesis && !self.cluster_was_promoted(&row.id);
+            changed_at_stop |= quiet_speaker
+                && local_hypothesis
+                && (rested || !self.cluster_was_promoted(&row.id));
             let confirmed_by_attributor = written_only_by_attributor
                 && (quiet_speaker
                     || stat.duration_ms
@@ -8815,9 +8877,23 @@ impl LiveTranscriptBuffer {
             // was low, that holds less than the whole meeting's floor is saved as "Unknown
             // speaker". Its lines keep their speaker (LUM-0146); the saved views hide it.
             let judged_afresh = floor_alone && meeting_finished;
-            if would_be_provisional && (judged_afresh || !self.cluster_was_promoted(&row.id)) {
-                changed_at_stop |= judged_afresh && self.cluster_was_promoted(&row.id);
-                row.match_source = "provisional".to_string();
+            // While the meeting runs, one that rested is not shown either. It is not
+            // forgotten: its lines keep their speaker, and its next line shows it again at
+            // once, without waiting for the floor.
+            let resting = rest && rested && !meeting_finished;
+            let promoted = self.cluster_was_promoted(&row.id);
+            if would_be_provisional && (judged_afresh || resting || !promoted) {
+                // Hidden at Stop, and until then shown or held in the numbering as resting:
+                // the open views have to read it again, or the numbers do not close up.
+                changed_at_stop |= judged_afresh && promoted;
+                // One that had a number and is resting says so, and the views keep its place
+                // in the numbering: nobody else's number moves, and it gets its own back.
+                row.match_source = if resting && promoted {
+                    crate::db::SPEAKER_SOURCE_RESTING
+                } else {
+                    crate::db::SPEAKER_SOURCE_PROVISIONAL
+                }
+                .to_string();
             }
         }
         if changed_at_stop {
@@ -8837,19 +8913,31 @@ impl LiveTranscriptBuffer {
                     .as_ref()
                     .is_some_and(|p| !p.trim().is_empty())
                 || row.match_source == "manual";
-            if has_identity {
+            // A resting speaker is drawn nowhere, so it needs no place under the cap, and the
+            // views hold its number only while the list carries it (LUM-0329).
+            let resting = row
+                .match_source
+                .eq_ignore_ascii_case(crate::db::SPEAKER_SOURCE_RESTING);
+            if has_identity || resting {
                 protected.push(row);
             } else {
                 anonymous.push(row);
             }
         }
 
-        let slots = max_visible.saturating_sub(protected.len());
+        let held = protected
+            .iter()
+            .filter(|row| {
+                !row.match_source
+                    .eq_ignore_ascii_case(crate::db::SPEAKER_SOURCE_RESTING)
+            })
+            .count();
+        let slots = max_visible.saturating_sub(held);
         anonymous.sort_by(|a, b| {
             let sa = stats.get(&a.id).copied().unwrap_or_default();
             let sb = stats.get(&b.id).copied().unwrap_or_default();
-            (a.match_source == "provisional")
-                .cmp(&(b.match_source == "provisional"))
+            crate::db::speaker_source_is_hidden(&a.match_source)
+                .cmp(&crate::db::speaker_source_is_hidden(&b.match_source))
                 .then_with(|| {
                     sb.count
                         .cmp(&sa.count)

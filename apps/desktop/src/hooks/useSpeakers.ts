@@ -1,7 +1,15 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { useEffect, useMemo, useState } from 'react';
-import { assignedSpeakerName, speakerIdentityGapLabel } from '../lib/speakerDisplay.js';
+import {
+  assignedSpeakerName,
+  speakerIdentityGapLabel,
+  speakerNumberingOrder,
+} from '../lib/speakerDisplay.js';
+import {
+  publishSpeakerNumberingOrder,
+  retainSpeakerNumberingOrder,
+} from '../lib/speakerNumberingSource.js';
 
 export interface Speaker {
   id: string;
@@ -56,8 +64,20 @@ export function normalizedSpeakerMatchSource(speaker: Speaker): string {
   return speakerSourceState(speaker).value;
 }
 
+/**
+ * A speaker that had a number and is not on show for now (LUM-0329): while a meeting runs,
+ * one that holds less than the bar as it stands and has gone silent. The backend marks it
+ * `resting`. It reads "Unknown speaker" like a provisional one, and keeps its place in the
+ * numbering, so nobody else's number moves and its own comes back with its next line.
+ */
+export function speakerIsResting(speaker: Speaker): boolean {
+  return normalizedSpeakerMatchSource(speaker) === 'resting';
+}
+
+/** A speaker kept off the speaker list: never promoted, or resting. */
 export function speakerIsProvisional(speaker: Speaker): boolean {
-  return normalizedSpeakerMatchSource(speaker) === 'provisional';
+  const source = normalizedSpeakerMatchSource(speaker);
+  return source === 'provisional' || source === 'resting';
 }
 
 /**
@@ -133,6 +153,11 @@ export interface SpeakerDisplayProjection {
   speakers: Speaker[];
   /** Evidence-backed row owners that may receive a stable neutral voice tag. */
   provisionalSpeakerIds: Set<string>;
+  /**
+   * The speakers the "Speaker N" numbers run over: the shown ones and the resting ones, in
+   * order of first appearance. A resting speaker is in `provisionalSpeakerIds` too.
+   */
+  numberingOrder: string[];
   /** Row-label policy, including durable known identities and neutral gaps. */
   speakerMap: Map<string, string>;
   speakerStatusMap: Map<string, SpeakerRecognitionStatus>;
@@ -176,12 +201,14 @@ export function buildSpeakerContinuationMap(rawSpeakers: Speaker[]): Map<string,
  */
 export function projectSpeakersForDisplay(rawSpeakers: Speaker[]): SpeakerDisplayProjection {
   const speakers: Speaker[] = [];
+  const numbered: Speaker[] = [];
   const provisionalSpeakerIds = new Set<string>();
   const speakerStatusMap = new Map<string, SpeakerRecognitionStatus>();
 
   for (const speaker of rawSpeakers) {
     if (speakerIsProvisional(speaker)) provisionalSpeakerIds.add(speaker.id);
     else speakers.push(speaker);
+    if (!speakerIsProvisional(speaker) || speakerIsResting(speaker)) numbered.push(speaker);
     speakerStatusMap.set(
       speaker.id,
       speakerRecognitionStatus(normalizedSpeakerMatchSource(speaker))
@@ -191,6 +218,7 @@ export function projectSpeakersForDisplay(rawSpeakers: Speaker[]): SpeakerDispla
   return {
     speakers,
     provisionalSpeakerIds,
+    numberingOrder: speakerNumberingOrder(numbered),
     speakerMap: buildSpeakerNameMap(rawSpeakers),
     speakerStatusMap,
     speakerContinuationMap: buildSpeakerContinuationMap(rawSpeakers),
@@ -346,7 +374,17 @@ export function useSpeakers(meetingId: string | null) {
     };
   }, [meetingId]);
 
-  const currentRows =
-    speakerSnapshot.meetingId === meetingId ? speakerSnapshot.rows : EMPTY_SPEAKERS;
-  return useMemo(() => projectSpeakersForDisplay(currentRows), [currentRows]);
+  // While this hook is mounted the meeting has a reader, and its published order is kept.
+  useEffect(() => (meetingId ? retainSpeakerNumberingOrder(meetingId) : undefined), [meetingId]);
+
+  const loaded = speakerSnapshot.meetingId === meetingId;
+  const currentRows = loaded ? speakerSnapshot.rows : EMPTY_SPEAKERS;
+  return useMemo(() => {
+    const projection = projectSpeakersForDisplay(currentRows);
+    // Every view of this meeting numbers its speakers from this one order (LUM-0329). Only a
+    // list this hook has loaded is an order: a reader that has just mounted knows nothing
+    // yet, and must not blank the order another reader of the meeting published.
+    if (meetingId && loaded) publishSpeakerNumberingOrder(meetingId, projection.numberingOrder);
+    return projection;
+  }, [currentRows, meetingId, loaded]);
 }

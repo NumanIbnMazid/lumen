@@ -12,6 +12,10 @@ import { act } from 'react';
 import { type Root, createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
+  publishSpeakerNumberingOrder,
+  resetSpeakerNumberingSourceForTests,
+} from '../lib/speakerNumberingSource.js';
+import {
   resetStickySpeakerNumberingForTests,
   useStickySpeakerNumbering,
 } from './useStickySpeakerNumbering.js';
@@ -36,6 +40,7 @@ function render(meetingId: string | null, incoming: string[]) {
 describe('useStickySpeakerNumbering (LUM-0055 churn fix)', () => {
   beforeEach(() => {
     resetStickySpeakerNumberingForTests();
+    resetSpeakerNumberingSourceForTests();
     container = document.createElement('div');
     root = createRoot(container);
     latest = [];
@@ -74,6 +79,58 @@ describe('useStickySpeakerNumbering (LUM-0055 churn fix)', () => {
   it('appends a genuinely new id after the existing order', () => {
     render('m1', ['a', 'b']);
     render('m1', ['a', 'b', 'c']);
+    expect(latest).toEqual(['a', 'b', 'c']);
+  });
+
+  // LUM-0329. A view is handed the speakers on show. The hook that reads the meeting's
+  // speaker list publishes the order the numbers run over, which also holds the speakers
+  // the list is resting.
+  it('keeps the place of a speaker the list is resting, and gives it back on its return', () => {
+    publishSpeakerNumberingOrder('m1', ['a', 'b', 'c']);
+    render('m1', ['a', 'b', 'c']);
+    expect(latest).toEqual(['a', 'b', 'c']);
+
+    // 'b' rests: the view is handed 'a' and 'c' only. 'c' is still third.
+    publishSpeakerNumberingOrder('m1', ['a', 'b', 'c']);
+    render('m1', ['a', 'c']);
+    expect(latest).toEqual(['a', 'b', 'c']);
+
+    // 'b' speaks again and is on show: the same place, not the end of the list.
+    render('m1', ['a', 'b', 'c']);
+    expect(latest).toEqual(['a', 'b', 'c']);
+  });
+
+  it('closes the gap when a resting speaker is hidden for good', () => {
+    publishSpeakerNumberingOrder('m1', ['a', 'b', 'c']);
+    render('m1', ['a', 'c']);
+    expect(latest).toEqual(['a', 'b', 'c']);
+    // At Stop it is no longer resting, only hidden: the published order drops it.
+    publishSpeakerNumberingOrder('m1', ['a', 'c']);
+    render('m1', ['a', 'c']);
+    expect(latest).toEqual(['a', 'c']);
+  });
+
+  it('numbers from the published order whatever speakers the view was handed', () => {
+    publishSpeakerNumberingOrder('m1', ['a', 'b', 'c']);
+    // A view that was handed a part of the list must not shrink the shared order.
+    render('m1', ['c']);
+    expect(latest).toEqual(['a', 'b', 'c']);
+    render('m1', []);
+    expect(latest).toEqual(['a', 'b', 'c']);
+  });
+
+  it("folds what it is handed while nothing reads the meeting, and another meeting's order is not used", () => {
+    publishSpeakerNumberingOrder('other-meeting', ['x', 'y']);
+    render('m1', ['a', 'b']);
+    expect(latest).toEqual(['a', 'b']);
+  });
+
+  it('a new speaker published later is appended, and a resting one before it keeps its place', () => {
+    publishSpeakerNumberingOrder('m1', ['a', 'b']);
+    render('m1', ['a']);
+    expect(latest).toEqual(['a', 'b']);
+    publishSpeakerNumberingOrder('m1', ['a', 'b', 'c']);
+    render('m1', ['a', 'c']);
     expect(latest).toEqual(['a', 'b', 'c']);
   });
 });
