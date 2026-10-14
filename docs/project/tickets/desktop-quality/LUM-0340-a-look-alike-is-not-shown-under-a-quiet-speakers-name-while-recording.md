@@ -8,13 +8,19 @@
 **Track:** desktop-quality
 **Priority:** P2
 **Type:** bug
-**Related:** LUM-0330
+**Related:** LUM-0330, LUM-0341
 
 ## Problem
 
 While a long meeting records, a person whose voice is close to a quiet speaker's can have their
-lines shown under that quiet speaker until a later pass or Stop sorts them out. It is most
-visible when the reader has named the quiet speaker: their name shows on somebody else's words.
+lines shown under that quiet speaker, and no later live pass changes that: only Stop does, or
+the reader moving the lines. It is most visible when the reader has named the quiet speaker:
+their name shows on somebody else's words.
+
+It happens when the look-alike has no home in the pass, that is, no group of their own earlier
+lines: they said too little before the window to have earlier lines, or their earlier lines are
+scattered over several groups or placed in none. The quiet speaker's earlier lines then sit in
+the group the look-alike's new lines join, and nothing in the pass speaks for the look-alike.
 
 LUM-0330 lets a speaker's earlier lines keep their speaker's place in each live pass. Two rules
 in its review rounds tried to stop those earlier lines from pulling a look-alike's lines under
@@ -27,8 +33,8 @@ them:
 
 Both were built and measured on the long reference meetings, and both were taken out: at the
 bench's smallest window (60 lines) each by itself put far more speech under a wrong speaker on
-some meetings, up to 40 and 26 points (LUM-0330, the tables in its ticket). The live view kept
-the form without them. The cases the two rules were for are now recorded as tests of the cost
+some meetings, up to 40 and 26 points (LUM-0330, the 60-line table of 2026-10-14). The live view
+kept the form without them. The cases the two rules were for are now recorded as tests of the cost
 in `apps/desktop/src-tauri/src/speaker_engine/live_rows.rs`.
 
 The bench cannot see the named case at all: the replay never names a speaker or fixes a line
@@ -38,7 +44,8 @@ would cost.
 ## Goals
 
 - A look-alike's lines are not shown under a quiet speaker's name while recording, at least
-  when the reader named that speaker.
+  when the reader named that speaker, whether the look-alike has no earlier lines or has them
+  scattered.
 - Whatever rule does it is measured on the long meetings, named and unnamed, before it lands.
 
 ## Scope
@@ -75,3 +82,7 @@ Out of scope:
 ## Notes
 
 - 2026-10-14: opened from LUM-0330, which measured and removed the two rules above.
+- 2026-10-14 (later): widened after LUM-0330's seventh review. The case covers a look-alike whose
+  earlier lines are scattered or placed in no group, not only one with no earlier lines, and it
+  lasts until Stop or the reader, not until a later live pass. LUM-0330 records it in
+  `a_look_alike_whose_earlier_lines_have_no_home_shows_under_the_quiet_one_until_stop`.

@@ -8,7 +8,7 @@
 **Track:** desktop-quality
 **Priority:** P1
 **Type:** bug
-**Related:** LUM-0287, LUM-0322, LUM-0328, LUM-0333
+**Related:** LUM-0287, LUM-0322, LUM-0328, LUM-0333, LUM-0340, LUM-0341
 
 ## Problem
 
@@ -703,7 +703,7 @@ voice mask. Live wrong speech (%), mean over the 21 long runs, and right speech 
 | Window | The fourth review's form (base) | This form | The lab's choice | Today |
 | --- | --- | --- | --- | --- |
 | 700 lines (an optimised build) | 16.4% (68.6%) | 16.4% (68.6%) | 16.1% (68.8%) | 26.2% (59.6%) |
-| 120 lines (the slowest the app runs) | 16.2% (69.3%) | 16.2% (69.3%) | being measured | being measured |
+| 120 lines (the slowest the app runs) | 16.2% (69.3%) | 16.2% (69.3%) | not run (out at 60) | 30.3% (57.4%) |
 | 60 lines (the bench's stress setting) | 15.7% (69.6%) | 15.7% (69.6%) | 18.4% (66.9%) | 39.1% (49.0%) |
 
 At 700 this form is better than today on every one of the 21 runs. At 60 it is worse than today
@@ -712,18 +712,18 @@ on one run (TS3004 c, no cut: 21.2% against 18.4%), as the base was.
 It equals the base on every one of the 21 runs at every window, run for run, flips included. On
 the app's own lines of a two-hour meeting (the one run whose line times come from the app), the
 base shows about 87% of the speech under the right speaker and 5.5% under a wrong one at 700, 120
-and 60 lines alike, where today shows 5.8%, 72.8% and 68.4% under a wrong one; this form's own
-runs on those lines are being measured.
+and 60 lines alike, where today shows 5.8%, 72.8% and 68.4% under a wrong one; this form shows
+5.5% under a wrong one at all three (87.5%, 87.0% and 87.9% under the right one).
 
 **What it costs, by name.** Five reviewers' tests became records of what the form does, each
 with the measurement that decided it; four tests of the removed rule's limits went with it:
 
 - A look-alike who said too little before the window to have earlier lines of their own comes
-  up under a quiet speaker's name until a later pass or Stop
-  (`a_look_alike_with_no_home_shows_under_the_quiet_one_until_a_later_pass`), also when the
-  reader named the quiet speaker
-  (`a_look_alike_shows_under_a_quiet_speaker_the_reader_named_until_a_later_pass`, the sixth
-  review's first test).
+  up under a quiet speaker's name until Stop (this note said "until a later pass or Stop"; the
+  seventh review found no later live pass changes it)
+  (`a_look_alike_with_no_home_shows_under_the_quiet_one_until_stop`), also when the reader named
+  the quiet speaker (`a_look_alike_shows_under_a_quiet_speaker_the_reader_named_until_stop`, the
+  sixth review's first test).
 - A talker's remembered voice takes in some of a quiet look-alike's audio, 0.97 alike their own
   instead of 1.00 (`a_talkers_remembered_voice_takes_in_a_quiet_look_alikes_earlier_lines`,
   the fifth review's test; `a_talkers_remembered_voice_takes_in_a_quiet_speaker_the_reader_named`,
@@ -735,7 +735,8 @@ and a narrower form of either rule, is LUM-0340 (#548).
 
 **Checks on this form.** 781 speaker engine tests pass, twice; the 51 undo checks of this form
 each fail a test; CI's clippy has no warning in the changed files; rustfmt and the privacy scan
-are clean. The short runs are being measured.
+are clean. The 48 short runs that can run give today's numbers at the shipped window (the next
+note).
 
 Still to do: the seventh review, the run through the app on the development build, the gate,
 the pull request.

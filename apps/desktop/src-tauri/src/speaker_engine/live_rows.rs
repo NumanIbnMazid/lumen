@@ -726,8 +726,9 @@ impl LiveRowAttributor {
     /// Leaving such speakers out, and dealing the units to at most `most / 2` speakers, put up
     /// to 9 points more of the speech under a wrong speaker on a long reference meeting at 60
     /// lines and up to 3.5 at 120 (LUM-0330, the note on the seventh review), so the case is
-    /// left as it is and recorded
-    /// (`a_speaker_whose_one_earlier_line_can_never_be_a_home_is_not_looked_for_by_voice`).
+    /// left as it is, recorded
+    /// (`a_speaker_whose_one_earlier_line_can_never_be_a_home_is_not_looked_for_by_voice`),
+    /// and followed up in LUM-0341.
     ///
     /// Without them, a person whose every line has left the window is known to the pass only
     /// by one remembered average of their voice, tried once against their first new line, when
@@ -6239,6 +6240,7 @@ mod tests {
         // Without earlier lines the remembered voice brings S-one back. Leaving a speaker heard
         // on one unit out of the earlier lines was built and measured, and put up to 9 points
         // more of the speech under a wrong speaker on a long reference meeting (`earlier_units`).
+        // LUM-0341 follows the case up.
         let run = |earlier_lines: usize| {
             let mut a = LiveRowAttributor::new(Opts::default());
             a.set_display_rules(immediate_rules());
