@@ -191,3 +191,57 @@ Out of scope:
 - Follow-up: LUM-0342 (#553) takes the two points both reviews left out of this change: the
   receive side's own result when the send side failed first (a vendor's refusal read in the
   grace does not decide the reconnect), and the grace for a Stop whose send side failed first.
+- 2026-10-14 (night, runs through the app): criteria 1 and 2 measured, and the hole is closed.
+  In the 10 seconds before the vendor ended the session the branch saved 28 of the reference's
+  28 words, where `main` saved 14 of 35, and nothing was written twice. Two runs through the app
+  of the registered public ES2004b (its first 450 s played as the microphone, managed Soniox,
+  nobody enrolled), on a test API from a scratch copy of `main` whose Soniox session limit is
+  cut to 300 s (never committed), so the vendor ends the session about five minutes in: a
+  development build of `main` (commit 0a045d63), then one of this branch (commit 36064dff), each
+  with a fresh data folder, the Mac idle and nothing else of mine running. Scored on the audio
+  file's clock, fitted from each run's lines, a reference word counting as covered when a saved
+  line overlaps it with 0.3 s of slack; counts and times only:
+
+  | | `main` | This branch |
+  | --- | --- | --- |
+  | The vendor ended the session, seconds into the file | 317 | 303 |
+  | Tokens not yet confirmed, kept at the end (the app's log) | none kept | 14 |
+  | Words covered, 30 to 10 s before the end | 58 of 58 | 57 of 57 |
+  | Words covered, the 10 s before the end | 14 of 35 | 28 of 28 |
+  | Words covered, the 20 s after the end | 86 of 86 | 72 of 73 |
+  | Longest run of words with no saved line, within a minute of the end | 21 words over 5.3 s, from 5.5 s before the end | 1 word over 0.3 s, 0.2 s after the end |
+  | Last line before the end, first line after it | ends 5.9 s before, starts 0.4 s after | ends 0.2 s before, starts 1.1 s after |
+  | Lines after the end that overlap a line before it in time | 0 | 0 |
+  | Words covered over the whole run (to 440 s) | 934 of 968 | 952 of 968 |
+
+  So the words the vendor had not confirmed when it ended the session (here one line of about
+  three seconds) are saved on the old session's clock, just before the next session's first
+  line, and the one word left without a line lies at the change itself. Criterion 2, nothing
+  written twice: no line after the end overlaps one before it in time, in either run. The
+  longest run of words a line after the end shares with a line before it is four on the branch
+  (two on `main`): a phrase the speaker says again in the next sentence, six seconds later. Two
+  things differ between the runs and do not touch these numbers, since each run is scored on its
+  own fitted clock around its own end. In the `main` run the first connection to Soniox timed
+  out after 10 s and the next one took over; from then on its lines sit 10.7 s earlier against
+  the file than the branch run's (the app's clock 6.9 s behind the file, against 3.8 s ahead),
+  and the app's own count of captured audio is 10.6 s lower at the same moment: its clock
+  started about 11 s after the recording was asked for, against at once in the branch run. Why is
+  not known, and it is not looked into here; it is listed for the owner to decide on a ticket.
+  And the session ended at a different place in the meeting in each run. My scoring script first read the session end from the wall
+  time since the run started, which put it about 7 s late in the `main` run, because there the
+  app's clock started well after the file; it now reads the end on the app's own clock, and the
+  numbers above come from that version.
+- Criterion 3, a reconnect after a dropped connection: not measured through the app. A run
+  through the app cannot drop its connection on cue: cutting the network needs administrator
+  rights, and the app accepts a live address only if it is Soniox's own, so a local relay that
+  drops the connection works only in the tests (`validate_direct_wss_url` lets a test build use
+  a loopback address; app builds do not). What this change does at a dropped connection is
+  pinned by tests through the real code instead: a connection that closes, one dropped without a
+  close, and a send side that stops because the vendor stopped reading (through the real
+  `stream_once` and its send loop); in each the words the vendor had not confirmed are saved
+  once, after the confirmed ones. A connection that stalls loses more than that, on `main` and
+  on this branch alike: the audio written into it before the app notices (what the socket's own
+  buffer takes, then a write that waits 3 s) never reaches the vendor. That loss is not changed
+  here. Measuring it through the app needs the owner: either a command with administrator rights
+  that blocks the vendor's address for a few seconds during a run, or a development-only setting
+  that lets the app use a local relay, which loosens a security check.
