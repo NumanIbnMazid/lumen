@@ -856,7 +856,9 @@ heard so far is re-grouped about once a second. What an operator should see:
   can come up under a quiet speaker's name, a named one too, and stays there
   until Stop or until the reader moves the lines: that is a known limit
   (LUM-0340), worth recording in the evidence with the minute it began, not a
-  defect of this view. Expect far fewer
+  defect of this view. So is a person who said one long thing early and little
+  else that was heard, then comes back after the window has moved on: they can
+  come back under a new speaker until Stop (LUM-0341). Expect far fewer
   lines changing speaker in a long meeting than before, and the same picture in
   a development build as in an optimised one: a development build runs passes
   about 30 times slower and used to re-group so few turns that a long meeting
@@ -866,8 +868,10 @@ heard so far is re-grouped about once a second. What an operator should see:
   pass at Stop looks at the whole meeting whatever the live view showed
   (LUM-0328).
 - Renaming a speaker during the meeting keeps their later lines under the new
-  name. Moving a line to another speaker by hand is never undone by an
-  automatic merge.
+  name. When the speaker renamed is the one a returning person came back
+  under, their lines from before the return keep their old speaker until Stop,
+  which joins the two under the name. Moving a line to another speaker by hand
+  is never undone by an automatic merge.
 - At Stop, the final pass runs before the transcript is saved, over the whole
   meeting however long it is. A meeting too long for one pass (more than
   about 700 turns, about 24 minutes) is decided in overlapping stretches

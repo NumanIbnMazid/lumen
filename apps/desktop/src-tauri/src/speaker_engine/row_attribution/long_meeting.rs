@@ -70,8 +70,7 @@ const MAX_ANCHORS: usize = 24;
 /// strays (a line holding two voices, say) should not keep one person apart. The live engine
 /// asks the same share of the lines a rename fixed before it calls a group the named speaker's
 /// at Stop, and in a live pass that takes earlier lines (LUM-0330) of a speaker's earlier lines
-/// before a group is their home, and of what a group's lines show before it is a named
-/// speaker's against an unnamed one's earlier lines.
+/// before a group is their home.
 pub(crate) const TIE_SHARE: f64 = 0.8;
 
 /// A window smaller than this decides too little to be worth carrying speakers through.

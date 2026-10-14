@@ -23,6 +23,11 @@ says nothing. But it makes its speaker one the pass has, and the voice remembere
 the pass has is not tried against a return (`recall`). Without earlier lines that voice is
 tried and brings the person back.
 
+The same loss has two other roads in (LUM-0330's eighth review): a speaker who said more, but
+only one of whose units was heard (the others too short, or refused by the voice model); and a
+meeting with more than about twenty speakers before the window, where the earlier lines are
+dealt one unit per speaker per round and the last speakers get one unit each.
+
 LUM-0330's seventh review found this and asked for a fix: a speaker is taken only when heard on
 two units or more, and the units go to at most half as many speakers. It was built and measured
 on the long reference meetings and taken out: up to 9.3 points more speech under a wrong speaker
@@ -43,8 +48,8 @@ In scope:
 - A narrower rule than the review's, for example leaving out only speakers heard on one unit
   without changing how the others' units are dealt (on three meetings at 60 lines that alone
   made 6 of 9 runs worse, by at most 0.7 points of speech under a wrong speaker; not measured on
-  the other runs or at 120 and 700), or trying the remembered voice for a speaker whose earlier
-  lines all say nothing.
+  the other runs or at 120 and 700, so the rule LUM-0330 was judged by has not decided it), or
+  trying the remembered voice for a speaker whose earlier lines all say nothing.
 - Measuring it on the long legs at the windows the app runs (120 and 700 lines) and at 60.
 
 Out of scope:
@@ -71,3 +76,5 @@ Out of scope:
 
 - 2026-10-14: opened from LUM-0330's seventh review, whose fix for this case was measured and
   taken out.
+- 2026-10-14 (evening): widened after LUM-0330's eighth review: the two other roads to the same
+  loss, and the narrower rule is undecided, not ruled out.

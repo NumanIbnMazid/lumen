@@ -286,8 +286,10 @@ pub const EARLIER_LINES: usize = 6;
 /// Units a live pass takes in all once the meeting no longer fits one pass ([`Opts::recent_units`],
 /// LUM-0330): the newest lines, about four minutes of a meeting as a speech service cuts it, less
 /// the earlier lines taken beside them (a third at most). With each speaker's earlier lines in the
-/// pass, the recent lines are enough to keep everybody as one speaker, and regrouping fewer of them
-/// changes fewer lines under the reader's eyes, at about a tenth of the cost of a pass over 700.
+/// pass, the recent lines keep more of the speech under the right speaker on the long reference
+/// meetings than a sliding window of 700 does, though not every person as one speaker (LUM-0330,
+/// criterion 2), and regrouping fewer of them changes fewer lines under the reader's eyes, at about
+/// a tenth of the cost of a pass over 700.
 /// The measurements on long public meetings are in LUM-0330's ticket. It is also the smallest
 /// window the runtime shrinks to when passes run slow, so a slow machine and a fast one take
 /// passes of the same size once both have outgrown one pass.

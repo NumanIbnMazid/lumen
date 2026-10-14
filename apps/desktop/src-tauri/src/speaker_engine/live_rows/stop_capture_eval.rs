@@ -251,7 +251,7 @@ fn judge(
         live_passes: Vec::new(),
         folds: 0,
         fold_moves: 0,
-        left_to_window: (0, [0; 3]),
+        left_to_window: (0, [0; 4]),
     };
     // A speaker the reader or the library named is shown whatever it holds, so the floor is
     // applied with those names in place; the score then matches every speaker to a person by
@@ -454,7 +454,7 @@ fn the_pass_at_stop_from_an_engine_capture() {
             live_passes: Vec::new(),
             folds: 0,
             fold_moves: 0,
-            left_to_window: (0, [0; 3]),
+            left_to_window: (0, [0; 4]),
         };
         let s = score(&scoring_lines, &truth, &replay, &[]);
         println!(

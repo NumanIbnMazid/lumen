@@ -730,8 +730,9 @@ with the measurement that decided it; four tests of the removed rule's limits we
   the sixth review's fifth), and a group's voice takes every unit placed in it, also from a line
   placed nowhere (`a_groups_voice_takes_every_unit_placed_in_it_from_a_line_placed_nowhere_too`).
 
-The bench cannot name a speaker, so it cannot measure a rule for named speakers alone; that,
-and a narrower form of either rule, is LUM-0340 (#548).
+The 21 runs name nobody, so they cannot measure a rule for named speakers alone; that, and a
+narrower form of either rule, is LUM-0340 (#548). (Corrected after the eighth review: this said
+the bench cannot name a speaker. It can name one part way through, `LUMEN_LRA_RENAME_AT_MS`.)
 
 **Checks on this form.** 781 speaker engine tests pass, twice; the 51 undo checks of this form
 each fail a test; CI's clippy has no warning in the changed files; rustfmt and the privacy scan
