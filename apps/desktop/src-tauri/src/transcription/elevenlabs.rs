@@ -1195,6 +1195,7 @@ async fn receive_loop<R: tauri::Runtime>(
             | "input_error"
             | "chunk_size_exceeded"
             | "insufficient_audio_activity"
+            | "invalid_request"
             | "transcriber_error" => {
                 if let Some(buffer) = live_buffer.as_ref() {
                     buffer.mark_stream_incomplete(&super::live_common::stable_stream_signal(
@@ -1215,8 +1216,8 @@ async fn receive_loop<R: tauri::Runtime>(
                 // (LUM-0338); `message` is kept for frames that still use it.
                 let text = v
                     .get("error")
-                    .or_else(|| v.get("message"))
-                    .and_then(|m| m.as_str())
+                    .and_then(Value::as_str)
+                    .or_else(|| v.get("message").and_then(Value::as_str))
                     .unwrap_or(kind);
                 return Err(vendor_error_text("elevenlabs", kind, text));
             }
@@ -2600,6 +2601,69 @@ mod tests {
             assert_eq!(err, expected);
             assert_eq!(classify_live_error(&err), class, "{err}");
         }
+    }
+
+    /// ElevenLabs' realtime reference (saved 2026-10-14) lists
+    /// `ScribeInvalidRequestError`: "The connection parameters were rejected; the
+    /// session is closed afterwards." It gives no example text; this one is made up.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_invalid_request_frame_ends_the_stream_with_the_vendors_text() {
+        let frame = json!({ "message_type": "invalid_request", "error": "Invalid audio_format." });
+        let app = tauri::test::mock_app();
+        let buffer = Arc::new(LiveTranscriptBuffer::new(
+            "elevenlabs-invalid-request".into(),
+        ));
+        let epoch = buffer.begin_vendor_epoch("elevenlabs");
+        let (websocket, vendor) = scripted_websocket(vec![frame.to_string()]).await;
+        let (_ws_tx, ws_rx) = websocket.split();
+        let (_commit_sent_tx, commit_sent_rx) = tokio::sync::watch::channel(false);
+        let result = receive_loop(
+            ws_rx,
+            app.handle().clone(),
+            "elevenlabs-invalid-request".to_string(),
+            Some(Arc::clone(&buffer)),
+            Some(epoch),
+            commit_sent_rx,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await;
+        let _ = vendor.await;
+        let err = result.expect_err("a documented error frame must end the stream");
+        assert_eq!(
+            err,
+            "elevenlabs error invalid_request: Invalid audio_format."
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_error_frame_whose_error_is_not_text_falls_back_to_its_message() {
+        let frame = json!({
+            "message_type": "transcriber_error",
+            "error": null,
+            "message": "upstream timed out"
+        });
+        let app = tauri::test::mock_app();
+        let buffer = Arc::new(LiveTranscriptBuffer::new("elevenlabs-error-null".into()));
+        let epoch = buffer.begin_vendor_epoch("elevenlabs");
+        let (websocket, vendor) = scripted_websocket(vec![frame.to_string()]).await;
+        let (_ws_tx, ws_rx) = websocket.split();
+        let (_commit_sent_tx, commit_sent_rx) = tokio::sync::watch::channel(false);
+        let result = receive_loop(
+            ws_rx,
+            app.handle().clone(),
+            "elevenlabs-error-null".to_string(),
+            Some(Arc::clone(&buffer)),
+            Some(epoch),
+            commit_sent_rx,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await;
+        let _ = vendor.await;
+        let err = result.expect_err("an error frame ends the stream");
+        assert_eq!(
+            err,
+            "elevenlabs error transcriber_error: upstream timed out"
+        );
     }
 
     #[test]

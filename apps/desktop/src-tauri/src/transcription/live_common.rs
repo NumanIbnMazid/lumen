@@ -1835,9 +1835,11 @@ fn class_of_vendor_kind(vendor: &str, kind: &str) -> Option<LiveErrorClass> {
         ("elevenlabs", "auth_error" | "unaccepted_terms") => Auth,
         ("elevenlabs", "quota_exceeded" | "rate_limited" | "resource_exhausted") => Capacity,
         ("elevenlabs", "session_time_limit_exceeded") => SessionEnded,
+        // `error` is ElevenLabs' catch-all and `unknown_error` Speechmatics':
+        // they name nothing, so their words decide.
         (
             "elevenlabs",
-            "error"
+            "invalid_request"
             | "commit_throttled"
             | "queue_overflow"
             | "input_error"
@@ -1845,10 +1847,14 @@ fn class_of_vendor_kind(vendor: &str, kind: &str) -> Option<LiveErrorClass> {
             | "insufficient_audio_activity"
             | "transcriber_error",
         ) => Transient,
-        ("speechmatics", "not_authorised" | "not_allowed") => Auth,
+        // `timelimit_exceeded` is "Usage quota for the contract has been
+        // reached": the contract's usage is spent, as with Soniox's 402 types.
+        ("speechmatics", "not_authorised" | "not_allowed" | "timelimit_exceeded") => Auth,
         // `quota_exceeded` is Speechmatics' "Maximum number of concurrent
-        // connections allowed for the contract has been reached" (LUM-0257).
-        ("speechmatics", "quota_exceeded" | "timelimit_exceeded") => Capacity,
+        // connections allowed for the contract has been reached" (LUM-0257),
+        // and `job_error` is one of the errors its reference asks a client to
+        // retry "at least 5-10 seconds" later.
+        ("speechmatics", "quota_exceeded" | "job_error") => Capacity,
         (
             "speechmatics",
             "invalid_message"
@@ -1857,11 +1863,9 @@ fn class_of_vendor_kind(vendor: &str, kind: &str) -> Option<LiveErrorClass> {
             | "invalid_config"
             | "invalid_audio_type"
             | "invalid_output_format"
-            | "job_error"
             | "protocol_error"
             | "idle_timeout"
-            | "session_timeout"
-            | "unknown_error",
+            | "session_timeout",
         ) => Transient,
         _ => return None,
     };
@@ -1913,6 +1917,14 @@ pub fn classify_live_error(err: &str) -> LiveErrorClass {
     {
         return LiveErrorClass::Auth;
     }
+    // Only a managed session holds a temporary key, and its loop makes a new
+    // one before every reconnect, which is what Soniox asks: "Create a new
+    // temporary API key and retry." So that one refusal is retried.
+    if vendor_kind == Some(("soniox", "unauthenticated"))
+        && lower.contains("invalid or expired temporary api key")
+    {
+        return LiveErrorClass::Transient;
+    }
     if let Some(class) = vendor_kind.and_then(|(vendor, kind)| class_of_vendor_kind(vendor, kind)) {
         return class;
     }
@@ -1945,7 +1957,7 @@ pub fn classify_live_error(err: &str) -> LiveErrorClass {
 
     let capacity = status("429")
         || lower.contains("limit_exceeded")
-        || lower.contains("limit exceeded")
+        || (lower.contains("limit exceeded") && !lower.contains("space limit exceeded"))
         || lower.contains("quota_exceeded")
         || lower.contains("quota exceeded")
         || lower.contains("too many requests")
@@ -2247,10 +2259,6 @@ mod tests {
             ),
             (
                 "unauthenticated",
-                "Invalid or expired temporary API key. Create a new temporary API key and retry. See https://soniox.com/docs/guides/temporary-api-keys for details.",
-            ),
-            (
-                "unauthenticated",
                 "Missing API key. Provide API key as a header (i.e. Authorization: Bearer <SONIOX_API_KEY>). You can get an API key at https://console.soniox.com",
             ),
             (
@@ -2332,8 +2340,8 @@ mod tests {
     }
 
     /// LUM-0338. Soniox's documented passing faults, word for word, are retried
-    /// at the ordinary pace, even though their words say "limit" or "too"
-    /// or end in a request ID that holds a status number.
+    /// at the ordinary pace, also when their words end in a request ID that
+    /// holds a status number.
     #[test]
     fn soniox_faults_are_decided_by_their_type_not_their_words() {
         for (kind, text) in [
@@ -2411,12 +2419,110 @@ mod tests {
             ("not_authorised", "User was not recognised, or the API key provided is not valid.", LiveErrorClass::Auth),
             ("not_allowed", "User is not allowed to use this message (is not allowed to perform the action the message would invoke).", LiveErrorClass::Auth),
             ("quota_exceeded", "Maximum number of concurrent connections allowed for the contract has been reached", LiveErrorClass::Capacity),
-            ("timelimit_exceeded", "Usage quota for the contract has been reached", LiveErrorClass::Capacity),
-            ("job_error", "Unable to do any work on this job, the server might have timed out etc.", LiveErrorClass::Transient),
+            ("timelimit_exceeded", "Usage quota for the contract has been reached", LiveErrorClass::Auth),
+            ("job_error", "Unable to do any work on this job, the server might have timed out etc.", LiveErrorClass::Capacity),
             ("idle_timeout", "Idle duration limit was reached (no audio data sent within the last hour), a closing handshake with code 1008 follows this in-band error.", LiveErrorClass::Transient),
         ] {
             let message = vendor_error_text("speechmatics", kind, text);
             assert_eq!(classify_live_error(&message), class, "{message}");
+        }
+    }
+
+    /// Speechmatics' `timelimit_exceeded`, word for word from its realtime API
+    /// reference (saved 2026-10-14): the contract's usage is spent, as with
+    /// Soniox's 402 budget types, and its Client Retry list leaves 4006 out.
+    #[test]
+    fn a_spent_speechmatics_usage_quota_is_a_refused_account() {
+        let message = vendor_error_text(
+            "Speechmatics",
+            "timelimit_exceeded",
+            "Usage quota for the contract has been reached",
+        );
+        assert_eq!(
+            classify_live_error(&message),
+            LiveErrorClass::Auth,
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn elevenlabs_invalid_request_is_decided_by_its_type() {
+        let message = vendor_error_text("elevenlabs", "invalid_request", "too many requests");
+        assert_eq!(
+            classify_live_error(&message),
+            LiveErrorClass::Transient,
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn an_expired_temporary_soniox_key_is_not_a_bad_key() {
+        let message = vendor_error_text(
+            "soniox",
+            "unauthenticated",
+            "Invalid or expired temporary API key. Create a new temporary API key and retry. See https://soniox.com/docs/guides/temporary-api-keys for details.",
+        );
+        assert_ne!(
+            classify_live_error(&message),
+            LiveErrorClass::Auth,
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn speechmatics_job_error_waits_as_its_reference_asks() {
+        let message = vendor_error_text(
+            "Speechmatics",
+            "job_error",
+            "Unable to do any work on this job, the server might have timed out etc.",
+        );
+        assert!(
+            backoff_for_class(classify_live_error(&message), 500) >= 5_000,
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn a_catch_all_type_is_decided_by_its_words() {
+        for (vendor, kind) in [("Speechmatics", "unknown_error"), ("elevenlabs", "error")] {
+            let message = vendor_error_text(
+                vendor,
+                kind,
+                "Maximum number of concurrent connections allowed for the contract has been reached",
+            );
+            assert_eq!(
+                classify_live_error(&message),
+                LiveErrorClass::Capacity,
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_oversized_vendor_frame_is_not_a_full_account() {
+        let message = "soniox recv: Space limit exceeded: Message too long: 300000 > 262144";
+        assert_eq!(
+            classify_live_error(message),
+            LiveErrorClass::Transient,
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn each_number_decides_only_in_its_place() {
+        for (message, class) in [
+            (
+                "soniox recv: IO error: request 7f403a01 reset",
+                LiveErrorClass::Transient,
+            ),
+            (
+                "elevenlabs recv: IO error: request 4005e1 reset",
+                LiveErrorClass::Transient,
+            ),
+            ("soniox error 402: unknown", LiveErrorClass::Auth),
+            ("soniox error 403: unknown", LiveErrorClass::Auth),
+        ] {
+            assert_eq!(classify_live_error(message), class, "{message}");
         }
     }
 
@@ -2528,8 +2634,8 @@ mod tests {
             // is never retried and would end captions for the meeting.
             "soniox error 403: Temporary API key session duration limit exceeded. Create a new temporary API key to start a new session.",
             // ElevenLabs' name for the same event, as elevenlabs.rs builds it from
-            // a frame without a message.
-            "elevenlabs session_time_limit_exceeded: session_time_limit_exceeded",
+            // a frame without a text.
+            "elevenlabs error session_time_limit_exceeded: session_time_limit_exceeded",
         ] {
             assert_eq!(
                 classify_live_error(message),

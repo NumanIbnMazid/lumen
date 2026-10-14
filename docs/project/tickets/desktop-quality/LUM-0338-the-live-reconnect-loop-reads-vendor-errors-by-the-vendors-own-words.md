@@ -156,10 +156,13 @@ Out of scope:
   and with texts that read as a different class where it does not, to show the type decides; a
   status number counted only where the app puts one. In each of the three reconnect loops, a
   test with a local vendor that refuses the first connection as a full account, closes the
-  second cleanly and times the third: it must open well inside the capacity wait (each fails on
-  today's code). A key Speechmatics refuses ends the stream at once, during the handshake and
-  after it (fails on today's code: the type was left out of the text). An ElevenLabs passing
-  fault whose text talks of a key is retried. ElevenLabs' text is read from `error`.
+  second cleanly and times the third: it must open well inside the capacity wait (the Soniox
+  and Speechmatics ones fail on today's code; on today's code the ElevenLabs one does not,
+  because today ElevenLabs' rate limit was never read as a full account, so it fails only when
+  the clean close alone is undone). A key Speechmatics refuses ends the stream at once, during
+  the handshake and after it (fails on today's code: the type was left out of the text). An
+  ElevenLabs passing fault whose text talks of a key is retried. ElevenLabs' text is read from
+  `error`.
 - 2026-10-14, from the second review of LUM-0337: with the key now sent in the header, Soniox
   refuses a key in a shape it cannot take as `invalid_request` (400), a type that otherwise
   means a passing fault. Its four sentences for that ("Send the API key either in the
@@ -175,3 +178,31 @@ Out of scope:
   a number counted anywhere in the text; the vendor's kind not deciding; Soniox's 503 waiting
   the capacity time; a spent balance not read as a refusal; a malformed key read as a passing
   fault).
+- 2026-10-14, the first independent review (a fresh reader, read only): request changes,
+  nothing blocking. Each finding and what was done; every test the reviewer wrote is in as
+  written:
+  1. Speechmatics `timelimit_exceeded` ("Usage quota for the contract has been reached") was
+     read as a full account and retried for about six minutes. A spent usage quota is a refused
+     account, as Soniox's 402 types are, and Speechmatics' retry advice leaves it out: it ends
+     the stream now.
+  2. ElevenLabs' `invalid_request` ("The connection parameters were rejected; the session is
+     closed afterwards") was not read at all, so the same parameters were sent again for about
+     five minutes. It now ends the attempt with the vendor's text and is a passing fault, as
+     Soniox's `invalid_request` is.
+  3. Soniox's "Invalid or expired temporary API key. Create a new temporary API key and retry."
+     ended captions. Only a managed session holds a temporary key, and its loop makes a new one
+     before every reconnect, which is what Soniox asks, so this one refusal is retried.
+  4. Speechmatics `job_error` is one of the errors its reference asks a client to retry "at least
+     5-10 seconds" later; it now waits the capacity time.
+  5. The catch-all types (ElevenLabs `error`, Speechmatics `unknown_error`) name nothing, so
+     their words decide again.
+  6. The WebSocket library's own "Space limit exceeded" (a frame over the size cap) is no longer
+     read as a full account.
+  7. An ElevenLabs frame whose `error` is not text falls back to `message`.
+  8. A test now pins each status number to its place, and the overstated sentence about the loop
+     tests above is corrected.
+  From its notes: a managed user now sees vendor texts written for the account owner, such as
+  "Please either add funds manually or enable autopay", where before they saw "reconnect
+  exhausted". That is more honest about why captions stopped, but the words are the vendor's.
+  ElevenLabs' `quota_exceeded` may mean spent credits rather than a full account; its reference
+  does not say, so it stays a full account, as LUM-0257 had it.
