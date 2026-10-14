@@ -8,7 +8,7 @@
 **Track:** desktop-quality
 **Priority:** P1
 **Type:** bug
-**Related:** LUM-0335
+**Related:** LUM-0335, LUM-0342
 
 ## Problem
 
@@ -145,7 +145,7 @@ Out of scope:
   built, as planned: ending the session before the vendor's limit, and sending the next session
   the audio the old one had not processed. Still to do: the driven runs (criterion 1), the
   review, the gate.
-- 2026-10-15: the first independent review (a fresh reader, read only) asked for changes, and it
+- 2026-10-14 (night): the first independent review (a fresh reader, read only) asked for changes, and it
   was right. Its blocking finding: step 2 did not work in the app. The send side owns the only
   sender of the finalize signal, so by the time the send side has ended that sender is gone; the
   receive side read the closed channel as Stop's finalize, armed Stop's drain, and in that wait
@@ -173,3 +173,21 @@ Out of scope:
   when it is aborted (after the half second, at Stop's outer bound, at the hard stop) nothing is
   kept. Plan step 3 named tests through the reconnect loop; the review's test through
   `stream_once` with a vendor that stops reading stands in for them.
+- 2026-10-14 (night, later): the second independent review (a fresh reader, read only): approve
+  with nits, nothing blocking. It found the answer right for every receiver the app makes. Its
+  four tests, run as written on commit 253a0399, came out as it said: three pass (a Stop whose
+  send side failed first gets no drain and no grace, as on `main`; a close after the send side
+  went is recorded as a closed socket, not as Stop's barrier failing; and the hour mark through
+  the real reconnect loop, where the words held when the vendor ends the session are saved once,
+  after the confirmed ones and before the next session's line), and one fails: a finalize
+  already seen by its receiver, with its sender gone, did not arm Stop's drain. The app makes no
+  such receiver, but the branch now reads a gone sender by its last value, as its comment says,
+  and the test passes. Two comments that said more than the code are corrected: the words are
+  kept at every end the receive side sees itself, and nothing is kept when it is aborted (after
+  the grace, at Stop's outer bound, at the hard stop, or at a Stop whose send side failed
+  first). The socket-end branch keeps the words too, but no test can reach it: the WebSocket
+  library reports a close or a reset first. 375 tests of the live transcription code pass; nine
+  undo checks each make a test fail.
+- Follow-up: LUM-0342 (#553) takes the two points both reviews left out of this change: the
+  receive side's own result when the send side failed first (a vendor's refusal read in the
+  grace does not decide the reconnect), and the grace for a Stop whose send side failed first.

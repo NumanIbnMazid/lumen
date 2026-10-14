@@ -2078,10 +2078,10 @@ async fn receive_loop<R: tauri::Runtime>(
     let mut seg = SegmentAccum::default();
     // False once the sender of `end_receiving` is gone, so its branch stops waking the loop.
     let mut end_open = true;
-    // False once the sender of `finalize_sent` is gone without a finalize. Stop always sends
-    // `true` before its sender goes (`flush_and_finalize`), so a sender gone without it means the
-    // send side ended first, and that end is not Stop's: arming Stop's drain there kept the loop
-    // from ever hearing `end_receiving` (LUM-0336, its first review).
+    // False once the sender of `finalize_sent` is gone with no finalize sent. Stop sends `true`
+    // before its sender goes (`flush_and_finalize`), so a sender gone without it means the send
+    // side ended first, and that end is not Stop's: arming Stop's drain there kept the loop from
+    // ever hearing `end_receiving` (LUM-0336, its first review).
     let mut finalize_open = true;
     let mut active_provider_token: Option<String> = None;
     let mut drain_deadline = None;
@@ -2133,7 +2133,9 @@ async fn receive_loop<R: tauri::Runtime>(
                     // the finalize control is flushed — so this budget is spent
                     // entirely on waiting for `<fin>`, never on the drain.
                     match changed {
-                        Ok(()) if *finalize_sent.borrow() => {
+                        // A gone sender is read by its last value: a finalize sent before it went
+                        // still arms the drain (LUM-0336, its second review).
+                        Ok(()) | Err(_) if *finalize_sent.borrow() => {
                             drain_deadline = Some(
                                 tokio::time::Instant::now() + Duration::from_millis(FINAL_DRAIN_MS),
                             );
@@ -2615,8 +2617,10 @@ async fn receive_loop<R: tauri::Runtime>(
 /// failed or timed out, or a sender that stopped) the receive side still holds words: the
 /// confirmed ones not yet on a line, and those Soniox had not confirmed. It is told to save them
 /// and end, and given a moment before it is aborted (LUM-0336); before, it was aborted at once
-/// and they were lost. At Stop the finalize drain has already had its bounded wait, so it is
-/// aborted as before and Stop's timing does not change.
+/// and they were lost. At Stop it is aborted at once, as before, so Stop's timing does not
+/// change: after the finalize drain's bounded wait, or with no drain at all when the send side
+/// failed before it could send the finalize, in which case the held words are lost, as on
+/// `main`.
 async fn end_receive_side(
     recv: &mut tokio::task::JoinHandle<Result<(), String>>,
     end_receiving: &tokio::sync::watch::Sender<bool>,
@@ -2745,14 +2749,17 @@ fn unconfirmed_words(tokens: &[Value]) -> Vec<Value> {
         .collect()
 }
 
-/// When a session ends other than at Stop's acknowledged finalize, the words Soniox had heard
-/// but not yet confirmed are saved as they stood, through the same path as confirmed ones
-/// (LUM-0336). Soniox confirms a word a few seconds after hearing it and keeps nothing across
-/// sessions, and the next session starts from audio not yet sent, so without this the last
-/// seconds before every end (the hour mark of a managed key, a dropped connection) were heard
-/// and never written down. Nothing is written twice: a confirmed word never comes back as
-/// unconfirmed, and the next session hears none of this audio again. The cost is that these
-/// words are the vendor's guess before it confirmed them.
+/// At every end the receive side sees itself (all but Stop's acknowledged finalize, which
+/// confirms everything first), the words Soniox had heard but not yet confirmed are saved as
+/// they stood, through the same path as confirmed ones (LUM-0336). When the receive side is
+/// aborted instead (after the grace of `end_receive_side`, at Stop's outer bound, at the hard
+/// stop, or at a Stop whose send side failed first), nothing is kept. Soniox confirms a word a
+/// few seconds after hearing it and keeps nothing across sessions, and the next session starts
+/// from audio not yet sent, so without this the last seconds before every end (the hour mark of
+/// a managed key, a dropped connection) were heard and never written down. Nothing is written
+/// twice: a confirmed word never comes back as unconfirmed, and the next session hears none of
+/// this audio again. The cost is that these words are the vendor's guess before it confirmed
+/// them.
 #[allow(clippy::too_many_arguments)]
 fn keep_unconfirmed_words<R: tauri::Runtime>(
     unconfirmed: &mut Vec<Value>,
@@ -4619,7 +4626,8 @@ mod tests {
     }
 
     /// Review, C2 pin: an error frame that also confirms the window. The error is read before
-    /// the frame's words, so the earlier window is written once. Predicted at commit d60ebf89: passes.
+    /// the frame's words, so the earlier window is written once. Predicted at commit d60ebf89:
+    /// passes.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn review_an_error_frame_that_also_confirms_the_window_writes_it_once() {
         let (result, lines) = run_soniox_session(
@@ -4640,6 +4648,254 @@ mod tests {
         .await;
         assert!(result.is_err(), "{result:?}");
         assert_eq!(texts(&lines), ["opening words", "brief reply"]);
+    }
+
+    /// Review 2, R2-1: a gone finalize sender is read by whether a finalize was sent, not by
+    /// whether this receiver saw it change. A receiver that already holds the finalize as seen
+    /// (here one subscribed after it) must still arm Stop's drain, so `<fin>` ends the stream as
+    /// Stop's acknowledgement. Not reachable in the app today. Predicted at commit 253a0399:
+    /// FAILS (no completion barrier: the drain never armed).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn review2_a_finalize_already_seen_still_arms_the_drain_when_its_sender_goes() {
+        let app = tauri::test::mock_app();
+        let buffer = Arc::new(LiveTranscriptBuffer::new("review2-finalize-seen".into()));
+        let epoch = buffer.begin_vendor_epoch("soniox");
+        let (websocket, vendor) = super::super::socket_test_support::scripted_provider_websocket(
+            vec![
+                confirmed_then_unconfirmed(),
+                json!({"tokens": [
+                    {"text": "brief ", "is_final": true, "speaker": "8", "start_ms": 1_000, "end_ms": 1_500},
+                    {"text": "reply", "is_final": true, "speaker": "8", "start_ms": 1_500, "end_ms": 2_200},
+                    {"text": "<fin>", "is_final": true}
+                ]}),
+            ],
+        )
+        .await;
+        let (_ws_tx, ws_rx) = websocket.split();
+        let (finalize_tx, _first_rx) = tokio::sync::watch::channel(false);
+        finalize_tx.send(true).expect("the finalize");
+        let finalize_rx = finalize_tx.subscribe();
+        drop(finalize_tx);
+        let (_end_tx, end_rx) = tokio::sync::watch::channel(false);
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            receive_loop(
+                ws_rx,
+                app.handle().clone(),
+                "review2-finalize-seen".to_string(),
+                Some(Arc::clone(&buffer)),
+                Some(epoch),
+                finalize_rx,
+                end_rx,
+                Arc::new(AtomicBool::new(false)),
+            ),
+        )
+        .await
+        .expect("the stream ends");
+        let _ = vendor.await;
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(saved_texts(&buffer), ["opening words", "brief reply"]);
+        assert_eq!(
+            buffer
+                .stream_evidence_snapshot()
+                .completion_barrier
+                .as_deref(),
+            Some("soniox_finalize_ack"),
+            "the finalize was sent, so `<fin>` is Stop's acknowledgement"
+        );
+    }
+
+    /// Review 2, R2-2 pin: at Stop, a send side that failed before it could send the finalize
+    /// leaves no drain at all, and the receive side is aborted at once with what it holds, as on
+    /// main. `end_receive_side`'s doc says the drain "has already had its bounded wait"; on this
+    /// path it never ran. Predicted at commit 253a0399: passes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn review2_at_stop_a_send_side_that_failed_first_gets_no_drain_and_no_grace() {
+        let (mut receiving, finalize_tx, end_tx, buffer) =
+            receive_side_holding(confirmed_then_unconfirmed()).await;
+        // The send side failed while Stop was pending: its sender went without a finalize.
+        drop(finalize_tx);
+        let started = tokio::time::Instant::now();
+        end_receive_side(&mut receiving, &end_tx, true).await;
+        assert!(
+            started.elapsed() < Duration::from_millis(100),
+            "no grace at Stop"
+        );
+        assert!(!*end_tx.borrow(), "nothing was asked of the receive side");
+        assert!(receiving.await.expect_err("aborted").is_cancelled());
+        assert!(
+            saved_texts(&buffer).is_empty(),
+            "the held words are lost at this Stop, as on main"
+        );
+    }
+
+    /// Review 2, R2-3a: after the send side (and its finalize sender) has gone, a close the
+    /// vendor sends is recorded as a closed socket, not as Stop's barrier failing.
+    /// Predicted at commit 253a0399: passes (fails with the old reading of a gone sender).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn review2_a_close_after_the_send_side_went_is_not_recorded_as_stops() {
+        let app = tauri::test::mock_app();
+        let buffer = Arc::new(LiveTranscriptBuffer::new("review2-close-label".into()));
+        let epoch = buffer.begin_vendor_epoch("soniox");
+        let (sent_tx, sent_rx) = tokio::sync::oneshot::channel();
+        let (close_tx, close_rx) = tokio::sync::oneshot::channel::<()>();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind the vendor");
+        let address = listener.local_addr().expect("the vendor's address");
+        let vendor = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept the app");
+            let mut ws = tokio_tungstenite::accept_async(stream)
+                .await
+                .expect("the handshake");
+            ws.send(Message::Text(confirmed_then_unconfirmed().to_string()))
+                .await
+                .expect("send the words");
+            let _ = sent_tx.send(());
+            let _ = close_rx.await;
+            let _ = ws.close(None).await;
+        });
+        let stream = tokio::net::TcpStream::connect(address)
+            .await
+            .expect("connect to the vendor");
+        let (websocket, _) = tokio_tungstenite::client_async(
+            format!("ws://{address}"),
+            MaybeTlsStream::Plain(stream),
+        )
+        .await
+        .expect("the handshake");
+        let (_ws_tx, ws_rx) = websocket.split();
+        let (finalize_tx, finalize_rx) = tokio::sync::watch::channel(false);
+        let (_end_tx, end_rx) = tokio::sync::watch::channel(false);
+        let receiving = tokio::spawn(receive_loop(
+            ws_rx,
+            app.handle().clone(),
+            "review2-close-label".to_string(),
+            Some(Arc::clone(&buffer)),
+            Some(epoch),
+            finalize_rx,
+            end_rx,
+            Arc::new(AtomicBool::new(false)),
+        ));
+        sent_rx.await.expect("the vendor sent its words");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        // The send side has ended, its finalize sender with it; then the vendor closes.
+        drop(finalize_tx);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let _ = close_tx.send(());
+        let result = tokio::time::timeout(Duration::from_secs(3), receiving)
+            .await
+            .expect("the close ends the receive side")
+            .expect("the receive side did not panic");
+        let _ = vendor.await;
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(saved_texts(&buffer), ["opening words", "brief reply"]);
+        let signals = buffer.stream_evidence_snapshot().degradation_signals;
+        assert!(
+            signals
+                .iter()
+                .any(|signal| signal == "soniox_socket_closed"),
+            "{signals:?}"
+        );
+        assert!(
+            !signals
+                .iter()
+                .any(|signal| signal == "soniox_socket_closed_before_barrier"),
+            "{signals:?}"
+        );
+    }
+
+    /// Review 2, R2-3b: plan step 3 through the real reconnect loop. The vendor ends the first
+    /// session at its limit while unsure of the last words; the loop opens the next session,
+    /// which says one line; the user stops. The held words are saved once, after the confirmed
+    /// ones and before the next session's line. About 2 s. Predicted at commit 253a0399: passes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn review2_words_held_at_the_hour_mark_are_saved_once_before_the_next_session() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind the vendor");
+        let port = listener.local_addr().expect("the vendor's address").port();
+        let (spoke_tx, spoke_rx) = tokio::sync::oneshot::channel::<()>();
+        let vendor = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("first connection");
+            let mut ws = tokio_tungstenite::accept_async(stream)
+                .await
+                .expect("first handshake");
+            let _ = ws.next().await; // the app's configuration
+            ws.send(Message::Text(confirmed_then_unconfirmed().to_string()))
+                .await
+                .expect("send the words");
+            let ended = json!({
+                "error_code": 403,
+                "error_type": "temp_api_key_session_expired",
+                "error_message": "Temporary API key session duration limit exceeded. Create a new temporary API key to start a new session.",
+            });
+            ws.send(Message::Text(ended.to_string()))
+                .await
+                .expect("end the session");
+            drop(ws);
+
+            let (stream, _) = listener.accept().await.expect("second connection");
+            let mut ws = tokio_tungstenite::accept_async(stream)
+                .await
+                .expect("second handshake");
+            let _ = ws.next().await; // the app's configuration
+            let line = json!({"tokens": [
+                {"text": "next ", "is_final": true, "speaker": "7", "start_ms": 3_000, "end_ms": 3_400},
+                {"text": "session", "is_final": true, "speaker": "7", "start_ms": 3_400, "end_ms": 3_900}
+            ]});
+            ws.send(Message::Text(line.to_string()))
+                .await
+                .expect("send the next line");
+            let _ = spoke_tx.send(());
+            while let Some(Ok(message)) = ws.next().await {
+                match message {
+                    Message::Text(text) if text.contains("finalize") => {
+                        let ack = json!({"tokens": [{"text": "<fin>", "is_final": true}]});
+                        let _ = ws.send(Message::Text(ack.to_string())).await;
+                        return;
+                    }
+                    Message::Close(_) => return,
+                    _ => {}
+                }
+            }
+        });
+        let app = tauri::test::mock_app();
+        let buffer = Arc::new(LiveTranscriptBuffer::new("review2-hour-mark".into()));
+        let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+        let stopper = tokio::spawn(async move {
+            let _ = spoke_rx.await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let _ = stop_tx.send(());
+        });
+        let result = tokio::time::timeout(
+            Duration::from_secs(20),
+            stream_with_reconnect(
+                "review-key".to_string(),
+                Some(format!("ws://127.0.0.1:{port}")),
+                LiveCredentialRenewal::Reusable,
+                app.handle().clone(),
+                "review2-hour-mark".to_string(),
+                Arc::new(AudioRingBuffer::new()),
+                16_000,
+                None,
+                LiveTranscriptUplinkSettings::from_settings(
+                    &crate::ipc::settings::Settings::default(),
+                ),
+                None,
+                Some(Arc::clone(&buffer)),
+                stop_rx,
+                None,
+            ),
+        )
+        .await;
+        let _ = stopper.await;
+        vendor.abort();
+        assert!(matches!(result, Ok(Ok(()))), "{result:?}");
+        assert_eq!(
+            saved_texts(&buffer),
+            ["opening words", "brief reply", "next session"]
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
