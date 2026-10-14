@@ -2074,6 +2074,8 @@ async fn receive_loop<R: tauri::Runtime>(
     // Shape only, never content — see `TokenShapeCounts`. Reported once when
     // this stream ends.
     let mut token_shape = TokenShapeCounts::default();
+    // The words Soniox had heard but not confirmed as of its last message (LUM-0336).
+    let mut unconfirmed: Vec<Value> = Vec::new();
 
     loop {
         let msg = if let Some(deadline) = drain_deadline {
@@ -2085,6 +2087,16 @@ async fn receive_loop<R: tauri::Runtime>(
                     if let Some(buffer) = live_buffer.as_ref() {
                         buffer.mark_stream_incomplete("soniox_finalize_timeout");
                     }
+                    keep_unconfirmed_words(
+                        &mut unconfirmed,
+                        &app,
+                        &meeting_id,
+                        live_buffer.as_ref(),
+                        vendor_epoch.as_ref(),
+                        &mut seg,
+                        &mut active_provider_token,
+                        &mut token_shape,
+                    );
                     flush_segment(
                         &app,
                         &meeting_id,
@@ -2124,6 +2136,16 @@ async fn receive_loop<R: tauri::Runtime>(
                     buffer.note_stream_degradation("soniox_socket_closed");
                 }
             }
+            keep_unconfirmed_words(
+                &mut unconfirmed,
+                &app,
+                &meeting_id,
+                live_buffer.as_ref(),
+                vendor_epoch.as_ref(),
+                &mut seg,
+                &mut active_provider_token,
+                &mut token_shape,
+            );
             flush_segment(
                 &app,
                 &meeting_id,
@@ -2142,6 +2164,16 @@ async fn receive_loop<R: tauri::Runtime>(
                 if let Some(buffer) = live_buffer.as_ref() {
                     buffer.mark_stream_incomplete("soniox_receive_error");
                 }
+                keep_unconfirmed_words(
+                    &mut unconfirmed,
+                    &app,
+                    &meeting_id,
+                    live_buffer.as_ref(),
+                    vendor_epoch.as_ref(),
+                    &mut seg,
+                    &mut active_provider_token,
+                    &mut token_shape,
+                );
                 flush_segment(
                     &app,
                     &meeting_id,
@@ -2170,6 +2202,16 @@ async fn receive_loop<R: tauri::Runtime>(
                         buffer.note_stream_degradation("soniox_socket_closed");
                     }
                 }
+                keep_unconfirmed_words(
+                    &mut unconfirmed,
+                    &app,
+                    &meeting_id,
+                    live_buffer.as_ref(),
+                    vendor_epoch.as_ref(),
+                    &mut seg,
+                    &mut active_provider_token,
+                    &mut token_shape,
+                );
                 flush_segment(
                     &app,
                     &meeting_id,
@@ -2246,6 +2288,16 @@ async fn receive_loop<R: tauri::Runtime>(
                     Some(&kind),
                 ));
             }
+            keep_unconfirmed_words(
+                &mut unconfirmed,
+                &app,
+                &meeting_id,
+                live_buffer.as_ref(),
+                vendor_epoch.as_ref(),
+                &mut seg,
+                &mut active_provider_token,
+                &mut token_shape,
+            );
             flush_segment(
                 &app,
                 &meeting_id,
@@ -2310,14 +2362,6 @@ async fn receive_loop<R: tauri::Runtime>(
                     .get("is_final")
                     .and_then(|b| b.as_bool())
                     .unwrap_or(false);
-                let speaker = tok
-                    .get("speaker")
-                    .map(|s| match s {
-                        Value::String(s) => s.clone(),
-                        other => other.to_string(),
-                    })
-                    .filter(|s| !s.is_empty() && s != "null");
-
                 // Endpoint sentinel → close the current segment.
                 if tok_text == ENDPOINT_TOKEN {
                     flush_segment(
@@ -2365,100 +2409,21 @@ async fn receive_loop<R: tauri::Runtime>(
 
                 if is_final {
                     saw_final_token = true;
-                    // A speaker switch closes the prior segment first so two
-                    // voices never collapse into one row.
-                    if let (Some(prev), Some(cur)) = (seg.speaker.as_ref(), speaker.as_ref()) {
-                        if prev != cur && !seg.is_empty() {
-                            let speaker_cut_ms = tok
-                                .get("start_ms")
-                                .and_then(Value::as_i64)
-                                .filter(|time| *time >= 0)
-                                .map(|time| match (live_buffer.as_ref(), vendor_epoch.as_ref()) {
-                                    (Some(buffer), Some(epoch)) => {
-                                        buffer.normalize_provider_ms(epoch, time)
-                                    }
-                                    _ => time,
-                                });
-                            flush_segment(
-                                &app,
-                                &meeting_id,
-                                live_buffer.as_ref(),
-                                &mut seg,
-                                vendor_epoch.as_ref(),
-                                active_provider_token.as_deref(),
-                                SonioxFlushReason::SpeakerSwitch,
-                            );
-                            if let (Some(buffer), Some(epoch)) =
-                                (live_buffer.as_ref(), vendor_epoch.as_ref())
-                            {
-                                if let Some(cut_ms) = speaker_cut_ms {
-                                    buffer.close_epoch_turns_before(
-                                        epoch,
-                                        cut_ms,
-                                        "soniox_speaker_switch",
-                                    );
-                                } else {
-                                    buffer.close_epoch_turns(epoch, "soniox_speaker_switch");
-                                }
-                            }
-                        }
-                    }
-                    token_shape.observe(tok_text);
-                    let token_start_ms = tok.get("start_ms").and_then(|m| m.as_i64()).map(|time| {
-                        match (live_buffer.as_ref(), vendor_epoch.as_ref()) {
-                            (Some(buffer), Some(epoch)) => {
-                                buffer.normalize_provider_ms(epoch, time)
-                            }
-                            _ => time,
-                        }
-                    });
-                    let token_end_raw = tok.get("end_ms").and_then(|m| m.as_i64());
-                    let token_end_ms = token_end_raw.map(|end| {
-                        match (live_buffer.as_ref(), vendor_epoch.as_ref()) {
-                            (Some(buffer), Some(epoch)) => buffer.normalize_provider_ms(epoch, end),
-                            _ => end,
-                        }
-                    });
-                    let token_confidence = super::live_common::provider_confidence(
-                        tok.get("confidence").and_then(Value::as_f64),
+                    take_word(
+                        tok,
+                        &app,
+                        &meeting_id,
+                        live_buffer.as_ref(),
+                        vendor_epoch.as_ref(),
+                        &mut seg,
+                        &mut active_provider_token,
+                        &mut token_shape,
                     );
-                    seg.push_token(tok_text, token_start_ms, token_end_ms, token_confidence);
-                    if seg.start_ms.is_none() {
-                        seg.start_ms = token_start_ms;
-                    }
-                    if let (Some(end), Some(raw)) = (token_end_ms, token_end_raw) {
-                        seg.end_ms = Some(end);
-                        seg.boundary_end_ms = (raw >= 0).then_some(end);
-                    }
-                    if speaker.is_some() {
-                        active_provider_token.clone_from(&speaker);
-                        seg.speaker = speaker;
-                    }
-                    if let Some(lang) = tok.get("language").and_then(|l| l.as_str()) {
-                        seg.language = Some(lang.to_string());
-                    }
-                    // `push_token` drops empty tokens, so the seg-level sums
-                    // must skip them too — otherwise a later boundary split
-                    // subtracts a different set of confidences than it added
-                    // and the remainder's mean drifts.
-                    if !tok_text.is_empty() {
-                        if let Some(confidence) = token_confidence {
-                            seg.confidence_sum += confidence;
-                            seg.confidence_count += 1;
-                        }
-                    }
-                    if let Some(mut evidence) = lexical_evidence_from_final_token(tok) {
-                        if let (Some(buffer), Some(epoch)) =
-                            (live_buffer.as_ref(), vendor_epoch.as_ref())
-                        {
-                            evidence.start_ms =
-                                buffer.normalize_provider_ms(epoch, evidence.start_ms);
-                            evidence.end_ms = buffer.normalize_provider_ms(epoch, evidence.end_ms);
-                        }
-                        seg.lexical_evidence.push(evidence);
-                    }
                 }
             }
+            // Soniox re-sends its whole window of unconfirmed words in every message that
+            // carries words, so this message's are all of them now.
+            unconfirmed = unconfirmed_words(tokens);
         }
 
         if should_flush_final_run(&seg, saw_final_token) {
@@ -2564,6 +2529,16 @@ async fn receive_loop<R: tauri::Runtime>(
         }
 
         if v.get("finished").and_then(|f| f.as_bool()).unwrap_or(false) {
+            keep_unconfirmed_words(
+                &mut unconfirmed,
+                &app,
+                &meeting_id,
+                live_buffer.as_ref(),
+                vendor_epoch.as_ref(),
+                &mut seg,
+                &mut active_provider_token,
+                &mut token_shape,
+            );
             flush_segment(
                 &app,
                 &meeting_id,
@@ -2583,6 +2558,158 @@ async fn receive_loop<R: tauri::Runtime>(
             return Ok(());
         }
     }
+}
+
+/// Puts one word into the line being built, as the vendor gave it: a change of speaker first
+/// closes the line before it, so two voices never collapse into one row. The message loop calls
+/// it for every confirmed word, and `keep_unconfirmed_words` for the words still unconfirmed when
+/// a session ends.
+#[allow(clippy::too_many_arguments)]
+fn take_word<R: tauri::Runtime>(
+    tok: &Value,
+    app: &tauri::AppHandle<R>,
+    meeting_id: &str,
+    live_buffer: Option<&Arc<LiveTranscriptBuffer>>,
+    vendor_epoch: Option<&VendorEpoch>,
+    seg: &mut SegmentAccum,
+    active_provider_token: &mut Option<String>,
+    token_shape: &mut TokenShapeCounts,
+) {
+    let tok_text = tok.get("text").and_then(|t| t.as_str()).unwrap_or("");
+    let speaker = tok
+        .get("speaker")
+        .map(|s| match s {
+            Value::String(s) => s.clone(),
+            other => other.to_string(),
+        })
+        .filter(|s| !s.is_empty() && s != "null");
+    let on_meeting_clock = |time: i64| match (live_buffer, vendor_epoch) {
+        (Some(buffer), Some(epoch)) => buffer.normalize_provider_ms(epoch, time),
+        _ => time,
+    };
+    if let (Some(prev), Some(cur)) = (seg.speaker.as_ref(), speaker.as_ref()) {
+        if prev != cur && !seg.is_empty() {
+            let speaker_cut_ms = tok
+                .get("start_ms")
+                .and_then(Value::as_i64)
+                .filter(|time| *time >= 0)
+                .map(on_meeting_clock);
+            flush_segment(
+                app,
+                meeting_id,
+                live_buffer,
+                seg,
+                vendor_epoch,
+                active_provider_token.as_deref(),
+                SonioxFlushReason::SpeakerSwitch,
+            );
+            if let (Some(buffer), Some(epoch)) = (live_buffer, vendor_epoch) {
+                if let Some(cut_ms) = speaker_cut_ms {
+                    buffer.close_epoch_turns_before(epoch, cut_ms, "soniox_speaker_switch");
+                } else {
+                    buffer.close_epoch_turns(epoch, "soniox_speaker_switch");
+                }
+            }
+        }
+    }
+    token_shape.observe(tok_text);
+    let token_start_ms = tok
+        .get("start_ms")
+        .and_then(|m| m.as_i64())
+        .map(on_meeting_clock);
+    let token_end_raw = tok.get("end_ms").and_then(|m| m.as_i64());
+    let token_end_ms = token_end_raw.map(on_meeting_clock);
+    let token_confidence =
+        super::live_common::provider_confidence(tok.get("confidence").and_then(Value::as_f64));
+    seg.push_token(tok_text, token_start_ms, token_end_ms, token_confidence);
+    if seg.start_ms.is_none() {
+        seg.start_ms = token_start_ms;
+    }
+    if let (Some(end), Some(raw)) = (token_end_ms, token_end_raw) {
+        seg.end_ms = Some(end);
+        seg.boundary_end_ms = (raw >= 0).then_some(end);
+    }
+    if speaker.is_some() {
+        active_provider_token.clone_from(&speaker);
+        seg.speaker = speaker;
+    }
+    if let Some(lang) = tok.get("language").and_then(|l| l.as_str()) {
+        seg.language = Some(lang.to_string());
+    }
+    // `push_token` drops empty tokens, so the seg-level sums
+    // must skip them too — otherwise a later boundary split
+    // subtracts a different set of confidences than it added
+    // and the remainder's mean drifts.
+    if !tok_text.is_empty() {
+        if let Some(confidence) = token_confidence {
+            seg.confidence_sum += confidence;
+            seg.confidence_count += 1;
+        }
+    }
+    if let Some(mut evidence) = lexical_evidence_from_final_token(tok) {
+        if let (Some(buffer), Some(epoch)) = (live_buffer, vendor_epoch) {
+            evidence.start_ms = buffer.normalize_provider_ms(epoch, evidence.start_ms);
+            evidence.end_ms = buffer.normalize_provider_ms(epoch, evidence.end_ms);
+        }
+        seg.lexical_evidence.push(evidence);
+    }
+}
+
+/// The words of a message Soniox has not confirmed yet, without control tokens: Soniox's own
+/// sentinels and any other vendor's.
+fn unconfirmed_words(tokens: &[Value]) -> Vec<Value> {
+    tokens
+        .iter()
+        .filter(|tok| {
+            let confirmed = tok.get("is_final").and_then(Value::as_bool);
+            !confirmed.unwrap_or(false)
+        })
+        .filter(|tok| {
+            let text = tok.get("text").and_then(Value::as_str).unwrap_or("");
+            text != ENDPOINT_TOKEN
+                && text != FINALIZE_TOKEN
+                && !super::live_common::is_provider_control_token(text)
+        })
+        .cloned()
+        .collect()
+}
+
+/// When a session ends other than at Stop's acknowledged finalize, the words Soniox had heard
+/// but not yet confirmed are saved as they stood, through the same path as confirmed ones
+/// (LUM-0336). Soniox confirms a word a few seconds after hearing it and keeps nothing across
+/// sessions, and the next session starts from audio not yet sent, so without this the last
+/// seconds before every end (the hour mark of a managed key, a dropped connection) were heard
+/// and never written down. Nothing is written twice: a confirmed word never comes back as
+/// unconfirmed, and the next session hears none of this audio again. The cost is that these
+/// words are the vendor's guess before it confirmed them.
+#[allow(clippy::too_many_arguments)]
+fn keep_unconfirmed_words<R: tauri::Runtime>(
+    unconfirmed: &mut Vec<Value>,
+    app: &tauri::AppHandle<R>,
+    meeting_id: &str,
+    live_buffer: Option<&Arc<LiveTranscriptBuffer>>,
+    vendor_epoch: Option<&VendorEpoch>,
+    seg: &mut SegmentAccum,
+    active_provider_token: &mut Option<String>,
+    token_shape: &mut TokenShapeCounts,
+) {
+    if unconfirmed.is_empty() {
+        return;
+    }
+    let words = unconfirmed.len();
+    for tok in std::mem::take(unconfirmed) {
+        take_word(
+            &tok,
+            app,
+            meeting_id,
+            live_buffer,
+            vendor_epoch,
+            seg,
+            active_provider_token,
+            token_shape,
+        );
+    }
+    log::info!("[soniox] the session ended with {words} words not yet confirmed; kept as heard");
 }
 
 /// One contiguous same-speaker run inside Soniox's provisional token window.
@@ -3955,6 +4082,159 @@ mod tests {
         counts.observe(FINALIZE_TOKEN);
         counts.observe("");
         assert_eq!(counts, TokenShapeCounts::default());
+    }
+
+    /// LUM-0336. Runs `script` through `receive_loop` as one session, with the finalize armed
+    /// when `at_stop`, and returns its result and the lines it saved: text, start and end.
+    async fn run_soniox_session(
+        script: Vec<Value>,
+        at_stop: bool,
+    ) -> (Result<(), String>, Vec<(String, i64, i64)>) {
+        let app = tauri::test::mock_app();
+        let buffer = Arc::new(LiveTranscriptBuffer::new("unconfirmed-words".into()));
+        let epoch = buffer.begin_vendor_epoch("soniox");
+        let (websocket, vendor) =
+            super::super::socket_test_support::scripted_provider_websocket(script).await;
+        let (_ws_tx, ws_rx) = websocket.split();
+        let (finalize_tx, finalize_rx) = tokio::sync::watch::channel(false);
+        if at_stop {
+            finalize_tx.send(true).expect("arm the finalize drain");
+        }
+        let result = receive_loop(
+            ws_rx,
+            app.handle().clone(),
+            "unconfirmed-words".to_string(),
+            Some(Arc::clone(&buffer)),
+            Some(epoch),
+            finalize_rx,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await;
+        let _ = vendor.await;
+        assert!(super::super::live_common::drain_ordered_events(
+            &buffer,
+            Duration::from_secs(2)
+        ));
+        let lines = buffer
+            .snapshot_segments()
+            .into_iter()
+            .map(|row| (row.text, row.start_ms, row.end_ms))
+            .collect();
+        (result, lines)
+    }
+
+    fn texts(lines: &[(String, i64, i64)]) -> Vec<&str> {
+        lines.iter().map(|(text, _, _)| text.as_str()).collect()
+    }
+
+    /// "opening words" confirmed by speaker 7, then "brief reply" heard from speaker 8 and not
+    /// confirmed yet. The confirmed run is under a second, so it is not cut for its length
+    /// (`MAX_FINAL_RUN_MS_BEFORE_FLUSH`).
+    fn confirmed_then_unconfirmed() -> Value {
+        json!({
+            "tokens": [
+                {"text": "opening ", "is_final": true, "speaker": "7", "start_ms": 0, "end_ms": 500},
+                {"text": "words", "is_final": true, "speaker": "7", "start_ms": 500, "end_ms": 1_000},
+                {"text": "brief ", "is_final": false, "speaker": "8", "start_ms": 1_000, "end_ms": 1_500},
+                {"text": "reply", "is_final": false, "speaker": "8", "start_ms": 1_500, "end_ms": 2_200}
+            ]
+        })
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_session_the_vendor_ends_keeps_the_words_it_had_not_confirmed() {
+        // LUM-0336. Soniox ends the session at its limit while still unsure of the last words.
+        // They are saved as they stood, once, after the confirmed ones and on their own line
+        // (another speaker said them); before, they were lost with the session.
+        let (result, lines) = run_soniox_session(
+            vec![
+                confirmed_then_unconfirmed(),
+                json!({
+                    "error_code": 403,
+                    "error_type": "temp_api_key_session_expired",
+                    "error_message": "Temporary API key session duration limit exceeded. Create a new temporary API key to start a new session.",
+                }),
+            ],
+            false,
+        )
+        .await;
+        assert!(result.is_err(), "{result:?}");
+        assert_eq!(texts(&lines), ["opening words", "brief reply"]);
+        assert!(lines[1].1 >= lines[0].2, "{lines:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_session_that_closes_keeps_the_words_the_vendor_had_not_confirmed() {
+        // LUM-0336. The same words, and the connection closes instead of an error frame.
+        let (result, lines) = run_soniox_session(vec![confirmed_then_unconfirmed()], false).await;
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(texts(&lines), ["opening words", "brief reply"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn only_the_last_window_of_unconfirmed_words_is_kept() {
+        // LUM-0336. Soniox re-sends its whole window of unconfirmed words in every message and
+        // revises it as it hears more: only the last window stands, and a message with no words
+        // in it changes nothing.
+        let (result, lines) = run_soniox_session(
+            vec![
+                json!({"tokens": [
+                    {"text": "brief ", "is_final": false, "speaker": "8", "start_ms": 3_000, "end_ms": 3_500},
+                    {"text": "replay", "is_final": false, "speaker": "8", "start_ms": 3_500, "end_ms": 4_200}
+                ]}),
+                json!({"tokens": [
+                    {"text": "brief ", "is_final": false, "speaker": "8", "start_ms": 3_000, "end_ms": 3_500},
+                    {"text": "reply ", "is_final": false, "speaker": "8", "start_ms": 3_500, "end_ms": 4_200},
+                    {"text": "now", "is_final": false, "speaker": "8", "start_ms": 4_200, "end_ms": 4_600}
+                ]}),
+                json!({"final_audio_proc_ms": 3_000, "total_audio_proc_ms": 4_600}),
+            ],
+            false,
+        )
+        .await;
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(texts(&lines), ["brief reply now"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_control_token_is_never_kept_as_a_word() {
+        // LUM-0336. Soniox's control tokens are always confirmed today; one that came unconfirmed
+        // would still not be written into a line when the session ends.
+        let (result, lines) = run_soniox_session(
+            vec![json!({"tokens": [
+                {"text": "brief ", "is_final": false, "speaker": "8", "start_ms": 0, "end_ms": 500},
+                {"text": "reply", "is_final": false, "speaker": "8", "start_ms": 500, "end_ms": 1_200},
+                {"text": "<end>", "is_final": false, "speaker": "8"}
+            ]})],
+            false,
+        )
+        .await;
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(texts(&lines), ["brief reply"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn words_the_finalize_confirms_are_written_once() {
+        // LUM-0336. At Stop the vendor confirms what it was unsure of in the message that
+        // acknowledges the finalize. The window held from the message before is the same words,
+        // so it is not kept again.
+        let (result, lines) = run_soniox_session(
+            vec![
+                json!({"tokens": [
+                    {"text": "closing ", "is_final": false, "speaker": "7", "start_ms": 0, "end_ms": 800},
+                    {"text": "words", "is_final": false, "speaker": "7", "start_ms": 800, "end_ms": 1_600}
+                ]}),
+                json!({"tokens": [
+                    {"text": "closing ", "is_final": true, "speaker": "7", "start_ms": 0, "end_ms": 800},
+                    {"text": "words", "is_final": true, "speaker": "7", "start_ms": 800, "end_ms": 1_600},
+                    {"text": "<fin>", "is_final": true}
+                ]}),
+            ],
+            true,
+        )
+        .await;
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(texts(&lines), ["closing words"]);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
