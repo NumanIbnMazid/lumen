@@ -1,5 +1,6 @@
 import { useMemo } from 'react';
 import { stickyNumberingOrder } from '../lib/speakerDisplay.js';
+import { publishedSpeakerNumberingOrder } from '../lib/speakerNumberingSource.js';
 
 /**
  * Module-level sticky order, keyed by meeting. Shared across EVERY live
@@ -17,19 +18,25 @@ let sharedOrder: string[] = [];
  * number even when backend fork/merge/evidence-filtering removes or reorders
  * it in later snapshots — across all mounted live views. Resets when
  * `meetingId` changes.
+ *
+ * When something reads the meeting's speaker list (`useSpeakers`), the order it published
+ * is what gets folded, and `incoming` is only the fallback: it holds the speakers on show,
+ * and the published order also holds the ones the list is resting, whose places are kept
+ * (LUM-0329). Every view then folds the same ids, whatever it was handed.
  */
 export function useStickySpeakerNumbering(
   meetingId: string | null | undefined,
   incoming: string[]
 ): string[] {
+  const source = publishedSpeakerNumberingOrder(meetingId) ?? incoming;
   return useMemo(() => {
     if (sharedMeetingId !== meetingId) {
       sharedMeetingId = meetingId;
       sharedOrder = [];
     }
-    sharedOrder = stickyNumberingOrder(sharedOrder, incoming);
+    sharedOrder = stickyNumberingOrder(sharedOrder, source);
     return sharedOrder;
-  }, [meetingId, incoming]);
+  }, [meetingId, source]);
 }
 
 /** Test-only: clear the module-level sticky state between test cases. */

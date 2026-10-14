@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import { act, createElement, useLayoutEffect } from 'react';
+import { StrictMode, act, createElement, useLayoutEffect, useMemo } from 'react';
 import { type Root, createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -7,7 +7,12 @@ import {
   speakerCaptionName,
   speakerChipLabel,
   speakerIdentityGapLabel,
+  speakerNumberingOrder,
 } from '../lib/speakerDisplay.js';
+import {
+  publishedSpeakerNumberingOrder,
+  resetSpeakerNumberingSourceForTests,
+} from '../lib/speakerNumberingSource.js';
 import {
   speakerLabelsFingerprint,
   stableSpeakerChromeForOrder,
@@ -21,10 +26,15 @@ import {
   buildSpeakerNameMap,
   projectSpeakersForDisplay,
   speakerIsProvisional,
+  speakerIsResting,
   speakerListsEqual,
   speakerRecognitionStatus,
   useSpeakers,
 } from './useSpeakers.js';
+import {
+  resetStickySpeakerNumberingForTests,
+  useStickySpeakerNumbering,
+} from './useStickySpeakerNumbering.js';
 
 (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -228,6 +238,60 @@ describe('speakerIsProvisional', () => {
         matchSource: 'voice_library',
       })
     ).toBe(false);
+  });
+});
+
+describe('a resting speaker (LUM-0329)', () => {
+  const at = (speaker: Speaker, createdAt: number): Speaker => ({
+    ...speaker,
+    created_at: createdAt,
+  });
+
+  it('is kept off the list like a provisional one, in either wire casing', () => {
+    expect(speakerIsResting(mk('a', { match: 'resting' }))).toBe(true);
+    expect(speakerIsProvisional(mk('a', { match: 'resting' }))).toBe(true);
+    expect(speakerIsResting(mk('b', { match: 'RESTING' }))).toBe(true);
+    expect(speakerIsResting({ ...mk('b'), match_source: 'Resting', matchSource: 'resting' })).toBe(
+      true
+    );
+    expect(speakerIsResting(mk('c', { match: 'provisional' }))).toBe(false);
+    expect(speakerIsResting(mk('d', { match: 'unknown' }))).toBe(false);
+    // Conflicting aliases fail closed as provisional: hidden, with no place held.
+    const conflicted = { ...mk('e'), match_source: 'resting', matchSource: 'unknown' };
+    expect(speakerIsResting(conflicted)).toBe(false);
+    expect(speakerIsProvisional(conflicted)).toBe(true);
+  });
+
+  it('keeps its place in the numbering while it is off the list', () => {
+    const projection = projectSpeakersForDisplay([
+      at(mk('never-numbered', { match: 'provisional' }), 5),
+      at(mk('first'), 10),
+      at(mk('resting', { match: 'resting' }), 20),
+      at(mk('third', { name: 'Rina', match: 'manual' }), 30),
+      at(mk('fourth'), 40),
+    ]);
+
+    expect(projection.speakers.map((speaker) => speaker.id)).toEqual(['first', 'third', 'fourth']);
+    expect(projection.provisionalSpeakerIds).toEqual(new Set(['never-numbered', 'resting']));
+    // The one that never had a number holds no place; the resting one holds the second.
+    expect(projection.numberingOrder).toEqual(['first', 'resting', 'third', 'fourth']);
+
+    const name = (id: string) =>
+      speakerCaptionName(id, projection.speakerMap, projection.numberingOrder);
+    expect(name('first')).toBe('Speaker 1');
+    expect(name('fourth')).toBe('Speaker 4');
+    expect(name('third')).toBe('Rina');
+    expect(name('resting')).toBe(speakerIdentityGapLabel('unpromoted'));
+    expect(name('never-numbered')).toBe(speakerIdentityGapLabel('unpromoted'));
+  });
+
+  it('with nobody resting the numbering runs over the speakers on show, as before', () => {
+    const projection = projectSpeakersForDisplay([
+      at(mk('b'), 20),
+      at(mk('hidden', { match: 'provisional' }), 15),
+      at(mk('a'), 10),
+    ]);
+    expect(projection.numberingOrder).toEqual(['a', 'b']);
   });
 });
 
@@ -781,5 +845,210 @@ describe('useSpeakers listener and meeting isolation', () => {
     await flushSpeakerHarness(60);
     expect(speakerListenAttempts.get('speaker-heal')).toBe(attemptsAtUnmount);
     expect([...speakerHandlers.values()].flat()).toHaveLength(0);
+  });
+  it("publishes the order the numbers run over, and a view that folds it keeps a resting speaker's place", async () => {
+    // LUM-0329, through the real hooks: the view computes its order from the speakers on
+    // show, as all six live views do, and is numbered from what `useSpeakers` published.
+    resetSpeakerNumberingSourceForTests();
+    resetStickySpeakerNumberingForTests();
+    const seen: Array<{ shown: string[]; order: string[] }> = [];
+    function View() {
+      const { speakers } = useSpeakers('meeting-n');
+      const shown = useMemo(() => speakerNumberingOrder(speakers), [speakers]);
+      const order = useStickySpeakerNumbering('meeting-n', shown);
+      useLayoutEffect(() => {
+        seen.push({ shown, order });
+      }, [shown, order]);
+      return null;
+    }
+    const rows = (second: string): Speaker[] =>
+      [
+        ['first', 'unknown', 10],
+        ['second', second, 20],
+        ['third', 'unknown', 30],
+      ].map(([id, match, createdAt]) => ({
+        ...mk(id as string, { match: match as string }),
+        meeting_id: 'meeting-n',
+        created_at: createdAt as number,
+      }));
+    let first = true;
+    const next = async (second: string) => {
+      // The mount asks once; after that a speaker event makes the hook ask again.
+      if (!first) {
+        const asked = speakerRequests.length;
+        await act(async () => fireSpeakerEvent('speaker-updated', 'meeting-n'));
+        await flushSpeakerHarness(90);
+        expect(speakerRequests.length).toBe(asked + 1);
+      }
+      first = false;
+      await act(async () => speakerRequests[speakerRequests.length - 1]?.resolve(rows(second)));
+      await flushSpeakerHarness();
+      return seen[seen.length - 1];
+    };
+
+    await act(async () => {
+      root.render(createElement(View));
+    });
+    await flushSpeakerHarness();
+
+    const all = ['first', 'second', 'third'];
+    expect(await next('unknown')).toEqual({ shown: all, order: all });
+    expect(publishedSpeakerNumberingOrder('meeting-n')).toEqual(all);
+
+    // The second speaker rests: off the list, and the third is still third.
+    expect(await next('resting')).toEqual({ shown: ['first', 'third'], order: all });
+    expect(publishedSpeakerNumberingOrder('meeting-n')).toEqual(all);
+
+    // It speaks again: back in its own place.
+    expect(await next('unknown')).toEqual({ shown: all, order: all });
+
+    // Hidden for good, as at Stop: the gap closes.
+    expect(await next('provisional')).toEqual({
+      shown: ['first', 'third'],
+      order: ['first', 'third'],
+    });
+  });
+
+  it('a second reader of the same meeting, mounting later, does not blank the published order', async () => {
+    resetSpeakerNumberingSourceForTests();
+    resetStickySpeakerNumberingForTests();
+    const seen: Array<{ tick: number; order: string[] }> = [];
+    function View({ tick }: { tick: number }) {
+      const { speakers } = useSpeakers('meeting-n');
+      const shown = useMemo(() => speakerNumberingOrder(speakers), [speakers]);
+      const order = useStickySpeakerNumbering('meeting-n', shown);
+      useLayoutEffect(() => {
+        seen.push({ tick, order });
+      }, [tick, order]);
+      return null;
+    }
+    function LateReader() {
+      useSpeakers('meeting-n');
+      return null;
+    }
+    function Page({ late, tick }: { late: boolean; tick: number }) {
+      return createElement(
+        'div',
+        null,
+        late ? createElement(LateReader) : null,
+        createElement(View, { tick })
+      );
+    }
+    const all = ['first', 'second', 'third'];
+    const rows: Speaker[] = all.map((id, index) => ({
+      ...mk(id),
+      meeting_id: 'meeting-n',
+      created_at: (index + 1) * 10,
+    }));
+
+    await act(async () => {
+      root.render(createElement(Page, { late: false, tick: 0 }));
+    });
+    await flushSpeakerHarness();
+    await act(async () => speakerRequests[speakerRequests.length - 1]?.resolve(rows));
+    await flushSpeakerHarness();
+    expect(seen[seen.length - 1]).toEqual({ tick: 0, order: all });
+
+    // As when a recording finishes on the session page: the header's avatars mount with a
+    // `useSpeakers` of their own in the render in which the loaded transcript renders again.
+    await act(async () => {
+      root.render(createElement(Page, { late: true, tick: 1 }));
+    });
+    await flushSpeakerHarness();
+    expect(speakerRequests.length).toBe(2); // the late reader has asked and not been answered
+    expect(publishedSpeakerNumberingOrder('meeting-n')).toEqual(all);
+    expect(seen[seen.length - 1]).toEqual({ tick: 1, order: all });
+  });
+
+  it('under StrictMode a late reader counted in, out and in again keeps the published order', async () => {
+    resetSpeakerNumberingSourceForTests();
+    resetStickySpeakerNumberingForTests();
+    function Reader() {
+      useSpeakers('meeting-n');
+      return null;
+    }
+    function Page({ late }: { late: boolean }) {
+      return createElement(
+        StrictMode,
+        null,
+        createElement(Reader, { key: 'first' }),
+        late ? createElement(Reader, { key: 'late' }) : null
+      );
+    }
+    const all = ['first', 'second', 'third'];
+    const rows: Speaker[] = all.map((id, index) => ({
+      ...mk(id),
+      meeting_id: 'meeting-n',
+      created_at: (index + 1) * 10,
+    }));
+
+    await act(async () => {
+      root.render(createElement(Page, { late: false }));
+    });
+    await flushSpeakerHarness();
+    await act(async () => speakerRequests[speakerRequests.length - 1]?.resolve(rows));
+    await flushSpeakerHarness();
+    expect(publishedSpeakerNumberingOrder('meeting-n')).toEqual(all);
+
+    // The late reader's mount effects run, are undone, and run again.
+    await act(async () => {
+      root.render(createElement(Page, { late: true }));
+    });
+    await flushSpeakerHarness();
+    expect(publishedSpeakerNumberingOrder('meeting-n')).toEqual(all);
+
+    await act(async () => {
+      root.render(createElement(Page, { late: false }));
+    });
+    await flushSpeakerHarness();
+    expect(publishedSpeakerNumberingOrder('meeting-n')).toEqual(all);
+
+    await act(async () => root.unmount());
+    mounted = false;
+    expect(publishedSpeakerNumberingOrder('meeting-n')).toBeUndefined();
+  });
+
+  it('a reader moved to another meeting and back keeps and forgets the right orders', async () => {
+    resetSpeakerNumberingSourceForTests();
+    resetStickySpeakerNumberingForTests();
+    function Reader({ meetingId }: { meetingId: string }) {
+      useSpeakers(meetingId);
+      return null;
+    }
+    const all = ['first', 'second'];
+    const rows: Speaker[] = all.map((id, index) => ({
+      ...mk(id),
+      meeting_id: 'meeting-a',
+      created_at: (index + 1) * 10,
+    }));
+
+    await act(async () => {
+      root.render(createElement(Reader, { meetingId: 'meeting-a' }));
+    });
+    await flushSpeakerHarness();
+    await act(async () => speakerRequests[speakerRequests.length - 1]?.resolve(rows));
+    await flushSpeakerHarness();
+    expect(publishedSpeakerNumberingOrder('meeting-a')).toEqual(all);
+
+    // To meeting B, whose list never arrives: A has no reader left, B has nothing loaded.
+    await act(async () => {
+      root.render(createElement(Reader, { meetingId: 'meeting-b' }));
+    });
+    await flushSpeakerHarness();
+    expect(publishedSpeakerNumberingOrder('meeting-a')).toBeUndefined();
+    expect(publishedSpeakerNumberingOrder('meeting-b')).toBeUndefined();
+
+    // Back to A before B loaded. The hook still holds A's list, so it publishes in the
+    // render, before the effects count it out as B's reader and in as A's.
+    await act(async () => {
+      root.render(createElement(Reader, { meetingId: 'meeting-a' }));
+    });
+    await flushSpeakerHarness();
+    expect(publishedSpeakerNumberingOrder('meeting-a')).toEqual(all);
+    expect(publishedSpeakerNumberingOrder('meeting-b')).toBeUndefined();
+
+    await act(async () => root.unmount());
+    mounted = false;
+    expect(publishedSpeakerNumberingOrder('meeting-a')).toBeUndefined();
   });
 });

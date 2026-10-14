@@ -695,12 +695,15 @@ pub(crate) fn transcript_json_from_live_buffer_with_budget(
     // Filtered snapshot: anonymous zero-segment ghost rows (proactive
     // partial/SpeakersResult creations, abandoned forks) must not be
     // persisted into SQLite or the synced transcript document.
+    // Read without the live views' resting state: what is saved is what was saved before
+    // that state existed, also when Stop saves before the last speaker pass came back
+    // (LUM-0329).
     let rail_visible_ids: std::collections::HashSet<String> = buffer
-        .snapshot_speakers_for_ui_limited(live_speaker_budget)
+        .snapshot_speakers_for_saving(live_speaker_budget)
         .into_iter()
         .map(|speaker| speaker.id)
         .collect();
-    let mut speakers = buffer.snapshot_speakers_for_ui();
+    let mut speakers = buffer.snapshot_speakers_for_saving(usize::MAX);
     for speaker in &mut speakers {
         if rail_visible_ids.contains(&speaker.id) {
             continue;

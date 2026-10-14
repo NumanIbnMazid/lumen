@@ -33,8 +33,11 @@ export function ParticipantAvatars({
   );
   const byId = useMemo(() => new Map(speakers.map((s) => [s.id, s])), [speakers]);
   if (speakers.length === 0) return null;
-  const shown = order.slice(0, limit);
-  const extra = order.length - shown.length;
+  // The order also holds speakers this view cannot draw (one the list is resting): they take
+  // no avatar and are not counted in the "+N".
+  const drawn = order.filter((sid) => byId.has(sid));
+  const shown = drawn.slice(0, limit);
+  const extra = drawn.length - shown.length;
   return (
     <div className="flex items-center" aria-label={pluralize(speakers.length, 'speaker')}>
       {shown.map((sid, i) => {
