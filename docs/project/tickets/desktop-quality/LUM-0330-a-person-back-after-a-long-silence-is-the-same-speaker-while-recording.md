@@ -8,7 +8,7 @@
 **Track:** desktop-quality
 **Priority:** P1
 **Type:** bug
-**Related:** LUM-0287, LUM-0322, LUM-0328, LUM-0333, LUM-0340, LUM-0341
+**Related:** LUM-0287, LUM-0322, LUM-0328, LUM-0333, LUM-0340, LUM-0341, LUM-0343
 
 ## Problem
 
@@ -741,3 +741,310 @@ note).
 
 Still to do: the seventh review, the run through the app on the development build, the gate,
 the pull request.
+
+2026-10-14 (evening and night): The seventh, eighth and ninth reviews, the run through the app,
+and each acceptance criterion counted.
+
+**In short.** A seventh reviewer found two real faults in the measured form and asked for
+changes. The second is fixed, with the smaller points (commit 798dd213). The fix for the first
+put more speech under a wrong speaker on some long runs, so it came back out (commit bb34a374)
+and the case is recorded as left. An eighth reviewer found that the second fix was not complete:
+a name the reader gives a returning person soon after the return can still lose the person's
+next lines while recording. Both fixes it offered were built and measured on long meetings where
+the bench names a speaker (the one shown most, never a return's), and each put one run more than
+a point further under a wrong speaker while recording, so neither is taken (commit 4541743b): the
+case is recorded and the runbook says so. A ninth reviewer found the code right and this note
+wrong in one place: what Stop saved on those runs is not the same for every form, and the first
+fix saved a better meeting on two of the six. That, and three things the comments did not say,
+are corrected (commit 15850ed5), its five tests are in, and LUM-0343 (#555) measures the case
+where it happens, while recording and at Stop. Which vote to keep for a group a name leads is
+the owner's decision. The run through the app with the final code saved what earlier runs
+saved, 91.5% of the speech under the right speaker and four speakers for four people. Counted
+criterion by criterion, the change is a large gain where the live view was worst, the 120-line
+window a development build falls to on a busy machine. It does not meet two criteria in full: at
+120 lines, 5 of the 21 long reference runs show more speech under a wrong speaker than today, and
+some people are still shown as two speakers for a minute or more in some runs; on the 14 runs
+with moved edges, at 120 lines, that adds up to more minutes than today (784 against 659). Those
+cases are named below. Whether that is good enough to ship is the owner's decision.
+
+**What the seventh review found, and what changed.**
+
+1. A speaker heard on one unit before the window is still given an earlier line. One unit can
+   never make a home, so that line never speaks. But it makes its speaker one the pass has, so
+   their remembered voice is not tried when they come back, and they come back under a new
+   speaker while recording. The fix asked for was built (commit 798dd213): a speaker is taken
+   only when heard on two units or more, and the units go to at most half as many speakers.
+   On the 21 long runs it put up to 9.3 points more of the speech under a wrong speaker at 60
+   lines (ES2002 d, edges moved, seed 2: 11.8% to 21.1%; TS3004 abcd, reference edges: 17.3%
+   to 25.8%) and up to 3.5 at 120 (TS3004 abcd, edges moved, seed 2: 17.8% to 21.4%), though
+   the means hardly moved (15.7% to 15.8% at 60, 16.2% to 16.1% at 120). The rule set before
+   measuring takes no form with a run more than a point worse at 120 or 700, so the fix came
+   back out (commit bb34a374). Each half alone was measured only on three meetings at 60
+   lines, where it made 3 and 6 of the 9 runs worse. My plan written before those runs went
+   further than the rule: a narrower fix only if it left the runs unchanged. Under the rule
+   itself the narrower half (leaving out only speakers heard on one unit, at most 0.7 points
+   worse on those runs) is undecided, since it was never run at 120 or 700. The review's test
+   is kept as a record of the case
+   (`a_speaker_whose_one_earlier_line_can_never_be_a_home_is_not_looked_for_by_voice`), and
+   LUM-0341 (#551) follows it up, the narrower half first.
+2. A name the reader gave a returning speaker could lose that person's next lines to the old
+   unnamed speaker, because a group counted as the name's only when named lines held four
+   fifths of what it showed. The group became the name's when the reader's names hold the
+   largest share of it (commit 798dd213). The review's test passes as written
+   (`a_name_the_reader_gave_on_the_return_keeps_the_persons_next_lines`), and the test that
+   pinned four fifths is now `a_name_the_reader_gave_takes_a_group_where_it_shows_the_most`.
+   This note said that kept the runbook's promise that a speaker renamed during the meeting
+   keeps their later lines. It did not, when the rename came early: see the eighth review.
+3. The look-alike case is wider than the notes said. A look-alike whose earlier lines are
+   scattered over several groups, not only one with no earlier lines, also comes up under the
+   quiet speaker. No later live pass changes that; Stop does, or the reader. The record tests
+   now end in `_until_stop`, the runbook says the same, the review's test is kept as a record
+   (`a_look_alike_whose_earlier_lines_have_no_home_shows_under_the_quiet_one_until_stop`), and
+   LUM-0340 covers the whole case. The behaviour is not changed without the look-alike legs,
+   because the rule that covered it put up to 40 points more speech under a wrong speaker.
+4. The live score cannot see this ticket's own defect. A person shown under a second speaker
+   counts as right if that speaker is later folded into the first, and as wrong if its lines are
+   moved one by one instead. The review's test is kept as a record of that
+   (`a_second_speaker_for_one_person_scores_by_how_it_was_joined`), and criterion 2 is counted
+   below straight from the saved runs instead.
+5. Code comments cited "the table in the ticket" for a table that was only in the run's scratch
+   files. It is copied below with its scope, and the comments name the table they cite (three
+   were missed until the eighth review).
+6. Smaller points. A pass with no earlier lines reports and remembers every group's voice again,
+   as `main` does (`a_pass_over_the_whole_meeting_reports_every_groups_voice_as_main_does`).
+   Same-speaker readings count only when the pass itself counts them
+   (`with_same_speaker_readings_off_one_heard_change_keeps_two_speakers_apart`). Three doc
+   comments now say what the code does.
+
+**What the eighth review found, and what changed.** A fresh reviewer read commit bb34a374 and
+asked for changes. Its three tests, run as written on that commit, failed as it said they would.
+
+1. (Blocking.) A name the reader gives a returning person's speaker soon after the return can
+   still lose the person's next lines while recording. In a group the name leads, the old
+   unnamed speaker's earlier lines vote at their own line time, and up to six of them easily
+   hold more than the few lines a rename fixes. In the review's meeting the reader renamed the
+   return after three lines (9 s); the old speaker's five earlier lines held 15 s, so the next
+   seven lines showed the old speaker, where today they show the name. The review offered two
+   fixes: such lines say nothing in a group a name leads, or they vote with a token weight. The
+   rule written before measuring took one only if, on long meetings where the bench names a
+   speaker, its mean speech under a wrong speaker while recording was not above the code's by
+   more than 0.3 points and no run was above by more than one, at 120 and at 700 lines. Both
+   were built and measured at 120 (the rename runs below), where the bench renames the speaker
+   shown most, not a return's: the case itself was never measured. The first (commit a27cdd0f)
+   put one run from 15.5% to 17.1% of the speech under a wrong speaker, the second one run from
+   21.0% to 22.1%, though both means were a little better (16.3% to 15.6% and to 16.2%). So neither is
+   taken and the code keeps weighing those lines by their line time (commit 4541743b, which takes
+   the first back out); the runs at 700 were not needed. The comment on the rule now says when
+   the name wins. The review's two tests are turned round into records of what the code does:
+   while recording the person's next lines show the old speaker, and at Stop every line of the
+   person is saved under the name, exactly as without earlier lines
+   (`a_name_the_reader_gave_early_on_the_return_shows_the_old_speaker_until_stop`); with the
+   name only shown, not renamed, nothing is folded and Stop saves what it saves today
+   (`a_name_the_window_shows_alone_keeps_the_meeting_as_today_at_stop`). Two older tests now
+   say when the name wins (`a_name_the_reader_gave_on_the_return_takes_the_earlier_lines_too`,
+   `a_name_the_reader_gave_takes_a_group_where_it_shows_the_most`). The runbook now says that a
+   rename made within a few lines of a return can leave the next lines under the old speaker
+   until Stop.
+2. The bench can name a speaker: `LUMEN_LRA_RENAME_AT_MS` names the speaker shown on the most
+   line time part way through and fixes their lines. This ticket and LUM-0340 said it could not;
+   both are corrected. The 21 long runs name nobody, so none of the changes for named speakers
+   could show there. The rules for named speakers were measured on the one rename the bench
+   makes instead (the rename runs below); the case review 8 found, a return's speaker renamed, it
+   does not make (LUM-0343).
+3. This note said the rule set before measuring takes a narrower fix only if it leaves the runs
+   unchanged. That was my plan, stricter than the rule; under the rule the narrower half of the
+   seventh review's fix is undecided (item 1 above). LUM-0341 now says so, and names two more
+   ways to the same loss (a speaker only one of whose units was heard; more than about twenty
+   speakers before the window).
+4. Smaller points. Same-speaker readings between two speakers now need as many as a live pass
+   asks for, the larger of the two minimums (the review's third test, which changes nothing at
+   the shipped settings). Three comments cited "the table in the ticket"; a doc comment still
+   described the four fifths; two others said more than the code (the earlier lines of a group,
+   and the 120-line pass keeping everybody as one speaker). The runbook now names LUM-0341's
+   limit, and says what a rename on a return does until Stop.
+
+**What the ninth review found, and what changed.** A fresh reviewer read commit 4541743b and
+asked for changes to the documents only; it found the code right. Its five tests, run as written
+on that commit, passed as it said they would, each showing a case the comments did not describe.
+
+1. (Blocking, this note.) What Stop saved on the rename runs differs between the forms; the
+   paragraph after the rename table now says how, run by run.
+2. The old speaker's own lines of the return vote beside its earlier lines, so a name has to
+   outweigh both, not the earlier lines alone
+   (`a_name_holding_more_than_the_earlier_lines_loses_to_the_old_speakers_own_return_lines`).
+   The comment on the vote and the runbook now say so.
+3. The case the eighth review found was never measured, and nothing followed it up. LUM-0343
+   (#555) does, and the runbook cites it.
+4. The bar is line time, not a number of lines: a person whose early lines were long holds more
+   (`a_rename_eight_lines_into_a_return_loses_to_long_earlier_lines`).
+5. Lines that only show a name, not fixed by a rename, move to the old speaker once passes agree
+   (`a_name_only_shown_on_the_return_loses_its_own_lines_while_recording`); the second record's
+   comment says so.
+6. At a tie, or with a line the reader moved to the name, a third speaker can take the group
+   (`a_tie_between_the_names_and_an_unnamed_speaker_counts_as_led_by_the_name`); the comment says
+   so, and an undo check now makes the tie strict.
+7. Smaller points: the vote by line time holds for unnamed speakers' earlier lines only; Stop is
+   checked on every line of the first record's meeting, also when it decides in stretches of 40
+   (`after_an_early_rename_on_the_return_stop_saves_every_line_as_today_in_one_pass_or_in_stretches`);
+   the runbook's exception comes besides the limits it lists just above.
+
+**The long runs on the final code.** The final code decides every run of the bench as
+commit bb34a374 does: what it adds to that code is comments, tests, and a minimum that the app
+and the bench leave at zero. Commit bb34a374
+in turn gives exactly what the form in the tables below gave, on every family: the 21 long runs
+and the app's own lines at 700, 120 and 60 lines (22 runs at each) and the 48 short runs at the
+shipped window and at 20, with no run differing on any measure. So those tables are the final
+code's.
+
+**Where a speaker is named: the rename runs.** The bench names the speaker shown on the most
+line time ten minutes in and fixes their lines, as the app's rename does
+(`LUMEN_LRA_RENAME_AT_MS`), on the three two-hour meetings (ES2002, ES2004 and TS3004, parts a to
+d joined), each with the reference's edges and with every edge moved (seed 1), at 120 lines.
+Speech under the right and under a wrong speaker while recording, mean of the six runs:
+
+| | Right | Wrong | The run moved furthest under a wrong speaker |
+| --- | --- | --- | --- |
+| Today (no earlier lines, a sliding window) | 47.0% | 43.8% | |
+| Final code | 71.4% | 16.3% | |
+| Review 8's first fix: such lines say nothing | 71.9% | 15.6% | ES2002 abcd, edges moved: 15.5% to 17.1% |
+| Review 8's second fix: a token weight | 71.5% | 16.2% | TS3004 abcd, reference edges: 21.0% to 22.1% |
+
+Run by run, the first fix moved the six by -5.0, -1.3, +0.6 and +1.5 points (two unchanged), the
+token weight by -2.0 and +1.2 (four unchanged). With a rename, the final code puts 27 points less
+of the speech under a wrong speaker while recording than today.
+
+What is saved at Stop is not the same for every form (this note said it was; the ninth review
+found it was not). On four of the six runs all four agree within about 0.1 point. On TS3004 abcd
+with every edge moved, the final code and the token weight saved one person as two speakers:
+22.3% of the speech under a wrong speaker and 20 speakers, against 21.3% and 19 with the first
+fix, 21.4% and 19 today, and 21.3% and 19 with the final code when nobody is named. Why is not
+known. On ES2002 abcd with every edge moved, the first fix saved 28.2% and 12 speakers, the
+others 28.6% and 13. Mean speech under a wrong speaker at Stop: the final code 23.6%, the first
+fix 23.4%, the token weight 23.6%, today 23.5%. The rule written before measuring looked only at
+the live view, so the decision stands under it. But at Stop the first fix was better on two runs
+and worse on none, and with a rename the final code saved a worse meeting than today on one run.
+Which to keep is the owner's call; LUM-0343 measures the case itself, live and at Stop, under a
+rule written first that covers both. The same runs at 700 lines were not run, since both fixes
+had already failed the rule at 120.
+
+**Acceptance criterion 1, the window a development build ends with: recorded.** The run through
+the app on the registered public ES2004b (39 minutes, four people, managed Soniox, nobody
+enrolled), development build of commit ff9d116b (the code of commit bb34a374, which differs from
+the final code only in a minimum the app leaves at zero), 15:37Z to 16:16Z.
+Scores are on the audio file's clock (the app ran 3.9 s ahead of it). Unlike the earlier runs the
+Mac was not idle throughout: somebody was using it from about minute 14 (none of my work ran).
+
+| | Before (commit 3227cdff) | First fix (commit 369dc2e7) | Final code |
+| --- | --- | --- | --- |
+| Window a pass may regroup | 700 until minute 12, 220 at the lowest, 343 at the end | 700 throughout | 700, but 525 at minutes 21 and 22; 700 at the end |
+| Lines a pass took | the window | up to 413, then 120 from minute 22 on | up to 350, then 120 from minute 23 on |
+| A pass took: median, nine in ten under, longest | 65, 93, 123 ms | 20, 74, 99 ms | 25, 91, 101 ms |
+| Saved at Stop: right, wrong, speakers shown | 91.2%, 5.2%, 4 | 91.2%, 5.1%, 4 | 91.5%, 5.6%, 4 |
+| The lines just before Stop: right, wrong | not kept | 90.2%, 6.7% | 90.1%, 7.6% |
+| Most speakers on the lines at one time | 10 | 14 | 18 |
+
+A development build ends with the full window of 700, and from the minute a meeting outgrows one
+pass every pass takes 120 units in a few tens of milliseconds. The window dipped once, while the
+passes still took the whole meeting (up to 350 units, about 100 ms each) and the Mac was in use.
+What was saved is the same as before the change. The 18 speakers on the lines at Stop are the
+four people and 14 that hold 0 to 9 seconds each (45 seconds together), all under the bar for
+being listed: more small speakers than before, the kind LUM-0329 (#531) rests while recording.
+The record is in the run's evidence (`native/live-final-*-es2004b.samples.txt`).
+
+**Acceptance criterion 3, no run gains wrong-named speech: not met at 120 lines.** Speech under
+the right and under a wrong speaker while recording. The 21 long reference runs are seven public
+meetings, each with the reference's own line edges and with every edge moved at random by up to
+0.1 s (two seeds). The app's own lines are the lines the app saved for the two-hour meeting.
+
+| Window | Today, 21 runs | This form, 21 runs | Today, app's lines | This form, app's lines |
+| --- | --- | --- | --- | --- |
+| 700 lines (optimised build) | 59.6% right, 26.2% wrong | 68.6%, 16.4% | 87.9%, 5.8% | 87.5%, 5.5% |
+| 120 lines (the slowest the app runs) | 57.4%, 30.3% | 69.3%, 16.2% | 21.2%, 72.8% | 87.0%, 5.5% |
+| 60 lines (the bench's stress setting) | 49.0%, 39.1% | 69.6%, 15.7% | 25.0%, 68.4% | 87.9%, 5.5% |
+
+At 700 the form is better than today on all 21 runs. At 120 it is worse than today on five
+(speech under a wrong speaker):
+
+| Run | Today | This form |
+| --- | --- | --- |
+| ES2002 abc, edges moved, seed 2 | 14.2% | 17.6% |
+| ES2004 b, edges moved, seed 1 | 14.6% | 20.3% |
+| ES2004 b, edges moved, seed 2 | 15.0% | 27.7% |
+| TS3004 c, reference edges | 16.7% | 18.1% |
+| TS3004 c, edges moved, seed 2 | 16.9% | 17.9% |
+
+At 60 it is worse on one (TS3004 c, reference edges: 18.4% against 21.2%). The fourth review's
+form, the base of the rule, gives the same numbers on all six.
+
+**Acceptance criterion 2, no person shown as two speakers holding a minute or more each: not
+met.** Counted from the saved runs: for every minute of the meeting, is some person shown as two
+speakers that each hold a minute or more of that person's speech so far, read from each line's
+own history of what it showed. Minutes, summed over the runs of each group:
+
+| Runs | Window | Today | This form |
+| --- | --- | --- | --- |
+| Reference edges, 7 runs, 651 minutes | 700 | 145, in 5 runs | 38, in 3 runs |
+| | 120 | 254, in 6 runs | 147, in 3 runs |
+| | 60 | 422, in 7 runs | 130, in 3 runs |
+| The app's own lines, 133 minutes | 700 | 1 | 0 |
+| | 120 | 91 | 0 |
+| | 60 | 110 | 0 |
+| Edges moved, 14 runs, 1,302 minutes | 700 | 960, in 14 runs | 826, in 13 runs |
+| | 120 | 659, in 14 runs | 784, in 12 runs |
+| | 60 | 725, in 12 runs | 631, in 12 runs |
+
+The cases left on the reference edges, minutes with this form (today in brackets):
+
+- At 700: ES2002 abcd 28 (17), TS3004 abcd 3 (101), TS3004 c 7 (8).
+- At 120: ES2002 abcd 28 (59), TS3004 abcd 114 (106), TS3004 c 5 (1).
+- At 60: ES2004 abcd 21 (121), TS3004 abcd 84 (121), TS3004 c 25 (4).
+
+On the runs with moved edges, neighbouring lines can overlap, which no service does (the caveat
+in LUM-0303). There people are split for much of the meeting by today's code and by this form
+alike, and in the saved meeting too: at Stop both show 7 to 19 speakers for 4 people on those
+runs, against 4 to 10 on the same meetings with the reference edges and 4 on the app's own
+lines. (What is saved at Stop differs from today by at most 0.3 points on any run, with the same
+number of speakers.) So most of those minutes are not the live window's doing,
+and this ticket does not fix them. At 120 the form adds minutes on 8 of those 14 runs.
+
+**The short runs.** The 48 short runs that can run never outgrow one pass, and at the shipped
+window none differs from today. At a window of 20 lines, a stress setting far below the app's
+floor, the family means improve (whole meetings with stamped lines, wrong speech while recording
+46.4% to 26.4%; with turn lines 45.8% to 38.2%) and 12 runs are worse on some measure, most of
+all ES2004 a with edges moved, seed 2: 41.1% to 55.4%. The 24 short runs that need vendor
+captures were not run again: the captures were lost with the cache, and those meetings never
+outgrow a pass either. The final code gives exactly the same on all 48, at both windows.
+
+**The lab table the code comments cite.** Six runs: the two-hour ES2004 and TS3004 meetings,
+each with the reference edges and with edges moved (seeds 1 and 2), at the full window of 700
+lines. Speech under a wrong speaker while recording, mean of the six: the fourth review's form
+17.1%, today 31.1%, the fifth review's form rebuilt in the lab 28.2%. Change against the fourth
+review's form, in points:
+
+| Variant | Mean | Its worst run | Outcome then |
+| --- | --- | --- | --- |
+| A silent line's audio stays out of its group's voice (the voice mask) | -0.6 | +0.4 | taken |
+| An earlier line placed in no group counts with the lines outside the pass | 0.0 | 0.0 | taken |
+| The remembered-voice condition, narrower ("fits better than its own") | 0.0 | +0.3 | taken |
+| The three together | -0.3 | +0.4 | taken: 16.7% wrong |
+| Speakers with lines outside the pass are kept from folds only in a pass that took earlier lines | 0.0 | 0.0 | not taken: changes no run and no test |
+| A silent line leaves the pass, so its speaker can be recalled by voice | +0.4 | +2.6 | out |
+| The same, with the voice mask | +2.4 | +11.2 | out |
+| The same again, with the narrower remembered-voice condition | +2.1 | +11.5 | out |
+| An earlier line says nothing when the window shows its speaker mostly in another group | +1.9 | +13.5 | out |
+| Earlier lines beside the window, not out of its share | +1.1 | +5.6 | out |
+| The three together, and an earlier line says nothing in a group with no line the pass decides | +2.5 | +14.8 | out |
+
+Two of the rows taken then were taken out later that day, at the 60-line stress window: the voice
+mask and the remembered-voice condition (the table of the note before this one, "Only the voice
+rule" and "Only the voice mask"). The comments on those two rules cite that table as "the
+60-line table of 2026-10-14"; the others cite this one as "the lab table of 2026-10-14".
+
+**Checks on the final code (commit 15850ed5).** 795 speaker engine tests pass; the 55 undo checks of this form each fail a test (two of them new: the mirror's minimum, and the tie); CI's
+clippy has no warning in the changed files; rustfmt, the privacy scan and the ticket checks are
+clean. Run in one process, the app's whole test set fails 14 sync tests of
+the database library, as it does on `main`; the gate runs each test in a process of its own, and
+its result goes with the pull request.
+
+**Still to do.** The gate and the speaker harness at the final commit; the pull request; and the
+owner's decisions on the cases above, among them which vote to keep for a group a name leads.
