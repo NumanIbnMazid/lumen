@@ -2,7 +2,7 @@ import type { KeyObject } from 'node:crypto';
 import type { IncomingMessage, Server } from 'node:http';
 import type { Duplex } from 'node:stream';
 import { DEFAULT_SONIOX_ENDPOINTING, type SonioxEndpointing } from '@lumen/shared-contracts';
-import { WebSocket, WebSocketServer } from 'ws';
+import { type ClientOptions, WebSocket, WebSocketServer } from 'ws';
 import { type RelayTicketClaims, verifyRelayTicket } from '../providers/live-provisioning.js';
 import { openAssemblyAiUpstream } from './assemblyai-upstream.js';
 import { openMetaUpstream } from './meta-upstream.js';
@@ -647,6 +647,20 @@ function normalizeForDedup(s: string): string {
 
 const SONIOX_WS_URL = 'wss://stt-rt.soniox.com/transcribe-websocket';
 const SONIOX_MODEL = 'stt-rt-v5';
+
+/**
+ * How the relay opens its Soniox connection: the key goes with the connection,
+ * in the Authorization header, as Soniox's "Migrate WebSocket authentication"
+ * guide asks (read 2026-10-14, LUM-0337). Never also in the protocols list:
+ * Soniox refuses a connection that sends both.
+ */
+export function sonioxUpstreamOptions(apiKey: string): ClientOptions {
+  return {
+    handshakeTimeout: 8_000,
+    maxPayload: MAX_SONIOX_UPSTREAM_MESSAGE_BYTES,
+    headers: { Authorization: `Bearer ${apiKey}` },
+  };
+}
 const ENDPOINT_TOKEN = '<end>';
 const FINALIZE_TOKEN = '<fin>';
 // Soniox can stream already-final tokens for a long utterance before emitting
@@ -823,10 +837,7 @@ function openSonioxUpstream(
   hooks: RelayUpstreamHooks,
   endpointing?: SonioxEndpointing
 ): RelayUpstream {
-  const up = new WebSocket(SONIOX_WS_URL, {
-    handshakeTimeout: 8_000,
-    maxPayload: MAX_SONIOX_UPSTREAM_MESSAGE_BYTES,
-  });
+  const up = new WebSocket(SONIOX_WS_URL, sonioxUpstreamOptions(apiKey));
   const audioQueue = new SonioxPcmQueue();
   let ready = false;
   let closed = false;
@@ -1026,7 +1037,7 @@ function openSonioxUpstream(
   up.on('open', () => {
     phase = 'configuring';
     console.info('[relay:soniox] upstream connected; sending config');
-    up.send(JSON.stringify(sonioxMeetingConfig(apiKey, endpointing)), (err) => {
+    up.send(JSON.stringify(sonioxMeetingConfig(endpointing)), (err) => {
       if (err) {
         fail(`soniox config send: ${err.message}`);
         return;
@@ -1280,10 +1291,11 @@ function openSonioxUpstream(
  * 1.5 s ceiling; local-first acoustic attribution remains independent of these
  * final boundaries and keeps speaker identity vendor-neutral.
  */
-export function sonioxMeetingConfig(apiKey: string, endpointing?: SonioxEndpointing) {
+export function sonioxMeetingConfig(endpointing?: SonioxEndpointing) {
   const settings = endpointing ?? DEFAULT_SONIOX_ENDPOINTING;
   return {
-    api_key: apiKey,
+    // No api_key: the key goes with the connection (`sonioxUpstreamOptions`).
+    // From 15 January 2027 Soniox refuses a connection whose key is only here.
     model: SONIOX_MODEL,
     // Soniox's current realtime API requires the canonical PCM identifier.
     // The legacy `s16le` spelling can yield progress-only responses.

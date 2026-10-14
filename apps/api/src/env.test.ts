@@ -33,3 +33,15 @@ describe('loadEnv — local browser CORS defaults (LUM-0105)', () => {
     expect(loadEnv({} as NodeJS.ProcessEnv).corsOrigins).toContain('http://127.0.0.1:1440');
   });
 });
+
+describe('loadEnv, the Soniox key (LUM-0337 review)', () => {
+  // The relay now sends this key in an HTTP header. Node refuses a header
+  // value with a line break, so a key read with a trailing newline would stop
+  // every relayed Soniox session before it starts.
+  it('trims the Soniox key and treats a blank one as unset', () => {
+    expect(
+      loadEnv({ LUMEN_SONIOX_API_KEY: 'synthetic-soniox-key\n' } as NodeJS.ProcessEnv).sonioxApiKey
+    ).toBe('synthetic-soniox-key');
+    expect(loadEnv({ LUMEN_SONIOX_API_KEY: '  \n' } as NodeJS.ProcessEnv).sonioxApiKey).toBeNull();
+  });
+});

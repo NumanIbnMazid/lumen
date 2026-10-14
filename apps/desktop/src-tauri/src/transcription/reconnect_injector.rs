@@ -11,7 +11,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use futures_util::{SinkExt, StreamExt};
-use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::{
+    handshake::server::{Request, Response},
+    http::header::AUTHORIZATION,
+    Message,
+};
 
 use crate::audio::AudioRingBuffer;
 use crate::cloud::types::LiveCredentialRenewal;
@@ -31,23 +35,57 @@ fn tokens_frame(text: &str, start_ms: i64, end_ms: i64) -> String {
     .to_string()
 }
 
-async fn read_config_api_key(
-    ws: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
-) -> String {
+/// Accept one connection and return the key it came with: the `Authorization`
+/// header of the opening request. The start request must carry no key
+/// (LUM-0337).
+#[expect(
+    clippy::result_large_err,
+    reason = "tokio-tungstenite's header callback owns the fixed handshake response type"
+)]
+async fn accept_with_key(
+    stream: tokio::net::TcpStream,
+) -> (
+    tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+    String,
+) {
+    let header = Arc::new(Mutex::new(None::<String>));
+    let seen = Arc::clone(&header);
+    let mut ws = tokio_tungstenite::accept_hdr_async(
+        stream,
+        move |request: &Request, response: Response| {
+            *seen.lock().unwrap() = request
+                .headers()
+                .get(AUTHORIZATION)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_string);
+            Ok(response)
+        },
+    )
+    .await
+    .expect("ws");
     loop {
         match ws.next().await {
             Some(Ok(Message::Text(text))) => {
                 let v: serde_json::Value = serde_json::from_str(&text).expect("config json");
-                return v
-                    .get("api_key")
-                    .and_then(|k| k.as_str())
-                    .expect("api_key in config")
-                    .to_string();
+                assert!(
+                    v.get("api_key").is_none(),
+                    "a key in the start request: {v}"
+                );
+                break;
             }
             Some(Ok(_)) => continue,
             other => panic!("expected config frame, got {other:?}"),
         }
     }
+    let key = header
+        .lock()
+        .unwrap()
+        .take()
+        .expect("Authorization header")
+        .strip_prefix("Bearer ")
+        .expect("Bearer key")
+        .to_string();
+    (ws, key)
 }
 
 /// Connection 1: serve one committed segment, then kill the socket abruptly.
@@ -55,8 +93,7 @@ async fn read_config_api_key(
 async fn run_mock_soniox(listener: tokio::net::TcpListener, seen_keys: Arc<Mutex<Vec<String>>>) {
     // --- connection 1: caption, then abrupt drop (the injected failure) ---
     let (stream, _) = listener.accept().await.expect("accept 1");
-    let mut ws = tokio_tungstenite::accept_async(stream).await.expect("ws 1");
-    let key = read_config_api_key(&mut ws).await;
+    let (mut ws, key) = accept_with_key(stream).await;
     seen_keys.lock().unwrap().push(key);
     ws.send(Message::Text(tokens_frame(
         "hello from first leg. ",
@@ -71,8 +108,7 @@ async fn run_mock_soniox(listener: tokio::net::TcpListener, seen_keys: Arc<Mutex
 
     // --- connection 2: must arrive with the RE-MINTED credential ---
     let (stream, _) = listener.accept().await.expect("accept 2");
-    let mut ws = tokio_tungstenite::accept_async(stream).await.expect("ws 2");
-    let key = read_config_api_key(&mut ws).await;
+    let (mut ws, key) = accept_with_key(stream).await;
     seen_keys.lock().unwrap().push(key);
     ws.send(Message::Text(tokens_frame(
         "resumed after regrant. ",
@@ -253,7 +289,7 @@ async fn socket_drop_mid_stream_reminfs_once_and_captions_resume() {
     .expect("injector timed out — reconnect/re-grant path wedged");
 
     let captions_resumed = watcher.await.unwrap();
-    let _ = vendor.await;
+    let vendor_outcome = vendor.await;
 
     // `_env` restores these on drop; the manual loop that used to be here
     // removed them unconditionally, which is wrong if the process had real
@@ -261,6 +297,9 @@ async fn socket_drop_mid_stream_reminfs_once_and_captions_resume() {
     crate::sync::supabase_auth::test_reset_session_and_disk();
     std::fs::remove_dir_all(&data_dir).ok();
 
+    // The mock vendor checks the opening request and the start request
+    // itself; its own failure says why better than a stalled caption does.
+    vendor_outcome.expect("the mock Soniox vendor failed");
     assert!(result.is_ok(), "stream ended with error: {result:?}");
     assert!(
         captions_resumed,
