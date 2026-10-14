@@ -1,7 +1,8 @@
 # LUM-0338: The live reconnect loop reads vendor errors by the vendors' own words
 
-**Status:** In Progress
+**Status:** Done
 **Issue:** #541
+**Landed:** commit e94f14e6 (PR #550)
 **Created:** 2026-10-13
 **Updated:** 2026-10-14
 **Owner:** Numan Ibn Mazid
@@ -249,3 +250,12 @@ Out of scope:
   (`cargo clippy --workspace --all-targets`) has no warning in the changed files; rustfmt, the
   privacy scan and the ticket checks are clean. Three independent reviews: request changes,
   request changes, approve with nits; every finding is answered above.
+- 2026-10-14 (evening): Done. Pull request #550 merged as commit e94f14e6 on the owner's written
+  authorization of 2026-10-14 ("Verify , observe and merge as needed.", given for #546, #547,
+  #549 and #550). Hosted CI could not run (account billing), so the merge went through the
+  recorded local verification of `.rules/blocked-verification.mdc`: after #546, #547 and #549
+  had merged, the branch was rebased onto `main`; `transcription/soniox.rs`, which #549 also
+  changed, merged without a conflict, and `pnpm ci:parity` gave `local-parity-pass` on the two
+  together at the commit that merged ("2347 tests run: 2347 passed" in Rust). The six acceptance
+  criteria are met as the notes above record. The hosted run is owed on the merge commit and is
+  listed in LUM-0243 (#305).
