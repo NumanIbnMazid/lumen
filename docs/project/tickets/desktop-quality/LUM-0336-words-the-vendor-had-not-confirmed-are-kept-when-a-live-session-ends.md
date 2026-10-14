@@ -1,9 +1,9 @@
 # LUM-0336: Words the vendor had not confirmed are kept when a live session ends
 
-**Status:** Todo
+**Status:** In Progress
 **Issue:** #539
 **Created:** 2026-10-13
-**Updated:** 2026-10-13
+**Updated:** 2026-10-14
 **Owner:** Numan Ibn Mazid
 **Track:** desktop-quality
 **Priority:** P1
@@ -68,6 +68,28 @@ Out of scope:
 - The audio dropped unsent while waiting (LUM-0335).
 - Vendors other than Soniox, unless the chosen change is in code they share.
 
+## Plan
+
+1. `apps/desktop/src-tauri/src/transcription/soniox.rs`, `receive_loop`: keep the provisional
+   tokens of the last message that carried tokens (Soniox re-sends its whole provisional window
+   in every message). At every end that is not Stop's `<fin>` (the vendor's error frame, which
+   is how the session limit arrives; a close frame; the socket ending; a receive error; Stop's
+   drain running out), put those tokens through the same path as final ones before the last
+   `flush_segment`, so the last words heard are saved as they stood.
+2. The same file, `stream_once`: when the send side ends first, let the receiver flush and end
+   within a short bound instead of aborting it, so confirmed words not yet flushed are never
+   dropped either.
+3. Tests with a local vendor (the `uplink_replay` mock vendor in `soniox.rs`, and
+   `reconnect_injector.rs` with a provisional-token frame): the provisional words are saved
+   once, on the old session's clock, before the next session's first line; the same for a
+   close frame, a socket end and a send side that fails first.
+4. A driven run as in LUM-0335 (a test API with the session limit shortened to five minutes, a
+   registered public meeting, the reference's word times), before and after: the words covered
+   in the ten seconds before the end, and no line repeating the one before it.
+5. Left for measurement, not built first: ending the session properly a little before the
+   vendor's limit (needs the limit from the API and the Stop-only finalize untangled), and
+   sending the next session the audio the old one had not processed.
+
 ## Acceptance criteria
 
 1. In a driven run where the vendor's session limit is reached, the saved lines cover the
@@ -97,3 +119,13 @@ Out of scope:
   after the end than before it; the ranges overlap and the app counted no dropped audio, so
   that measurement could not say whether the times of the new session's words are a little
   off.
+- 2026-10-14: started, after LUM-0337 (#549) and LUM-0338 (#550) merged, which change the same
+  file. The plan above is the smallest change that covers every end the app does not choose:
+  save the words still provisional when a session ends, as they stood, and never drop the
+  confirmed ones when the send side ends first. Nothing is written twice by it: the next session
+  starts from audio that was never sent. The cost is that those words are the vendor's guess
+  before it confirmed them; in LUM-0335's runs half the words were confirmed within 1.8 s, so
+  most of what is kept is the last second or two of guessing. Capabilities: the repository's own
+  tests and mock vendors, the driven-run lane of the runbook, an independent read-only reviewer
+  at review time, and the writing-for-humans skill for owner-facing text; no other skill or
+  agent fits this work.
