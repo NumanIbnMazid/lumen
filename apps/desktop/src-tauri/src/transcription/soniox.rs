@@ -8,8 +8,9 @@
 //! Soniox session.
 //!
 //! Protocol (verified against soniox.com/docs, 2026): connect to
-//! `wss://stt-rt.soniox.com/transcribe-websocket`, send one JSON config frame
-//! (api_key + model + audio_format `s16le` + sample_rate/num_channels +
+//! `wss://stt-rt.soniox.com/transcribe-websocket` with the key in the
+//! `Authorization: Bearer` header of the opening request, send one JSON config
+//! frame (model + audio_format `s16le` + sample_rate/num_channels +
 //! language_hints + diarization/language-id/endpoint flags), then stream raw
 //! 16 kHz mono PCM binary frames. The server replies with `{ tokens: [...] }`
 //! messages; tokens carry `is_final`, `speaker`, `language`, `start_ms`,
@@ -33,7 +34,13 @@ use serde_json::{json, Value};
 use tokio::net::TcpStream;
 use tokio_tungstenite::{
     connect_async_with_config,
-    tungstenite::{protocol::WebSocketConfig, Message},
+    tungstenite::{
+        client::IntoClientRequest,
+        handshake::client::Request,
+        http::header::{HeaderValue, AUTHORIZATION},
+        protocol::WebSocketConfig,
+        Message,
+    },
     MaybeTlsStream, WebSocketStream,
 };
 
@@ -444,10 +451,12 @@ fn is_non_retryable_error(err: &str) -> bool {
     classify_live_error(err) == LiveErrorClass::Auth
 }
 
-fn soniox_meeting_config(api_key: &str, endpointing: Option<&SonioxEndpointing>) -> Value {
+/// The start request. It carries no key: the key goes with the connection
+/// (`soniox_connect_request`), and from 15 January 2027 Soniox refuses a
+/// connection that sends its key only here (LUM-0337).
+fn soniox_meeting_config(endpointing: Option<&SonioxEndpointing>) -> Value {
     let enabled = endpointing.is_some_and(|settings| settings.enabled);
     let mut config = json!({
-        "api_key": api_key,
         "model": SONIOX_MODEL,
         "audio_format": "pcm_s16le",
         "sample_rate": 16000,
@@ -476,9 +485,26 @@ fn finalize_control_text() -> String {
     json!({ "type": "finalize" }).to_string()
 }
 
+/// The opening request, with the key in its `Authorization` header: the one
+/// way Soniox takes every key the app holds, a managed temporary key (of either
+/// of its two forms) as well as a user's own (LUM-0337). Never both the header
+/// and the protocols list: Soniox refuses that.
+fn soniox_connect_request(endpoint: &str, api_key: &str) -> Result<Request, String> {
+    let mut request = endpoint
+        .into_client_request()
+        .map_err(|e| format!("soniox URL: {e}"))?;
+    let mut value = HeaderValue::from_str(&format!("Bearer {api_key}"))
+        .map_err(|_| "soniox: invalid api key format".to_string())?;
+    value.set_sensitive(true);
+    request.headers_mut().insert(AUTHORIZATION, value);
+    Ok(request)
+}
+
 async fn connect_soniox_ws(
     endpoint: &str,
+    api_key: &str,
 ) -> Result<WebSocketStream<MaybeTlsStream<TcpStream>>, String> {
+    let request = soniox_connect_request(endpoint, api_key)?;
     #[cfg(test)]
     if let Some(authority_and_path) = endpoint.strip_prefix("ws://127.0.0.1:") {
         let authority = format!(
@@ -492,14 +518,14 @@ async fn connect_soniox_ws(
         // loopback connection is established lets some kernels retain their
         // auto-tuned window and makes dead-peer tests host-dependent.
         let _ = socket2::SockRef::from(&stream).set_send_buffer_size(4 * 1_024);
-        let (ws, _) = tokio_tungstenite::client_async(endpoint, MaybeTlsStream::Plain(stream))
+        let (ws, _) = tokio_tungstenite::client_async(request, MaybeTlsStream::Plain(stream))
             .await
             .map_err(|e| format!("soniox test websocket connect: {e}"))?;
         return Ok(ws);
     }
 
     let (ws, _) = connect_async_with_config(
-        endpoint,
+        request,
         Some(WebSocketConfig {
             max_message_size: Some(super::live_common::MAX_INBOUND_EVENT_BYTES),
             max_frame_size: Some(super::live_common::MAX_INBOUND_EVENT_BYTES),
@@ -529,7 +555,7 @@ async fn stream_once<R: tauri::Runtime>(
     vocabulary_context: Option<String>,
 ) -> Result<StreamExit, String> {
     let endpoint = managed_wss_url.as_deref().unwrap_or(SONIOX_WS_URL);
-    let connect = tokio::time::timeout(CONNECT_TIMEOUT, connect_soniox_ws(endpoint));
+    let connect = tokio::time::timeout(CONNECT_TIMEOUT, connect_soniox_ws(endpoint, &api_key));
     tokio::pin!(connect);
     let ws = tokio::select! {
         connected = &mut connect => {
@@ -547,7 +573,7 @@ async fn stream_once<R: tauri::Runtime>(
     let pending_audio = new_pending_audio();
 
     // First frame: the JSON config. Raw PCM needs sample_rate + num_channels.
-    let mut config = soniox_meeting_config(&api_key, endpointing.as_ref());
+    let mut config = soniox_meeting_config(endpointing.as_ref());
     // A configured language biases recognition; "auto"/none lets Soniox
     // auto-detect and code-switch across languages (multilingual-first).
     if let Some(lang) = language
@@ -4013,24 +4039,67 @@ mod tests {
 
     #[test]
     fn meeting_config_preserves_context_for_diarization() {
-        let config = soniox_meeting_config("secret", None);
+        let config = soniox_meeting_config(None);
         assert_eq!(config["enable_endpoint_detection"], false);
         assert!(config.get("endpoint_latency_adjustment_level").is_none());
         assert!(config.get("endpoint_sensitivity").is_none());
         assert!(config.get("max_endpoint_delay_ms").is_none());
     }
 
+    /// LUM-0337. Soniox's guide "Migrate WebSocket authentication", read on
+    /// 2026-10-14: the key goes with the connection; a start request may leave it
+    /// out or repeat it, and a different key there is refused.
+    #[test]
+    fn the_start_request_carries_no_key() {
+        let endpointing = crate::cloud::types::SonioxEndpointing {
+            enabled: true,
+            latency_adjustment_level: 2,
+            sensitivity: 0.3,
+            max_delay_ms: 1_500,
+        };
+        for config in [
+            soniox_meeting_config(None),
+            soniox_meeting_config(Some(&endpointing)),
+        ] {
+            assert!(config.get("api_key").is_none(), "{config}");
+        }
+    }
+
+    /// LUM-0337. The key is in the `Authorization` header of the opening
+    /// request, for both forms of temporary key and for a user's own, and the
+    /// protocols list stays empty: Soniox refuses a connection that sends both.
+    #[test]
+    fn the_key_goes_in_the_authorization_header_of_the_opening_request() {
+        for key in ["snx_temp_0123abcd", "temp:0123abcd", "0123456789abcdef"] {
+            let request = soniox_connect_request(SONIOX_WS_URL, key).expect("request");
+            let header = request.headers().get(AUTHORIZATION).expect("header");
+            assert_eq!(header.to_str().unwrap(), format!("Bearer {key}"));
+            assert!(header.is_sensitive());
+            assert!(request.headers().get("sec-websocket-protocol").is_none());
+            assert_eq!(request.uri(), SONIOX_WS_URL);
+        }
+    }
+
+    /// LUM-0337. A key that cannot be a header value never connects, so it is a
+    /// bad key: the stream ends at once instead of retrying.
+    #[test]
+    fn a_key_that_cannot_be_a_header_is_a_bad_key() {
+        let err = soniox_connect_request(SONIOX_WS_URL, "line\nbreak").expect_err("refused");
+        assert!(
+            !err.contains("line"),
+            "the key must not reach the error: {err}"
+        );
+        assert!(is_non_retryable_error(&err), "{err}");
+    }
+
     #[test]
     fn meeting_config_applies_the_managed_endpoint_latency_policy() {
-        let config = soniox_meeting_config(
-            "secret",
-            Some(&crate::cloud::types::SonioxEndpointing {
-                enabled: true,
-                latency_adjustment_level: 2,
-                sensitivity: 0.3,
-                max_delay_ms: 1_500,
-            }),
-        );
+        let config = soniox_meeting_config(Some(&crate::cloud::types::SonioxEndpointing {
+            enabled: true,
+            latency_adjustment_level: 2,
+            sensitivity: 0.3,
+            max_delay_ms: 1_500,
+        }));
         assert_eq!(config["enable_endpoint_detection"], true);
         assert_eq!(config["endpoint_latency_adjustment_level"], 2);
         assert_eq!(config["endpoint_sensitivity"], 0.3);
@@ -5785,15 +5854,13 @@ mod latency_probe {
             return;
         };
         let pcm = fixture_pcm();
-        let socket = connect_soniox_ws(SONIOX_WS_URL)
+        let socket = connect_soniox_ws(SONIOX_WS_URL, &api_key)
             .await
             .expect("connect soniox");
         let (mut tx, mut rx) = socket.split();
-        tx.send(Message::Text(
-            soniox_meeting_config(&api_key, None).to_string(),
-        ))
-        .await
-        .expect("send config");
+        tx.send(Message::Text(soniox_meeting_config(None).to_string()))
+            .await
+            .expect("send config");
 
         let frame = FRAME_MS * RATE as usize / 1_000;
         let started = Instant::now();

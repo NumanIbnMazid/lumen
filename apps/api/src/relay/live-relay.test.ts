@@ -20,6 +20,7 @@ import {
   sonioxPartialTiming,
   sonioxPumpPolicy,
   sonioxRelayBufferLimits,
+  sonioxUpstreamOptions,
   stableRelayErrorCode,
 } from './live-relay.js';
 
@@ -465,10 +466,29 @@ describe('Soniox relay final-run flushing', () => {
     ).toBeUndefined();
   });
 
-  it('sends endpoint tuning only when endpoint detection is enabled', () => {
-    expect(sonioxMeetingConfig('secret').enable_endpoint_detection).toBe(true);
+  it('sends the Soniox key with the connection and never in the start request (LUM-0337)', () => {
+    const options = sonioxUpstreamOptions('secret');
+    expect(options.headers).toEqual({ Authorization: 'Bearer secret' });
+    expect(options).not.toHaveProperty('protocol');
+    expect(options.handshakeTimeout).toBe(8_000);
+    for (const config of [
+      sonioxMeetingConfig(),
+      sonioxMeetingConfig({
+        enabled: true,
+        latencyAdjustmentLevel: 2,
+        sensitivity: 0.3,
+        maxDelayMs: 1500,
+      }),
+    ]) {
+      expect(config).not.toHaveProperty('api_key');
+      expect(JSON.stringify(config)).not.toContain('secret');
+    }
+  });
 
-    const enabled = sonioxMeetingConfig('secret', {
+  it('sends endpoint tuning only when endpoint detection is enabled', () => {
+    expect(sonioxMeetingConfig().enable_endpoint_detection).toBe(true);
+
+    const enabled = sonioxMeetingConfig({
       enabled: true,
       latencyAdjustmentLevel: 2,
       sensitivity: 0.3,
@@ -479,7 +499,7 @@ describe('Soniox relay final-run flushing', () => {
     expect(enabled.endpoint_sensitivity).toBe(0.3);
     expect(enabled.max_endpoint_delay_ms).toBe(1500);
 
-    const disabled = sonioxMeetingConfig('secret', {
+    const disabled = sonioxMeetingConfig({
       enabled: false,
       latencyAdjustmentLevel: 2,
       sensitivity: 0.3,

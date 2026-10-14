@@ -472,15 +472,40 @@ async function runSpeechmatics(audio, language, options) {
   return ledger;
 }
 
+// Soniox takes the key with the connection, in the Authorization header, and
+// from 15 January 2027 refuses a connection whose key is only in the start
+// request (its guide "Migrate WebSocket authentication", read 2026-10-14,
+// LUM-0337).
+function sonioxSocketOptions(token) {
+  return { handshakeTimeout: 10_000, headers: { Authorization: `Bearer ${token}` } };
+}
+
+function sonioxStartRequest(language) {
+  return {
+    model: 'stt-rt-v5',
+    audio_format: 'pcm_s16le',
+    sample_rate: 16_000,
+    num_channels: 1,
+    language_hints: [language],
+    enable_speaker_diarization: true,
+    enable_language_identification: true,
+    enable_endpoint_detection: true,
+    endpoint_latency_adjustment_level: 2,
+    endpoint_sensitivity: 0.3,
+    max_endpoint_delay_ms: 1500,
+  };
+}
+
 async function runSoniox(audio, language, options) {
   const ledger = makeLedger('soniox');
   ledger.model = 'stt-rt-v5';
   ledger.nativeScoreKind = 'soniox_final_token_confidence';
   ledger.durationMs = audio.length / PCM_BYTES_PER_MS;
   const token = await sonioxToken(`lumen-live-probe-${Date.now()}`);
-  const ws = new WebSocket('wss://stt-rt.soniox.com/transcribe-websocket', {
-    handshakeTimeout: 10_000,
-  });
+  const ws = new WebSocket(
+    'wss://stt-rt.soniox.com/transcribe-websocket',
+    sonioxSocketOptions(token)
+  );
   let audioStartedAt = performance.now();
   let completed = false;
   const finalTokens = [];
@@ -502,22 +527,7 @@ async function runSoniox(audio, language, options) {
     }, ledger.durationMs + 30_000);
     ws.on('error', rejectDone);
     ws.on('open', async () => {
-      ws.send(
-        JSON.stringify({
-          api_key: token,
-          model: 'stt-rt-v5',
-          audio_format: 'pcm_s16le',
-          sample_rate: 16_000,
-          num_channels: 1,
-          language_hints: [language],
-          enable_speaker_diarization: true,
-          enable_language_identification: true,
-          enable_endpoint_detection: true,
-          endpoint_latency_adjustment_level: 2,
-          endpoint_sensitivity: 0.3,
-          max_endpoint_delay_ms: 1500,
-        })
-      );
+      ws.send(JSON.stringify(sonioxStartRequest(language)));
       audioStartedAt = performance.now();
       await paceAudio(audio, options.chunkMs, async (chunk) => ws.send(chunk), audioStartedAt);
       if (options.sonioxStopMode !== 'eos') {
@@ -823,5 +833,7 @@ export {
   meanNativeScore,
   readExactReference,
   readPcm16Wav,
+  sonioxSocketOptions,
+  sonioxStartRequest,
   wordErrorRate,
 };

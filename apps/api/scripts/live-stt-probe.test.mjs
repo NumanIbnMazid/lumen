@@ -9,6 +9,8 @@ import {
   partialRevisionMetrics,
   readExactReference,
   readPcm16Wav,
+  sonioxSocketOptions,
+  sonioxStartRequest,
   wordErrorRate,
 } from './live-stt-probe.mjs';
 
@@ -116,5 +118,15 @@ describe('live STT probe', () => {
     expect(meanNativeScore([undefined, Number.NaN, 2], (value) => value <= 1)).toBeNull();
     expect(meanNativeScore([0, 0.8, undefined], (value) => value >= 0 && value <= 1)).toBe(0.4);
     expect(meanNativeScore([-0.2, -0.6, 0.1], (value) => value <= 0)).toBeCloseTo(-0.4);
+  });
+
+  it('sends the Soniox key with the connection and never in the start request (LUM-0337)', () => {
+    const options = sonioxSocketOptions('temp-key');
+    expect(options.headers).toEqual({ Authorization: 'Bearer temp-key' });
+    expect(options).not.toHaveProperty('protocol');
+    const start = sonioxStartRequest('en');
+    expect(start).not.toHaveProperty('api_key');
+    expect(JSON.stringify(start)).not.toContain('temp-key');
+    expect(start.language_hints).toEqual(['en']);
   });
 });
