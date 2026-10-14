@@ -3,7 +3,7 @@
 **Status:** In Progress
 **Issue:** #532
 **Created:** 2026-10-11
-**Updated:** 2026-10-13
+**Updated:** 2026-10-14
 **Owner:** Numan Ibn Mazid
 **Track:** desktop-quality
 **Priority:** P1
@@ -650,3 +650,92 @@ wrote (those that record a behaviour given up on purpose stay as they are); its 
 the benches on it, with a leg in which the reader renames a speaker, which no bench has; the
 run through the app; the 24 short runs that need vendor captures; the gates; the pull
 request.
+
+2026-10-14: The measured form. What the long runs decided, and what the branch is now.
+
+**In short.** The live view keeps the form the fourth review left (commit eaedb26d), with two
+small fixes from the fifth and sixth reviews. The two rules the fifth and sixth reviews added
+on top of it are out: each, measured on its own, put far more speech under a wrong speaker on
+some long meetings. On the 21 long reference runs the form now gives exactly what the fourth
+review's form gave, at each window the app can run and at the bench's stress window, and far
+less wrong speech than today.
+
+**First, a correction.** Earlier notes measured the live view at a window of 60 lines and
+called it what a slow development build ends up with. That was wrong: the app never shrinks the
+live window below 120 lines (`MIN_WINDOW_UNITS` in `live_rows/runtime.rs`, the same on `main`),
+and on this branch every pass of a meeting that has outgrown one is 120 lines at any window of
+120 or more. So 120 is the slowest case the app runs, 700 is an optimised build on a quiet
+machine, and 60 is a stress setting of the bench, below anything the app does.
+
+**The rule, written down before the numbers.** The base is the fourth review's form
+(commit eaedb26d). A form is taken only if, on the 21 long runs at 700 and at 120 each, its mean
+wrong speech is not above the base's by more than 0.3 points and no run is above the base's by more
+than 1 point. At 60 the same is reported; a form that fails at 60 is taken only if no form passes at
+all three windows (the base itself always does). Among the forms taken, the one that keeps more of
+the reviewers' tests as they wrote them, then the one with fewer changes since the base.
+
+**The form the lab chose at 700 failed at 60.** A lab at the full window chose the code of
+commit ba348de0 with three changes (commit 7d5e7ef2). At 60 it was worse than the base on four
+runs, one by 26.5 points (12.0% of the speech under a wrong speaker against 38.5%). It differs
+from the base in four things, and each was switched off alone and in groups on the four runs it
+lost (live wrong speech, %):
+
+| Run | Base | That form | Only the voice rule | Only the voice mask | Only the other two |
+| --- | --- | --- | --- | --- | --- |
+| ES2002 abcd, cut 100 s, 2 | 12.0 | 38.5 | 52.4 | 38.3 | 12.0 |
+| ES2004 abcd, cut 100 s, 1 | 19.5 | 26.1 | | | 19.5 |
+| TS3004 abcd, no cut | 17.2 | 25.3 | | | 17.2 |
+| TS3004 abcd, cut 100 s, 2 | 22.4 | 33.3 | | | 22.4 |
+
+- The voice rule (the sixth review's answer to its finding 1): an earlier line said nothing when
+  the window's lines in its group fitted the voice remembered for a speaker heard apart from its
+  own better than its own. By itself it put 40 points more of the speech under a wrong speaker
+  on the worst run.
+- The voice mask: a group's remembered voice left out the audio of earlier lines that said
+  nothing. By itself, 26 points more on the same run.
+- The other two (an earlier line placed in no group counts with the lines outside the pass,
+  the sixth review's last test; a home needs two units, not two lines, the fifth review's)
+  changed nothing at all on any run.
+
+**The form now** is the base with those two harmless fixes, and without the voice rule and the
+voice mask. Live wrong speech (%), mean over the 21 long runs, and right speech in brackets:
+
+| Window | The fourth review's form (base) | This form | The lab's choice | Today |
+| --- | --- | --- | --- | --- |
+| 700 lines (an optimised build) | 16.4% (68.6%) | 16.4% (68.6%) | 16.1% (68.8%) | 26.2% (59.6%) |
+| 120 lines (the slowest the app runs) | 16.2% (69.3%) | 16.2% (69.3%) | being measured | being measured |
+| 60 lines (the bench's stress setting) | 15.7% (69.6%) | 15.7% (69.6%) | 18.4% (66.9%) | 39.1% (49.0%) |
+
+At 700 this form is better than today on every one of the 21 runs. At 60 it is worse than today
+on one run (TS3004 c, no cut: 21.2% against 18.4%), as the base was.
+
+It equals the base on every one of the 21 runs at every window, run for run, flips included. On
+the app's own lines of a two-hour meeting (the one run whose line times come from the app), the
+base shows about 87% of the speech under the right speaker and 5.5% under a wrong one at 700, 120
+and 60 lines alike, where today shows 5.8%, 72.8% and 68.4% under a wrong one; this form's own
+runs on those lines are being measured.
+
+**What it costs, by name.** Five reviewers' tests became records of what the form does, each
+with the measurement that decided it; four tests of the removed rule's limits went with it:
+
+- A look-alike who said too little before the window to have earlier lines of their own comes
+  up under a quiet speaker's name until a later pass or Stop
+  (`a_look_alike_with_no_home_shows_under_the_quiet_one_until_a_later_pass`), also when the
+  reader named the quiet speaker
+  (`a_look_alike_shows_under_a_quiet_speaker_the_reader_named_until_a_later_pass`, the sixth
+  review's first test).
+- A talker's remembered voice takes in some of a quiet look-alike's audio, 0.97 alike their own
+  instead of 1.00 (`a_talkers_remembered_voice_takes_in_a_quiet_look_alikes_earlier_lines`,
+  the fifth review's test; `a_talkers_remembered_voice_takes_in_a_quiet_speaker_the_reader_named`,
+  the sixth review's fifth), and a group's voice takes every unit placed in it, also from a line
+  placed nowhere (`a_groups_voice_takes_every_unit_placed_in_it_from_a_line_placed_nowhere_too`).
+
+The bench cannot name a speaker, so it cannot measure a rule for named speakers alone; that,
+and a narrower form of either rule, is LUM-0340 (#548).
+
+**Checks on this form.** 781 speaker engine tests pass, twice; the 51 undo checks of this form
+each fail a test; CI's clippy has no warning in the changed files; rustfmt and the privacy scan
+are clean. The short runs are being measured.
+
+Still to do: the seventh review, the run through the app on the development build, the gate,
+the pull request.
