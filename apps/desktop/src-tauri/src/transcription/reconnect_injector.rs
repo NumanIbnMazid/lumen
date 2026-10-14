@@ -289,7 +289,7 @@ async fn socket_drop_mid_stream_reminfs_once_and_captions_resume() {
     .expect("injector timed out — reconnect/re-grant path wedged");
 
     let captions_resumed = watcher.await.unwrap();
-    let _ = vendor.await;
+    let vendor_outcome = vendor.await;
 
     // `_env` restores these on drop; the manual loop that used to be here
     // removed them unconditionally, which is wrong if the process had real
@@ -297,6 +297,9 @@ async fn socket_drop_mid_stream_reminfs_once_and_captions_resume() {
     crate::sync::supabase_auth::test_reset_session_and_disk();
     std::fs::remove_dir_all(&data_dir).ok();
 
+    // The mock vendor checks the opening request and the start request
+    // itself; its own failure says why better than a stalled caption does.
+    vendor_outcome.expect("the mock Soniox vendor failed");
     assert!(result.is_ok(), "stream ended with error: {result:?}");
     assert!(
         captions_resumed,

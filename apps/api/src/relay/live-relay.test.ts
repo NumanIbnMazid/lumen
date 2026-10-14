@@ -469,7 +469,6 @@ describe('Soniox relay final-run flushing', () => {
   it('sends the Soniox key with the connection and never in the start request (LUM-0337)', () => {
     const options = sonioxUpstreamOptions('secret');
     expect(options.headers).toEqual({ Authorization: 'Bearer secret' });
-    expect(options).not.toHaveProperty('protocol');
     expect(options.handshakeTimeout).toBe(8_000);
     for (const config of [
       sonioxMeetingConfig(),

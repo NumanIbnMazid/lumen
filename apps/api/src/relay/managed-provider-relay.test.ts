@@ -1,5 +1,6 @@
 import { generateKeyPairSync } from 'node:crypto';
 import { createServer } from 'node:http';
+import { createRequire } from 'node:module';
 import type { AddressInfo } from 'node:net';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { WebSocket, WebSocketServer } from 'ws';
@@ -139,5 +140,59 @@ describe('managed Muse relay', () => {
       replay.on('error', () => {});
     });
     expect(rejection).toBe(401);
+  });
+});
+
+describe('Soniox relay opening request (LUM-0337 review)', () => {
+  it('sends the key in the Authorization header and no protocols list', async () => {
+    // ws reads `https.request` each time it opens a wss:// socket, so this sees
+    // exactly what the relay sends Soniox. Throwing keeps the test off the
+    // network; the relay then reports that the provider could not start.
+    const https = createRequire(import.meta.url)('node:https') as typeof import('node:https');
+    const opened: Array<{ host?: string; headers?: Record<string, unknown> }> = [];
+    const spy = vi.spyOn(https, 'request').mockImplementation((...args: unknown[]) => {
+      opened.push(args[0] as { host?: string; headers?: Record<string, unknown> });
+      throw new Error('synthetic: no network in this test');
+    });
+    const { privateKey, publicKey } = generateKeyPairSync('ed25519');
+    const api = createServer();
+    attachLiveRelay(api, {
+      sonioxApiKey: 'server-only-soniox-key',
+      signingPublicKey: publicKey,
+    });
+    await new Promise<void>((resolve) => api.listen(0, '127.0.0.1', resolve));
+    try {
+      const ticket = signRelayTicket(
+        {
+          sub: 'synthetic-user',
+          sessionId: 'synthetic-recording',
+          vendor: 'soniox',
+          jti: 'synthetic-soniox-once',
+          exp: Date.now() + 20_000,
+        },
+        privateKey
+      );
+      const desktop = new WebSocket(
+        `ws://127.0.0.1:${(api.address() as AddressInfo).port}/live-relay?ticket=${ticket}`
+      );
+      const frames: Array<Record<string, unknown>> = [];
+      await new Promise<void>((resolve, reject) => {
+        desktop.on('error', reject);
+        desktop.on('message', (raw) => {
+          frames.push(JSON.parse(raw.toString()));
+        });
+        desktop.on('close', () => resolve());
+      });
+      expect(opened).toHaveLength(1);
+      expect(opened[0]?.host).toBe('stt-rt.soniox.com');
+      expect(opened[0]?.headers?.Authorization).toBe('Bearer server-only-soniox-key');
+      expect(opened[0]?.headers?.['Sec-WebSocket-Protocol']).toBeUndefined();
+      expect(frames).toEqual([
+        expect.objectContaining({ t: 'error', code: 'relay:upstream_start_failed' }),
+      ]);
+    } finally {
+      spy.mockRestore();
+      await new Promise<void>((resolve) => api.close(() => resolve()));
+    }
   });
 });

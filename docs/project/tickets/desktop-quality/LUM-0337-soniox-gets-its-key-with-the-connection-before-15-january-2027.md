@@ -141,10 +141,10 @@ Out of scope:
     reads the key from the header on both connections, the first key and then the newly minted
     one, and fails if a start request carries a key. Relay and probe tests pin their options and
     start requests. 58 desktop tests in the Soniox and reconnect groups pass, and 47 API tests;
-    the API typecheck, biome and rustfmt are clean. Clippy, run as CI runs it over the whole workspace, warns about none of
-    the changed files; the 26 warnings it prints are all in files this change does not touch.
-    After the undo checks the test build was made again from the real source: 329 tests of
-    the live transcription code pass.
+    the API typecheck, biome and rustfmt are clean. Clippy, run as CI runs it over the whole
+    workspace, warns about none of the changed files; the 26 warnings it prints are all in
+    files this change does not touch. After the undo checks the test build was made again from
+    the real source: 329 tests of the live transcription code pass.
   - Undo checks: each of five ways of undoing the change fails at least one test (the key back
     in the start request, the header gone, the header not marked sensitive, the loopback path
     without the header, the key also in the protocols list).
@@ -156,3 +156,31 @@ Out of scope:
     the script ends a stream, not the key.
   - Still to do: the independent review, driven runs through the app with a managed key and with
     an own key, and the local gate.
+- 2026-10-14, the first independent review (a fresh reader, read only): request changes, nothing
+  blocking. Each finding and what was done:
+  1. A key with a character outside ASCII, for example an own key pasted with a non-breaking
+     space, passed the header check, and the WebSocket library's own refusal of it read as a
+     passing fault, retried for about five minutes. Fixed: such a key is refused as a bad key
+     before anything is sent. The reviewer's test is in as written.
+  2. No test went through the connection call every real meeting makes; the loopback path the
+     tests use is a different branch. The reviewer's test, which reads the opening request that
+     call sends, is in as written.
+  3. The relay test checked the helper, not the connection the relay opens, and its protocols
+     check could not fail. The reviewer's test, which reads what the relay actually sends Soniox,
+     is in as written, and the two checks that could not fail are gone. Undoing the relay change
+     either way (the old options, or the key also in the protocols list) fails it.
+  4. A small one: the reconnect test now reports the local vendor's own failure instead of a
+     stalled caption.
+  Notes taken from the review: the module comment named the audio format wrongly (fixed);
+  "marked sensitive" now says what it does, which is hiding the key from debug printing (the
+  app logs at Info, so the library's trace of the opening request is never written); Soniox's
+  "Proxy stream" guide has a proxy send its own key in the `Authorization` header, which is what
+  the relay now does; and, for LUM-0338, a malformed own key sent in the header gets Soniox's
+  `400 invalid_request` rather than a 401.
+  Two more undo checks, for the parts the review covered, each fail a new test: the real
+  connection call handed the address without the header, and a key with bytes above ASCII let
+  through.
+  The app's own connection code against Soniox, with a real key (the ignored latency check in
+  `soniox.rs`, 30 seconds of a public fixture): Soniox takes the header as the app writes it,
+  first partial after 1.4 s, first final after 6.4 s. 331 tests of the live transcription code
+  and 49 API tests pass; rustfmt, biome and the API typecheck are clean.

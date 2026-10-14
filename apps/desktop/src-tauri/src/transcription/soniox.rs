@@ -10,7 +10,7 @@
 //! Protocol (verified against soniox.com/docs, 2026): connect to
 //! `wss://stt-rt.soniox.com/transcribe-websocket` with the key in the
 //! `Authorization: Bearer` header of the opening request, send one JSON config
-//! frame (model + audio_format `s16le` + sample_rate/num_channels +
+//! frame (model + audio_format `pcm_s16le` + sample_rate/num_channels +
 //! language_hints + diarization/language-id/endpoint flags), then stream raw
 //! 16 kHz mono PCM binary frames. The server replies with `{ tokens: [...] }`
 //! messages; tokens carry `is_final`, `speaker`, `language`, `start_ms`,
@@ -489,12 +489,21 @@ fn finalize_control_text() -> String {
 /// way Soniox takes every key the app holds, a managed temporary key (of either
 /// of its two forms) as well as a user's own (LUM-0337). Never both the header
 /// and the protocols list: Soniox refuses that.
+///
+/// A key tungstenite cannot write as a header, a control character or any
+/// character outside ASCII (a pasted non-breaking space), is refused here as a
+/// bad key. `HeaderValue::from_str` takes bytes above 127, and tungstenite's
+/// own refusal of them reads as a passing fault, retried for minutes.
 fn soniox_connect_request(endpoint: &str, api_key: &str) -> Result<Request, String> {
     let mut request = endpoint
         .into_client_request()
         .map_err(|e| format!("soniox URL: {e}"))?;
     let mut value = HeaderValue::from_str(&format!("Bearer {api_key}"))
-        .map_err(|_| "soniox: invalid api key format".to_string())?;
+        .ok()
+        .filter(|value| value.to_str().is_ok())
+        .ok_or_else(|| "soniox: invalid api key format".to_string())?;
+    // Hidden from debug printing of the request. Trace logging of the opening
+    // request is off in every build (the logger runs at Info).
     value.set_sensitive(true);
     request.headers_mut().insert(AUTHORIZATION, value);
     Ok(request)
@@ -4090,6 +4099,70 @@ mod tests {
             "the key must not reach the error: {err}"
         );
         assert!(is_non_retryable_error(&err), "{err}");
+    }
+
+    /// LUM-0337 review. `HeaderValue::from_str` takes bytes of 128 and up, but
+    /// tungstenite writes each header through `to_str`, which refuses them, and
+    /// its "UTF-8 encoding error" reads as a passing fault. A key pasted with a
+    /// non-breaking or zero-width space must end the stream as a bad key.
+    #[tokio::test]
+    async fn a_key_with_a_character_outside_ascii_is_a_bad_key() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let vendor = tokio::spawn(async move {
+            let _connection = listener.accept().await;
+            std::future::pending::<()>().await;
+        });
+        for key in ["zq7own\u{a0}", "snx_temp_zq7\u{200b}", "temp:zq7\u{e9}"] {
+            let outcome = connect_soniox_ws(&format!("ws://127.0.0.1:{port}"), key).await;
+            let Err(err) = outcome else {
+                panic!("a key tungstenite cannot write was accepted");
+            };
+            assert!(
+                !err.contains("zq7"),
+                "the key must not reach the error: {err}"
+            );
+            assert!(is_non_retryable_error(&err), "{err}");
+        }
+        vendor.abort();
+    }
+
+    /// LUM-0337 review. `ws://localhost:` skips the loopback branch kept for
+    /// tests, so this goes through `connect_async_with_config`, the call every
+    /// real meeting makes. Hand that call `endpoint` instead of `request` and
+    /// every other test still passes; this one fails.
+    #[tokio::test]
+    async fn the_real_connection_call_sends_the_key_in_the_authorization_header() {
+        use tokio::io::AsyncReadExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let url = format!("ws://localhost:{port}/transcribe-websocket");
+        // A made-up key, kept apart from "bearer" in the source so that a secret scanner does
+        // not read the expected header below as a real token.
+        let key = "snx_temp_0123abcd";
+        let client = connect_soniox_ws(&url, key);
+        tokio::pin!(client);
+        let opening_request = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut head = Vec::new();
+            let mut chunk = [0_u8; 1_024];
+            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                let read = stream.read(&mut chunk).await.unwrap();
+                assert!(read > 0, "the client closed early");
+                head.extend_from_slice(&chunk[..read]);
+            }
+            String::from_utf8(head).unwrap().to_ascii_lowercase()
+        };
+        let head = tokio::select! {
+            head = opening_request => head,
+            outcome = &mut client => panic!("the client finished first: {:?}", outcome.err()),
+        };
+        assert!(
+            head.contains(&format!("\r\nauthorization: bearer {key}\r\n")),
+            "{head}"
+        );
+        assert!(!head.contains("sec-websocket-protocol"), "{head}");
     }
 
     #[test]
