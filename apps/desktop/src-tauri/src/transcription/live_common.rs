@@ -1758,7 +1758,9 @@ pub const CAPACITY_MIN_BACKOFF_MS: u64 = 10_000;
 /// What kind of "no" the vendor said.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LiveErrorClass {
-    /// The credential is wrong. Retrying cannot fix it.
+    /// The vendor refused the key or the account: a wrong, expired or missing
+    /// key, a key without the permission, terms not accepted, or a balance
+    /// spent. Retrying cannot fix it.
     Auth,
     /// The account is at its concurrent-session limit. Retrying might fix it,
     /// but only slowly, and hammering makes it worse.
@@ -1771,14 +1773,111 @@ pub enum LiveErrorClass {
     Transient,
 }
 
+/// The text a live client makes of a vendor's error frame:
+/// `<vendor> error <kind>: <the vendor's own text>`, where `<kind>` is the
+/// vendor's own name for the error (Soniox `error_type`, or its `error_code`
+/// when the frame has no type; ElevenLabs `message_type`; Speechmatics `type`).
+/// [`classify_live_error`] reads the kind back from this shape (LUM-0338).
+pub fn vendor_error_text(vendor: &str, kind: &str, text: &str) -> String {
+    format!("{vendor} error {kind}: {text}")
+}
+
+/// The vendor and its own name for the error, from text made by
+/// [`vendor_error_text`]. `None` for anything else.
+fn vendor_error_kind(lower: &str) -> Option<(&str, &str)> {
+    let (vendor, rest) = lower.split_once(" error ")?;
+    if !matches!(vendor, "soniox" | "elevenlabs" | "speechmatics") {
+        return None;
+    }
+    let (kind, _) = rest.split_once(':')?;
+    let named = !kind.is_empty()
+        && kind
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+    named.then_some((vendor, kind))
+}
+
+/// What each vendor's own name for an error means here, from the vendors'
+/// references as read on 2026-10-14 (LUM-0338): Soniox's errors reference and
+/// WebSocket reference, ElevenLabs' realtime speech to text reference,
+/// Speechmatics' realtime API reference. A name not listed is decided by the
+/// words of the text.
+fn class_of_vendor_kind(vendor: &str, kind: &str) -> Option<LiveErrorClass> {
+    use LiveErrorClass::{Auth, Capacity, SessionEnded, Transient};
+    let class = match (vendor, kind) {
+        // A key or an account refused: 401, 403 and the three 402 types.
+        (
+            "soniox",
+            "unauthenticated"
+            | "permission_denied"
+            | "organization_balance_exhausted"
+            | "organization_monthly_budget_exhausted"
+            | "project_monthly_budget_exhausted",
+        ) => Auth,
+        // 429. Soniox: "You may retry after a delay".
+        ("soniox", "limit_exceeded" | "max_concurrent_connections_reached") => Capacity,
+        ("soniox", "temp_api_key_session_expired") => SessionEnded,
+        // A 503 is retried at the ordinary pace: Soniox routes the retry "to a
+        // healthy backend", and a ten second wait would drop audio the ring
+        // cannot hold.
+        (
+            "soniox",
+            "invalid_request"
+            | "model_not_available"
+            | "request_timeout"
+            | "max_duration_reached"
+            | "internal_error"
+            | "service_unavailable",
+        ) => Transient,
+        // soniox.rs names a frame by its status when the frame has no type.
+        ("soniox", "401" | "402" | "403") => Auth,
+        ("soniox", "429") => Capacity,
+        ("elevenlabs", "auth_error" | "unaccepted_terms") => Auth,
+        ("elevenlabs", "quota_exceeded" | "rate_limited" | "resource_exhausted") => Capacity,
+        ("elevenlabs", "session_time_limit_exceeded") => SessionEnded,
+        (
+            "elevenlabs",
+            "error"
+            | "commit_throttled"
+            | "queue_overflow"
+            | "input_error"
+            | "chunk_size_exceeded"
+            | "insufficient_audio_activity"
+            | "transcriber_error",
+        ) => Transient,
+        ("speechmatics", "not_authorised" | "not_allowed") => Auth,
+        // `quota_exceeded` is Speechmatics' "Maximum number of concurrent
+        // connections allowed for the contract has been reached" (LUM-0257).
+        ("speechmatics", "quota_exceeded" | "timelimit_exceeded") => Capacity,
+        (
+            "speechmatics",
+            "invalid_message"
+            | "invalid_model"
+            | "invalid_language"
+            | "invalid_config"
+            | "invalid_audio_type"
+            | "invalid_output_format"
+            | "job_error"
+            | "protocol_error"
+            | "idle_timeout"
+            | "session_timeout"
+            | "unknown_error",
+        ) => Transient,
+        _ => return None,
+    };
+    Some(class)
+}
+
 /// Classify a vendor error string.
 ///
 /// Checked in this order deliberately. An ended session is read first, by the
 /// vendors' own names for it and nothing looser, because Soniox sends it as a
 /// 403 and its sentence says "limit exceeded": read later it is a bad key or a
-/// full account. Then auth before capacity: a message can carry both a status
-/// code and a capacity phrase, and being wrong about auth is worse: it would
-/// retry a bad key forty times.
+/// full account. Then the vendor's own name for the error, when the text came
+/// from a vendor's error frame ([`vendor_error_text`]): it decides alone,
+/// whatever the vendor's text says. Only text without such a name is read by
+/// its words, auth before capacity: a message can carry both, and being wrong
+/// about auth is worse: it would retry a bad key forty times.
 pub fn classify_live_error(err: &str) -> LiveErrorClass {
     let lower = err.to_ascii_lowercase();
 
@@ -1796,11 +1895,40 @@ pub fn classify_live_error(err: &str) -> LiveErrorClass {
         return LiveErrorClass::SessionEnded;
     }
 
+    let vendor_kind = vendor_error_kind(&lower);
+    // Soniox refuses a key sent with the connection in a shape it cannot take as
+    // `invalid_request` (400), a type that otherwise means a passing fault. These
+    // are its sentences for that (WebSocket reference, read 2026-10-14). The same
+    // key fails the same way every time, so they are a bad key.
+    const SONIOX_KEY_SHAPE_REFUSALS: [&str; 4] = [
+        "send the api key either in the authorization header or in the websocket protocols list, not both",
+        "authorization header must be \"bearer <api_key>\"",
+        "soniox-api-key must be sent in the websocket protocols list together with exactly one other entry",
+        "the api_key in the start request does not match the api key sent with the connection",
+    ];
+    if vendor_kind == Some(("soniox", "invalid_request"))
+        && SONIOX_KEY_SHAPE_REFUSALS
+            .iter()
+            .any(|refusal| lower.contains(refusal))
+    {
+        return LiveErrorClass::Auth;
+    }
+    if let Some(class) = vendor_kind.and_then(|(vendor, kind)| class_of_vendor_kind(vendor, kind)) {
+        return class;
+    }
+
+    // A status number counts only where the app puts one: tungstenite's text
+    // for an opening request the vendor refused ("HTTP error: 401
+    // Unauthorized"). Anywhere else a number can sit inside an identifier:
+    // Soniox ends some messages with a request ID, and about one in a hundred
+    // of those holds "401" or "403".
+    let status = |code: &str| lower.contains(&format!("http error: {code}"));
+
     // `not_authorised` is Speechmatics' own spelling, and the classifiers that
     // predate this only tested the American `not authorized` with a space —
     // so a genuinely bad Speechmatics key was retried forty times.
-    let auth = lower.contains("401")
-        || lower.contains("403")
+    let auth = status("401")
+        || status("403")
         || lower.contains("unauthorized")
         || lower.contains("unauthorised")
         || lower.contains("not authorized")
@@ -1809,20 +1937,17 @@ pub fn classify_live_error(err: &str) -> LiveErrorClass {
         || lower.contains("not_authorised")
         || lower.contains("forbidden")
         || lower.contains("invalid api key")
-        || lower.contains("invalid speechmatics api key");
+        || lower.contains("invalid speechmatics api key")
+        || lower.contains("invalid elevenlabs api key");
     if auth {
         return LiveErrorClass::Auth;
     }
 
-    // Soniox reports HTTP 429 with `error_type: "limit_exceeded"`; Speechmatics
-    // uses error type `quota_exceeded` and websocket close code 4005. All three
-    // of those strings already reach the error text and were being ignored.
-    let capacity = lower.contains("429")
+    let capacity = status("429")
         || lower.contains("limit_exceeded")
         || lower.contains("limit exceeded")
         || lower.contains("quota_exceeded")
         || lower.contains("quota exceeded")
-        || lower.contains("4005")
         || lower.contains("too many requests")
         || lower.contains("concurrent");
     if capacity {
@@ -2110,20 +2235,232 @@ mod tests {
         }
     }
 
-    /// LUM-0257. The vendors already say why they refused, in strings that
-    /// already reach these classifiers. Nothing read them.
+    /// LUM-0338. Every refusal of a key or an account that Soniox documents for
+    /// its live API, word for word as its WebSocket reference gives it (read
+    /// 2026-10-14), in the text soniox.rs makes of the frame. None is retried.
+    #[test]
+    fn every_documented_soniox_refusal_is_a_bad_key() {
+        for (kind, text) in [
+            (
+                "unauthenticated",
+                "Incorrect API key provided. You can get an API key at https://console.soniox.com",
+            ),
+            (
+                "unauthenticated",
+                "Invalid or expired temporary API key. Create a new temporary API key and retry. See https://soniox.com/docs/guides/temporary-api-keys for details.",
+            ),
+            (
+                "unauthenticated",
+                "Missing API key. Provide API key as a header (i.e. Authorization: Bearer <SONIOX_API_KEY>). You can get an API key at https://console.soniox.com",
+            ),
+            (
+                "unauthenticated",
+                "Missing API key. Send it with the connection: the Authorization header \"Bearer <api_key>\", or soniox-api-key and the key in the WebSocket protocols list.",
+            ),
+            (
+                "unauthenticated",
+                "The temporary API key cannot be used for this action. Each temporary API key is scoped to a specific `usage_type`; create a new key with the correct usage type.",
+            ),
+            (
+                "permission_denied",
+                "The API key does not have permission for this product. Edit the key's permissions at https://console.soniox.com",
+            ),
+            (
+                "organization_balance_exhausted",
+                "Organization balance exhausted. Please either add funds manually or enable autopay.",
+            ),
+            (
+                "organization_monthly_budget_exhausted",
+                "Organization monthly budget exhausted. Please increase it.",
+            ),
+            (
+                "project_monthly_budget_exhausted",
+                "Project monthly budget exhausted. Please increase it.",
+            ),
+        ] {
+            let message = vendor_error_text("soniox", kind, text);
+            assert_eq!(
+                classify_live_error(&message),
+                LiveErrorClass::Auth,
+                "{message}"
+            );
+        }
+    }
+
+    /// LUM-0338. Soniox's documented refusals of a key sent with the connection
+    /// in a shape it cannot take come as `invalid_request`, word for word as its
+    /// WebSocket reference gives them. They are a bad key; any other
+    /// `invalid_request` is a passing fault.
+    #[test]
+    fn soniox_refusals_of_a_malformed_key_are_a_bad_key() {
+        for text in [
+            "Send the API key either in the Authorization header or in the WebSocket protocols list, not both.",
+            "Authorization header must be \"Bearer <api_key>\".",
+            "soniox-api-key must be sent in the WebSocket protocols list together with exactly one other entry, the API key.",
+            "The api_key in the start request does not match the API key sent with the connection. Send the same key or omit it.",
+        ] {
+            let message = vendor_error_text("soniox", "invalid_request", text);
+            assert_eq!(
+                classify_live_error(&message),
+                LiveErrorClass::Auth,
+                "{message}"
+            );
+        }
+        let other = vendor_error_text("soniox", "invalid_request", "Start request is malformed.");
+        assert_eq!(classify_live_error(&other), LiveErrorClass::Transient);
+    }
+
+    /// LUM-0338. Soniox's documented limits (429), word for word: each waits the
+    /// capacity time, as LUM-0257 decided for a full account.
+    #[test]
+    fn every_documented_soniox_limit_waits_the_capacity_time() {
+        for (kind, text) in [
+            ("limit_exceeded", "Concurrent requests limit for real-time transcription has been exceeded for your organization."),
+            ("limit_exceeded", "Concurrent requests limit for real-time transcription has been exceeded for your project."),
+            ("limit_exceeded", "Requests per minute limit for real-time transcription has been exceeded for your organization."),
+            ("limit_exceeded", "Requests per minute limit for real-time transcription has been exceeded for your project."),
+            ("max_concurrent_connections_reached", "Concurrent WebSocket connections limit for real-time transcription has been exceeded for your organization. Close connections you are not using, or start streams on the ones you hold: the limit is a multiple of your concurrent streams limit."),
+            ("max_concurrent_connections_reached", "Concurrent WebSocket connections limit for real-time transcription has been exceeded for your project. Close connections you are not using, or start streams on the ones you hold: the limit is a multiple of your concurrent streams limit."),
+        ] {
+            let message = vendor_error_text("soniox", kind, text);
+            assert_eq!(
+                classify_live_error(&message),
+                LiveErrorClass::Capacity,
+                "{message}"
+            );
+        }
+    }
+
+    /// LUM-0338. Soniox's documented passing faults, word for word, are retried
+    /// at the ordinary pace, even though their words say "limit" or "too"
+    /// or end in a request ID that holds a status number.
+    #[test]
+    fn soniox_faults_are_decided_by_their_type_not_their_words() {
+        for (kind, text) in [
+            ("request_timeout", "Input too slow"),
+            ("request_timeout", "Timed out while waiting for the first audio chunk"),
+            ("invalid_request", "Received too much audio data in total."),
+            ("max_duration_reached", "This WebSocket connection has reached the maximum allowed duration and was closed. Please open a new WebSocket connection to continue transcribing."),
+            ("internal_error", "The server had an error processing your request. Sorry about that! You can retry your request, or contact us through our support email support@soniox.com if you keep seeing this error."),
+            // Its reference's sentence, with a request ID, and with one that holds
+            // "401", "403" and "429".
+            ("service_unavailable", "Cannot continue request (code 11). Please restart the request. Refer to: https://soniox.com/url/cannot-continue-request (request ID 30375078-4700-4369-8204-300000000000)"),
+            ("service_unavailable", "Cannot continue request (code 11). Please restart the request. Refer to: https://soniox.com/url/cannot-continue-request (request ID 34010403-4290-4000-8000-000000000429)"),
+        ] {
+            let message = vendor_error_text("soniox", kind, text);
+            assert_eq!(
+                classify_live_error(&message),
+                LiveErrorClass::Transient,
+                "{message}"
+            );
+        }
+    }
+
+    /// LUM-0338. ElevenLabs names each error by its `message_type` (realtime
+    /// speech to text reference, read 2026-10-14) and the type decides. Its
+    /// reference gives a text only for `rate_limited`, used here word for word;
+    /// every other type is given a text that reads as a different class, which
+    /// must not matter.
+    #[test]
+    fn elevenlabs_errors_are_decided_by_their_message_type() {
+        for (kind, text, class) in [
+            (
+                "rate_limited",
+                "You have reached your rate limit. Please try again later.",
+                LiveErrorClass::Capacity,
+            ),
+            ("auth_error", "too many requests", LiveErrorClass::Auth),
+            ("unaccepted_terms", "connection reset", LiveErrorClass::Auth),
+            (
+                "resource_exhausted",
+                "unauthorized",
+                LiveErrorClass::Capacity,
+            ),
+            (
+                "quota_exceeded",
+                "invalid api key",
+                LiveErrorClass::Capacity,
+            ),
+            (
+                "transcriber_error",
+                "invalid api key",
+                LiveErrorClass::Transient,
+            ),
+            (
+                "input_error",
+                "too many requests",
+                LiveErrorClass::Transient,
+            ),
+            (
+                "insufficient_audio_activity",
+                "unauthorized",
+                LiveErrorClass::Transient,
+            ),
+        ] {
+            let message = vendor_error_text("elevenlabs", kind, text);
+            assert_eq!(classify_live_error(&message), class, "{message}");
+        }
+    }
+
+    /// LUM-0338. Speechmatics names each error by its `type` (realtime API
+    /// reference, read 2026-10-14). The texts are the reference's own words for
+    /// each type.
+    #[test]
+    fn speechmatics_errors_are_decided_by_their_type() {
+        for (kind, text, class) in [
+            ("not_authorised", "User was not recognised, or the API key provided is not valid.", LiveErrorClass::Auth),
+            ("not_allowed", "User is not allowed to use this message (is not allowed to perform the action the message would invoke).", LiveErrorClass::Auth),
+            ("quota_exceeded", "Maximum number of concurrent connections allowed for the contract has been reached", LiveErrorClass::Capacity),
+            ("timelimit_exceeded", "Usage quota for the contract has been reached", LiveErrorClass::Capacity),
+            ("job_error", "Unable to do any work on this job, the server might have timed out etc.", LiveErrorClass::Transient),
+            ("idle_timeout", "Idle duration limit was reached (no audio data sent within the last hour), a closing handshake with code 1008 follows this in-band error.", LiveErrorClass::Transient),
+        ] {
+            let message = vendor_error_text("speechmatics", kind, text);
+            assert_eq!(classify_live_error(&message), class, "{message}");
+        }
+    }
+
+    /// LUM-0338. A number counts as a status only where the app puts one:
+    /// tungstenite's text for a refused opening request, and Soniox's status
+    /// when its frame has no type.
+    #[test]
+    fn a_status_number_counts_only_where_the_app_puts_it() {
+        for (message, class) in [
+            (
+                "soniox connect: HTTP error: 401 Unauthorized",
+                LiveErrorClass::Auth,
+            ),
+            (
+                "Speechmatics connect: HTTP error: 403 Forbidden",
+                LiveErrorClass::Auth,
+            ),
+            (
+                "elevenlabs connect: HTTP error: 429 Too Many Requests",
+                LiveErrorClass::Capacity,
+            ),
+            ("soniox error 401: unknown", LiveErrorClass::Auth),
+            ("soniox error 429: unknown", LiveErrorClass::Capacity),
+            (
+                "soniox recv: IO error: request 7f401a03 reset",
+                LiveErrorClass::Transient,
+            ),
+            (
+                "soniox recv: request 0429ab reset by peer",
+                LiveErrorClass::Transient,
+            ),
+        ] {
+            assert_eq!(classify_live_error(message), class, "{message}");
+        }
+    }
+
+    /// LUM-0257. Text that carries no vendor's name for the error is still read
+    /// by its words.
     #[test]
     fn a_vendor_at_capacity_is_not_a_network_blip() {
         for message in [
-            // Soniox: HTTP 429 with error_type limit_exceeded — this is the
-            // exact shape soniox.rs already builds.
-            "soniox error limit_exceeded: too many concurrent sessions",
-            "soniox error 429: rate limited",
-            // Speechmatics: error type quota_exceeded, close code 4005.
-            "Speechmatics: quota_exceeded",
-            "speechmatics socket closed with 4005",
             "429 Too Many Requests",
             "concurrent session limit reached",
+            "soniox error something_new: Concurrent requests limit for real-time transcription has been exceeded for your organization.",
         ] {
             assert_eq!(
                 classify_live_error(message),
@@ -2146,6 +2483,7 @@ mod tests {
             "403 Forbidden",
             "invalid api key",
             "unauthorised",
+            "invalid ElevenLabs api key",
         ] {
             assert_eq!(
                 classify_live_error(message),

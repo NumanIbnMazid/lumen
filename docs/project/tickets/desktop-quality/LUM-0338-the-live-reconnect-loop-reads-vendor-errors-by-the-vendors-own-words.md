@@ -1,9 +1,9 @@
 # LUM-0338: The live reconnect loop reads vendor errors by the vendors' own words
 
-**Status:** Todo
+**Status:** In Progress
 **Issue:** #541
 **Created:** 2026-10-13
-**Updated:** 2026-10-13
+**Updated:** 2026-10-14
 **Owner:** Numan Ibn Mazid
 **Track:** desktop-quality
 **Priority:** P2
@@ -88,3 +88,90 @@ Out of scope:
   (the reviewer ran each documented message through the classifier in a scratch copy). The
   vendor references were read on that day: Soniox's WebSocket reference, ElevenLabs' realtime
   reference, Speechmatics' realtime reference. Nothing has been changed yet.
+- 2026-10-14: work started on branch
+  `fix/lum-0338-reconnect-reads-vendor-errors-by-their-own-words`.
+  The vendors' references were read again today and saved:
+  - Soniox, the errors reference (`https://soniox.com/docs/api-reference/errors`): an error frame
+    of the live API carries `error_code`, `error_type` and `error_message`, and the type is the
+    thing to read. Its types there: `unauthenticated` (401), `permission_denied` (403),
+    `temp_api_key_session_expired` (403), `invalid_request` and `model_not_available` (400),
+    three kinds of spent balance or budget (402), `request_timeout` (408),
+    `max_duration_reached` (413), `limit_exceeded` and `max_concurrent_connections_reached`
+    (429), `internal_error` (500) and `service_unavailable` (503, "Retry with exponential
+    backoff"). Its refused-key sentences include "Incorrect API key provided. You can get an API
+    key at https://console.soniox.com" and, on the live API, "Invalid or expired temporary API
+    key. Create a new temporary API key and retry." A message can end with a request
+    identifier.
+  - ElevenLabs, the realtime speech to text reference: an error event carries `message_type` and
+    its text in `error`. Its types: `error`, `auth_error`, `quota_exceeded`, `commit_throttled`,
+    `unaccepted_terms`, `rate_limited`, `queue_overflow`, `resource_exhausted`,
+    `session_time_limit_exceeded`, `input_error`, `chunk_size_exceeded`,
+    `insufficient_audio_activity` and `transcriber_error`. The only text it shows is for
+    `rate_limited`: "You have reached your rate limit. Please try again later."
+  - Speechmatics, the realtime API reference (`https://docs.speechmatics.com/rt-api-ref`): an
+    `Error` message carries `type` and `reason`. Among its types: `not_authorised` ("User was
+    not recognised, or the API key provided is not valid."), `not_allowed`, `quota_exceeded`
+    ("Maximum number of concurrent connections allowed for the contract has been reached"),
+    `timelimit_exceeded` ("Usage quota for the contract has been reached"), `job_error`,
+    `protocol_error`, `idle_timeout` and `session_timeout`. Its close codes include 4001
+    `not_authorised`, 4005 `quota_exceeded`, 4006 `timelimit_exceeded`, 4013 `job_error` and
+    1011 `internal_error`.
+  So every vendor names the kind of error in a field of its own. The plan is to read that field
+  first and the words only where no field came, which is also what keeps a number inside a
+  request identifier from deciding anything.
+- 2026-10-14, the change, on the branch. A read-only map of the code came first
+  (where each client words a vendor's error, and every place that reads those words):
+  - `transcription/live_common.rs`: one shape for the text a client makes of a vendor's error
+    frame, `<vendor> error <kind>: <the vendor's text>` (`vendor_error_text`), and the
+    classifier reads the kind back from it first. A table holds every kind each vendor's
+    reference lists, with what it means here; the words of the text decide only when no known
+    kind came with it. An ended session is still read first, as LUM-0335 left it.
+  - Refused key or account (never retried): Soniox `unauthenticated`, `permission_denied` and
+    the three spent balance or budget types (402); ElevenLabs `auth_error` and
+    `unaccepted_terms`; Speechmatics `not_authorised` and `not_allowed`. Full account or busy
+    (the capacity wait, as LUM-0257 decided): Soniox `limit_exceeded` and
+    `max_concurrent_connections_reached`; ElevenLabs `quota_exceeded`, `rate_limited` and
+    `resource_exhausted`; Speechmatics `quota_exceeded` and `timelimit_exceeded`. Everything
+    else each vendor lists is a passing fault, retried at the ordinary pace. Soniox's 503
+    `service_unavailable` is one of those on purpose: Soniox says a retry is "routed to a
+    healthy backend", and a ten second wait would drop audio the ring cannot hold.
+  - A status number now counts only where the app puts one: tungstenite's text for a refused
+    opening request (`HTTP error: 401 ...`) and Soniox's status when its frame has no type.
+    "401", "403", "429" and "4005" anywhere else in the text no longer decide anything.
+  - `elevenlabs.rs` reads the text from `error`, as the vendor documents it (falling back to
+    `message`), and decides "stop for good" with the same classifier as the other vendors
+    instead of its own looser check, which ended captions on any text holding "auth" or
+    "api key".
+  - `speechmatics.rs` puts the vendor's `type` into the text, which it used to leave out, so a
+    bad Speechmatics key now ends the stream at once instead of after about forty tries.
+  - The three reconnect loops forget a capacity refusal when a later connection ends cleanly.
+  - Not changed: the relay (Lumen's own server, which sends codes, not vendor words), and close
+    codes, which no client reads; noted for later, out of scope here.
+- 2026-10-14, what the user sees: an error that ends captions now reads, for example,
+  "Transcription error: Speechmatics error not_authorised: <the vendor's reason>" or
+  "... elevenlabs error auth_error: <the vendor's text>". Soniox's already had this shape.
+- 2026-10-14, tests: every refusal and limit Soniox documents for its live API, word for word,
+  and the passing faults it documents (including a request ID that holds "401", "403" and
+  "429"); ElevenLabs' and Speechmatics' types with their reference's texts where it gives one,
+  and with texts that read as a different class where it does not, to show the type decides; a
+  status number counted only where the app puts one. In each of the three reconnect loops, a
+  test with a local vendor that refuses the first connection as a full account, closes the
+  second cleanly and times the third: it must open well inside the capacity wait (each fails on
+  today's code). A key Speechmatics refuses ends the stream at once, during the handshake and
+  after it (fails on today's code: the type was left out of the text). An ElevenLabs passing
+  fault whose text talks of a key is retried. ElevenLabs' text is read from `error`.
+- 2026-10-14, from the second review of LUM-0337: with the key now sent in the header, Soniox
+  refuses a key in a shape it cannot take as `invalid_request` (400), a type that otherwise
+  means a passing fault. Its four sentences for that ("Send the API key either in the
+  Authorization header or in the WebSocket protocols list, not both.", "Authorization header
+  must be "Bearer <api_key>".", "soniox-api-key must be sent in the WebSocket protocols list
+  together with exactly one other entry, the API key." and "The api_key in the start request
+  does not match the API key sent with the connection. Send the same key or omit it.") now read
+  as a bad key, word for word; any other `invalid_request` stays a passing fault.
+- 2026-10-14, verification so far: 339 tests of the live transcription code pass, with no new
+  warning. Undo checks: each of eleven ways of undoing the change fails at least one test (in
+  each loop, the clean close keeping the earlier capacity refusal; ElevenLabs reading only
+  `message`; ElevenLabs stopping on its own looser check; Speechmatics leaving its type out;
+  a number counted anywhere in the text; the vendor's kind not deciding; Soniox's 503 waiting
+  the capacity time; a spent balance not read as a refusal; a malformed key read as a passing
+  fault).

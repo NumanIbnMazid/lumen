@@ -326,7 +326,9 @@ async fn stream_with_reconnect<R: tauri::Runtime>(
 
     // Consecutive failures, not a per-meeting allowance (LUM-0248).
     let mut budget = ReconnectBudget::new(RECONNECT_MAX_CONSECUTIVE);
-    let mut last_error_class = LiveErrorClass::Transient;
+    // What the last connection's ending says about the account. Every ending
+    // sets it, a clean one included (LUM-0338).
+    let mut last_error_class: LiveErrorClass;
     'reconnect: loop {
         if *stop_signal.borrow() {
             break;
@@ -364,7 +366,10 @@ async fn stream_with_reconnect<R: tauri::Runtime>(
 
         match attempt_outcome {
             Ok(StreamExit::Stopped) => break,
-            Ok(StreamExit::Reconnect) => {}
+            // A connection that ended without an error says nothing about the
+            // account: the next one waits the ordinary time even after an
+            // earlier capacity refusal (LUM-0338).
+            Ok(StreamExit::Reconnect) => last_error_class = LiveErrorClass::Transient,
             Err(err) => {
                 if *stop_signal.borrow() {
                     break;
@@ -881,10 +886,13 @@ async fn stream_once<R: tauri::Runtime>(
                     };
                     match v["message"].as_str() {
                         Some("RecognitionStarted") => return Ok::<(), String>(()),
+                        // The vendor's own name for the error goes in the text,
+                        // so the reconnect loop reads the type (LUM-0338).
                         Some("Error") => {
-                            return Err(format!(
-                                "Speechmatics: {}",
-                                v["reason"].as_str().unwrap_or("unknown error")
+                            return Err(super::live_common::vendor_error_text(
+                                "Speechmatics",
+                                speechmatics_error_kind(&v),
+                                v["reason"].as_str().unwrap_or("unknown error"),
                             ))
                         }
                         _ => {}
@@ -1420,11 +1428,8 @@ async fn recv_messages_loop<R: tauri::Runtime>(
                         return Ok(StreamExit::Stopped);
                     }
                     Some("Error") => {
+                        let kind = speechmatics_error_kind(&v);
                         if let Some(buffer) = live_buffer.as_ref() {
-                            let kind = v["type"]
-                                .as_str()
-                                .or_else(|| v["error_type"].as_str())
-                                .unwrap_or("error");
                             buffer.mark_stream_incomplete(
                                 &super::live_common::stable_stream_signal(
                                     "speechmatics",
@@ -1432,9 +1437,10 @@ async fn recv_messages_loop<R: tauri::Runtime>(
                                 ),
                             );
                         }
-                        return Err(format!(
-                            "Speechmatics: {}",
-                            v["reason"].as_str().unwrap_or("unknown")
+                        return Err(super::live_common::vendor_error_text(
+                            "Speechmatics",
+                            kind,
+                            v["reason"].as_str().unwrap_or("unknown"),
                         ));
                     }
                     _ => {}
@@ -1473,6 +1479,15 @@ fn reconnect_backoff_ms(attempt: u32) -> u64 {
 /// on a much longer interval — see `backoff_for_class` (LUM-0257).
 fn is_non_retryable_error(err: &str) -> bool {
     classify_live_error(err) == LiveErrorClass::Auth
+}
+
+/// Speechmatics' own name for an error, the `type` of its `Error` message
+/// (realtime API reference, read 2026-10-14).
+fn speechmatics_error_kind(v: &Value) -> &str {
+    v["type"]
+        .as_str()
+        .or_else(|| v["error_type"].as_str())
+        .unwrap_or("error")
 }
 
 /// Build the explicitly consented `speakers` enrollment array. Each selected
@@ -3111,6 +3126,224 @@ mod tests {
                     Ok(_) => {}
                 }
             }
+        }
+    }
+
+    /// LUM-0338: refuse the first connection with Speechmatics' own
+    /// `quota_exceeded` error, accept the second and close it cleanly after
+    /// `RecognitionStarted`, then tell how long after that close the third came.
+    async fn run_capacity_then_clean_close_server(
+        listener: tokio::net::TcpListener,
+        reopened: tokio::sync::oneshot::Sender<Duration>,
+    ) {
+        let mut closed_at: Option<std::time::Instant> = None;
+        let mut reopened = Some(reopened);
+        for leg in 0..3 {
+            let (stream, _) = listener.accept().await.expect("accept mock Speechmatics");
+            if leg == 2 {
+                if let (Some(signal), Some(at)) = (reopened.take(), closed_at) {
+                    let _ = signal.send(at.elapsed());
+                }
+            }
+            let mut socket = tokio_tungstenite::accept_async(stream)
+                .await
+                .expect("upgrade mock Speechmatics");
+            let start = socket.next().await.expect("StartRecognition frame");
+            assert!(
+                matches!(start, Ok(Message::Text(ref text)) if text.contains("StartRecognition"))
+            );
+            if leg == 0 {
+                socket
+                    .send(Message::Text(
+                        json!({
+                            "message": "Error",
+                            "type": "quota_exceeded",
+                            "reason": "Maximum number of concurrent connections allowed for the contract has been reached"
+                        })
+                        .to_string(),
+                    ))
+                    .await
+                    .expect("quota_exceeded");
+                drop(socket);
+                continue;
+            }
+            socket
+                .send(Message::Text(
+                    json!({ "message": "RecognitionStarted" }).to_string(),
+                ))
+                .await
+                .expect("RecognitionStarted");
+            if leg == 1 {
+                socket.close(None).await.expect("close cleanly");
+                closed_at = Some(std::time::Instant::now());
+                while let Some(Ok(_)) = socket.next().await {}
+                continue;
+            }
+            while let Some(message) = socket.next().await {
+                match message {
+                    Ok(Message::Text(text)) if text.contains("EndOfStream") => {
+                        let _ = socket
+                            .send(Message::Text(
+                                json!({ "message": "EndOfTranscript" }).to_string(),
+                            ))
+                            .await;
+                        break;
+                    }
+                    Ok(Message::Close(_)) | Err(_) => break,
+                    Ok(_) => {}
+                }
+            }
+        }
+    }
+
+    /// LUM-0338: after a capacity refusal, a connection that ends cleanly is
+    /// followed by the ordinary wait. The loop used to remember the refusal and
+    /// wait the capacity time again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_clean_close_after_a_capacity_refusal_waits_the_ordinary_time() {
+        let vendor_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let vendor_url = format!(
+            "ws://127.0.0.1:{}",
+            vendor_listener.local_addr().unwrap().port()
+        );
+        let (reopened_tx, reopened_rx) = tokio::sync::oneshot::channel();
+        let vendor = tokio::spawn(run_capacity_then_clean_close_server(
+            vendor_listener,
+            reopened_tx,
+        ));
+
+        let ring = Arc::new(AudioRingBuffer::new());
+        let app = tauri::test::mock_app();
+        let db = Arc::new(DbHandle::open_in_memory().unwrap());
+        db.insert_meeting("synthetic-meeting").unwrap();
+        let (stop_tx, stop_rx) = std::sync::mpsc::channel();
+        let stop = tokio::spawn(async move {
+            let waited = reopened_rx.await.ok();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let _ = stop_tx.send(());
+            waited
+        });
+        let result = tokio::time::timeout(
+            Duration::from_secs(60),
+            stream_with_reconnect(
+                "synthetic-key".into(),
+                Some(vendor_url),
+                crate::cloud::types::LiveCredentialRenewal::Reusable,
+                app.handle().clone(),
+                "synthetic-meeting".into(),
+                ring,
+                16_000,
+                Some("en".into()),
+                "eu1".into(),
+                "enhanced".into(),
+                0.7,
+                "fixed".into(),
+                0.82,
+                8,
+                default_uplink(),
+                db,
+                None,
+                stop_rx,
+            ),
+        )
+        .await
+        .expect("Speechmatics reconnect timed out");
+        let waited = stop.await.unwrap();
+        vendor.abort();
+
+        assert!(result.is_ok(), "stream failed: {result:?}");
+        let waited = waited.expect("the third connection was never opened");
+        let capacity_wait =
+            Duration::from_millis(crate::transcription::live_common::CAPACITY_MIN_BACKOFF_MS);
+        assert!(
+            waited < capacity_wait / 2,
+            "the connection after a clean close was opened {waited:?} later; that is the capacity wait ({capacity_wait:?}), remembered from an earlier refusal"
+        );
+    }
+
+    /// LUM-0338: a key Speechmatics refuses ends the stream at once. Its
+    /// `not_authorised` reason, word for word from its reference, holds none of
+    /// the words the app reads as a bad key, so the type has to reach the text:
+    /// without it the app retried a refused key about forty times. Refused once
+    /// during the handshake and once after `RecognitionStarted`; neither may be
+    /// followed by a second connection.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_key_speechmatics_refuses_ends_the_stream_at_once() {
+        for after_start in [false, true] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let vendor_url = format!("ws://127.0.0.1:{}", listener.local_addr().unwrap().port());
+            let connections = Arc::new(TestAtomicUsize::new(0));
+            let counted = Arc::clone(&connections);
+            let vendor = tokio::spawn(async move {
+                loop {
+                    let (stream, _) = listener.accept().await.expect("accept mock Speechmatics");
+                    counted.fetch_add(1, TestOrdering::SeqCst);
+                    let Ok(mut socket) = tokio_tungstenite::accept_async(stream).await else {
+                        continue;
+                    };
+                    let _ = socket.next().await;
+                    if after_start {
+                        let _ = socket
+                            .send(Message::Text(
+                                json!({ "message": "RecognitionStarted" }).to_string(),
+                            ))
+                            .await;
+                    }
+                    let _ = socket
+                        .send(Message::Text(
+                            json!({
+                                "message": "Error",
+                                "type": "not_authorised",
+                                "reason": "User was not recognised, or the API key provided is not valid."
+                            })
+                            .to_string(),
+                        ))
+                        .await;
+                    drop(socket);
+                }
+            });
+
+            let ring = Arc::new(AudioRingBuffer::new());
+            let app = tauri::test::mock_app();
+            let db = Arc::new(DbHandle::open_in_memory().unwrap());
+            db.insert_meeting("synthetic-meeting").unwrap();
+            let (_stop_tx, stop_rx) = std::sync::mpsc::channel();
+            let result = tokio::time::timeout(
+                Duration::from_secs(20),
+                stream_with_reconnect(
+                    "synthetic-key".into(),
+                    Some(vendor_url),
+                    crate::cloud::types::LiveCredentialRenewal::Reusable,
+                    app.handle().clone(),
+                    "synthetic-meeting".into(),
+                    ring,
+                    16_000,
+                    Some("en".into()),
+                    "eu1".into(),
+                    "enhanced".into(),
+                    0.7,
+                    "fixed".into(),
+                    0.82,
+                    8,
+                    default_uplink(),
+                    db,
+                    None,
+                    stop_rx,
+                ),
+            )
+            .await
+            .expect("a refused key must end the stream, not keep it retrying");
+            // Time for a second connection to arrive, were one coming.
+            tokio::time::sleep(Duration::from_millis(1_500)).await;
+            vendor.abort();
+
+            let err = result.expect_err("a refused key ends the stream with an error");
+            assert!(err.contains("not_authorised"), "{after_start}: {err}");
+            assert_eq!(
+                connections.load(TestOrdering::SeqCst),
+                1,
+                "{after_start}: a refused key was tried again"
+            );
         }
     }
 
