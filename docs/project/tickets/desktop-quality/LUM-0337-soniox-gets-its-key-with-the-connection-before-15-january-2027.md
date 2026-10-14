@@ -92,8 +92,8 @@ Out of scope:
   authentication" (`https://soniox.com/docs/guides/websocket-authentication`):
   - Send the key when the connection opens: the header `Authorization: Bearer <key>` on the
     opening request, or, for a browser, the protocols list `soniox-api-key` followed by the key.
-    Not both: both, an empty protocols entry or a malformed header get a `400` error frame and
-    the connection closes.
+    Not both: both, `soniox-api-key` without a key, a malformed header or a key over the length
+    limit get a `400` error frame and the connection closes.
   - The start request may leave `api_key` out or repeat the same key. A different key is
     refused with a `400 invalid_request` error frame and the connection closes.
   - Temporary keys that start with `snx_temp_` work both ways; a key in the older `temp:` form
@@ -122,8 +122,8 @@ Out of scope:
 - 2026-10-14, the change, on the branch:
   - Desktop (`apps/desktop/src-tauri/src/transcription/soniox.rs`): `soniox_connect_request`
     builds the opening request with the key in its `Authorization: Bearer` header, marked
-    sensitive so it never prints, for the real connection and for the loopback path the tests
-    use. The start request (`soniox_meeting_config`) no longer takes or carries a key. A key
+    sensitive so debug printing hides it, for the real connection and for the loopback path the
+    tests use. The start request (`soniox_meeting_config`) no longer takes or carries a key. A key
     that cannot be a header value ends the stream as a bad key, without the key in the message.
     A managed key and a user's own key go the same way, and so does the newly minted key after a
     reconnect.
@@ -184,3 +184,17 @@ Out of scope:
   `soniox.rs`, 30 seconds of a public fixture): Soniox takes the header as the app writes it,
   first partial after 1.4 s, first final after 6.4 s. 331 tests of the live transcription code
   and 49 API tests pass; rustfmt, biome and the API typecheck are clean.
+- 2026-10-14, the second independent review (a fresh reader, read only): approve with nits. All
+  four answers to the first review were checked and each of its tests is in the code as written.
+  Done with its points:
+  1. The API read the relay's Soniox key without trimming it, and Node refuses a header value
+     with a line break, so a key stored with a trailing newline would have stopped every relayed
+     Soniox session. Trimmed now, as the other keys beside it are; the reviewer's test is in as
+     written.
+  2. No test saw the probe script's own connection. The script now exports `runSoniox`, and the
+     reviewer's test, which reads what it sends Soniox, is in as written.
+  Each of the two fails when its fix is undone. From the notes: a stale comment about where
+  Soniox gets its key is corrected; a tab is the one control character a header may hold, and
+  the comment says so; the relay test now matches header names whatever their case; the 400
+  refusals of a malformed key are copied to LUM-0338. Still to run: a managed temporary key
+  through the desktop's own code, which the driven runs cover.

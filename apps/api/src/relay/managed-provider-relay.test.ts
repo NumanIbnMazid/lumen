@@ -185,8 +185,12 @@ describe('Soniox relay opening request (LUM-0337 review)', () => {
       });
       expect(opened).toHaveLength(1);
       expect(opened[0]?.host).toBe('stt-rt.soniox.com');
-      expect(opened[0]?.headers?.Authorization).toBe('Bearer server-only-soniox-key');
-      expect(opened[0]?.headers?.['Sec-WebSocket-Protocol']).toBeUndefined();
+      // Header names match whatever their case, as HTTP reads them.
+      const headers = Object.fromEntries(
+        Object.entries(opened[0]?.headers ?? {}).map(([name, value]) => [name.toLowerCase(), value])
+      );
+      expect(headers.authorization).toBe('Bearer server-only-soniox-key');
+      expect(headers['sec-websocket-protocol']).toBeUndefined();
       expect(frames).toEqual([
         expect.objectContaining({ t: 'error', code: 'relay:upstream_start_failed' }),
       ]);

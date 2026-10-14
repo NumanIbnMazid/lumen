@@ -490,9 +490,9 @@ fn finalize_control_text() -> String {
 /// of its two forms) as well as a user's own (LUM-0337). Never both the header
 /// and the protocols list: Soniox refuses that.
 ///
-/// A key tungstenite cannot write as a header, a control character or any
-/// character outside ASCII (a pasted non-breaking space), is refused here as a
-/// bad key. `HeaderValue::from_str` takes bytes above 127, and tungstenite's
+/// A key tungstenite cannot write as a header, a control character other than
+/// tab or any character outside ASCII (a pasted non-breaking space), is refused
+/// here as a bad key. `HeaderValue::from_str` takes bytes above 127, and tungstenite's
 /// own refusal of them reads as a passing fault, retried for minutes.
 fn soniox_connect_request(endpoint: &str, api_key: &str) -> Result<Request, String> {
     let mut request = endpoint

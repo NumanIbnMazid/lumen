@@ -833,6 +833,7 @@ export {
   meanNativeScore,
   readExactReference,
   readPcm16Wav,
+  runSoniox,
   sonioxSocketOptions,
   sonioxStartRequest,
   wordErrorRate,

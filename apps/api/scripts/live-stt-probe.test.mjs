@@ -1,7 +1,8 @@
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   characterErrorRate,
   meanNativeScore,
@@ -9,6 +10,7 @@ import {
   partialRevisionMetrics,
   readExactReference,
   readPcm16Wav,
+  runSoniox,
   sonioxSocketOptions,
   sonioxStartRequest,
   wordErrorRate,
@@ -127,5 +129,33 @@ describe('live STT probe', () => {
     expect(start).not.toHaveProperty('api_key');
     expect(JSON.stringify(start)).not.toContain('temp-key');
     expect(start.language_hints).toEqual(['en']);
+  });
+
+  it('opens its Soniox socket with the key in the header and no protocols list (LUM-0337 review)', async () => {
+    // ws reads `https.request` each time it opens a wss:// socket, so this sees
+    // what runSoniox sends Soniox. Throwing keeps the test off the network.
+    const https = createRequire(import.meta.url)('node:https');
+    const opened = [];
+    const socket = vi.spyOn(https, 'request').mockImplementation((options) => {
+      opened.push(options);
+      throw new Error('synthetic: no network in this test');
+    });
+    const mint = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValue(new Response(JSON.stringify({ api_key: 'snx_temp_synthetic' })));
+    vi.stubEnv('LUMEN_SONIOX_API_KEY', 'synthetic-master-key');
+    try {
+      await expect(
+        runSoniox(Buffer.alloc(3_200), 'en', { chunkMs: 100, sonioxStopMode: 'finalize-close' })
+      ).rejects.toThrow('synthetic: no network in this test');
+      expect(opened).toHaveLength(1);
+      expect(opened[0].host).toBe('stt-rt.soniox.com');
+      expect(opened[0].headers.Authorization).toBe('Bearer snx_temp_synthetic');
+      expect(opened[0].headers['Sec-WebSocket-Protocol']).toBeUndefined();
+    } finally {
+      socket.mockRestore();
+      mint.mockRestore();
+      vi.unstubAllEnvs();
+    }
   });
 });
