@@ -43,12 +43,12 @@ use tokio_tungstenite::{
 
 use super::live_common::{
     acknowledge_pending_audio, backoff_for_class, classify_live_error, emit_nonblocking,
-    emit_ordered_lossless, emit_ordered_partial, is_auth_error, new_pending_audio,
-    note_pending_audio, parse_bounded_provider_json, pcm16le_bytes, record_cancelled_pending_audio,
+    emit_ordered_lossless, emit_ordered_partial, new_pending_audio, note_pending_audio,
+    parse_bounded_provider_json, pcm16le_bytes, record_cancelled_pending_audio,
     report_hard_limit_drops, report_terminal_audio_loss, should_shed_uplink, stream_was_productive,
-    uplink_ring_cap_seconds, uplink_ring_ceiling_seconds, wall_clock_ms, LiveErrorClass,
-    PartialEvent, ReconnectBudget, SegmentEvent, RECONNECT_MAX_CONSECUTIVE, SAFETY_WAKE_MS,
-    UPLINK_SHED_KEEP_FRACTION,
+    uplink_ring_cap_seconds, uplink_ring_ceiling_seconds, vendor_error_text, wall_clock_ms,
+    LiveErrorClass, PartialEvent, ReconnectBudget, SegmentEvent, RECONNECT_MAX_CONSECUTIVE,
+    SAFETY_WAKE_MS, UPLINK_SHED_KEEP_FRACTION,
 };
 use crate::{
     audio::AudioRingBuffer,
@@ -249,7 +249,9 @@ async fn stream_with_reconnect<R: tauri::Runtime>(
 
     // Consecutive failures, not a per-meeting allowance (LUM-0248).
     let mut budget = ReconnectBudget::new(RECONNECT_MAX_CONSECUTIVE);
-    let mut last_error_class = LiveErrorClass::Transient;
+    // What the last connection's ending says about the account. Every ending
+    // sets it, a clean one included (LUM-0338).
+    let mut last_error_class: LiveErrorClass;
     let result = 'stream: loop {
         if *stop_signal.borrow() {
             break Ok(());
@@ -279,18 +281,23 @@ async fn stream_with_reconnect<R: tauri::Runtime>(
 
         match attempt_outcome {
             Ok(StreamExit::Stopped) => break Ok(()),
-            Ok(StreamExit::Reconnect) => {}
+            // A connection that ended without an error says nothing about the
+            // account: the next one waits the ordinary time even after an
+            // earlier capacity refusal (LUM-0338).
+            Ok(StreamExit::Reconnect) => last_error_class = LiveErrorClass::Transient,
             Err(err) => {
                 if *stop_signal.borrow() {
                     break Ok(());
                 }
-                if is_auth_error(&err) {
+                // The same reading as every other vendor, ended sessions first,
+                // so a word in the vendor's text cannot end captions (LUM-0338).
+                last_error_class = classify_live_error(&err);
+                if last_error_class == LiveErrorClass::Auth {
                     break Err(err);
                 }
-                last_error_class = classify_live_error(&err);
                 match last_error_class {
                     LiveErrorClass::Capacity => {
-                        log::warn!("[elevenlabs] at concurrency limit; backing off: {err}");
+                        log::warn!("[elevenlabs] the vendor asked us to wait; backing off: {err}");
                     }
                     LiveErrorClass::SessionEnded => {
                         log::info!(
@@ -1188,6 +1195,7 @@ async fn receive_loop<R: tauri::Runtime>(
             | "input_error"
             | "chunk_size_exceeded"
             | "insufficient_audio_activity"
+            | "invalid_request"
             | "transcriber_error" => {
                 if let Some(buffer) = live_buffer.as_ref() {
                     buffer.mark_stream_incomplete(&super::live_common::stable_stream_signal(
@@ -1204,12 +1212,14 @@ async fn receive_loop<R: tauri::Runtime>(
                         segment,
                     );
                 }
-                let m = v
-                    .get("message")
-                    .and_then(|m| m.as_str())
-                    .unwrap_or(kind)
-                    .to_string();
-                return Err(format!("elevenlabs {kind}: {m}"));
+                // ElevenLabs' reference puts the text of an error in `error`
+                // (LUM-0338); `message` is kept for frames that still use it.
+                let text = v
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .or_else(|| v.get("message").and_then(Value::as_str))
+                    .unwrap_or(kind);
+                return Err(vendor_error_text("elevenlabs", kind, text));
             }
             _ => {}
         }
@@ -2367,6 +2377,293 @@ mod tests {
                 Duration::from_secs(2)
             ));
         }
+    }
+
+    /// LUM-0338: the real reconnect loop against a vendor that refuses the
+    /// first connection as rate limited (its reference's own text), accepts a
+    /// second and closes it cleanly, then serves a third. The clean close says
+    /// nothing about the account, so the third connection must open well inside
+    /// the capacity wait. The loop used to remember the refusal and wait again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_clean_close_after_a_capacity_refusal_waits_the_ordinary_time() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (reopened_tx, reopened_rx) = tokio::sync::oneshot::channel::<Duration>();
+        let vendor = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("first connection");
+            let mut ws = tokio_tungstenite::accept_async(stream)
+                .await
+                .expect("first handshake");
+            let limited = json!({
+                "message_type": "rate_limited",
+                "error": "You have reached your rate limit. Please try again later.",
+            })
+            .to_string();
+            ws.send(Message::Text(limited)).await.expect("refuse");
+            drop(ws);
+
+            let (stream, _) = listener.accept().await.expect("second connection");
+            let mut ws = tokio_tungstenite::accept_async(stream)
+                .await
+                .expect("second handshake");
+            ws.close(None).await.expect("close cleanly");
+            let closed_at = std::time::Instant::now();
+            while let Some(Ok(_)) = ws.next().await {}
+            drop(ws);
+
+            let (stream, _) = listener.accept().await.expect("third connection");
+            let _ = reopened_tx.send(closed_at.elapsed());
+            let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                return;
+            };
+            while let Some(Ok(msg)) = ws.next().await {
+                match msg {
+                    Message::Text(text) if text.contains("\"commit\"") => {
+                        let _ = ws.close(None).await;
+                        return;
+                    }
+                    Message::Close(_) => return,
+                    _ => {}
+                }
+            }
+        });
+
+        let ring = Arc::new(AudioRingBuffer::new());
+        let live_buffer = Arc::new(LiveTranscriptBuffer::new("m-capacity-then-close".into()));
+        let app = tauri::test::mock_app();
+        let (stop_tx, stop_rx) = mpsc::channel::<()>();
+        let stopper = tokio::spawn(async move {
+            let waited = reopened_rx.await.ok();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let _ = stop_tx.send(());
+            waited
+        });
+        let uplink = LiveTranscriptUplinkSettings {
+            skip_to_live_enabled: false,
+            max_ring_seconds: 2.0,
+            skip_after_seconds: 1.0,
+            skip_keep_ms: 2_000,
+        };
+        let result = tokio::time::timeout(
+            Duration::from_secs(60),
+            stream_with_reconnect(
+                ElevenLabsAuth::ApiKey("synthetic-key".into()),
+                Some(format!("ws://127.0.0.1:{port}")),
+                crate::cloud::types::LiveCredentialRenewal::Reusable,
+                app.handle().clone(),
+                "m-capacity-then-close".into(),
+                Arc::clone(&ring),
+                16_000,
+                None,
+                uplink,
+                Some(Arc::clone(&live_buffer)),
+                stop_rx,
+            ),
+        )
+        .await;
+        vendor.abort();
+        let waited = stopper.await.expect("stopper");
+
+        assert!(
+            matches!(result, Ok(Ok(()))),
+            "the stream must end cleanly at Stop, got {result:?}"
+        );
+        let waited = waited.expect("the third connection was never opened");
+        let capacity_wait =
+            Duration::from_millis(super::super::live_common::CAPACITY_MIN_BACKOFF_MS);
+        assert!(
+            waited < capacity_wait / 2,
+            "the connection after a clean close was opened {waited:?} later; that is the capacity wait ({capacity_wait:?}), remembered from an earlier refusal"
+        );
+    }
+
+    /// LUM-0338: a passing fault whose text talks of a key is retried. The loop
+    /// used its own looser check first, which ended captions for the meeting on
+    /// any text holding "auth" or "api key", whatever the vendor's type said.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_passing_fault_whose_text_talks_of_a_key_is_retried() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (second_tx, second_rx) = tokio::sync::oneshot::channel::<()>();
+        let vendor = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("first connection");
+            let mut ws = tokio_tungstenite::accept_async(stream)
+                .await
+                .expect("first handshake");
+            let fault = json!({
+                "message_type": "transcriber_error",
+                "error": "auth service timed out, check the api key later",
+            })
+            .to_string();
+            ws.send(Message::Text(fault)).await.expect("fault");
+            drop(ws);
+
+            let (stream, _) = listener.accept().await.expect("second connection");
+            let _ = second_tx.send(());
+            let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                return;
+            };
+            while let Some(Ok(msg)) = ws.next().await {
+                match msg {
+                    Message::Text(text) if text.contains("\"commit\"") => {
+                        let _ = ws.close(None).await;
+                        return;
+                    }
+                    Message::Close(_) => return,
+                    _ => {}
+                }
+            }
+        });
+
+        let ring = Arc::new(AudioRingBuffer::new());
+        let app = tauri::test::mock_app();
+        let (stop_tx, stop_rx) = mpsc::channel::<()>();
+        let stopper = tokio::spawn(async move {
+            let reconnected = second_rx.await.is_ok();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let _ = stop_tx.send(());
+            reconnected
+        });
+        let uplink = LiveTranscriptUplinkSettings {
+            skip_to_live_enabled: false,
+            max_ring_seconds: 2.0,
+            skip_after_seconds: 1.0,
+            skip_keep_ms: 2_000,
+        };
+        let result = tokio::time::timeout(
+            Duration::from_secs(30),
+            stream_with_reconnect(
+                ElevenLabsAuth::ApiKey("synthetic-key".into()),
+                Some(format!("ws://127.0.0.1:{port}")),
+                crate::cloud::types::LiveCredentialRenewal::Reusable,
+                app.handle().clone(),
+                "m-fault-names-a-key".into(),
+                ring,
+                16_000,
+                None,
+                uplink,
+                None,
+                stop_rx,
+            ),
+        )
+        .await;
+        vendor.abort();
+        let reconnected = stopper.await.expect("stopper");
+
+        assert!(
+            matches!(result, Ok(Ok(()))),
+            "a passing fault must not end the stream, got {result:?}"
+        );
+        assert!(reconnected, "the stream never connected again");
+    }
+
+    /// LUM-0338. ElevenLabs' reference puts an error's text in `error`, and the
+    /// app reported the type twice instead. The text reaches the error now, with
+    /// the type, and a text that talks of a key does not make a passing fault a
+    /// bad key: the type decides.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_error_frame_reports_the_vendors_own_text() {
+        for (frame, expected, class) in [
+            (
+                json!({ "message_type": "rate_limited", "error": "You have reached your rate limit. Please try again later." }),
+                "elevenlabs error rate_limited: You have reached your rate limit. Please try again later.",
+                LiveErrorClass::Capacity,
+            ),
+            (
+                json!({ "message_type": "transcriber_error", "error": "auth service timed out, check the api key later" }),
+                "elevenlabs error transcriber_error: auth service timed out, check the api key later",
+                LiveErrorClass::Transient,
+            ),
+            (
+                json!({ "message_type": "transcriber_error" }),
+                "elevenlabs error transcriber_error: transcriber_error",
+                LiveErrorClass::Transient,
+            ),
+        ] {
+            let app = tauri::test::mock_app();
+            let buffer = Arc::new(LiveTranscriptBuffer::new("elevenlabs-error-text".into()));
+            let epoch = buffer.begin_vendor_epoch("elevenlabs");
+            let (websocket, vendor) = scripted_websocket(vec![frame.to_string()]).await;
+            let (_ws_tx, ws_rx) = websocket.split();
+            let (_commit_sent_tx, commit_sent_rx) = tokio::sync::watch::channel(false);
+            let result = receive_loop(
+                ws_rx,
+                app.handle().clone(),
+                "elevenlabs-error-text".to_string(),
+                Some(Arc::clone(&buffer)),
+                Some(epoch),
+                commit_sent_rx,
+                Arc::new(AtomicBool::new(false)),
+            )
+            .await;
+            let _ = vendor.await;
+            let err = result.expect_err("an error frame ends the stream");
+            assert_eq!(err, expected);
+            assert_eq!(classify_live_error(&err), class, "{err}");
+        }
+    }
+
+    /// ElevenLabs' realtime reference (saved 2026-10-14) lists
+    /// `ScribeInvalidRequestError`: "The connection parameters were rejected; the
+    /// session is closed afterwards." It gives no example text; this one is made up.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_invalid_request_frame_ends_the_stream_with_the_vendors_text() {
+        let frame = json!({ "message_type": "invalid_request", "error": "Invalid audio_format." });
+        let app = tauri::test::mock_app();
+        let buffer = Arc::new(LiveTranscriptBuffer::new(
+            "elevenlabs-invalid-request".into(),
+        ));
+        let epoch = buffer.begin_vendor_epoch("elevenlabs");
+        let (websocket, vendor) = scripted_websocket(vec![frame.to_string()]).await;
+        let (_ws_tx, ws_rx) = websocket.split();
+        let (_commit_sent_tx, commit_sent_rx) = tokio::sync::watch::channel(false);
+        let result = receive_loop(
+            ws_rx,
+            app.handle().clone(),
+            "elevenlabs-invalid-request".to_string(),
+            Some(Arc::clone(&buffer)),
+            Some(epoch),
+            commit_sent_rx,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await;
+        let _ = vendor.await;
+        let err = result.expect_err("a documented error frame must end the stream");
+        assert_eq!(
+            err,
+            "elevenlabs error invalid_request: Invalid audio_format."
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_error_frame_whose_error_is_not_text_falls_back_to_its_message() {
+        let frame = json!({
+            "message_type": "transcriber_error",
+            "error": null,
+            "message": "upstream timed out"
+        });
+        let app = tauri::test::mock_app();
+        let buffer = Arc::new(LiveTranscriptBuffer::new("elevenlabs-error-null".into()));
+        let epoch = buffer.begin_vendor_epoch("elevenlabs");
+        let (websocket, vendor) = scripted_websocket(vec![frame.to_string()]).await;
+        let (_ws_tx, ws_rx) = websocket.split();
+        let (_commit_sent_tx, commit_sent_rx) = tokio::sync::watch::channel(false);
+        let result = receive_loop(
+            ws_rx,
+            app.handle().clone(),
+            "elevenlabs-error-null".to_string(),
+            Some(Arc::clone(&buffer)),
+            Some(epoch),
+            commit_sent_rx,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await;
+        let _ = vendor.await;
+        let err = result.expect_err("an error frame ends the stream");
+        assert_eq!(
+            err,
+            "elevenlabs error transcriber_error: upstream timed out"
+        );
     }
 
     #[test]
