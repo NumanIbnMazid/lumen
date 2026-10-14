@@ -193,7 +193,7 @@ pub(crate) struct LiveRowAttributor {
     /// For the bench: the live passes so far in which an earlier line said nothing, and how
     /// many such lines by reason, in the order of [`Silent`] (`silent_earlier_lines`).
     #[cfg(test)]
-    pub(crate) left_to_window: (usize, [usize; 4]),
+    pub(crate) left_to_window: (usize, [usize; 3]),
 }
 
 /// Why an earlier line says nothing in a pass (`LiveRowAttributor::silent_earlier_lines`).
@@ -205,8 +205,6 @@ pub(crate) enum Silent {
     SharedHome,
     /// The window's lines in the group mostly show a speaker heard apart from its own.
     Outranked,
-    /// Its speaker is one the reader did not name, in a group a name the reader gave leads.
-    Named,
 }
 
 /// Passes that must agree before a shown name becomes a different name.
@@ -1025,42 +1023,14 @@ impl LiveRowAttributor {
                 *shown_ms_in[*c].entry(id).or_default() += line_ms(row);
             }
         }
-        // Groups a name the reader gave leads: the names the reader gave hold at least as much
-        // of the line time the decided lines show as any one unnamed speaker does (lines that
-        // show nobody yet do not count against a name).
-        let named: Vec<bool> = shown_ms_in
-            .iter()
-            .map(|shown| {
-                let (mut named, mut unnamed_most) = (0.0_f64, 0.0_f64);
-                for (id, ms) in shown {
-                    if self.manual_ids.contains_key(*id) {
-                        named += ms;
-                    } else {
-                        unnamed_most = unnamed_most.max(*ms);
-                    }
-                }
-                named > 0.0 && named >= unnamed_most
-            })
-            .collect();
-        // Earlier lines that say nothing in this pass: a line outside its speaker's home, any
-        // that would decide between two speakers heard apart, and an unnamed speaker's in a
-        // group a name leads. There the lines of the window decide alone.
-        let silent = self.silent_earlier_lines(
-            &decided,
-            &in_pass,
-            &row_cluster,
-            &shown_ms_in,
-            &named,
-            &heard_apart,
-        );
+        // Earlier lines that say nothing in this pass: a line outside its speaker's home, and
+        // any that would decide between two speakers heard apart. There the lines of the
+        // window decide alone.
+        let silent =
+            self.silent_earlier_lines(&decided, &in_pass, &row_cluster, &shown_ms_in, &heard_apart);
         #[cfg(test)]
-        let silenced = [
-            Silent::NoHome,
-            Silent::SharedHome,
-            Silent::Outranked,
-            Silent::Named,
-        ]
-        .map(|why| silent.iter().filter(|silent| **silent == Some(why)).count());
+        let silenced = [Silent::NoHome, Silent::SharedHome, Silent::Outranked]
+            .map(|why| silent.iter().filter(|silent| **silent == Some(why)).count());
         // A speaker's earlier lines stand in for everything they said before the pass, so in
         // the vote for which speaker a group is they weigh as much as all of it. Weighed only
         // as themselves, a speaker with an hour of lines would lose their group to a second
@@ -1087,11 +1057,41 @@ impl LiveRowAttributor {
                 *standing_ms.entry(id).or_default() += line_ms(row);
             }
         }
-        let stands_for = |row: &Row, decided: bool| -> f64 {
+        // Not against a speaker the reader named, though: in a group where the names the reader
+        // gave hold at least as much of the line time the decided lines show as any one unnamed
+        // speaker does (lines that show nobody yet do not count against a name), an unnamed
+        // speaker's earlier lines weigh only as themselves, and the vote goes by line time.
+        // When the name's lines hold more, the group is the named speaker's and the unnamed one
+        // is folded into the name, not the name's lines moved off it one by one. Asking for
+        // more than the largest share left a name the reader gave on a return losing the
+        // person's next lines to an older unnamed speaker (LUM-0330, review 7). When the
+        // earlier lines hold more, as against a rename made a few lines into a return, the
+        // group is the unnamed speaker's, and the person's next lines show it until Stop, which
+        // saves them under the name (review 8,
+        // `a_name_the_reader_gave_early_on_the_return_shows_the_old_speaker_until_stop`). The
+        // two ways offered to give the name those lines while recording (an unnamed speaker's
+        // earlier lines saying nothing in such a group, or voting with a token weight) were
+        // measured on long meetings with a rename, and each put a run more than a point
+        // further under a wrong speaker (LUM-0330, the note on the eighth review).
+        let named_in = |cluster: usize| -> bool {
+            let (mut named, mut unnamed_most) = (0.0_f64, 0.0_f64);
+            for (id, ms) in &shown_ms_in[cluster] {
+                if self.manual_ids.contains_key(*id) {
+                    named += ms;
+                } else {
+                    unnamed_most = unnamed_most.max(*ms);
+                }
+            }
+            named > 0.0 && named >= unnamed_most
+        };
+        let stands_for = |row: &Row, cluster: Option<usize>, decided: bool| -> f64 {
             let id = match row.display.displayed.as_deref() {
                 Some(id) if !decided => id,
                 _ => return 1.0,
             };
+            if !self.manual_ids.contains_key(id) && cluster.is_some_and(named_in) {
+                return 1.0;
+            }
             match (outside_ms.get(id), standing_ms.get(id)) {
                 (Some(outside), Some(standing)) if *standing > 0.0 => 1.0 + outside / standing,
                 _ => 1.0,
@@ -1106,7 +1106,7 @@ impl LiveRowAttributor {
             .zip(&silent)
             .filter(|(((_, inside), _), _)| **inside)
             .map(|((((row, cluster), _), decided), silent)| PassRow {
-                weight: line_ms(row) * stands_for(row, *decided),
+                weight: line_ms(row) * stands_for(row, *cluster, *decided),
                 // A silent earlier line is in no group as far as the vote goes: it gives the
                 // group no speaker, and a group that holds nothing else is nobody's. It is
                 // still a line of the pass, so its speaker is one the pass has: nobody looks
@@ -1485,7 +1485,7 @@ impl LiveRowAttributor {
     /// A speaker's earlier lines stand for all that speaker said before the pass, so the
     /// group they are in is that speaker's against almost anything. That is only safe where
     /// the lines are sure to be the speaker's own and no other speaker has as good a claim.
-    /// An earlier line says something only when all four hold:
+    /// An earlier line says something only when all three hold:
     ///
     /// - Its group is its speaker's home: the group holds earlier lines of theirs over at
     ///   least two units (the lines of one turn share a unit), with
@@ -1499,15 +1499,6 @@ impl LiveRowAttributor {
     /// - The speaker that the window's lines in the group mostly show (the one with the most
     ///   line time there) was not heard apart from its own. A quiet speaker's earlier lines
     ///   do not take the lines somebody else is saying.
-    /// - The group is not led by a name the reader gave (`named`: the names hold at least as
-    ///   much of the line time the window's lines in it show as any one unnamed speaker), or
-    ///   the line's speaker is one the reader named. In such a group an unnamed speaker's
-    ///   earlier lines would outvote the name on the lines the person the reader just named
-    ///   is saying, whenever they held more line time than the name's lines (LUM-0330,
-    ///   review 8). The window's lines decide the group, as they did before earlier lines;
-    ///   the unnamed speaker is not folded into the name while recording. Stop decides the
-    ///   whole meeting again, and after a rename, which fixes the name's lines as the app's
-    ///   does, it saves every line of that person under the name.
     ///
     /// No rule asks about remembered voices. One was built and measured: an earlier line
     /// said nothing when the window's lines in its group fitted the voice remembered for a
@@ -1543,7 +1534,6 @@ impl LiveRowAttributor {
         in_pass: &[bool],
         row_cluster: &[Option<usize>],
         shown_ms_in: &[HashMap<&str, f64>],
-        named: &[bool],
         heard_apart: &dyn Fn(&str, &str) -> bool,
     ) -> Vec<Option<Silent>> {
         let mut silent = vec![None; self.rows.len()];
@@ -1608,11 +1598,7 @@ impl LiveRowAttributor {
                 .copied()
                 .flatten()
                 .is_some_and(|shown| heard_apart(id, shown));
-            let under_a_name =
-                named.get(group).copied().unwrap_or(false) && !self.manual_ids.contains_key(id);
-            silent[at] = if under_a_name {
-                Some(Silent::Named)
-            } else if home.is_none() {
+            silent[at] = if home.is_none() {
                 Some(Silent::NoHome)
             } else if shared {
                 Some(Silent::SharedHome)
@@ -4606,7 +4592,7 @@ mod tests {
         assert!(first.absorbed.is_empty() && second.absorbed.is_empty());
         // With a third of their earlier lines in somebody else's group the quiet speaker has
         // no home: none of the three said anything, in either pass.
-        assert_eq!(a.left_to_window, (2, [6, 0, 0, 0]));
+        assert_eq!(a.left_to_window, (2, [6, 0, 0]));
     }
 
     #[test]
@@ -4743,7 +4729,7 @@ mod tests {
         assert_eq!(after[4].as_deref(), Some("S-0"));
         // The group is home to both, so in each of the six passes the four earlier lines
         // said nothing.
-        assert_eq!(a.left_to_window, (6, [0, 24, 0, 0]));
+        assert_eq!(a.left_to_window, (6, [0, 24, 0]));
     }
 
     #[test]
@@ -4784,7 +4770,7 @@ mod tests {
             assert_eq!(shows.as_deref(), Some("S-b"), "line {line}");
         }
         assert!(first.minted.is_empty() && second.minted.is_empty());
-        assert_eq!(a.left_to_window, (2, [0, 8, 0, 0]));
+        assert_eq!(a.left_to_window, (2, [0, 8, 0]));
     }
 
     #[test]
@@ -4864,7 +4850,6 @@ mod tests {
                 &vec![true; lines.len()],
                 &groups,
                 &shown_ms_in,
-                &vec![false; clusters],
                 apart,
             )
         };
@@ -4986,7 +4971,6 @@ mod tests {
             &[true; 4],
             &[Some(0); 4],
             &nothing_shown,
-            &[false],
             &apart,
         );
         let no_home = Some(Silent::NoHome);
@@ -5190,7 +5174,7 @@ mod tests {
         assert!(with_earlier_lines
             .iter()
             .all(|line| line.as_deref() == Some("S-0")));
-        assert_eq!(left_out, (0, [0; 4]));
+        assert_eq!(left_out, (0, [0; 3]));
     }
 
     #[test]
@@ -5263,7 +5247,7 @@ mod tests {
         let outcome = a.settle_pass(34_000, false, 6, &[1, 2, 3, 4], &groups, minter());
         assert!(outcome.absorbed.is_empty());
         assert!(outcome.minted.is_empty());
-        assert_eq!(a.left_to_window, (1, [0, 4, 0, 0]));
+        assert_eq!(a.left_to_window, (1, [0, 4, 0]));
     }
 
     #[test]
@@ -5298,7 +5282,7 @@ mod tests {
         let outcome = a.settle_pass(94_000, false, 5, &[0, 1, 2, 3], &groups, minter());
         assert!(outcome.absorbed.is_empty());
         // Nothing was silent: this is the vote itself, not the earlier lines' rules.
-        assert_eq!(a.left_to_window, (0, [0; 4]));
+        assert_eq!(a.left_to_window, (0, [0; 3]));
     }
 
     #[test]
@@ -5361,28 +5345,21 @@ mod tests {
     }
 
     #[test]
-    fn a_name_the_reader_gave_on_the_return_leaves_the_earlier_lines_to_stop() {
+    fn a_name_the_reader_gave_on_the_return_takes_the_earlier_lines_too() {
         // LUM-0330. The reader named the speaker given on the return. The first speaker has
-        // far more line time, but a name the reader gave is not moved off its lines by a
-        // speaker nobody named: the group is the named speaker's. In a group a name leads the
-        // first speaker's earlier lines say nothing (review 8), so the first speaker, who is
-        // the same person, is not folded into the name while recording, as without earlier
-        // lines. Before the eighth review the name's 27 s outweighed the two earlier lines and
-        // the first speaker was folded; that is what the rule gives up. Stop decides the whole
-        // meeting again (LUM-0328).
+        // far more line time, but in a group a name the reader gave leads their earlier lines
+        // weigh only as themselves, and here the name's nine lines (27 s) hold more than the
+        // first speaker's two earlier lines (6 s): the group is the named speaker's, and the
+        // first speaker, who is the same person, is folded into the name. Against more earlier
+        // lines than the name's line time the group stays the first speaker's until Stop
+        // (`a_name_the_reader_gave_early_on_the_return_shows_the_old_speaker_until_stop`).
         let back = |i: usize| (i < 129).then(|| "S-again".to_string());
         let mut a = a_person_back_after_the_window_moved_on(2, back);
         named(&mut a, &["S-again"]);
-        assert!(live_pass(&mut a, minter()).absorbed.is_empty());
-        let live = shown(&a);
-        assert!(
-            live[120..]
-                .iter()
-                .all(|line| line.as_deref() == Some("S-again")),
-            "{:?}",
-            &live[120..]
+        assert_eq!(
+            live_pass(&mut a, minter()).absorbed,
+            vec![("S-0".to_string(), "S-again".to_string())]
         );
-        assert_eq!(live[0].as_deref(), Some("S-0"));
     }
 
     #[test]
@@ -5508,15 +5485,13 @@ mod tests {
         };
         let into_the_name = |from: &str| (from.to_string(), "S-named".to_string());
         // Eight of ten and seven of ten: the name shows more than any unnamed speaker, so the
-        // group is the name's and the speaker given on the return is folded into it (four
-        // fifths was asked before the seventh review, which left a name the reader gave on a
-        // return losing the person's next lines). The first speaker's earlier lines say
-        // nothing in a group a name leads (review 8), so the first speaker is not folded
-        // while recording; Stop decides the whole meeting again.
+        // group is the name's, and both unnamed speakers are folded into it (four fifths was
+        // asked before the seventh review, which left a name the reader gave on a return
+        // losing the person's next lines).
         for named_lines in [8, 7] {
             assert_eq!(
                 folded(named_lines, Some("S-again")),
-                vec![into_the_name("S-again")]
+                vec![into_the_name("S-0"), into_the_name("S-again")]
             );
         }
         // Three of ten under the name and seven under another new speaker: that speaker
@@ -5526,10 +5501,12 @@ mod tests {
             vec![("S-again".to_string(), "S-0".to_string())]
         );
         // Three lines under the name and seven that show nobody yet: the name is all the
-        // group shows, so it is the name's, and nothing is folded. Lines that show nobody do
-        // not count against a name the reader gave
-        // (`a_name_the_window_shows_alone_keeps_the_group_as_today_while_recording_and_at_stop`).
-        assert!(folded(3, None).is_empty());
+        // group shows, so the name leads it, and its three lines (9 s) hold more than the
+        // first speaker's two earlier lines (6 s): the group is the name's, and the first
+        // speaker is folded into it. Lines that show nobody do not count against a name the
+        // reader gave. With the shipped six earlier lines the first speaker's hold more, and
+        // nothing is folded (`a_name_the_window_shows_alone_keeps_the_meeting_as_today_at_stop`).
+        assert_eq!(folded(3, None), vec![into_the_name("S-0")]);
     }
 
     #[test]
@@ -5986,7 +5963,7 @@ mod tests {
         assert!(with_earlier_lines
             .iter()
             .all(|line| line.as_deref() == Some("S-0")));
-        assert_eq!(left_out, (0, [0; 4]));
+        assert_eq!(left_out, (0, [0; 3]));
     }
 
     #[test]
@@ -6284,8 +6261,7 @@ mod tests {
         // on one unit out of the earlier lines, with the units dealt to at most half as many
         // speakers, was built and measured, and put up to 9 points more of the speech under a
         // wrong speaker on a long reference meeting (`earlier_units`); the first half alone is
-        // not decided (LUM-0341).
-        // LUM-0341 follows the case up.
+        // not decided, and LUM-0341 follows the case up.
         let run = |earlier_lines: usize| {
             let mut a = LiveRowAttributor::new(Opts::default());
             a.set_display_rules(immediate_rules());
@@ -6459,11 +6435,31 @@ mod tests {
     }
 
     #[test]
-    fn a_name_the_reader_gave_early_on_the_return_keeps_the_persons_next_lines() {
-        // Review 8. The seventh review's second test with the rename made sooner: the reader
+    fn a_raised_minimum_for_same_speaker_readings_counts_for_speakers_heard_apart_too() {
+        // Review 8. A live pass lets same-speaker readings outvote a heard change of voice only
+        // from max(min_turn_agreements, live_min_turn_agreements) of them. Sixteen are not
+        // enough at twenty, so the pass keeps the two apart, and so should the earlier lines.
+        let who = |i: usize| i / 4 % 2;
+        let mut a = long_meeting_of(16, 700, 2, who, |i| Some(format!("S-{}", who(i))));
+        a.opts.min_turn_agreements = 20;
+        a.heard_apart.insert((3, 4));
+        a.heard_as_one
+            .extend((0..4).flat_map(|first| (4..8).map(move |second| (first, second))));
+        assert!(!a.speakers_heard_apart().is_empty());
+    }
+
+    #[test]
+    fn a_name_the_reader_gave_early_on_the_return_shows_the_old_speaker_until_stop() {
+        // Review 8, its first test turned round to record what the code does. The reader
         // renamed the return's speaker when it held lines 120 to 122, and lines 123 to 129 show
-        // nobody yet. The name is all the group shows, but its three fixed lines hold 9 s, and
-        // the first speaker's five earlier lines, weighed as themselves, hold 15 s.
+        // nobody yet. The name leads the group, but its three fixed lines hold 9 s, and the
+        // first speaker's five earlier lines, weighed as themselves, hold 15 s: the group is
+        // the first speaker's, and while recording the person's next seven lines show the
+        // first speaker, where without earlier lines they show the name. Stop decides the
+        // whole meeting again and saves every line of the person under the name, as it does
+        // without earlier lines. The two ways offered to give the name those lines while
+        // recording were measured on long meetings with a rename, and each put a run more
+        // than a point further under a wrong speaker (LUM-0330, the note on the eighth review).
         let back = |i: usize| (i <= 122).then(|| "S-named".to_string());
         let run = |earlier_lines: usize| {
             let mut a = a_person_back_after_the_window_moved_on(earlier_lines, back);
@@ -6471,31 +6467,58 @@ mod tests {
             named(&mut a, &["S-named"]);
             let mut mint = minter();
             for _ in 0..6 {
-                live_pass(&mut a, &mut mint);
+                assert!(live_pass(&mut a, &mut mint).absorbed.is_empty());
             }
-            shown(&a)[120..].to_vec()
+            let live = shown(&a);
+            a.finish(nobody(), &[], &[], &[], &|| false, &mut mint)
+                .expect("final pass");
+            (live, shown(&a))
         };
-        let today = run(0);
+        let (live_today, saved_today) = run(0);
         assert!(
-            today.iter().all(|line| line.as_deref() == Some("S-named")),
-            "{today:?}"
+            live_today[120..]
+                .iter()
+                .all(|line| line.as_deref() == Some("S-named")),
+            "{:?}",
+            &live_today[120..]
         );
-        assert_eq!(run(row_attribution::EARLIER_LINES), today);
+        let (live, saved) = run(row_attribution::EARLIER_LINES);
+        assert!(
+            live[120..123]
+                .iter()
+                .all(|line| line.as_deref() == Some("S-named")),
+            "{:?}",
+            &live[120..]
+        );
+        assert!(
+            live[123..130]
+                .iter()
+                .all(|line| line.as_deref() == Some("S-0")),
+            "{:?}",
+            &live[120..]
+        );
+        assert_eq!(saved, saved_today);
+        for line in [0, 32, 120, 129] {
+            assert_eq!(
+                saved[line].as_deref(),
+                Some("S-named"),
+                "saved, line {line}"
+            );
+        }
     }
 
     #[test]
-    fn a_name_the_window_shows_alone_keeps_the_group_as_today_while_recording_and_at_stop() {
-        // Review 8, its second test turned round to record what the form does. The last case
+    fn a_name_the_window_shows_alone_keeps_the_meeting_as_today_at_stop() {
+        // Review 8, its second test turned round to record what the code does. The last case
         // of `a_name_the_reader_gave_takes_a_group_where_it_shows_the_most` (three lines under
         // the name, seven that show nobody yet) with the shipped number of earlier lines: the
         // first speaker has five, 15 s against the name's 9 s. The review asked that the first
-        // speaker be folded into the name. In a group a name the reader gave leads, an unnamed
-        // speaker's earlier lines say nothing, so nothing is folded while recording and the
-        // name keeps the person's next lines: the live view and the saved meeting are what
-        // they are without earlier lines (today), whether a rename fixed the three lines or
-        // they only show the name. After a rename Stop saves every line of the person under
-        // the name; with the name only shown, Stop gives the return to the first speaker, as
-        // it does today (LUM-0328).
+        // speaker be folded into the name. The earlier lines hold more, so nothing is folded,
+        // and while recording the seven lines show the first speaker, where without earlier
+        // lines they show the name, whether a rename fixed the three lines or they only show
+        // the name. Stop decides the whole meeting again and saves what it saves without
+        // earlier lines: after a rename every line of the person under the name, with the name
+        // only shown the return under the first speaker (LUM-0328).
         let run = |earlier_lines: usize, rename: bool| {
             let back = |i: usize| (i < 123).then(|| "S-named".to_string());
             let mut a = a_person_back_after_the_window_moved_on(earlier_lines, back);
@@ -6514,19 +6537,29 @@ mod tests {
             let (absorbed, live, saved) = run(row_attribution::EARLIER_LINES, rename);
             assert!(absorbed.is_empty(), "rename {rename}: {absorbed:?}");
             assert!(
-                live[120..]
+                live[120..123]
                     .iter()
                     .all(|line| line.as_deref() == Some("S-named")),
                 "rename {rename}: {:?}",
                 &live[120..]
             );
+            assert!(
+                live[123..]
+                    .iter()
+                    .all(|line| line.as_deref() == Some("S-0")),
+                "rename {rename}: {:?}",
+                &live[120..]
+            );
             assert_eq!(live[0].as_deref(), Some("S-0"));
             let (_, live_today, saved_today) = run(0, rename);
-            assert_eq!(
-                (&live, &saved),
-                (&live_today, &saved_today),
-                "rename {rename}"
+            assert!(
+                live_today[120..]
+                    .iter()
+                    .all(|line| line.as_deref() == Some("S-named")),
+                "rename {rename}: {:?}",
+                &live_today[120..]
             );
+            assert_eq!(saved, saved_today, "rename {rename}");
             let person = if rename { "S-named" } else { "S-0" };
             for line in [0, 32, 120, 129] {
                 assert_eq!(
@@ -6536,19 +6569,5 @@ mod tests {
                 );
             }
         }
-    }
-
-    #[test]
-    fn a_raised_minimum_for_same_speaker_readings_counts_for_speakers_heard_apart_too() {
-        // Review 8. A live pass lets same-speaker readings outvote a heard change of voice only
-        // from max(min_turn_agreements, live_min_turn_agreements) of them. Sixteen are not
-        // enough at twenty, so the pass keeps the two apart, and so should the earlier lines.
-        let who = |i: usize| i / 4 % 2;
-        let mut a = long_meeting_of(16, 700, 2, who, |i| Some(format!("S-{}", who(i))));
-        a.opts.min_turn_agreements = 20;
-        a.heard_apart.insert((3, 4));
-        a.heard_as_one
-            .extend((0..4).flat_map(|first| (4..8).map(move |second| (first, second))));
-        assert!(!a.speakers_heard_apart().is_empty());
     }
 }

@@ -868,10 +868,14 @@ heard so far is re-grouped about once a second. What an operator should see:
   pass at Stop looks at the whole meeting whatever the live view showed
   (LUM-0328).
 - Renaming a speaker during the meeting keeps their later lines under the new
-  name. When the speaker renamed is the one a returning person came back
-  under, their lines from before the return keep their old speaker until Stop,
-  which joins the two under the name. Moving a line to another speaker by hand
-  is never undone by an automatic merge.
+  name, with one known exception (LUM-0330). When the speaker renamed is the
+  one a returning person came back under, and the rename comes within a few
+  lines of the return, the person's next lines can still show their old
+  speaker while recording, as do their lines from before the return; Stop
+  saves every line of theirs under the name. Renamed later, once the name
+  holds more of the return than the old speaker's earlier lines do, the old
+  speaker is folded into the name while recording. Moving a line to another
+  speaker by hand is never undone by an automatic merge.
 - At Stop, the final pass runs before the transcript is saved, over the whole
   meeting however long it is. A meeting too long for one pass (more than
   about 700 turns, about 24 minutes) is decided in overlapping stretches

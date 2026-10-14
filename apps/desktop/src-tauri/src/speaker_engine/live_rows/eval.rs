@@ -560,7 +560,7 @@ pub(super) struct Replay {
     /// Live passes in which an earlier line said nothing, and how many such lines by reason:
     /// no home, a home shared with a speaker heard apart, outranked by the window's lines
     /// (LUM-0330).
-    pub left_to_window: (usize, [usize; 4]),
+    pub left_to_window: (usize, [usize; 3]),
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1206,7 +1206,7 @@ fn a_group_shows_only_once_it_holds_the_floor_and_stays_shown() {
         live_passes: Vec::new(),
         folds: 0,
         fold_moves: 0,
-        left_to_window: (0, [0; 4]),
+        left_to_window: (0, [0; 3]),
     };
     apply_show_floor(&mut replay, &rows, ShowFloor::Fixed(5_000));
     let pass = |i: usize, row: usize| replay.snapshots[i].1[&row].clone();
@@ -1281,7 +1281,7 @@ fn floor_meeting(quiet: &[&str]) -> (Vec<ReplayRow>, Replay, ShowFloor) {
         live_passes: Vec::new(),
         folds: 0,
         fold_moves: 0,
-        left_to_window: (0, [0; 4]),
+        left_to_window: (0, [0; 3]),
     };
     let floor = ShowFloor::Growing {
         pct: 25.0,
@@ -1502,7 +1502,7 @@ fn score_counts_returns_and_wrong_first_names() {
         live_passes: Vec::new(),
         folds: 0,
         fold_moves: 0,
-        left_to_window: (0, [0; 4]),
+        left_to_window: (0, [0; 3]),
     };
     let s = score(&rows, &truth, &replay, &[]);
     assert_eq!(s.returns, 1);
@@ -1836,10 +1836,10 @@ fn live_row_attribution_replay() {
         "LRA {label} folds: {} while recording, moving {} lines no pass decided (flips counts a line only when a pass decides it)",
         result.folds, result.fold_moves
     );
-    let [no_home, shared_home, outranked, named] = result.left_to_window.1;
+    let [no_home, shared_home, outranked] = result.left_to_window.1;
     println!(
-        "LRA {label} left to the window: {} live passes with an earlier line that said nothing | lines: {} no home, {} shared home, {} outranked, {} under a name",
-        result.left_to_window.0, no_home, shared_home, outranked, named
+        "LRA {label} left to the window: {} live passes with an earlier line that said nothing | lines: {} no home, {} shared home, {} outranked",
+        result.left_to_window.0, no_home, shared_home, outranked
     );
     println!(
         "LRA-JSON {}",
@@ -1966,7 +1966,7 @@ fn a_second_speaker_for_one_person_scores_by_how_it_was_joined() {
         live_passes: Vec::new(),
         folds: 0,
         fold_moves: 0,
-        left_to_window: (0, [0; 4]),
+        left_to_window: (0, [0; 3]),
     };
     let folded = score(
         &rows,
