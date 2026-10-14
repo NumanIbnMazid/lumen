@@ -277,9 +277,10 @@ pub const TWO_VOICE_BAR: f32 = 0.4;
 /// worse. The bench has no such meeting.
 pub const OVERLAP_DOMINANCE: f32 = 10.0;
 
-/// Earlier lines of each speaker a live pass takes besides its window ([`Opts::earlier_lines`],
-/// LUM-0330). On four long public meetings replayed with a live window of 60 turns, six brought
-/// speech under the right speaker while recording back to what the full window shows.
+/// Heard units of earlier lines a live pass takes for each speaker, out of the window's own share
+/// ([`Opts::earlier_lines`], LUM-0330). Six was the first measurement's choice, on four long
+/// public meetings replayed with a live window of 60 turns; the form now is measured at 700, 120
+/// and 60 (the LUM-0330 ticket).
 pub const EARLIER_LINES: usize = 6;
 
 /// Units a live pass takes in all once the meeting no longer fits one pass ([`Opts::recent_units`],

@@ -851,11 +851,12 @@ heard so far is re-grouped about once a second. What an operator should see:
   seconds or more before them, up to six of the lines each was heard longest
   on, so a returning person is grouped with their own earlier lines. Two people
   who sound alike stay two speakers once a change of voice was heard between
-  them, as long as each said enough before the window to have earlier lines of
-  their own. A look-alike who had said very little can come up under a quiet
-  speaker's name, a named one too, until a later pass or Stop sorts them out:
-  that is a known limit (LUM-0340), worth recording in the evidence with the
-  minute it began, not a defect of this view. Expect far fewer
+  them, as long as each has earlier lines that hold together in the pass. A
+  look-alike who said very little before, or whose earlier lines are scattered,
+  can come up under a quiet speaker's name, a named one too, and stays there
+  until Stop or until the reader moves the lines: that is a known limit
+  (LUM-0340), worth recording in the evidence with the minute it began, not a
+  defect of this view. Expect far fewer
   lines changing speaker in a long meeting than before, and the same picture in
   a development build as in an optimised one: a development build runs passes
   about 30 times slower and used to re-group so few turns that a long meeting

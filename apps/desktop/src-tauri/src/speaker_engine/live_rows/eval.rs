@@ -558,8 +558,8 @@ pub(super) struct Replay {
     pub folds: usize,
     pub fold_moves: usize,
     /// Live passes in which an earlier line said nothing, and how many such lines by reason:
-    /// no home, a home shared with a speaker heard apart, outranked by the window's lines,
-    /// a rival's remembered voice (LUM-0330).
+    /// no home, a home shared with a speaker heard apart, outranked by the window's lines
+    /// (LUM-0330).
     pub left_to_window: (usize, [usize; 3]),
 }
 
@@ -1916,4 +1916,65 @@ fn live_row_attribution_replay() {
         )
         .expect("write dump");
     }
+}
+
+/// LUM-0330, the seventh review's fifth test, kept to record how the live score reads a person
+/// shown under a second speaker: through the final display and the folds, so the same screen
+/// counts as right when the second speaker was folded into the first and as wrong when its
+/// lines were moved back one by one. Acceptance criterion 2 (a person shown as two speakers
+/// holding a minute or more each) is therefore measured from the saved bench dumps, not from
+/// this score (the LUM-0330 ticket).
+#[test]
+fn a_second_speaker_for_one_person_scores_by_how_it_was_joined() {
+    let rows = [
+        ReplayRow {
+            start_ms: 0,
+            end_ms: 1_000,
+            arrival_ms: 1_000,
+            turn: None,
+        },
+        ReplayRow {
+            start_ms: 1_000,
+            end_ms: 2_000,
+            arrival_ms: 2_000,
+            turn: None,
+        },
+    ];
+    let truth = [TruthSegment {
+        start: 0.0,
+        end: 2.0,
+        speaker: "A".into(),
+    }];
+    let replay = |absorbed: Vec<(String, String)>| Replay {
+        snapshots: vec![(
+            2_000,
+            HashMap::from([(0, Some("id1".to_owned())), (1, Some("id2".to_owned()))]),
+        )],
+        verdicts: Vec::new(),
+        names: vec![HashMap::new()],
+        arrival: vec![1_000, 2_000],
+        final_display: vec![Some("id1".into()), Some("id1".into())],
+        final_names: HashMap::new(),
+        flips: 1,
+        passes: 1,
+        refused: 0,
+        absorbed,
+        units: Vec::new(),
+        quiet_speakers: Vec::new(),
+        final_covered_all: true,
+        final_pass: std::time::Duration::ZERO,
+        live_passes: Vec::new(),
+        folds: 0,
+        fold_moves: 0,
+        left_to_window: (0, [0; 3]),
+    };
+    let folded = score(
+        &rows,
+        &truth,
+        &replay(vec![("id2".into(), "id1".into())]),
+        &[],
+    );
+    let moved = score(&rows, &truth, &replay(Vec::new()), &[]);
+    assert_eq!(folded.live_wrong_pct, 0.0);
+    assert_eq!(moved.live_wrong_pct, 50.0);
 }
