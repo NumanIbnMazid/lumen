@@ -1463,4 +1463,86 @@ mod tests {
         assert!(b.resting_speakers_changed(), "it is back");
         assert!(!b.resting_speakers_changed());
     }
+
+    #[test]
+    fn resting_never_makes_a_speaker_wait_longer_for_its_first_number() {
+        // LUM-0329, acceptance criterion 3. Twenty minutes: a host, three people who each say
+        // six seconds at the start and a second or three now and then after it, a fragment of
+        // two seconds at minute six that never holds the floor, and a newcomer from minute
+        // twelve. After every line the list is read as the views read it and as it is saved,
+        // which is the same list without the rule. The rule may only turn a speaker that
+        // already had a number into a resting one: every speaker gets its first number on the
+        // same line either way, and one that never had a number is left as it was.
+        let b = LiveTranscriptBuffer::new("m".into());
+        b.set_local_first(true);
+        b.enable_row_attribution();
+        let mut seed = 0x2545_f491_u64;
+        let mut draw = |below: u64| {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            ((seed >> 33) % below) as i64
+        };
+        let mut speakers: [Option<String>; 6] = Default::default();
+        let mut first_shown: [std::collections::HashMap<String, i64>; 2] = Default::default();
+        let mut rested: HashSet<String> = HashSet::new();
+        let opening = [0, 1, 0, 2, 0, 3, 0, 1, 0, 2, 0, 3];
+        let mut said = 0;
+        let mut now = 0_i64;
+        while now < 1_200_000 {
+            let (who, length) = match opening.get(said) {
+                Some(0) => (0, 5_000),
+                Some(&small) => (small, 3_000),
+                None if now >= 360_000 && speakers[5].is_none() => (5, 2_000),
+                None => match draw(100) {
+                    0..=3 => (1, 1_000 + draw(2_000)),
+                    4..=7 => (2, 1_000 + draw(2_000)),
+                    8..=11 => (3, 1_000 + draw(2_000)),
+                    12..=31 if now >= 720_000 => (4, 3_000 + draw(3_000)),
+                    _ => (0, 5_000 + draw(5_000)),
+                },
+            };
+            said += 1;
+            let row = line(&b, now, now + length);
+            match &speakers[who] {
+                Some(sid) => show(&b, sid, &[&row]),
+                None => speakers[who] = Some(attributor_speaker_on(&b, &[row])),
+            }
+            now += length + 1_000;
+
+            let viewed = b.snapshot_speakers_for_ui();
+            let saved = b.snapshot_speakers_for_saving(usize::MAX);
+            assert_eq!(viewed.len(), saved.len());
+            for (view, save) in viewed.iter().zip(&saved) {
+                assert_eq!(view.id, save.id);
+                let shown = [&view.match_source, &save.match_source]
+                    .map(|source| !crate::db::speaker_source_is_hidden(source));
+                for (firsts, shown) in first_shown.iter_mut().zip(shown) {
+                    if shown {
+                        firsts.entry(view.id.clone()).or_insert(now);
+                    }
+                }
+                if view.match_source != save.match_source {
+                    assert_eq!(view.match_source, "resting", "at {now} ms");
+                    assert!(shown[1], "only a speaker the list would show rests");
+                    assert!(
+                        first_shown[0].contains_key(&view.id),
+                        "a resting speaker had its number before, at {now} ms"
+                    );
+                    rested.insert(view.id.clone());
+                }
+            }
+        }
+        assert_eq!(first_shown[0], first_shown[1]);
+        // The meeting has what the rule is about: five speakers who all got a number, the
+        // newcomer among them, small speakers that rested on the way, and a fragment that
+        // never had one.
+        assert_eq!(first_shown[0].len(), 5, "{first_shown:?}");
+        let fragment = speakers[5].as_ref().expect("the fragment spoke");
+        assert!(!first_shown[0].contains_key(fragment));
+        let newcomer = speakers[4].as_ref().expect("the newcomer spoke");
+        assert!(first_shown[0][newcomer] > 720_000);
+        assert!(!rested.contains(newcomer), "the newcomer keeps talking");
+        assert!(rested.len() >= 2, "small speakers rested: {rested:?}");
+    }
 }
