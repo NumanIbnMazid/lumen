@@ -1048,3 +1048,14 @@ its result goes with the pull request.
 
 **Still to do.** The gate and the speaker harness at the final commit; the pull request; and the
 owner's decisions on the cases above, among them which vote to keep for a group a name leads.
+
+The branch was rebased onto `main` (commit 0a045d63) after this note was written, which changed
+every commit's hash and no commit's content. The hashes in these notes are from before that. The
+ones this note leans on are now:
+commit 798dd213 is commit d3d1bc01;
+commit bb34a374 is commit 52418d21;
+commit ff9d116b is commit 6b54b526;
+commit a27cdd0f is commit 9164215b;
+commit 4541743b is commit 7c181bd1;
+commit 15850ed5 is commit bf767439.
+The run's records hold the whole map.
