@@ -293,6 +293,71 @@ units, finish or checkpoint in-flight work, write a wind-down entry to the
 journal. Hitting 100% must be a non-event because 80% already made the run
 safe to kill (Section 9).
 
+### 7.4 Disk
+
+Disk is a budget like tokens, and the owner's disk is not yours to fill.
+One run made a build folder for each review, lab and undo check: 24 of them,
+about 530 GB, until the owner had to free the disk by hand and the cleanup
+took the run's working record with it (LUM-0339).
+
+- **A written cap.** What agent work keeps outside git stays under 40 GB in
+  total, unless the owner names another figure. Counted: the build root
+  (`~/.cache/lumen-agent-build`), the public audio cache (`~/.cache/lumen`),
+  what the local CI gate leaves in the temporary folder, a build folder
+  inside any worktree, and the session's scratch folder (the folder
+  a tool gives the session for temporary files). Another figure is passed
+  as `--cap-gb <n>` or set in `LUMEN_AGENT_DISK_CAP_GB`, and written in the
+  run's journal with the owner's words.
+- **One build folder per kind, and no others.** Under the build root:
+  `target` for tests, lint, the local CI gate and the speaker harness, and
+  `target-opt` for an optimized bench binary. Reviews, labs and undo checks
+  reuse them one after another. Give every cargo command one of the two,
+  and `pnpm ci:parity` the first:
+  `CARGO_TARGET_DIR="$HOME/.cache/lumen-agent-build/target"`. Without it
+  cargo builds inside the checkout, and the gate builds from nothing in its
+  temporary worktree every time. A script that sets its own build folder
+  inside the checkout builds there whatever you pass; move the result out
+  and delete the folder when it is done. The build root may also hold `bin`
+  (copied binaries), `runs` (data of driven runs) and `logs`.
+- **Measure before and after every heavy step** (a build, a bench queue, a
+  driven run through the app) with
+  `pnpm agents:disk --prune --also <scratch folder>`, and write the total
+  into the journal. A rebuild of the app leaves about 450 MB of replaced
+  object files behind each time; `--prune` keeps the two newest sets of
+  each build and deletes the older ones, incremental folders not written
+  for a day, builds nothing has written for a week, and what a finished
+  gate run left in the temporary folder. It follows no symbolic link, and
+  `--dry-run` lists what it would delete. Never prune while a build runs in
+  the same folder: a build's new object files start out as old files under
+  new names, and deleting those breaks its link step. The tool leaves a
+  build folder written in the last two minutes alone and says so, which
+  narrows that risk and does not remove it. So the run straight after a
+  build measures and does not prune that folder; the run before the next
+  heavy step does. When pruning is not enough, delete `target` or
+  `target-opt` whole: a full rebuild takes minutes.
+- **Read the exit status.** 0: inside the budget. 2: over the cap, so stop
+  and free space. 1: something could not be deleted; the report names it.
+  3: a stray, which the tool never deletes, or a part it could not
+  measure. A stray is a folder in the build root that is not one of the
+  five above, a build folder inside a worktree, a worktree of the local CI
+  gate left behind, or a watched place that is a symbolic link. If the
+  stray is yours, move what you need out of it and remove it. If it is
+  not, tell the owner and carry on. Not measured means a folder the tool
+  may not read, or the worktrees when git cannot list them: the total is
+  then too low. 64 is a wrong argument or setting, 70 a fault in the tool
+  itself. In the main checkout one folder is not looked at, its own
+  build folder `apps/desktop/src-tauri/target`, where the repository's
+  cargo setting puts the owner's build; any other build folder there is a
+  stray like any other.
+- **Delete run data once it is read.** A driven run's data folder, its app
+  build and any copied test binary go as soon as the small results (lines,
+  captures, clocks) are copied into the run directory.
+- **Remove a worktree when its pull request merges.**
+- Over the cap, or a build tool failing for lack of space: stop heavy work
+  and free what is yours (prune, then the build folders, then run data you
+  have already read). If that is not enough, raise an A2. Never delete what
+  you did not create.
+
 ---
 
 ## 8. Run state and checkpointing

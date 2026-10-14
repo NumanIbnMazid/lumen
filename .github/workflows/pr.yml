@@ -63,6 +63,7 @@ jobs:
           node-version: 20
       - run: node scripts/check-repository-rules.mjs
       - run: node --test scripts/agents/agent-harness.test.mjs
+      - run: node --test scripts/agents/disk-budget.test.mjs
       - run: node --test scripts/check-repository-privacy.test.mjs
       - run: node scripts/check-repository-privacy.mjs
 
