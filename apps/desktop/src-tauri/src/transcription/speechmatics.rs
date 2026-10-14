@@ -388,7 +388,10 @@ async fn stream_with_reconnect<R: tauri::Runtime>(
                 }
                 last_error_class = classify_live_error(&err);
                 if last_error_class == LiveErrorClass::Capacity {
-                    log::warn!("[speechmatics] at concurrency limit; backing off: {}", err);
+                    log::warn!(
+                        "[speechmatics] the vendor asked us to wait; backing off: {}",
+                        err
+                    );
                 } else {
                     log::warn!("[speechmatics] live stream dropped: {}", err);
                 }

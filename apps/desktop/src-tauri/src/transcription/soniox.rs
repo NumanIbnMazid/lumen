@@ -321,7 +321,7 @@ pub(crate) async fn stream_with_reconnect<R: tauri::Runtime>(
                 last_error_class = classify_live_error(&err);
                 match last_error_class {
                     LiveErrorClass::Capacity => {
-                        log::warn!("[soniox] at concurrency limit; backing off: {err}");
+                        log::warn!("[soniox] the vendor asked us to wait; backing off: {err}");
                     }
                     LiveErrorClass::SessionEnded => {
                         log::info!(

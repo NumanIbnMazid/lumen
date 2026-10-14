@@ -68,7 +68,10 @@ Out of scope:
 
 1. Each documented refused-key message of Soniox, ElevenLabs and Speechmatics is classed as a
    bad key and is not retried. Each documented capacity or busy message waits the capacity
-   time. A test holds every one of them, word for word.
+   time. A test holds every one of them, word for word. Two exceptions are deliberate and
+   recorded: Soniox's expired temporary key is retried (the managed loop makes a new one, as
+   Soniox asks), and Soniox's 503 is retried at the ordinary pace (Soniox routes the retry to a
+   healthy backend).
 2. An error whose text holds "401", "403" or "429" only inside an identifier is classed by its
    type and message.
 3. After a capacity refusal and a later clean close, the next connection waits the ordinary
@@ -204,5 +207,25 @@ Out of scope:
   From its notes: a managed user now sees vendor texts written for the account owner, such as
   "Please either add funds manually or enable autopay", where before they saw "reconnect
   exhausted". That is more honest about why captions stopped, but the words are the vendor's.
-  ElevenLabs' `quota_exceeded` may mean spent credits rather than a full account; its reference
-  does not say, so it stays a full account, as LUM-0257 had it.
+  ElevenLabs' `quota_exceeded` was left a full account here; the second review showed its
+  JavaScript SDK reference says otherwise (next note).
+- 2026-10-14, the second independent review (a fresh reader, read only): request changes,
+  nothing blocking. All of the first review's answers were checked, and its nine tests are in as
+  written. Each new finding and what was done; the reviewer's three tests are in as written:
+  1. ElevenLabs' JavaScript SDK reference (read 2026-10-13) names each realtime error:
+     `quota_exceeded` is "Usage quota exceeded." That is a spent account, as Speechmatics'
+     `timelimit_exceeded` is, so it ends the stream now instead of retrying for six and a half
+     minutes.
+  2. The same table gives `queue_overflow` as "Processing queue full.", next to
+     `resource_exhausted`, "Server resources at capacity.": both now wait the capacity time.
+  3. A catch-all type (ElevenLabs `error`, Speechmatics `unknown_error`) is read by its words
+     only between a full account and a passing fault: a word alone no longer ends captions.
+  4. Speechmatics refusing a managed token after the connection opens (for example once its
+     60 second start window lapsed) now ends captions, where `main` retried it with a new token.
+     Kept, as a recorded trade-off: telling that from a refused own key would need the loop's
+     renewal mode in the decision, and the case needs a token to lapse between its minting and
+     the vendor's answer, which the reviewer and I both judge rare. A refusal at the opening
+     request (HTTP 401) ended captions on `main` too.
+  5. Wording: acceptance criterion 1 names the two deliberate exceptions; the refusal test's
+     description says which refusals it leaves out and why; the capacity class and the three
+     loops' log lines now say "the vendor asked us to wait" instead of "at concurrency limit".

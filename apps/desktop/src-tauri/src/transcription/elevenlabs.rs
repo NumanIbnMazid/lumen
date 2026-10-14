@@ -297,7 +297,7 @@ async fn stream_with_reconnect<R: tauri::Runtime>(
                 }
                 match last_error_class {
                     LiveErrorClass::Capacity => {
-                        log::warn!("[elevenlabs] at concurrency limit; backing off: {err}");
+                        log::warn!("[elevenlabs] the vendor asked us to wait; backing off: {err}");
                     }
                     LiveErrorClass::SessionEnded => {
                         log::info!(

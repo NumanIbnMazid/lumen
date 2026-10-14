@@ -1762,8 +1762,9 @@ pub enum LiveErrorClass {
     /// key, a key without the permission, terms not accepted, or a balance
     /// spent. Retrying cannot fix it.
     Auth,
-    /// The account is at its concurrent-session limit. Retrying might fix it,
-    /// but only slowly, and hammering makes it worse.
+    /// The vendor asked to wait: a full account, a rate limit, a busy vendor, or
+    /// an error its reference asks a client to retry seconds later. Retrying
+    /// might fix it, but only slowly, and hammering makes it worse.
     Capacity,
     /// The vendor closed a session that had run for as long as its key allows.
     /// Nothing is refused: the next connection, with a new key, does not have
@@ -1832,8 +1833,13 @@ fn class_of_vendor_kind(vendor: &str, kind: &str) -> Option<LiveErrorClass> {
         // soniox.rs names a frame by its status when the frame has no type.
         ("soniox", "401" | "402" | "403") => Auth,
         ("soniox", "429") => Capacity,
-        ("elevenlabs", "auth_error" | "unaccepted_terms") => Auth,
-        ("elevenlabs", "quota_exceeded" | "rate_limited" | "resource_exhausted") => Capacity,
+        // ElevenLabs' JavaScript SDK reference names each realtime error (read
+        // 2026-10-13): `quota_exceeded` is "Usage quota exceeded.", a spent
+        // account as with Speechmatics' `timelimit_exceeded`; `queue_overflow`
+        // ("Processing queue full.") and `resource_exhausted` ("Server
+        // resources at capacity.") are a busy vendor.
+        ("elevenlabs", "auth_error" | "unaccepted_terms" | "quota_exceeded") => Auth,
+        ("elevenlabs", "rate_limited" | "queue_overflow" | "resource_exhausted") => Capacity,
         ("elevenlabs", "session_time_limit_exceeded") => SessionEnded,
         // `error` is ElevenLabs' catch-all and `unknown_error` Speechmatics':
         // they name nothing, so their words decide.
@@ -1841,7 +1847,6 @@ fn class_of_vendor_kind(vendor: &str, kind: &str) -> Option<LiveErrorClass> {
             "elevenlabs",
             "invalid_request"
             | "commit_throttled"
-            | "queue_overflow"
             | "input_error"
             | "chunk_size_exceeded"
             | "insufficient_audio_activity"
@@ -1928,6 +1933,13 @@ pub fn classify_live_error(err: &str) -> LiveErrorClass {
     if let Some(class) = vendor_kind.and_then(|(vendor, kind)| class_of_vendor_kind(vendor, kind)) {
         return class;
     }
+    // A vendor's catch-all type (ElevenLabs `error`, Speechmatics
+    // `unknown_error`) names nothing, so its words decide, but only between a
+    // full account and a passing fault: a word alone never ends captions.
+    let catch_all = matches!(
+        vendor_kind,
+        Some(("elevenlabs", "error")) | Some(("speechmatics", "unknown_error"))
+    );
 
     // A status number counts only where the app puts one: tungstenite's text
     // for an opening request the vendor refused ("HTTP error: 401
@@ -1951,7 +1963,7 @@ pub fn classify_live_error(err: &str) -> LiveErrorClass {
         || lower.contains("invalid api key")
         || lower.contains("invalid speechmatics api key")
         || lower.contains("invalid elevenlabs api key");
-    if auth {
+    if auth && !catch_all {
         return LiveErrorClass::Auth;
     }
 
@@ -2247,9 +2259,13 @@ mod tests {
         }
     }
 
-    /// LUM-0338. Every refusal of a key or an account that Soniox documents for
-    /// its live API, word for word as its WebSocket reference gives it (read
-    /// 2026-10-14), in the text soniox.rs makes of the frame. None is retried.
+    /// LUM-0338. The refusals of a key or an account that Soniox documents for
+    /// its live API, word for word as its WebSocket reference gives them (read
+    /// 2026-10-14), in the text soniox.rs makes of the frame: none is retried.
+    /// Two refusals it lists with them are not here on purpose: the expired
+    /// temporary key, which the managed loop's new key fixes
+    /// (`an_expired_temporary_soniox_key_is_not_a_bad_key`), and the session cap
+    /// sent as `permission_denied`, an ended session (LUM-0335).
     #[test]
     fn every_documented_soniox_refusal_is_a_bad_key() {
         for (kind, text) in [
@@ -2384,11 +2400,7 @@ mod tests {
                 "unauthorized",
                 LiveErrorClass::Capacity,
             ),
-            (
-                "quota_exceeded",
-                "invalid api key",
-                LiveErrorClass::Capacity,
-            ),
+            ("quota_exceeded", "too many requests", LiveErrorClass::Auth),
             (
                 "transcriber_error",
                 "invalid api key",
@@ -2524,6 +2536,55 @@ mod tests {
         ] {
             assert_eq!(classify_live_error(message), class, "{message}");
         }
+    }
+
+    /// ElevenLabs' JavaScript SDK reference, in its table of realtime error
+    /// events, gives `quota_exceeded` as "Usage quota exceeded." (saved
+    /// 2026-10-13). A spent usage quota is a refused account, as Speechmatics'
+    /// `timelimit_exceeded` and Soniox's 402 types are.
+    #[test]
+    fn a_spent_elevenlabs_usage_quota_is_a_refused_account() {
+        let message = vendor_error_text("elevenlabs", "quota_exceeded", "Usage quota exceeded.");
+        assert_eq!(
+            classify_live_error(&message),
+            LiveErrorClass::Auth,
+            "{message}"
+        );
+    }
+
+    /// ElevenLabs' catch-all `error` names nothing, so its words decide, but a
+    /// word alone must not end captions for the meeting: the reconnect loop in
+    /// elevenlabs.rs says it cannot (LUM-0338). The text is made up.
+    #[test]
+    fn a_word_in_an_elevenlabs_catch_all_does_not_end_captions() {
+        let message = vendor_error_text(
+            "elevenlabs",
+            "error",
+            "Upstream service answered 403 Forbidden; retry later",
+        );
+        assert_ne!(
+            classify_live_error(&message),
+            LiveErrorClass::Auth,
+            "{message}"
+        );
+    }
+
+    /// ElevenLabs' JavaScript SDK reference (saved 2026-10-13) gives
+    /// `queue_overflow` as "Processing queue full." and `resource_exhausted` as
+    /// "Server resources at capacity.": both say the vendor is busy.
+    #[test]
+    fn a_full_elevenlabs_queue_waits_like_its_full_servers() {
+        let queue = vendor_error_text("elevenlabs", "queue_overflow", "Processing queue full.");
+        let servers = vendor_error_text(
+            "elevenlabs",
+            "resource_exhausted",
+            "Server resources at capacity.",
+        );
+        assert_eq!(
+            classify_live_error(&queue),
+            classify_live_error(&servers),
+            "{queue}"
+        );
     }
 
     /// LUM-0338. A number counts as a status only where the app puts one:
