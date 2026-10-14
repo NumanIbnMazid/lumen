@@ -73,6 +73,9 @@
 //!                         speaker a live pass takes once its window has moved on (LUM-0330)
 //! LUMEN_LRA_RECENT_UNITS=<units>  override Opts::recent_units: the live window once the
 //!                         meeting has outgrown a pass; 0 keeps the sliding full window (LUM-0330)
+//! LUMEN_LRA_RENAME_AT_MS=<ms>  at this meeting time the reader names the speaker shown on the
+//!                         most line time: every line that speaker has is fixed under it and no
+//!                         pass renames it, as when a name is given in the app (LUM-0330)
 //! LUMEN_LRA_WINDOW_ROWS=<rows>  override Opts::window_rows: the most rows one pass decides
 //!                         together, so a meeting with more is decided in windows (LUM-0328)
 //! LUMEN_LRA_APPLY_ABSORB=1  when one speaker absorbs another, move every line of the absorbed
@@ -596,6 +599,8 @@ pub(super) fn replay(
     let mut live_passes: Vec<std::time::Duration> = Vec::new();
     let (mut folds, mut fold_moves) = (0usize, 0usize);
     let absorb_everywhere = env("LUMEN_LRA_APPLY_ABSORB").as_deref() == Some("1");
+    let mut rename_at_ms: Option<i64> =
+        env("LUMEN_LRA_RENAME_AT_MS").map(|ms| ms.parse().expect("LUMEN_LRA_RENAME_AT_MS"));
     let first = rows.first().map_or(0, |r| r.arrival_ms);
     let last = rows.last().map_or(0, |r| r.arrival_ms);
     let library_evidence = LibraryEvidence {
@@ -620,6 +625,34 @@ pub(super) fn replay(
                 None,
             );
             committed += 1;
+        }
+        // The reader names the speaker shown on the most line time, as in the app: the lines
+        // that speaker has are fixed under it, and they say whose voice the name is.
+        if rename_at_ms.is_some_and(|at| !stop && t >= at) {
+            rename_at_ms = None;
+            let mut held: std::collections::BTreeMap<&str, i64> = std::collections::BTreeMap::new();
+            for row in a.rows() {
+                if let Some(id) = row.display.displayed.as_deref() {
+                    *held.entry(id).or_default() += row.end_ms - row.start_ms;
+                }
+            }
+            let most = held
+                .into_iter()
+                .max_by_key(|(_, ms)| *ms)
+                .map(|(id, _)| id.to_owned());
+            if let Some(id) = most {
+                let theirs: Vec<usize> = (0..committed)
+                    .filter(|&row| a.rows()[row].display.displayed.as_deref() == Some(id.as_str()))
+                    .collect();
+                for row in &theirs {
+                    a.lock_row(&row.to_string(), Some(id.clone()), true);
+                }
+                a.set_manual_ids(HashMap::from([(id.clone(), None)]));
+                println!(
+                    "LRA rename: the reader named {id} at {t} ms; {} lines fixed under it",
+                    theirs.len()
+                );
+            }
         }
         // Observe any unit whose span changed since it was last observed.
         for u in 0..a.units().len() {
