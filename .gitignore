@@ -6,6 +6,9 @@ dist/
 
 # Rust / Cargo
 target/
+# Left by the git hook script in a checkout without node_modules: it probes
+# `swift package lefthook`, and the Swift package manager makes this folder.
+.build/
 # Cargo.lock is committed for binary crates
 
 # Python
