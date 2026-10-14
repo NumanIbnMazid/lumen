@@ -127,6 +127,10 @@ const MAX_FRAMES_PER_WAKE: usize = 10;
 /// for the whole utterance. Flush finalized runs once they are long enough to
 /// carry an acoustic embedding; endpoint/finished still flushes any tail.
 const MAX_FINAL_RUN_MS_BEFORE_FLUSH: i64 = 1_200;
+/// When the send side ends first in the middle of a session, how long the receive side gets to
+/// save what it holds before its socket goes (LUM-0336). Saving is a few milliseconds of work;
+/// Stop's own bounds are not touched by it.
+const RECEIVE_END_GRACE_MS: u64 = 500;
 /// LUM-0244 (never cut mid-word): extra time `flush_segment` may keep
 /// accumulating past `MAX_FINAL_RUN_MS_BEFORE_FLUSH` when the accumulation
 /// has no internal word boundary at all — one long word still in flight,
@@ -632,6 +636,9 @@ async fn stream_once<R: tauri::Runtime>(
     // concurrently with the ring flush, so any backlog larger than the deadline
     // could never drain in time (LUM-0090: 35 s backlog vs 15 s deadline).
     let (finalize_sent_tx, finalize_sent_rx) = tokio::sync::watch::channel(false);
+    // Tells the receive side to save what it holds and end, when the send side ends first in the
+    // middle of a session (LUM-0336).
+    let (end_receiving, end_receiving_rx) = tokio::sync::watch::channel(false);
     let mut recv = tokio::spawn(receive_loop(
         ws_rx,
         app.clone(),
@@ -639,6 +646,7 @@ async fn stream_once<R: tauri::Runtime>(
         live_buffer.clone(),
         vendor_epoch.clone(),
         finalize_sent_rx,
+        end_receiving_rx,
         carried_data,
     ));
 
@@ -703,9 +711,7 @@ async fn stream_once<R: tauri::Runtime>(
                     buffer.mark_stream_incomplete("soniox_finalize_timeout");
                 }
             }
-            if !recv.is_finished() {
-                recv.abort();
-            }
+            end_receive_side(&mut recv, &end_receiving, *stop_signal.borrow()).await;
             // Only at a real stop: mid-session reconnects legitimately have no
             // committed lines yet, and must not raise a dead-session error.
             if *stop_signal.borrow() {
@@ -2065,9 +2071,12 @@ async fn receive_loop<R: tauri::Runtime>(
     live_buffer: Option<Arc<LiveTranscriptBuffer>>,
     vendor_epoch: Option<VendorEpoch>,
     mut finalize_sent: tokio::sync::watch::Receiver<bool>,
+    mut end_receiving: tokio::sync::watch::Receiver<bool>,
     carried_data: Arc<AtomicBool>,
 ) -> Result<(), String> {
     let mut seg = SegmentAccum::default();
+    // False once the sender of `end_receiving` is gone, so its branch stops waking the loop.
+    let mut end_open = true;
     let mut active_provider_token: Option<String> = None;
     let mut drain_deadline = None;
     let mut boundary_comparison = SonioxBoundaryComparison::default();
@@ -2124,6 +2133,37 @@ async fn receive_loop<R: tauri::Runtime>(
                     continue;
                 }
                 m = ws_rx.next() => m,
+                // After any message already waiting: the send side ended first (LUM-0336).
+                ended = end_receiving.changed(), if end_open => {
+                    if ended.is_err() {
+                        end_open = false;
+                        continue;
+                    }
+                    if !*end_receiving.borrow() {
+                        continue;
+                    }
+                    keep_unconfirmed_words(
+                        &mut unconfirmed,
+                        &app,
+                        &meeting_id,
+                        live_buffer.as_ref(),
+                        vendor_epoch.as_ref(),
+                        &mut seg,
+                        &mut active_provider_token,
+                        &mut token_shape,
+                    );
+                    flush_segment(
+                        &app,
+                        &meeting_id,
+                        live_buffer.as_ref(),
+                        &mut seg,
+                        vendor_epoch.as_ref(),
+                        active_provider_token.as_deref(),
+                        SonioxFlushReason::StreamEnd,
+                    );
+                    token_shape.report();
+                    return Ok(());
+                }
             }
         };
 
@@ -2557,6 +2597,26 @@ async fn receive_loop<R: tauri::Runtime>(
             token_shape.report();
             return Ok(());
         }
+    }
+}
+
+/// Ends the receive side once the send side has ended. In the middle of a session (a write that
+/// failed or timed out, or a sender that stopped) the receive side still holds words: the
+/// confirmed ones not yet on a line, and those Soniox had not confirmed. It is told to save them
+/// and end, and given a moment before it is aborted (LUM-0336); before, it was aborted at once
+/// and they were lost. At Stop the finalize drain has already had its bounded wait, so it is
+/// aborted as before and Stop's timing does not change.
+async fn end_receive_side(
+    recv: &mut tokio::task::JoinHandle<Result<(), String>>,
+    end_receiving: &tokio::sync::watch::Sender<bool>,
+    stopping: bool,
+) {
+    if !recv.is_finished() && !stopping {
+        let _ = end_receiving.send(true);
+        let _ = tokio::time::timeout(Duration::from_millis(RECEIVE_END_GRACE_MS), &mut *recv).await;
+    }
+    if !recv.is_finished() {
+        recv.abort();
     }
 }
 
@@ -4100,6 +4160,7 @@ mod tests {
         if at_stop {
             finalize_tx.send(true).expect("arm the finalize drain");
         }
+        let (_end_tx, end_rx) = tokio::sync::watch::channel(false);
         let result = receive_loop(
             ws_rx,
             app.handle().clone(),
@@ -4107,6 +4168,7 @@ mod tests {
             Some(Arc::clone(&buffer)),
             Some(epoch),
             finalize_rx,
+            end_rx,
             Arc::new(AtomicBool::new(false)),
         )
         .await;
@@ -4213,6 +4275,105 @@ mod tests {
         assert_eq!(texts(&lines), ["brief reply"]);
     }
 
+    /// LUM-0336. A receive side reading a vendor that sent `message` and then went quiet with
+    /// the socket open, once the words have arrived: its task, the sender that tells it to end,
+    /// and the buffer it writes to.
+    async fn receive_side_holding(
+        message: Value,
+    ) -> (
+        tokio::task::JoinHandle<Result<(), String>>,
+        tokio::sync::watch::Sender<bool>,
+        Arc<LiveTranscriptBuffer>,
+    ) {
+        let app = tauri::test::mock_app();
+        let buffer = Arc::new(LiveTranscriptBuffer::new("end-receiving".into()));
+        let epoch = buffer.begin_vendor_epoch("soniox");
+        let (sent_tx, sent_rx) = tokio::sync::oneshot::channel();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind the vendor");
+        let address = listener.local_addr().expect("the vendor's address");
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept the app");
+            let mut ws = tokio_tungstenite::accept_async(stream)
+                .await
+                .expect("the handshake");
+            ws.send(Message::Text(message.to_string()))
+                .await
+                .expect("send the words");
+            let _ = sent_tx.send(());
+            std::future::pending::<()>().await;
+        });
+        let stream = tokio::net::TcpStream::connect(address)
+            .await
+            .expect("connect to the vendor");
+        let (websocket, _) = tokio_tungstenite::client_async(
+            format!("ws://{address}"),
+            MaybeTlsStream::Plain(stream),
+        )
+        .await
+        .expect("the handshake");
+        let (_ws_tx, ws_rx) = websocket.split();
+        let (finalize_tx, finalize_rx) = tokio::sync::watch::channel(false);
+        let (end_tx, end_rx) = tokio::sync::watch::channel(false);
+        let writing_to = Arc::clone(&buffer);
+        let receiving = tokio::spawn(async move {
+            let _keep_open = finalize_tx;
+            receive_loop(
+                ws_rx,
+                app.handle().clone(),
+                "end-receiving".to_string(),
+                Some(writing_to),
+                Some(epoch),
+                finalize_rx,
+                end_rx,
+                Arc::new(AtomicBool::new(false)),
+            )
+            .await
+        });
+        sent_rx.await.expect("the vendor sent its words");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        (receiving, end_tx, buffer)
+    }
+
+    fn saved_texts(buffer: &LiveTranscriptBuffer) -> Vec<String> {
+        assert!(super::super::live_common::drain_ordered_events(
+            buffer,
+            Duration::from_secs(2)
+        ));
+        buffer
+            .snapshot_segments()
+            .into_iter()
+            .map(|row| row.text)
+            .collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_send_side_that_ends_first_lets_the_receive_side_save_its_words() {
+        // LUM-0336. The send side ended in the middle of a session while the vendor had sent
+        // words and gone quiet. The receive side is told to end: it saves the confirmed words
+        // not yet on a line and the unconfirmed ones, and ends cleanly. Before, it was aborted
+        // at once and both were lost.
+        let (mut receiving, end_tx, buffer) =
+            receive_side_holding(confirmed_then_unconfirmed()).await;
+        end_receive_side(&mut receiving, &end_tx, false).await;
+        assert!(*end_tx.borrow(), "the receive side was told to end");
+        assert!(receiving.is_finished(), "it ended within the grace");
+        assert_eq!(saved_texts(&buffer), ["opening words", "brief reply"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn at_stop_the_receive_side_is_aborted_as_before() {
+        // LUM-0336. At Stop the finalize drain has had its bounded wait already, so the receive
+        // side is aborted at once, as before: Stop's timing does not change.
+        let (mut receiving, end_tx, buffer) =
+            receive_side_holding(confirmed_then_unconfirmed()).await;
+        end_receive_side(&mut receiving, &end_tx, true).await;
+        assert!(!*end_tx.borrow(), "nothing was asked of the receive side");
+        assert!(receiving.await.expect_err("aborted").is_cancelled());
+        assert!(saved_texts(&buffer).is_empty());
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn words_the_finalize_confirms_are_written_once() {
         // LUM-0336. At Stop the vendor confirms what it was unsure of in the message that
@@ -4284,6 +4445,7 @@ mod tests {
         let (_ws_tx, ws_rx) = websocket.split();
         let (finalize_tx, finalize_rx) = tokio::sync::watch::channel(false);
         finalize_tx.send(true).expect("arm Soniox terminal drain");
+        let (_end_tx, end_rx) = tokio::sync::watch::channel(false);
         receive_loop(
             ws_rx,
             app.handle().clone(),
@@ -4291,6 +4453,7 @@ mod tests {
             Some(Arc::clone(&buffer)),
             Some(epoch),
             finalize_rx,
+            end_rx,
             Arc::new(AtomicBool::new(false)),
         )
         .await
@@ -4336,6 +4499,7 @@ mod tests {
         .await;
         let (_ws_tx, ws_rx) = websocket.split();
         let (_finalize_tx, finalize_rx) = tokio::sync::watch::channel(false);
+        let (_end_tx, end_rx) = tokio::sync::watch::channel(false);
         receive_loop(
             ws_rx,
             app.handle().clone(),
@@ -4343,6 +4507,7 @@ mod tests {
             Some(Arc::clone(&buffer)),
             Some(reconnect_epoch),
             finalize_rx,
+            end_rx,
             Arc::new(AtomicBool::new(false)),
         )
         .await
@@ -4399,6 +4564,7 @@ mod tests {
             finalize_tx
                 .send(true)
                 .expect("arm invalid-cut Soniox drain");
+            let (_end_tx, end_rx) = tokio::sync::watch::channel(false);
             receive_loop(
                 ws_rx,
                 app.handle().clone(),
@@ -4406,6 +4572,7 @@ mod tests {
                 Some(Arc::clone(&fallback)),
                 Some(fallback_epoch),
                 finalize_rx,
+                end_rx,
                 Arc::new(AtomicBool::new(false)),
             )
             .await
@@ -5158,6 +5325,7 @@ mod tests {
         let (_ws_tx, ws_rx) = websocket.split();
         let (finalize_tx, finalize_rx) = tokio::sync::watch::channel(false);
         finalize_tx.send(true).expect("arm Soniox terminal drain");
+        let (_end_tx, end_rx) = tokio::sync::watch::channel(false);
         receive_loop(
             ws_rx,
             app.handle().clone(),
@@ -5165,6 +5333,7 @@ mod tests {
             Some(Arc::clone(&buffer)),
             Some(epoch),
             finalize_rx,
+            end_rx,
             Arc::new(AtomicBool::new(false)),
         )
         .await
