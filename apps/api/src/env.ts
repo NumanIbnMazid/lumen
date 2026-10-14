@@ -92,7 +92,7 @@ export function loadEnv(source: NodeJS.ProcessEnv = process.env): ApiEnv {
     languageDetectEnabled:
       source.LUMEN_LANGUAGE_DETECT === '1' || source.LUMEN_LANGUAGE_DETECT === 'true',
     elevenLabsApiKey: source.LUMEN_ELEVENLABS_API_KEY ?? null,
-    sonioxApiKey: source.LUMEN_SONIOX_API_KEY ?? null,
+    sonioxApiKey: source.LUMEN_SONIOX_API_KEY?.trim() || null,
     relayWssBaseUrl: source.LUMEN_RELAY_WSS_URL?.trim() || 'ws://127.0.0.1:8787/live-relay',
     assemblyAiApiKey: source.LUMEN_ASSEMBLYAI_API_KEY ?? null,
     metaApiKey: source.LUMEN_META_API_KEY?.trim() || null,

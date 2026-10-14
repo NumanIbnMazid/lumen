@@ -346,9 +346,9 @@ fn is_clean_empty_session(error: &str) -> bool {
 
 /// Remove the credential from vendor text before anything prints it.
 ///
-/// Soniox receives the key **inside** the first config frame
-/// (`soniox.rs:367-370`) and all three adapters copy the vendor's rejection text
-/// into `transcription-error` verbatim. A vendor that quotes the offending
+/// Every adapter sends the key with its connection (Soniox in the
+/// `Authorization` header since LUM-0337, `soniox_connect_request`) and all
+/// three copy the vendor's rejection text into `transcription-error` verbatim. A vendor that quotes the offending
 /// credential back — `Invalid API key: …`, ordinary API behaviour — would
 /// otherwise put it in test stdout, which is exactly what gets pasted into a
 /// ticket.
