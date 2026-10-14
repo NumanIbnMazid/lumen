@@ -198,3 +198,12 @@ Out of scope:
   the comment says so; the relay test now matches header names whatever their case; the 400
   refusals of a malformed key are copied to LUM-0338. Still to run: a managed temporary key
   through the desktop's own code, which the driven runs cover.
+- 2026-10-14, the run through the app (acceptance 2): a development build of the branch (commit
+  9c87a962) recorded three minutes of the registered public meeting ES2004b, played as the
+  microphone, with a managed key from a test API built from the same branch. Soniox took the key
+  from the header: final words arrived for the whole run, with no authentication error, no
+  "Missing API key" and no reconnect, and the app saved 57 lines (about 262 words) over the three
+  minutes, then made the recap. The own-key leg cannot be run through the app by an agent: an own
+  key is typed into Settings by the owner, and agents never enter credentials. The app's own
+  connection code was run against Soniox with an own key instead (the latency check above), and
+  the owner can repeat the run with their key in Settings if they want it through the window too.
