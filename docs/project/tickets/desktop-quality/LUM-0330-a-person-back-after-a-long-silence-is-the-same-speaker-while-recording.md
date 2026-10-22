@@ -1,9 +1,10 @@
 # LUM-0330: A person back after a long silence is the same speaker while recording
 
-**Status:** In Progress
+**Status:** In Review
 **Issue:** #532
+**Landed:** 380e5aa84c83e688ccb294f5c437b14456887f48
 **Created:** 2026-10-11
-**Updated:** 2026-10-14
+**Updated:** 2026-10-23
 **Owner:** Numan Ibn Mazid
 **Track:** desktop-quality
 **Priority:** P1
@@ -1061,3 +1062,5 @@ commit 15850ed5 is commit bf767439.
 The run's records hold the whole map.
 
 2026-10-23: Review resumed on the request to finalize and merge. Fresh independent reviewer found no new blocking defect and recommends the reviewed vote, with the existing regressions and LUM-0340/0341/0343 kept visible. Rebased onto PR #554; only status-board conflicts required resolution, and the speaker code and runbook are byte-identical to the reviewed commit b9989a27. Fresh current-head parity and full speaker harness are required before merge.
+
+2026-10-23: PR #556 merged as commit 380e5aa8 after fresh full local CI parity and the complete speaker harness passed at commit 60a641d0. The squash tree matches the verified tree. Independent correctness review found no new blocking defect. This is an incremental improvement: criteria 2 and 3 remain unmet, including five of 21 historical long runs regressing at the 120-line floor and the early-return rename limitation. LUM-0340, LUM-0341 and LUM-0343 remain open. No new native replay or repeat of the long-run comparison is claimed. Hosted CI ran zero steps because of billing; re-run is tracked in LUM-0243.

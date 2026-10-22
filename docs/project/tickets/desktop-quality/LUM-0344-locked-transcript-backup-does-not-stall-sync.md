@@ -78,3 +78,5 @@ queue read error. All three new regressions failed before the correction and
 passed after it; the six queue-claim regressions still pass. Independent
 correctness review found no remaining issue. Security review and integration
 gates remain parent-owned.
+
+2026-10-23: Independent correctness and security reviews approve the final repair. Browser design QA of the real React frontend passed in daybreak and midnight: the lock warning replaces both progress spinners, header and panel links focus Transcript backup, and the existing empty recovery form remains disabled. Ten ordinary status/theme combinations retained their expected presentation. No native IPC, account recovery, cloud upload, or credential entry was performed. A separate cleanup review found no unnecessary helpers, debug code or unrelated changes.
