@@ -1,9 +1,10 @@
 # LUM-0336: Words the vendor had not confirmed are kept when a live session ends
 
-**Status:** In Progress
+**Status:** In Review
+**Landed:** cab6cb522d9044b7c44d89cc40e49380a935c303
 **Issue:** #539
 **Created:** 2026-10-13
-**Updated:** 2026-10-14
+**Updated:** 2026-10-23
 **Owner:** Numan Ibn Mazid
 **Track:** desktop-quality
 **Priority:** P1
@@ -245,3 +246,5 @@ Out of scope:
   here. Measuring it through the app needs the owner: either a command with administrator rights
   that blocks the vendor's address for a few seconds during a run, or a development-only setting
   that lets the app use a local relay, which loosens a security check.
+
+2026-10-23: PR #554 merged as commit cab6cb52 after a fresh independent review and local-parity-pass at commit 73197833 (3121 TypeScript tests, 2364 Rust tests). Hosted CI was retried and remains billing-blocked with zero steps. The current request authorized review and merge. The session-limit native comparison remains the recorded evidence; an actual dropped-connection native measurement remains unverified, so this ticket is In Review. LUM-0342 keeps the forced-abort and sender-error follow-up.

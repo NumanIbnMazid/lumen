@@ -37,8 +37,12 @@ const TAP_GRACE_MS: i64 = 50;
 /// core: a full 700-unit pass takes about 78 ms in a release build but seconds
 /// in a debug build.
 const PASS_BUDGET: Duration = Duration::from_millis(120);
-/// The live window never shrinks below this many units.
+/// The live window never shrinks below this many units. Every pass of a meeting that has
+/// outgrown one pass is this size too (LUM-0330), so a slow machine and a fast one take passes
+/// of the same size once both are past that point (a slow one gets there sooner). The two
+/// figures must stay one.
 const MIN_WINDOW_UNITS: usize = 120;
+const _: () = assert!(MIN_WINDOW_UNITS == crate::speaker_engine::row_attribution::RECENT_UNITS);
 /// How often the development-only capture samples what the lines show (LUM-0333).
 const LIVE_SAMPLE_EVERY_MS: i64 = 60_000;
 /// A thread waiting for the speaker model to be fetched looks this often, and
@@ -122,10 +126,13 @@ pub(crate) fn read_local_evidence(
     } else {
         heard_samples - heard_samples % row_attribution::LOCAL_SEPARATION_HOP_SAMPLES
     };
-    // No live pass re-clusters more than its largest window of the newest
-    // units, so an older unit could only pair with units no live pass uses.
-    // Leaving them out keeps each live pass's scan the size of a window,
-    // however long the meeting runs. The pass at Stop decides every unit
+    // A live pass re-clusters at most its largest window of the newest units,
+    // so what is heard is read between those. Leaving older units out keeps
+    // each live pass's scan the size of a window, however long the meeting
+    // runs. A pass can also take a few earlier lines of each speaker
+    // (LUM-0330): what was heard between those and their neighbours was read
+    // while they were among the newest, and the attributor remembers which
+    // speakers were heard apart there. The pass at Stop decides every unit
     // (LUM-0328), so it reads them all: the windows of an hour-long meeting
     // were read while it ran and come from the cache.
     let first = if final_pass {
@@ -1284,6 +1291,8 @@ mod tests {
             s.live_samples[0].window_units,
             crate::speaker_engine::live_rows::MAX_WINDOW_UNITS
         );
+        // The meeting fits one pass, so the pass took every unit there is.
+        assert_eq!(s.live_samples[0].pass_units, s.attributor.units().len());
         let on_lines: i64 = s.live_samples[0].shown.iter().map(|(_, ms)| ms).sum();
         assert_eq!(on_lines + s.live_samples[0].nobody_ms, 12_000);
         for now in [21_000, 79_999] {
