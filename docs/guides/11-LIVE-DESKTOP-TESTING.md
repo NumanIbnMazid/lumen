@@ -1248,6 +1248,18 @@ can be toggled during a live session.
 
 #### Transcript backup setup and reinstall
 
+When pending sync reports **Unlock transcript backup**, the header cloud control
+and the **Open Transcript backup** link in Cloud & sync open and focus this
+section, including when its state loads slowly. The warning has no progress
+spinner. Opening it only navigates; it must not submit a passphrase or start
+setup, unlock, or reset. Offline, signed-out, paused, and conflict states keep
+their own guidance. An unrelated error containing “locked” must not open recovery.
+Verify the warning and both links in daybreak and a dark theme with synthetic
+state. Locked transcripts remain queued while other eligible changes can sync. They
+must not prevent downloads once the uploadable backlog has fallen to the
+pull-deferral threshold or below; entering the recovery passphrase through the existing
+controls wakes transcript sync again.
+
 In **Settings → Cloud & sync → Transcript backup**, a device without a local
 key offers **Unlock** and **Set up backup**. For a synthetic account that has
 never configured backup, choose **Set up backup**, enter and repeat the recovery

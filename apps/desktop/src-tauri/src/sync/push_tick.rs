@@ -722,8 +722,9 @@ pub async fn run_cloud_sync_tick_with_outcome(
     let max_push_rounds = max_push_rounds_per_tick();
     let mut push_ok = true;
     let mut hit_round_cap = false;
+    let mut defer_locked_transcripts = false;
     for round in 0..max_push_rounds {
-        match push_once_after_ping(db).await {
+        match push_once_after_ping(db, &mut defer_locked_transcripts).await {
             Err(e) => {
                 log::warn!("cloud sync push: {e}");
                 push_ok = false;
@@ -743,6 +744,7 @@ pub async fn run_cloud_sync_tick_with_outcome(
     // Single pull is enough — the second pass the legacy tick did was a defensive double-take
     // because pulls and pushes used to run on the same 2-min cadence. With event-driven
     // wake-ups the next local-or-remote change will trigger another tick anyway.
+    let defer_pull = should_defer_pull_after_push(db, defer_pull, defer_locked_transcripts);
     let pull_ok = if defer_pull {
         true
     } else {
@@ -767,6 +769,25 @@ pub async fn run_cloud_sync_tick_with_outcome(
         SyncTickOutcome::Clean
     } else {
         SyncTickOutcome::NeedsRetry
+    }
+}
+
+fn should_defer_pull_after_push(
+    db: &crate::db::DbHandle,
+    deferred_before_push: bool,
+    deferred_locked_transcripts: bool,
+) -> bool {
+    if !deferred_before_push || !deferred_locked_transcripts {
+        return deferred_before_push;
+    }
+    // Locked transcripts cannot use the upload budget. Keeping them in the
+    // backlog threshold would suppress downloads on every subsequent tick.
+    match db.sync_pending_non_transcript_count() {
+        Ok(eligible) => eligible > DEFER_PULL_QUEUE_DEPTH,
+        Err(e) => {
+            log::warn!("cloud sync: keeping pull deferred; eligible queue count failed: {e}");
+            true
+        }
     }
 }
 
@@ -877,7 +898,10 @@ async fn maybe_reconcile_after_empty_remote(
     Ok(())
 }
 
-async fn push_once_after_ping(db: &std::sync::Arc<crate::db::DbHandle>) -> Result<bool, String> {
+async fn push_once_after_ping(
+    db: &std::sync::Arc<crate::db::DbHandle>,
+    defer_locked_transcripts: &mut bool,
+) -> Result<bool, String> {
     let (url, token) = super::turso::remote_credentials().ok_or("remote credentials missing")?;
 
     if crate::sync::supabase_auth::is_supabase_env_configured()
@@ -907,8 +931,13 @@ async fn push_once_after_ping(db: &std::sync::Arc<crate::db::DbHandle>) -> Resul
     .map_err(|e| format!("transcript backlog join: {e}"))??;
 
     let db_claim = db.clone();
+    let defer_transcripts = *defer_locked_transcripts;
     let claimed = tokio::task::spawn_blocking(move || {
-        db_claim.sync_claim_pending_push_batch(PUSH_BATCH_SIZE)
+        if defer_transcripts {
+            db_claim.sync_claim_pending_push_batch_with_transcript_deferral(PUSH_BATCH_SIZE, true)
+        } else {
+            db_claim.sync_claim_pending_push_batch(PUSH_BATCH_SIZE)
+        }
     })
     .await
     .map_err(|e| format!("sync claim join: {e}"))?
@@ -938,7 +967,7 @@ async fn push_once_after_ping(db: &std::sync::Arc<crate::db::DbHandle>) -> Resul
     let mut unsupported: Vec<(String, String)> = Vec::new();
     let mut deferred_locked: Vec<(String, String)> = Vec::new();
     // LUM-0269: transcripts can only be sealed by a device that holds the
-    // account key. Resolved once per tick rather than per row — it reads the OS
+    // account key. Resolved once per batch rather than per row — it reads the OS
     // keychain, and the answer cannot change mid-batch in any way that matters.
     let transcript_key_present = super::supabase_auth::TranscriptActorSnapshot::capture()
         .ok()
@@ -1015,6 +1044,9 @@ async fn push_once_after_ping(db: &std::sync::Arc<crate::db::DbHandle>) -> Resul
     }
 
     if !deferred_locked.is_empty() {
+        // Do not let the same blocked rows fill every remaining batch. A new
+        // tick starts clear so successful recovery makes them eligible again.
+        *defer_locked_transcripts = true;
         let count = deferred_locked.len();
         let dbu = db.clone();
         let keys = deferred_locked;
@@ -2543,8 +2575,9 @@ async fn run_shutdown_push_flush(db: &std::sync::Arc<crate::db::DbHandle>) {
     let _ = tokio::task::spawn_blocking(crate::cloud::usage::try_flush_pending).await;
 
     const SHUTDOWN_PUSH_ROUNDS: u32 = 3;
+    let mut defer_locked_transcripts = false;
     for round in 0..SHUTDOWN_PUSH_ROUNDS {
-        match push_once_after_ping(db).await {
+        match push_once_after_ping(db, &mut defer_locked_transcripts).await {
             Err(e) => {
                 log::warn!("shutdown sync push: {e}");
                 break;
@@ -2572,6 +2605,74 @@ pub async fn flush_with_deadline(db: std::sync::Arc<crate::db::DbHandle>, deadli
             "cloud sync shutdown flush: deadline elapsed after {} ms (uploads will resume on next launch)",
             deadline.as_millis()
         ),
+    }
+}
+
+#[cfg(test)]
+mod pull_deferral_tests {
+    use super::should_defer_pull_after_push;
+    use crate::db::DbHandle;
+    use crate::sync::SyncPushTable;
+
+    fn queued_changes(summaries: usize) -> DbHandle {
+        let db = DbHandle::open_in_memory().unwrap();
+        db.with_test_conn(|conn| {
+            conn.execute("DELETE FROM sync_state", []).unwrap();
+            for n in 0..75 {
+                DbHandle::sync_enqueue_row_push_conn(
+                    conn,
+                    SyncPushTable::TranscriptDocument,
+                    &format!("synthetic-transcript-{n}"),
+                )
+                .unwrap();
+            }
+            for n in 0..summaries {
+                DbHandle::sync_enqueue_row_push_conn(
+                    conn,
+                    SyncPushTable::Summary,
+                    &format!("synthetic-summary-{n}"),
+                )
+                .unwrap();
+            }
+        });
+        db
+    }
+
+    #[test]
+    fn locked_only_backlog_allows_downloads_after_push() {
+        let db = queued_changes(0);
+        assert!(!should_defer_pull_after_push(&db, true, true));
+        assert_eq!(db.sync_pending_count().unwrap(), 75);
+        assert!(should_defer_pull_after_push(&db, true, false));
+    }
+
+    #[test]
+    fn eligible_backlog_keeps_upload_priority_until_it_drains() {
+        let db = queued_changes(31);
+        assert!(should_defer_pull_after_push(&db, true, true));
+        let claimed = db
+            .sync_claim_pending_push_batch_with_transcript_deferral(50, true)
+            .unwrap();
+        assert_eq!(claimed.len(), 31);
+        assert!(
+            should_defer_pull_after_push(&db, true, true),
+            "in-flight uploads still count toward upload priority"
+        );
+        let keys = claimed
+            .into_iter()
+            .map(|r| (r.table_name, r.row_id))
+            .collect::<Vec<_>>();
+        db.sync_mark_in_flight_as_clean(&keys, None).unwrap();
+        assert!(!should_defer_pull_after_push(&db, true, true));
+        assert_eq!(db.sync_pending_count().unwrap(), 75);
+    }
+
+    #[test]
+    fn small_eligible_backlog_allows_pull_but_read_failure_keeps_deferral() {
+        let db = queued_changes(30);
+        assert!(!should_defer_pull_after_push(&db, true, true));
+        db.with_test_conn(|conn| conn.execute("DROP TABLE sync_state", []).unwrap());
+        assert!(should_defer_pull_after_push(&db, true, true));
     }
 }
 
