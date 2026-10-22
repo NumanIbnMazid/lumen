@@ -1,7 +1,8 @@
 # LUM-0344: Locked transcript backup gives a clear recovery action and lets other changes sync
 
-**Status:** In Progress
+**Status:** Done
 **Issue:** #557
+**Landed:** 7a976df5eb5ee66d857616a8a88945051ce50a10
 **Created:** 2026-10-23
 **Updated:** 2026-10-23
 **Owner:** Numan Ibn Mazid
@@ -80,3 +81,5 @@ correctness review found no remaining issue. Security review and integration
 gates remain parent-owned.
 
 2026-10-23: Independent correctness and security reviews approve the final repair. Browser design QA of the real React frontend passed in daybreak and midnight: the lock warning replaces both progress spinners, header and panel links focus Transcript backup, and the existing empty recovery form remains disabled. Ten ordinary status/theme combinations retained their expected presentation. No native IPC, account recovery, cloud upload, or credential entry was performed. A separate cleanup review found no unnecessary helpers, debug code or unrelated changes.
+
+2026-10-23: Landed in PR #558 as commit 7a976df5. The squash tree matches verified commit d5a535e5. Full pnpm verify and clean-worktree CI parity passed: 3,138 TypeScript tests and 2,429 Rust tests passed, with 84 and 78 skips respectively. Independent correctness/security review and light/dark browser design QA passed. Hosted CI executed zero steps because of billing; LUM-0243 tracks its rerun. The code repair is complete. Actual encrypted transcript uploads still require owner-operated recovery in the app and are not claimed as completed.

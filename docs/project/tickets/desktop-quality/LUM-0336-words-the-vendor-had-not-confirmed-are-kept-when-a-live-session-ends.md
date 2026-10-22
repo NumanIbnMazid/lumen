@@ -1,6 +1,6 @@
 # LUM-0336: Words the vendor had not confirmed are kept when a live session ends
 
-**Status:** In Progress
+**Status:** In Review
 **Landed:** cab6cb522d9044b7c44d89cc40e49380a935c303
 **Issue:** #539
 **Created:** 2026-10-13
@@ -252,3 +252,5 @@ Out of scope:
 2026-10-23: The strict repository gate found that the added receive-loop signal made the Soniox function exceed Clippy's argument limit. The workflow parity gate uses Clippy without warning denial, so the earlier parity pass did not establish this stricter gate. A behavior-preserving typed group for receive lifecycle signals is being prepared with existing Soniox tests and fresh strict verification; no lint suppression or gate change.
 
 2026-10-23: The receive-signal grouping passed independent review, strict cargo clippy with warnings denied, and the existing Soniox suite (77 passed, one ignored real-vendor latency probe). No receive-loop logic, signal values, waits or lint rules changed. Full integration verification follows in PR #558.
+
+2026-10-23: The behavior-preserving receive-signal cleanup landed in PR #558 as commit 7a976df5. Full strict pnpm verify and clean-worktree CI parity passed at commit d5a535e5; the verified and squash trees match. Session-end preservation remains in review because the actual native network-drop acceptance measurement has not been performed; LUM-0342 remains open for the separate send-side failure case.

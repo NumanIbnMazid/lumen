@@ -1,12 +1,12 @@
 # LUM-0243 — Re-run the blocked workflows once Actions billing is restored
 
-**Status:** Todo
+**Status:** Blocked
 **Track:** operations
 **Priority:** P1
 **Type:** chore
 **Owner:** Unassigned
 **Created:** 2026-08-26
-**Updated:** 2026-10-14
+**Updated:** 2026-10-23
 **Issue:** #305
 **Related:** LUM-0182
 
@@ -114,3 +114,5 @@ harness does not run on them. The evidence is on each pull request and in the co
 2026-10-23: PR #554 merged as commit cab6cb52 after a fresh local-parity-pass at commit 73197833 and independent review. Re-run PR Checks on this commit when billing is restored; the refreshed verification table and platform gaps are recorded on #554.
 
 2026-10-23: PR #556 merged as commit 380e5aa8 after fresh local-parity-pass and the full speaker harness at commit 60a641d0. Re-run PR Checks and Speaker Regression Harness after billing recovery; exact commands, output, review limits and coverage gaps are recorded on #556.
+
+2026-10-23: PR #558 landed as commit 7a976df5 after strict pnpm verify and clean-worktree local-parity-pass at commit d5a535e5. The CI provider still ran zero steps (PR Checks run 39837414223), with the account payment/spending-limit annotation. The repository owner must restore GitHub Actions billing, then rerun PR Checks for this commit and the earlier recorded commits, including the final status-records PR linked from #557. Both Project status fields are reconciled to Blocked; the old Status=Blocked / Lumen Status=Todo mismatch is removed.
