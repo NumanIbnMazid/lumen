@@ -1059,3 +1059,5 @@ commit a27cdd0f is commit 9164215b;
 commit 4541743b is commit 7c181bd1;
 commit 15850ed5 is commit bf767439.
 The run's records hold the whole map.
+
+2026-10-23: Review resumed on the request to finalize and merge. Fresh independent reviewer found no new blocking defect and recommends the reviewed vote, with the existing regressions and LUM-0340/0341/0343 kept visible. Rebased onto PR #554; only status-board conflicts required resolution, and the speaker code and runbook are byte-identical to the reviewed commit b9989a27. Fresh current-head parity and full speaker harness are required before merge.

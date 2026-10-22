@@ -110,3 +110,5 @@ Checks on commit f7e04fad (PR #546, LUM-0339, the agents' disk budget), commit e
 LUM-0337, the Soniox key in the connection request) and commit e94f14e6 (PR #550, LUM-0338,
 vendor errors read by their own names). None of them touches the speaker engine, so the Speaker
 harness does not run on them. The evidence is on each pull request and in the comments on #305.
+
+2026-10-23: PR #554 merged as commit cab6cb52 after a fresh local-parity-pass at commit 73197833 and independent review. Re-run PR Checks on this commit when billing is restored; the refreshed verification table and platform gaps are recorded on #554.
