@@ -112,3 +112,5 @@ vendor errors read by their own names). None of them touches the speaker engine,
 harness does not run on them. The evidence is on each pull request and in the comments on #305.
 
 2026-10-23: PR #554 merged as commit cab6cb52 after a fresh local-parity-pass at commit 73197833 and independent review. Re-run PR Checks on this commit when billing is restored; the refreshed verification table and platform gaps are recorded on #554.
+
+2026-10-23: PR #556 merged as commit 380e5aa8 after fresh local-parity-pass and the full speaker harness at commit 60a641d0. Re-run PR Checks and Speaker Regression Harness after billing recovery; exact commands, output, review limits and coverage gaps are recorded on #556.

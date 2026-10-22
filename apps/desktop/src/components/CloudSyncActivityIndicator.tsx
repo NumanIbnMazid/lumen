@@ -3,7 +3,10 @@ import { Link } from 'react-router-dom';
 
 import { useSupabaseAuth } from '../hooks/useSupabaseAuth.js';
 import { describeSyncStatus, useSyncStatus } from '../hooks/useSyncStatus.js';
-import { CLOUD_SYNC_CONFLICTS_SETTINGS_LINK } from '../lib/settingsNavigation.js';
+import {
+  CLOUD_SYNC_CONFLICTS_SETTINGS_LINK,
+  TRANSCRIPT_BACKUP_SETTINGS_LINK,
+} from '../lib/settingsNavigation.js';
 
 type IndicatorMode = 'hidden' | 'sign_in' | 'paused' | 'progress' | 'warn' | 'unavailable';
 
@@ -18,6 +21,7 @@ function resolveMode(
   if (summary.status === 'signed_out' || !auth.signedIn) return 'sign_in';
   if (summary.cloudSyncPaused) return 'paused';
   if (summary.status === 'synced') return 'hidden';
+  if (describeSyncStatus(summary).action === 'transcript_backup') return 'warn';
   if (summary.status === 'syncing' || summary.status === 'pending') return 'progress';
   if (summary.status === 'conflict' || summary.status === 'offline') return 'warn';
   return 'hidden';
@@ -84,13 +88,15 @@ export function CloudSyncActivityIndicator() {
 
   if (visibleMode === 'hidden') return null;
 
-  const { headline } = describeSyncStatus(summary);
+  const { headline, detail, action } = describeSyncStatus(summary);
   const title =
     visibleMode === 'sign_in'
       ? 'Sign in to back up your library'
       : visibleMode === 'paused'
         ? 'Cloud sync is paused — open settings'
-        : (summary?.message ?? headline);
+        : action === 'transcript_backup'
+          ? `${headline}. ${detail}`
+          : (summary?.message ?? headline);
 
   const color =
     visibleMode === 'warn' || visibleMode === 'unavailable'
@@ -117,7 +123,9 @@ export function CloudSyncActivityIndicator() {
   const settingsLink =
     summary?.status === 'conflict'
       ? CLOUD_SYNC_CONFLICTS_SETTINGS_LINK
-      : { pathname: '/settings', search: '?tab=cloudSync' };
+      : action === 'transcript_backup' && visibleMode === 'warn'
+        ? TRANSCRIPT_BACKUP_SETTINGS_LINK
+        : { pathname: '/settings', search: '?tab=cloudSync' };
 
   return (
     <Link
