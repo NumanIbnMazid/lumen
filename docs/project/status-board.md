@@ -247,8 +247,6 @@ this queue true at once.
 
 | Ticket | Title | Track | Priority | Issue |
 | --- | --- | --- | --- | --- |
-| [LUM-0336](./tickets/desktop-quality/LUM-0336-words-the-vendor-had-not-confirmed-are-kept-when-a-live-session-ends.md) | Session-end preservation landed in PR #554; strict verification found an argument-count lint issue. Behavior-preserving cleanup is in progress. Native network-drop measurement remains unverified. | desktop-quality | P1 | #539 |
-| [LUM-0344](./tickets/desktop-quality/LUM-0344-locked-transcript-backup-does-not-stall-sync.md) | Locked backup gives a recovery action and lets other changes sync | desktop-quality | P1 | #557 |
 | [LUM-0285](./tickets/desktop-quality/LUM-0285-a-host-led-call-absorbs-a-participant.md) | Two brief speakers merge on a degraded host-led call (located: the dominant speaker is not the attractor — two low-observation clusters collapse into each other) | desktop-quality | P1 | #403 |
 | [LUM-0264](./tickets/cloud/LUM-0264-folders-and-tags-never-leave-this-device.md) | Folders and tags never leave this device (2026-09-14: PR #347 convergence repairs independently accepted; integrating onto current main; exact parity and real two-device QA pending) | cloud-platform | P1 | #334 |
 | [LUM-0269](./tickets/cloud-platform/LUM-0269-a-reinstall-loses-every-transcript.md) | A reinstall loses every transcript, and the voice library forgets everyone (root cause measured: transcript bodies have never synced since the LUM-0160 containment) | cloud-platform | P0 | #344 |
@@ -356,6 +354,7 @@ this queue true at once.
 
 | Ticket | Title | Track | Priority | Issue |
 | --- | --- | --- | --- | --- |
+| [LUM-0336](./tickets/desktop-quality/LUM-0336-words-the-vendor-had-not-confirmed-are-kept-when-a-live-session-ends.md) | Session-end words preserved in PR #554; strict verification cleanup landed in PR #558, commit 7a976df5. Native network-drop measurement remains unverified. | desktop-quality | P1 | #539 |
 | [LUM-0330](./tickets/desktop-quality/LUM-0330-a-person-back-after-a-long-silence-is-the-same-speaker-while-recording.md) | Returning-speaker improvement landed in PR #556, commit 380e5aa8; fresh parity and full speaker harness passed. Long-window and early-rename limits remain in LUM-0340, LUM-0341 and LUM-0343. | desktop-quality | P1 | #532 |
 | [LUM-0337](./tickets/desktop-quality/LUM-0337-soniox-gets-its-key-with-the-connection-before-15-january-2027.md) | Soniox gets its key with the connection before 15 January 2027 (landed 2026-10-14 as commit efa8e996, PR #549: the key goes in the Authorization header of the request that opens the connection; waits for a release before 15 January 2027 (criterion 5)) | desktop-quality | P1 | #540 |
 | [LUM-0306](./tickets/desktop-quality/LUM-0306-name-an-unnamed-speaker-in-one-step.md) | Naming an unnamed speaker from one of their lines takes one step (owner decision 2026-09-30: a brand-new name needs no confirmation; moving lines to an existing person still asks) | desktop-quality | P2 | #460 |
@@ -472,6 +471,7 @@ this queue true at once.
 
 | Ticket | Title | Track | Priority | Issue |
 | --- | --- | --- | --- | --- |
+| [LUM-0243](./tickets/operations/LUM-0243-re-run-the-blocked-workflows-once-actions-billing-is-restored.md) | Hosted CI cannot start because of billing. Repository owner must restore billing, then rerun the recorded PR Checks and speaker harness workflows. | operations | P1 | #305 |
 | [LUM-0209](./tickets/desktop-quality/LUM-0209-the-release-gate-scores-a-threshold-nobody-ships.md) | The speaker release gate scored a threshold nobody ships | desktop-quality | P1 | #273 |
 | [LUM-0073](./tickets/desktop-quality/LUM-0073-speaker-identity-v2-local-first-cross-device.md) | Speaker identity v2: local-first diarization + cross-device recognition | desktop-quality | P0 | #212 |
 | [LUM-0101](./tickets/desktop-quality/LUM-0101-transcription-flow-deep-reverification.md) | Transcription flow: deep reverification (epic) | desktop-quality | P1 | #218 |
@@ -495,6 +495,7 @@ this queue true at once.
 
 | Ticket | Title | Track | Priority | Issue |
 | --- | --- | --- | --- | --- |
+| [LUM-0344](./tickets/desktop-quality/LUM-0344-locked-transcript-backup-does-not-stall-sync.md) | Locked backup shows recovery and no longer starves other uploads or downloads; PR #558, commit 7a976df5. Full local gates and review passed. Actual transcript uploads require owner unlock in the app. | desktop-quality | P1 | #557 |
 | [LUM-0339](./tickets/operations/LUM-0339-agent-builds-stay-inside-a-disk-budget.md) | Agent builds stay inside a disk budget (closed 2026-10-14: an agent's 24 build folders, about 530 GB, had filled the owner's disk; `pnpm agents:disk` now measures agent work against a cap of 40 GB and prunes what a build no longer needs, and AGENTIC-WORKFLOW.md section 7.4 states the rule; landed as commit f7e04fad, PR #546) | operations | P1 | #544 |
 | [LUM-0329](./tickets/desktop-quality/LUM-0329-a-long-meeting-does-not-keep-early-extra-speakers-on-screen.md) | A long meeting does not keep early extra speakers on screen (opened 2026-10-11 from LUM-0328: speakers numbered in the first minutes keep their number until Stop, so a long meeting of four shows 8 to 19 speakers while recording; started 2026-10-12 with a measurement of the options on saved bench runs); since 2026-10-13 the rule is built in the list's gate (a small speaker that has gone silent for two minutes is not shown, and shows again when it speaks); the numbering in the app is built and the branch stands on `main` by itself; a review's findings are answered; the gates, the run through the app and the pull request are still to do (closed 2026-10-14: a small speaker that has gone quiet now rests off the live list until it speaks again, with its number kept; on long replays of four people the list fell from 10.3 to 7.5 speakers, and in a run through the app it held the four people after ten minutes; landed as commit e5efc24c, PR #547) | desktop-quality | P1 | #531 |
 | [LUM-0338](./tickets/desktop-quality/LUM-0338-the-live-reconnect-loop-reads-vendor-errors-by-the-vendors-own-words.md) | The live reconnect loop reads vendor errors by the vendors' own words (closed 2026-10-14: a refused key or a spent quota now ends the stream at once with the vendor's own message, a number inside a request ID no longer ends captions, and a full account still waits the long time of LUM-0257; landed as commit e94f14e6, PR #550) | desktop-quality | P2 | #541 |
