@@ -841,19 +841,42 @@ heard so far is re-grouped about once a second. What an operator should see:
   expected. A long talker still saved as two speakers that each hold minutes of
   their speech is worth recording in the evidence, with the saved speakers'
   held times.
-- Somebody who stays quiet for a long stretch (beyond the roughly 700 turns
-  one pass re-groups — fewer with a large voice library or on a machine where
-  passes run slow) comes back under the same speaker, recognised by their
-  voice, rather than as a new "Speaker N". When that recognition misses while
-  recording, they show as a second speaker until Stop. The pass at Stop looks
-  at the whole meeting and joins the two (LUM-0328), so one person saved as
-  two speakers that each hold minutes of speech is worth recording in the
-  evidence. A development build runs these passes about 30 times slower than
-  an optimised one, so it re-groups fewer turns at a time and shows this more
-  often while recording.
+- Somebody who stays quiet for a long stretch comes back under the same
+  speaker, not as a new "Speaker N" (LUM-0330). While a meeting fits one pass
+  (about 700 turns, about 24 minutes; fewer with a large voice library or on a
+  machine where passes run slow), every pass re-groups all of it. From the
+  first pass that cannot, and for the rest of the recording, each pass
+  re-groups 120 turns in all (about four minutes): the most recent ones, at
+  least 80 of them, and a few earlier lines of every speaker who said ten
+  seconds or more before them, up to six of the lines each was heard longest
+  on, so a returning person is grouped with their own earlier lines. Two people
+  who sound alike stay two speakers once a change of voice was heard between
+  them, as long as each has earlier lines that hold together in the pass. A
+  look-alike who said very little before, or whose earlier lines are scattered,
+  can come up under a quiet speaker's name, a named one too, and stays there
+  until Stop or until the reader moves the lines: that is a known limit
+  (LUM-0340), worth recording in the evidence with the minute it began, not a
+  defect of this view. So is a person who said one long thing early and little
+  else that was heard, then comes back after the window has moved on: they can
+  come back under a new speaker until Stop (LUM-0341). Expect far fewer
+  lines changing speaker in a long meeting than before, and the same picture in
+  a development build as in an optimised one: a development build runs passes
+  about 30 times slower and used to re-group so few turns that a long meeting
+  showed many extra speakers and most lines under a wrong one while recording.
+  A person who still shows as a second speaker holding a minute or more while
+  recording is worth recording in the evidence, with the minute it began. The
+  pass at Stop looks at the whole meeting whatever the live view showed
+  (LUM-0328).
 - Renaming a speaker during the meeting keeps their later lines under the new
-  name. Moving a line to another speaker by hand is never undone by an
-  automatic merge.
+  name, with one exception besides the limits above (LUM-0330, followed up in
+  LUM-0343). When the speaker renamed is the one a returning person came back
+  under, the person's next lines can still show their old speaker while
+  recording, as do their lines from before the return, until the name holds
+  more line time there than the old speaker does: up to six of its longest
+  earlier lines and any lines of the return it shows, together. From then on
+  the old speaker is folded into the name. Stop saves every line of theirs
+  under the name. Moving a line to another speaker by hand is never undone by
+  an automatic merge.
 - At Stop, the final pass runs before the transcript is saved, over the whole
   meeting however long it is. A meeting too long for one pass (more than
   about 700 turns, about 24 minutes) is decided in overlapping stretches

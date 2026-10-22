@@ -69,6 +69,13 @@
 //!                         display is judged afresh over the whole meeting
 //! LUMEN_LRA_WINDOW_CAP=<units>  re-cluster at most this many units per live pass, as the runtime
 //!                         does once its passes run slow; the pass at Stop is unaffected (LUM-0328)
+//! LUMEN_LRA_EARLIER_LINES=<n>|off  override Opts::earlier_lines: the earlier lines of each
+//!                         speaker a live pass takes once its window has moved on (LUM-0330)
+//! LUMEN_LRA_RECENT_UNITS=<units>  override Opts::recent_units: the live window once the
+//!                         meeting has outgrown a pass; 0 keeps the sliding full window (LUM-0330)
+//! LUMEN_LRA_RENAME_AT_MS=<ms>  at this meeting time the reader names the speaker shown on the
+//!                         most line time: every line that speaker has is fixed under it and no
+//!                         pass renames it, as when a name is given in the app (LUM-0330)
 //! LUMEN_LRA_WINDOW_ROWS=<rows>  override Opts::window_rows: the most rows one pass decides
 //!                         together, so a meeting with more is decided in windows (LUM-0328)
 //! LUMEN_LRA_APPLY_ABSORB=1  when one speaker absorbs another, move every line of the absorbed
@@ -544,6 +551,16 @@ pub(super) struct Replay {
     /// (LUM-0328).
     pub final_covered_all: bool,
     pub final_pass: std::time::Duration,
+    /// How long each live pass took, in the order they ran (LUM-0330).
+    pub live_passes: Vec<std::time::Duration>,
+    /// Speakers folded into another while the meeting ran, and the lines those folds moved
+    /// that no pass decided: `flips` counts a line only when a pass decides it.
+    pub folds: usize,
+    pub fold_moves: usize,
+    /// Live passes in which an earlier line said nothing, and how many such lines by reason:
+    /// no home, a home shared with a speaker heard apart, outranked by the window's lines
+    /// (LUM-0330).
+    pub left_to_window: (usize, [usize; 3]),
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -579,7 +596,11 @@ pub(super) fn replay(
     let mut absorbed = Vec::new();
     let mut quiet_speakers: Vec<String> = Vec::new();
     let mut final_pass = std::time::Duration::ZERO;
+    let mut live_passes: Vec<std::time::Duration> = Vec::new();
+    let (mut folds, mut fold_moves) = (0usize, 0usize);
     let absorb_everywhere = env("LUMEN_LRA_APPLY_ABSORB").as_deref() == Some("1");
+    let mut rename_at_ms: Option<i64> =
+        env("LUMEN_LRA_RENAME_AT_MS").map(|ms| ms.parse().expect("LUMEN_LRA_RENAME_AT_MS"));
     let first = rows.first().map_or(0, |r| r.arrival_ms);
     let last = rows.last().map_or(0, |r| r.arrival_ms);
     let library_evidence = LibraryEvidence {
@@ -604,6 +625,34 @@ pub(super) fn replay(
                 None,
             );
             committed += 1;
+        }
+        // The reader names the speaker shown on the most line time, as in the app: the lines
+        // that speaker has are fixed under it, and they say whose voice the name is.
+        if rename_at_ms.is_some_and(|at| !stop && t >= at) {
+            rename_at_ms = None;
+            let mut held: std::collections::BTreeMap<&str, i64> = std::collections::BTreeMap::new();
+            for row in a.rows() {
+                if let Some(id) = row.display.displayed.as_deref() {
+                    *held.entry(id).or_default() += row.end_ms - row.start_ms;
+                }
+            }
+            let most = held
+                .into_iter()
+                .max_by_key(|(_, ms)| *ms)
+                .map(|(id, _)| id.to_owned());
+            if let Some(id) = most {
+                let theirs: Vec<usize> = (0..committed)
+                    .filter(|&row| a.rows()[row].display.displayed.as_deref() == Some(id.as_str()))
+                    .collect();
+                for row in &theirs {
+                    a.lock_row(&row.to_string(), Some(id.clone()), true);
+                }
+                a.set_manual_ids(HashMap::from([(id.clone(), None)]));
+                println!(
+                    "LRA rename: the reader named {id} at {t} ms; {} lines fixed under it",
+                    theirs.len()
+                );
+            }
         }
         // Observe any unit whose span changed since it was last observed.
         for u in 0..a.units().len() {
@@ -668,7 +717,8 @@ pub(super) fn replay(
             }
             outcome
         } else {
-            a.pass(
+            let started = std::time::Instant::now();
+            let outcome = a.pass(
                 t,
                 library_evidence,
                 &evidence.separations,
@@ -676,13 +726,25 @@ pub(super) fn replay(
                 &evidence.voices,
                 &|| false,
                 &mut mint,
-            )
+            );
+            live_passes.push(started.elapsed());
+            outcome
         };
         match outcome {
             Ok(outcome) => {
                 absorbed.extend(outcome.absorbed.iter().cloned());
                 if absorb_everywhere {
                     for (from, into) in &outcome.absorbed {
+                        // Lines the pass did not decide still show the folded speaker; the
+                        // app moves them too, and a reader sees every one of them change.
+                        if !stop {
+                            folds += 1;
+                            fold_moves += a
+                                .rows()
+                                .iter()
+                                .filter(|row| row.display.displayed.as_deref() == Some(from))
+                                .count();
+                        }
                         a.rename_id(from, into);
                     }
                 }
@@ -742,6 +804,10 @@ pub(super) fn replay(
         quiet_speakers,
         final_covered_all: a.last_pass_covered_all(),
         final_pass,
+        live_passes,
+        folds,
+        fold_moves,
+        left_to_window: a.left_to_window,
     }
 }
 
@@ -1137,6 +1203,10 @@ fn a_group_shows_only_once_it_holds_the_floor_and_stays_shown() {
         quiet_speakers: Vec::new(),
         final_covered_all: true,
         final_pass: std::time::Duration::ZERO,
+        live_passes: Vec::new(),
+        folds: 0,
+        fold_moves: 0,
+        left_to_window: (0, [0; 3]),
     };
     apply_show_floor(&mut replay, &rows, ShowFloor::Fixed(5_000));
     let pass = |i: usize, row: usize| replay.snapshots[i].1[&row].clone();
@@ -1208,6 +1278,10 @@ fn floor_meeting(quiet: &[&str]) -> (Vec<ReplayRow>, Replay, ShowFloor) {
         quiet_speakers: quiet.iter().map(|id| (*id).to_owned()).collect(),
         final_covered_all: true,
         final_pass: std::time::Duration::ZERO,
+        live_passes: Vec::new(),
+        folds: 0,
+        fold_moves: 0,
+        left_to_window: (0, [0; 3]),
     };
     let floor = ShowFloor::Growing {
         pct: 25.0,
@@ -1425,6 +1499,10 @@ fn score_counts_returns_and_wrong_first_names() {
         quiet_speakers: Vec::new(),
         final_covered_all: true,
         final_pass: std::time::Duration::ZERO,
+        live_passes: Vec::new(),
+        folds: 0,
+        fold_moves: 0,
+        left_to_window: (0, [0; 3]),
     };
     let s = score(&rows, &truth, &replay, &[]);
     assert_eq!(s.returns, 1);
@@ -1593,6 +1671,14 @@ fn live_row_attribution_replay() {
             Some(v) => Some(v.parse().expect("LUMEN_LRA_LIVE_TURN_AGREEMENTS")),
             None => Opts::default().live_min_turn_agreements,
         },
+        earlier_lines: match env("LUMEN_LRA_EARLIER_LINES").as_deref() {
+            Some("off") => 0,
+            Some(v) => v.parse().expect("LUMEN_LRA_EARLIER_LINES"),
+            None => Opts::default().earlier_lines,
+        },
+        recent_units: env("LUMEN_LRA_RECENT_UNITS").map_or(Opts::default().recent_units, |v| {
+            v.parse().expect("LUMEN_LRA_RECENT_UNITS")
+        }),
         ..Opts::default()
     };
     let started = std::time::Instant::now();
@@ -1725,6 +1811,36 @@ fn live_row_attribution_replay() {
         result.final_covered_all,
         result.final_pass.as_secs_f64() * 1000.0
     );
+    // What a live pass costs: the runtime shrinks its window when one takes over 120 ms.
+    let mut live_ms: Vec<f64> = result
+        .live_passes
+        .iter()
+        .map(|took| took.as_secs_f64() * 1000.0)
+        .collect();
+    live_ms.sort_by(f64::total_cmp);
+    let at = |share: f64| {
+        live_ms
+            .get(((live_ms.len() as f64 - 1.0) * share).round() as usize)
+            .copied()
+            .unwrap_or(0.0)
+    };
+    println!(
+        "LRA {label} live passes: {} | median {:.1} ms, nine in ten under {:.1} ms, longest {:.1} ms | over 120 ms: {}",
+        live_ms.len(),
+        at(0.5),
+        at(0.9),
+        at(1.0),
+        live_ms.iter().filter(|ms| **ms > 120.0).count()
+    );
+    println!(
+        "LRA {label} folds: {} while recording, moving {} lines no pass decided (flips counts a line only when a pass decides it)",
+        result.folds, result.fold_moves
+    );
+    let [no_home, shared_home, outranked] = result.left_to_window.1;
+    println!(
+        "LRA {label} left to the window: {} live passes with an earlier line that said nothing | lines: {} no home, {} shared home, {} outranked",
+        result.left_to_window.0, no_home, shared_home, outranked
+    );
     println!(
         "LRA-JSON {}",
         serde_json::to_string(&s).expect("score json")
@@ -1800,4 +1916,65 @@ fn live_row_attribution_replay() {
         )
         .expect("write dump");
     }
+}
+
+/// LUM-0330, the seventh review's fifth test, kept to record how the live score reads a person
+/// shown under a second speaker: through the final display and the folds, so the same screen
+/// counts as right when the second speaker was folded into the first and as wrong when its
+/// lines were moved back one by one. Acceptance criterion 2 (a person shown as two speakers
+/// holding a minute or more each) is therefore measured from the saved bench dumps, not from
+/// this score (the LUM-0330 ticket).
+#[test]
+fn a_second_speaker_for_one_person_scores_by_how_it_was_joined() {
+    let rows = [
+        ReplayRow {
+            start_ms: 0,
+            end_ms: 1_000,
+            arrival_ms: 1_000,
+            turn: None,
+        },
+        ReplayRow {
+            start_ms: 1_000,
+            end_ms: 2_000,
+            arrival_ms: 2_000,
+            turn: None,
+        },
+    ];
+    let truth = [TruthSegment {
+        start: 0.0,
+        end: 2.0,
+        speaker: "A".into(),
+    }];
+    let replay = |absorbed: Vec<(String, String)>| Replay {
+        snapshots: vec![(
+            2_000,
+            HashMap::from([(0, Some("id1".to_owned())), (1, Some("id2".to_owned()))]),
+        )],
+        verdicts: Vec::new(),
+        names: vec![HashMap::new()],
+        arrival: vec![1_000, 2_000],
+        final_display: vec![Some("id1".into()), Some("id1".into())],
+        final_names: HashMap::new(),
+        flips: 1,
+        passes: 1,
+        refused: 0,
+        absorbed,
+        units: Vec::new(),
+        quiet_speakers: Vec::new(),
+        final_covered_all: true,
+        final_pass: std::time::Duration::ZERO,
+        live_passes: Vec::new(),
+        folds: 0,
+        fold_moves: 0,
+        left_to_window: (0, [0; 3]),
+    };
+    let folded = score(
+        &rows,
+        &truth,
+        &replay(vec![("id2".into(), "id1".into())]),
+        &[],
+    );
+    let moved = score(&rows, &truth, &replay(Vec::new()), &[]);
+    assert_eq!(folded.live_wrong_pct, 0.0);
+    assert_eq!(moved.live_wrong_pct, 50.0);
 }
