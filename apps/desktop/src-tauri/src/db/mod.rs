@@ -3734,6 +3734,23 @@ impl DbHandle {
         Ok(n.min(10_000_000))
     }
 
+    /// Uploadable backlog after this tick has deferred locked transcript rows.
+    /// In-flight rows still consume the tick's upload budget.
+    pub(crate) fn sync_pending_non_transcript_count(&self) -> Result<i64, DbError> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT COUNT(*) FROM sync_state
+             WHERE state IN (?1, ?2) AND table_name != ?3",
+            params![
+                crate::sync::STATE_PENDING_PUSH,
+                crate::sync::STATE_IN_FLIGHT,
+                SyncPushTable::TranscriptDocument.as_str(),
+            ],
+            |r| r.get(0),
+        )
+        .map_err(DbError::from)
+    }
+
     pub fn count_active_meetings(&self) -> Result<i64, DbError> {
         let conn = self.conn.lock().unwrap();
         conn.query_row(
@@ -4366,21 +4383,36 @@ impl DbHandle {
         &self,
         limit: usize,
     ) -> Result<Vec<crate::sync::SyncQueuePeekRow>, DbError> {
+        self.sync_claim_pending_push_batch_with_transcript_deferral(limit, false)
+    }
+
+    /// Skips transcript uploads blocked earlier in this tick without changing their queue state.
+    pub fn sync_claim_pending_push_batch_with_transcript_deferral(
+        &self,
+        limit: usize,
+        defer_transcripts: bool,
+    ) -> Result<Vec<crate::sync::SyncQueuePeekRow>, DbError> {
         let cap = limit.clamp(1, 500) as i64;
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
         let sql = format!(
             "SELECT table_name, row_id FROM sync_state
-             WHERE state = ?1
+             WHERE state = ?1 AND (?3 = 0 OR table_name != ?4)
              ORDER BY {}
              LIMIT ?2",
             crate::sync::SYNC_STATE_CLAIM_ORDER_BY
         );
         let mut stmt = tx.prepare(&sql)?;
         let keys: Vec<(String, String)> = stmt
-            .query_map(params![crate::sync::STATE_PENDING_PUSH, cap], |row| {
-                Ok((row.get(0)?, row.get(1)?))
-            })?
+            .query_map(
+                params![
+                    crate::sync::STATE_PENDING_PUSH,
+                    cap,
+                    defer_transcripts,
+                    SyncPushTable::TranscriptDocument.as_str(),
+                ],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?
             .collect::<Result<Vec<_>, _>>()?;
         drop(stmt);
 
@@ -15316,6 +15348,94 @@ mod overlapping_schema_migration_tests {
             "filing into a folder that never arrived is a filing the reader \
              cannot see or undo"
         );
+    }
+
+    fn locked_transcript_queue(count: usize, with_summary: bool) -> super::DbHandle {
+        let db = super::DbHandle::open_in_memory().unwrap();
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute("DELETE FROM sync_state", []).unwrap();
+            for n in 0..count {
+                super::DbHandle::sync_enqueue_row_push_conn(
+                    &conn,
+                    crate::sync::SyncPushTable::TranscriptDocument,
+                    &format!("synthetic-transcript-{n:03}"),
+                )
+                .unwrap();
+            }
+            if with_summary {
+                super::DbHandle::sync_enqueue_row_push_conn(
+                    &conn,
+                    crate::sync::SyncPushTable::Summary,
+                    "synthetic-summary",
+                )
+                .unwrap();
+            }
+        }
+        db
+    }
+
+    fn defer_claimed_transcripts(db: &super::DbHandle) {
+        let first = db.sync_claim_pending_push_batch(50).unwrap();
+        assert_eq!(first.len(), 50);
+        assert!(first.iter().all(|r| r.table_name == "transcript_document"));
+        let keys: Vec<_> = first
+            .into_iter()
+            .map(|r| (r.table_name, r.row_id))
+            .collect();
+        db.sync_revert_in_flight_to_pending_push(
+            &keys,
+            "transcript backup is locked on this device",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn sync_claim_locked_transcripts_do_not_starve_summary() {
+        let db = locked_transcript_queue(75, true);
+        defer_claimed_transcripts(&db);
+        let next = db
+            .sync_claim_pending_push_batch_with_transcript_deferral(50, true)
+            .unwrap();
+        assert_eq!(next.len(), 1);
+        assert_eq!(next[0].table_name, "summary");
+        db.sync_mark_in_flight_as_clean(
+            &[(next[0].table_name.clone(), next[0].row_id.clone())],
+            None,
+        )
+        .unwrap();
+        let pending = db.sync_queue_peek(100).unwrap();
+        assert_eq!(pending.len(), 75);
+        assert!(pending
+            .iter()
+            .all(|r| r.table_name == "transcript_document" && r.state == "pending_push"));
+        let conn = db.conn.lock().unwrap();
+        let locked_errors: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM sync_state WHERE last_error = 'transcript backup is locked on this device'",
+            [], |r| r.get(0),
+        ).unwrap();
+        assert_eq!(
+            locked_errors, 50,
+            "skipping must preserve the known lock diagnostic"
+        );
+    }
+
+    #[test]
+    fn sync_claim_locked_only_queue_terminates_and_new_tick_can_retry() {
+        let db = locked_transcript_queue(50, false);
+        defer_claimed_transcripts(&db);
+        assert!(db
+            .sync_claim_pending_push_batch_with_transcript_deferral(50, true)
+            .unwrap()
+            .is_empty());
+        assert_eq!(db.sync_pending_count().unwrap(), 50);
+        // Recovery pulses a new tick, whose deferral starts clear. Eligibility
+        // does not depend on the old error, and sealing still requires the key.
+        let restored = db
+            .sync_claim_pending_push_batch_with_transcript_deferral(50, false)
+            .unwrap();
+        assert_eq!(restored.len(), 50);
+        assert!(restored.iter().all(|r| r.state == "in_flight"));
     }
 
     #[test]

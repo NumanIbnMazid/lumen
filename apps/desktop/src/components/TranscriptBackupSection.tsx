@@ -134,7 +134,12 @@ export function TranscriptBackupSection() {
   }
 
   return (
-    <section className="glass rounded-2xl p-5 space-y-4" aria-label="Transcript backup">
+    <section
+      id="transcript-backup"
+      tabIndex={-1}
+      className="glass rounded-2xl p-5 space-y-4 scroll-mt-6"
+      aria-label="Transcript backup"
+    >
       <div className="flex items-start justify-between gap-3">
         <div>
           <h3 className="text-sm font-semibold" style={{ color: 'var(--lumen-text-primary)' }}>

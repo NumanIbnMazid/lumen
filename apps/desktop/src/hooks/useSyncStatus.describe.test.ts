@@ -48,6 +48,69 @@ describe('describeSyncStatus', () => {
     expect(copy.detail).toBeNull();
   });
 
+  it('shows an actionable warning for the exact pending backup lock', () => {
+    const copy = describeSyncStatus(
+      base({
+        status: 'pending',
+        pendingChanges: 9,
+        recentPushError: 'transcript backup is locked on this device',
+        message: 'transcript backup is locked on this device',
+      })
+    );
+    expect(copy).toMatchObject({
+      headline: 'Unlock transcript backup',
+      tone: 'warn',
+      action: 'transcript_backup',
+    });
+    expect(copy.detail).toContain('recovery passphrase');
+  });
+
+  it.each([
+    'signed_out',
+    'offline',
+    'conflict',
+    'syncing',
+    'disabled',
+    'unavailable',
+    'synced',
+  ] as const)('does not override %s with an old backup-lock error', (status) => {
+    const copy = describeSyncStatus(
+      base({
+        status,
+        pendingChanges: 9,
+        recentPushError: 'transcript backup is locked on this device',
+      })
+    );
+    expect(copy.headline).not.toBe('Unlock transcript backup');
+  });
+
+  it('preserves pause and ignores unrelated locked errors', () => {
+    expect(
+      describeSyncStatus(
+        base({
+          status: 'pending',
+          pendingChanges: 9,
+          cloudSyncPaused: true,
+          recentPushError: 'transcript backup is locked on this device',
+        })
+      ).headline
+    ).toBe('Cloud sync paused');
+    expect(
+      describeSyncStatus(
+        base({ status: 'pending', pendingChanges: 9, recentPushError: 'database is locked' })
+      ).tone
+    ).toBe('progress');
+    expect(
+      describeSyncStatus(
+        base({
+          status: 'pending',
+          pendingChanges: 0,
+          recentPushError: 'transcript backup is locked on this device',
+        })
+      ).tone
+    ).toBe('progress');
+  });
+
   it('explains how to resolve conflicts', () => {
     const copy = describeSyncStatus(
       base({

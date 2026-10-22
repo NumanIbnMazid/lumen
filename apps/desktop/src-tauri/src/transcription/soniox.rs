@@ -646,8 +646,10 @@ async fn stream_once<R: tauri::Runtime>(
         meeting_id.clone(),
         live_buffer.clone(),
         vendor_epoch.clone(),
-        finalize_sent_rx,
-        end_receiving_rx,
+        SonioxReceiveSignals {
+            finalize_sent: finalize_sent_rx,
+            end_receiving: end_receiving_rx,
+        },
         carried_data,
     ));
 
@@ -2065,16 +2067,24 @@ fn submit_boundary_observations(
     }
 }
 
+struct SonioxReceiveSignals {
+    finalize_sent: tokio::sync::watch::Receiver<bool>,
+    end_receiving: tokio::sync::watch::Receiver<bool>,
+}
+
 async fn receive_loop<R: tauri::Runtime>(
     mut ws_rx: WsSource,
     app: tauri::AppHandle<R>,
     meeting_id: String,
     live_buffer: Option<Arc<LiveTranscriptBuffer>>,
     vendor_epoch: Option<VendorEpoch>,
-    mut finalize_sent: tokio::sync::watch::Receiver<bool>,
-    mut end_receiving: tokio::sync::watch::Receiver<bool>,
+    signals: SonioxReceiveSignals,
     carried_data: Arc<AtomicBool>,
 ) -> Result<(), String> {
+    let SonioxReceiveSignals {
+        mut finalize_sent,
+        mut end_receiving,
+    } = signals;
     let mut seg = SegmentAccum::default();
     // False once the sender of `end_receiving` is gone, so its branch stops waking the loop.
     let mut end_open = true;
@@ -4185,8 +4195,10 @@ mod tests {
             "unconfirmed-words".to_string(),
             Some(Arc::clone(&buffer)),
             Some(epoch),
-            finalize_rx,
-            end_rx,
+            SonioxReceiveSignals {
+                finalize_sent: finalize_rx,
+                end_receiving: end_rx,
+            },
             Arc::new(AtomicBool::new(false)),
         )
         .await;
@@ -4343,8 +4355,10 @@ mod tests {
                 "end-receiving".to_string(),
                 Some(writing_to),
                 Some(epoch),
-                finalize_rx,
-                end_rx,
+                SonioxReceiveSignals {
+                    finalize_sent: finalize_rx,
+                    end_receiving: end_rx,
+                },
                 Arc::new(AtomicBool::new(false)),
             )
             .await
@@ -4438,8 +4452,10 @@ mod tests {
             "review-finalize-gone".to_string(),
             Some(Arc::clone(&buffer)),
             Some(epoch),
-            finalize_rx,
-            end_rx,
+            SonioxReceiveSignals {
+                finalize_sent: finalize_rx,
+                end_receiving: end_rx,
+            },
             Arc::new(AtomicBool::new(false)),
         ));
         sent_rx.await.expect("the vendor sent its words");
@@ -4559,8 +4575,10 @@ mod tests {
                 "review-socket-dropped".to_string(),
                 Some(Arc::clone(&buffer)),
                 Some(epoch),
-                finalize_rx,
-                end_rx,
+                SonioxReceiveSignals {
+                    finalize_sent: finalize_rx,
+                    end_receiving: end_rx,
+                },
                 Arc::new(AtomicBool::new(false)),
             ),
         )
@@ -4613,8 +4631,10 @@ mod tests {
                 "review-drain-ran-out".to_string(),
                 Some(Arc::clone(&buffer)),
                 Some(epoch),
-                finalize_rx,
-                end_rx,
+                SonioxReceiveSignals {
+                    finalize_sent: finalize_rx,
+                    end_receiving: end_rx,
+                },
                 Arc::new(AtomicBool::new(false)),
             ),
         )
@@ -4685,8 +4705,10 @@ mod tests {
                 "review2-finalize-seen".to_string(),
                 Some(Arc::clone(&buffer)),
                 Some(epoch),
-                finalize_rx,
-                end_rx,
+                SonioxReceiveSignals {
+                    finalize_sent: finalize_rx,
+                    end_receiving: end_rx,
+                },
                 Arc::new(AtomicBool::new(false)),
             ),
         )
@@ -4773,8 +4795,10 @@ mod tests {
             "review2-close-label".to_string(),
             Some(Arc::clone(&buffer)),
             Some(epoch),
-            finalize_rx,
-            end_rx,
+            SonioxReceiveSignals {
+                finalize_sent: finalize_rx,
+                end_receiving: end_rx,
+            },
             Arc::new(AtomicBool::new(false)),
         ));
         sent_rx.await.expect("the vendor sent its words");
@@ -4976,8 +5000,10 @@ mod tests {
             "cross-vendor-soniox".to_string(),
             Some(Arc::clone(&buffer)),
             Some(epoch),
-            finalize_rx,
-            end_rx,
+            SonioxReceiveSignals {
+                finalize_sent: finalize_rx,
+                end_receiving: end_rx,
+            },
             Arc::new(AtomicBool::new(false)),
         )
         .await
@@ -5030,8 +5056,10 @@ mod tests {
             "cross-vendor-soniox".to_string(),
             Some(Arc::clone(&buffer)),
             Some(reconnect_epoch),
-            finalize_rx,
-            end_rx,
+            SonioxReceiveSignals {
+                finalize_sent: finalize_rx,
+                end_receiving: end_rx,
+            },
             Arc::new(AtomicBool::new(false)),
         )
         .await
@@ -5095,8 +5123,10 @@ mod tests {
                 meeting_id.clone(),
                 Some(Arc::clone(&fallback)),
                 Some(fallback_epoch),
-                finalize_rx,
-                end_rx,
+                SonioxReceiveSignals {
+                    finalize_sent: finalize_rx,
+                    end_receiving: end_rx,
+                },
                 Arc::new(AtomicBool::new(false)),
             )
             .await
@@ -5856,8 +5886,10 @@ mod tests {
             "soniox-live-midword".to_string(),
             Some(Arc::clone(&buffer)),
             Some(epoch),
-            finalize_rx,
-            end_rx,
+            SonioxReceiveSignals {
+                finalize_sent: finalize_rx,
+                end_receiving: end_rx,
+            },
             Arc::new(AtomicBool::new(false)),
         )
         .await

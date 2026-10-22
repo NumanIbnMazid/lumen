@@ -130,6 +130,7 @@ export function describeSyncStatus(s: SyncStatusSummary | null): {
   headline: string;
   detail: string | null;
   tone: 'ok' | 'progress' | 'warn' | 'muted';
+  action?: 'transcript_backup';
 } {
   if (!s) {
     return { headline: 'Loading…', detail: null, tone: 'muted' };
@@ -190,6 +191,18 @@ export function describeSyncStatus(s: SyncStatusSummary | null): {
     };
   }
   if (s.status === 'pending') {
+    if (
+      s.pendingChanges > 0 &&
+      (s.recentPushError ?? s.message) === 'transcript backup is locked on this device'
+    ) {
+      return {
+        headline: 'Unlock transcript backup',
+        detail:
+          'Transcripts are waiting on this device. Open Transcript backup to enter your recovery passphrase or set up backup for the first time.',
+        tone: 'warn',
+        action: 'transcript_backup',
+      };
+    }
     return {
       headline:
         s.pendingChanges > 0

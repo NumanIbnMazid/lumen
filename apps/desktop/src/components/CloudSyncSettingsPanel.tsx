@@ -11,6 +11,7 @@ import {
   useSyncStatus,
 } from '../hooks/useSyncStatus.js';
 import type { DiagnosticInfo, SyncStatusSummary } from '../lib/diagnosticsTypes.js';
+import { TRANSCRIPT_BACKUP_SETTINGS_LINK } from '../lib/settingsNavigation.js';
 import { describeUnknownError } from '../lib/userFacingError.js';
 import { TimeoutError, withTimeout } from '../lib/withTimeout.js';
 import { CloudSyncConflictsSection } from './CloudSyncConflictsSection.js';
@@ -30,6 +31,7 @@ function Spinner({ className }: { className?: string }) {
 
 function statusDotColor(s: SyncStatusSummary | null): string {
   if (!s) return 'var(--lumen-text-muted)';
+  if (describeSyncStatus(s).tone === 'warn') return 'var(--lumen-status-warn-text)';
   switch (s.status) {
     case 'synced':
       return 'var(--lumen-status-success-text)';
@@ -200,9 +202,8 @@ export function CloudSyncSettingsPanel() {
     );
   }
 
-  const { headline, detail, tone } = describeSyncStatus(summary);
-  const isSyncing = summary?.status === 'syncing';
-  const isPending = summary?.status === 'pending';
+  const { headline, detail, tone, action } = describeSyncStatus(summary);
+  const backupLocked = action === 'transcript_backup';
 
   return (
     <div className="space-y-8">
@@ -240,7 +241,7 @@ export function CloudSyncSettingsPanel() {
 
       <div className="glass rounded-2xl p-5 space-y-5">
         <div className="flex items-start gap-3">
-          {isSyncing || isPending ? (
+          {tone === 'progress' ? (
             <Spinner className="!h-4 !w-4 !border-2 mt-1" />
           ) : (
             <span
@@ -266,6 +267,15 @@ export function CloudSyncSettingsPanel() {
               <p className="mt-0.5 text-xs" style={{ color: 'var(--lumen-text-tertiary)' }}>
                 {detail}
               </p>
+            ) : null}
+            {backupLocked ? (
+              <Link
+                to={TRANSCRIPT_BACKUP_SETTINGS_LINK}
+                className="mt-2 inline-block text-xs font-medium underline underline-offset-2"
+                style={{ color: 'var(--lumen-status-warn-text)' }}
+              >
+                Open Transcript backup
+              </Link>
             ) : null}
           </div>
         </div>
@@ -295,7 +305,7 @@ export function CloudSyncSettingsPanel() {
         <TranscriptBackupSection />
         <VoiceprintSyncSection />
 
-        {summary?.recentPushError ? (
+        {summary?.recentPushError && !backupLocked ? (
           <div
             className="rounded-xl border px-3 py-2.5 text-xs leading-relaxed"
             style={{

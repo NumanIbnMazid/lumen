@@ -43,7 +43,7 @@ import {
 } from '../lib/documentTheme.js';
 import {
   type SettingsTabId,
-  focusCloudSyncConflictsSection,
+  focusCloudSyncSection,
   settingsTabFromLocation,
 } from '../lib/settingsNavigation.js';
 import {
@@ -190,10 +190,10 @@ export function SettingsPage() {
   }, [location.search, location.hash, location.state]);
 
   useEffect(() => {
-    if (activeTab !== 'cloudSync' || location.hash !== '#cloud-sync-conflicts') return;
-    const timer = window.setTimeout(() => focusCloudSyncConflictsSection(), 80);
-    return () => window.clearTimeout(timer);
-  }, [activeTab, location.hash]);
+    if (activeTab !== 'cloudSync') return;
+    const { hash } = location;
+    return focusCloudSyncSection(hash);
+  }, [activeTab, location]);
 
   useEffect(() => {
     let unlistenFn: (() => void) | null = null;
