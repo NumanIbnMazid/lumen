@@ -1,6 +1,6 @@
 # LUM-0336: Words the vendor had not confirmed are kept when a live session ends
 
-**Status:** In Review
+**Status:** In Progress
 **Landed:** cab6cb522d9044b7c44d89cc40e49380a935c303
 **Issue:** #539
 **Created:** 2026-10-13
@@ -248,3 +248,7 @@ Out of scope:
   that lets the app use a local relay, which loosens a security check.
 
 2026-10-23: PR #554 merged as commit cab6cb52 after a fresh independent review and local-parity-pass at commit 73197833 (3121 TypeScript tests, 2364 Rust tests). Hosted CI was retried and remains billing-blocked with zero steps. The current request authorized review and merge. The session-limit native comparison remains the recorded evidence; an actual dropped-connection native measurement remains unverified, so this ticket is In Review. LUM-0342 keeps the forced-abort and sender-error follow-up.
+
+2026-10-23: The strict repository gate found that the added receive-loop signal made the Soniox function exceed Clippy's argument limit. The workflow parity gate uses Clippy without warning denial, so the earlier parity pass did not establish this stricter gate. A behavior-preserving typed group for receive lifecycle signals is being prepared with existing Soniox tests and fresh strict verification; no lint suppression or gate change.
+
+2026-10-23: The receive-signal grouping passed independent review, strict cargo clippy with warnings denied, and the existing Soniox suite (77 passed, one ignored real-vendor latency probe). No receive-loop logic, signal values, waits or lint rules changed. Full integration verification follows in PR #558.
