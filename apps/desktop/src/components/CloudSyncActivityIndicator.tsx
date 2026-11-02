@@ -86,7 +86,7 @@ export function CloudSyncActivityIndicator() {
     return undefined;
   }, [mode]);
 
-  if (visibleMode === 'hidden') return null;
+  if (auth?.supabaseUrlConfigured === false || visibleMode === 'hidden') return null;
 
   const { headline, detail, action } = describeSyncStatus(summary);
   const title =

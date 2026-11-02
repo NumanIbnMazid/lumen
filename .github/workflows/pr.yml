@@ -80,6 +80,7 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm biome check .
+      - run: pnpm desktop:personal:test
 
   typecheck:
     name: Typecheck (TS)

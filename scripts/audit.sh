@@ -119,7 +119,7 @@ print(total)
   if command -v cargo-audit &>/dev/null; then
     cargo audit \
       --json \
-      --file apps/desktop/src-tauri/Cargo.lock \
+      --file Cargo.lock \
       > "$REPORTS/audit-rs.json" 2>&1 || true
     VULN_COUNT=$(python3 -c "
 import json

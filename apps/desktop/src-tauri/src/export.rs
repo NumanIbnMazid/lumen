@@ -53,7 +53,7 @@ fn export_transcript_to_file(
         "assistant" => format_assistant_handoff(&format_transcript_md(
             &segments,
             &speaker_map,
-            &db,
+            db,
             meeting_id,
         ))?,
         other => return Err(format!("Unsupported transcript format: {other}")),
