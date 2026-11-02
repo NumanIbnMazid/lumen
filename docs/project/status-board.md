@@ -6,6 +6,12 @@ This board is a compact status index. Detailed scope, acceptance criteria, and v
 
 **Rule:** Update the ticket, GitHub issue, Project fields, and this board together whenever status changes.
 
+## In Progress — Personal AI model choice and setup — 2026-11-03
+
+| Ticket | Status | Priority | Outcome |
+| --- | --- | --- | --- |
+| [LUM-0348](./tickets/desktop-quality/LUM-0348-personal-ai-model-choice-and-setup.md) | In Progress | P1 | Research supported model/effort selection, direct chat, simpler startup and in-app guidance; #565. |
+
 ## Done — Open-source personal workspace — 2026-11-03
 
 | Ticket | Status | Priority | Outcome |
