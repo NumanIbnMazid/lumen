@@ -731,7 +731,6 @@ export function SessionAssistant({
           </div>
         ) : empty ? (
           <div className="mx-auto max-w-4xl">
-            {connectionControls}
             <div className="max-w-2xl">
               <p
                 className="text-xs font-semibold uppercase tracking-[0.12em]"

@@ -169,3 +169,23 @@ describe('SessionAssistant answer actions', () => {
     expect(send).toHaveBeenCalledWith('Who owns the production test?');
   });
 });
+
+it.each([true, false])(
+  'shows connection controls once beside the composer (empty: %s)',
+  async (empty) => {
+    if (empty) chatMessages = [];
+    await act(async () =>
+      root.render(
+        <SessionAssistant
+          meetingId="synthetic-meeting"
+          isLive={false}
+          onClose={() => {}}
+          connectionControls={<span data-connection>Connection and model</span>}
+        />
+      )
+    );
+    expect(container.querySelectorAll('[data-connection]')).toHaveLength(1);
+    expect(container.querySelector('footer [data-connection]')).not.toBeNull();
+    if (empty) expect(container.textContent).toContain('Meeting-grounded workspace');
+  }
+);
