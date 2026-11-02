@@ -74,4 +74,6 @@ Managed deployment is documented separately in the [operator guide](docs/guides/
 
 The release workflow builds personal installers and creates a draft release for review. Signing depends on the maintainer's configured certificates. Treat unsigned artifacts as test builds and follow normal operating-system trust controls.
 
+The native audit still reports eight findings through the optional managed-sync dependency chain, plus framework warnings. See [the tracked native security work](https://github.com/NumanIbnMazid/lumen/issues/562). Personal builds disable managed-service configuration; this distinction does not make the native audit clean.
+
 Public release readiness includes dependency/model notices, privacy and history checks, signed installer validation, and a verified private security-reporting route. Changing repository visibility is a separate maintainer action.
