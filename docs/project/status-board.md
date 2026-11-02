@@ -6,7 +6,9 @@ This board is a compact status index. Detailed scope, acceptance criteria, and v
 
 **Rule:** Update the ticket, GitHub issue, Project fields, and this board together whenever status changes.
 
-## In Progress — Personal AI model choice and setup — 2026-11-03
+## In Progress
+
+Personal AI model choice and setup, 2026-11-03.
 
 | Ticket | Status | Priority | Outcome |
 | --- | --- | --- | --- |
