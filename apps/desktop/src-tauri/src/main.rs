@@ -25,6 +25,7 @@ mod live_transcript_hostile_input;
 mod meeting_abort;
 mod model_transcript;
 mod observability;
+mod personal_backup;
 mod pipeline;
 mod playback_http;
 mod post_meeting;
@@ -509,6 +510,14 @@ fn main() {
                 );
             }
             app.manage(db.clone());
+            let personal_backup = Arc::new(personal_backup::PersonalBackup::new(
+                crate::runtime_paths::lumen_data_dir(),
+                crate::ipc::settings::resolved_recordings_directory,
+            ));
+            if !isolated_debug_replay {
+                personal_backup.clone().spawn(db.clone());
+            }
+            app.manage(personal_backup);
 
             // LUM-0176 — install the real application menu. Until this line the
             // app shipped Tauri's stock default, which carries no application
@@ -776,6 +785,13 @@ fn main() {
             export_transcript,
             export_clip,
             export_audio,
+            personal_backup::get_personal_backup_status,
+            personal_backup::set_personal_backup_config,
+            personal_backup::run_personal_backup,
+            personal_backup::export_personal_recording,
+            personal_backup::preview_personal_backup,
+            personal_backup::restore_personal_backup,
+            personal_backup::open_personal_backup_folder,
             ipc::voiceprint_sync::get_voiceprint_sync_state,
             ipc::voiceprint_sync::enable_voiceprint_sync,
             ipc::voiceprint_sync::disable_voiceprint_sync,

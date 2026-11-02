@@ -18,6 +18,7 @@ mod long_text_backfill;
 mod long_text_codec;
 mod materialised_view;
 mod organisation;
+mod personal_backup;
 mod recording_finalization;
 pub(crate) mod transcript_backup_backfill;
 pub use organisation::{FolderRow, TagRow};
