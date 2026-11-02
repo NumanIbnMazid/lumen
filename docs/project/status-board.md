@@ -6,6 +6,12 @@ This board is a compact status index. Detailed scope, acceptance criteria, and v
 
 **Rule:** Update the ticket, GitHub issue, Project fields, and this board together whenever status changes.
 
+## In Progress — Open-source personal workspace — 2026-11-02
+
+| Ticket | Status | Priority | Outcome |
+| --- | --- | --- | --- |
+| [LUM-0345](./tickets/desktop-quality/LUM-0345-open-source-personal-workspace.md) | In Progress | P1 | Whole-project audit and implementation of user-owned providers, personal backup, and open-source setup; tracked in #560. |
+
 ## In Review — Review and integration of open PRs — 2026-09-26
 
 | Ticket | Status | Priority | Outcome |
