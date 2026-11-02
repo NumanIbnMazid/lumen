@@ -1,12 +1,11 @@
-//! AI Assistant chat for a single session — calls the AssemblyAI LLM Gateway
-//! (OpenAI-compatible) with the meeting transcript as grounding context.
+//! AI Assistant chat through managed or personal AI, grounded in the meeting transcript.
 //!
 //! Architecture invariant: API calls stay in Rust; the React layer only
 //! dispatches `send_chat_message` and listens for `chat-response` events.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 use crate::db::{DbHandle, SpeakerRow, TranscriptSegmentRow};
 use crate::ipc::settings::Settings;
@@ -20,13 +19,6 @@ const TRANSCRIPT_CHAR_LIMIT: usize = 300_000;
 /// Most recent chat turns kept as multi-turn context. Caps an ever-growing
 /// conversation so it can't blow the token budget on top of the transcript.
 const MAX_HISTORY_TURNS: usize = 20;
-
-/// Completion ceiling for one assistant answer. 1024 truncated broad list
-/// answers mid-unit, and the truncated tail then read as an uncited claim, so a
-/// length limit was being surfaced to the user as a grounding failure
-/// (LUM-0143). The managed proxy has its own mirror of this cap in
-/// `apps/api/src/app.ts`; both must move together.
-const CHAT_MAX_TOKENS: u32 = 2_048;
 
 const UNVERIFIED_ASSISTANT_REPLY: &str =
     "I couldn't verify that answer against this meeting's transcript, so I didn't show it. This does not necessarily mean the topic was absent. Retry with evidence or ask a more specific question.";
@@ -191,46 +183,6 @@ fn proxy_message_refs(messages: &[ChatMessageBody]) -> Vec<(&str, &str)> {
         .collect()
 }
 
-#[derive(Debug, Serialize)]
-struct ChatRequest {
-    model: String,
-    messages: Vec<ChatMessageBody>,
-    max_tokens: u32,
-    temperature: f32,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    reasoning_effort: Option<&'static str>,
-}
-
-#[derive(Debug, Deserialize)]
-struct ChatChoice {
-    message: ChatChoiceMessage,
-    /// Why the model stopped. `"length"` means the completion hit `max_tokens`
-    /// and the final unit is truncated mid-sentence — a different failure from
-    /// "the model wrote an uncited claim", and it must not be counted as one
-    /// (LUM-0143). Absent on gateways that do not report it.
-    #[serde(default)]
-    finish_reason: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct ChatChoiceMessage {
-    content: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct ChatResponse {
-    choices: Vec<ChatChoice>,
-}
-
-fn request_local_chat(
-    api_key: &str,
-    region: &str,
-    model: &str,
-    messages: &[ChatMessageBody],
-) -> Result<String, String> {
-    request_local_chat_detailed(api_key, region, model, messages).map(|reply| reply.content)
-}
-
 /// A completion plus the provider's stop reason. Split out so the evidence guard
 /// can tell a truncated answer from an uncited one.
 pub(crate) struct RawCompletion {
@@ -264,60 +216,21 @@ impl AssistantSecondPass {
     }
 }
 
-fn local_chat_request(model: &str, messages: &[ChatMessageBody]) -> ChatRequest {
-    ChatRequest {
-        model: model.to_string(),
-        messages: messages.to_vec(),
-        max_tokens: CHAT_MAX_TOKENS,
-        temperature: 0.3,
-        reasoning_effort: crate::assemblyai_gateway_recap::default_reasoning_effort(model),
-    }
-}
-
 fn request_local_chat_detailed(
-    api_key: &str,
-    region: &str,
-    model: &str,
+    settings: &Settings,
     messages: &[ChatMessageBody],
 ) -> Result<RawCompletion, String> {
-    let url = match region {
-        "eu" => "https://llm-gateway.eu.assemblyai.com/v1/chat/completions",
-        _ => "https://llm-gateway.assemblyai.com/v1/chat/completions",
-    };
-    let body = local_chat_request(model, messages);
-    let client = reqwest::blocking::Client::builder()
-        .timeout(std::time::Duration::from_secs(60))
-        .build()
-        .map_err(|e| e.to_string())?;
-    let resp = client
-        .post(url)
-        .header("Authorization", format!("Bearer {api_key}"))
-        .header("Content-Type", "application/json")
-        .json(&body)
-        .send()
-        .map_err(|e| format!("AI Assistant network error: {e}"))?;
-
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let text = resp.text().unwrap_or_default();
-        return Err(format!(
-            "AI Assistant API error {status}: {}",
-            text.chars().take(300).collect::<String>()
-        ));
-    }
-
-    let parsed: ChatResponse = resp
-        .json()
-        .map_err(|e| format!("AI Assistant response parse error: {e}"))?;
-    parsed
-        .choices
-        .into_iter()
-        .next()
-        .map(|choice| RawCompletion {
-            content: choice.message.content.trim().to_string(),
-            finish_reason: choice.finish_reason,
-        })
-        .ok_or_else(|| "AI Assistant returned an empty response.".into())
+    let messages = proxy_message_refs(messages);
+    crate::text_provider::complete(
+        settings,
+        &messages,
+        crate::text_provider::Purpose::Chat,
+        &mut || false,
+    )
+    .map(|reply| RawCompletion {
+        content: reply.content,
+        finish_reason: reply.finish_reason,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -445,7 +358,7 @@ pub struct LiveSnapshot {
     pub stream_evidence: crate::live_transcript_buffer::TranscriptStreamEvidence,
 }
 
-/// Calls the AssemblyAI LLM Gateway and returns the assistant reply.
+/// Calls the selected managed or personal AI transport and returns a grounded reply.
 /// Runs synchronously — always call from a worker thread (never on the IPC dispatcher).
 ///
 /// `live` is `Some` when the session is actively recording; the segments/speakers
@@ -538,23 +451,9 @@ pub fn send_chat(
         return Err(crate::cloud::api_client::managed_sign_in_required_message());
     }
 
-    let api_key = settings
-        .assembly_ai_api_key
-        .as_deref()
-        .filter(|k| !k.trim().is_empty())
-        .ok_or_else(|| {
-            "Add your AssemblyAI API key in Settings → Transcription to use the AI Assistant."
-                .to_string()
-        })?;
-
-    let model = settings.chat_model.trim().to_string();
-    if model.is_empty() {
-        return Err("Chat model is not configured. Check Settings → Recap → AI Assistant.".into());
-    }
-
-    let region = settings.assembly_ai_llm_gateway_region.as_str();
+    crate::text_provider::validate_configuration(settings, crate::text_provider::Purpose::Chat)?;
     if asks_about_decision_state(user_message) {
-        let completion = request_local_chat_detailed(api_key, region, &model, &messages)
+        let completion = request_local_chat_detailed(settings, &messages)
             .map_err(|_| ASSISTANT_SERVICE_ERROR.to_string())?;
         let reply = completion.content;
         let audit_messages = vec![
@@ -575,7 +474,7 @@ pub fn send_chat(
                 content: DECISION_AUDIT_INSTRUCTION.into(),
             },
         ];
-        let audited = request_local_chat_detailed(api_key, region, &model, &audit_messages)
+        let audited = request_local_chat_detailed(settings, &audit_messages)
             .map(|completion| (completion.content, completion.finish_reason));
         return Ok(finish_decision_audit(audited, source_max_s, coverage));
     }
@@ -585,7 +484,7 @@ pub fn send_chat(
         &transcript,
         source_max_s,
         coverage,
-        |request_messages| request_local_chat_detailed(api_key, region, &model, request_messages),
+        |request_messages| request_local_chat_detailed(settings, request_messages),
     )
 }
 
@@ -634,22 +533,13 @@ pub(crate) fn complete_chat_raw_with_op(
         return Err(crate::cloud::api_client::managed_sign_in_required_message());
     }
 
-    let api_key = settings
-        .assembly_ai_api_key
-        .as_deref()
-        .filter(|k| !k.trim().is_empty())
-        .ok_or_else(|| {
-            "Add your AssemblyAI API key in Settings → Transcription to use the AI Assistant."
-                .to_string()
-        })?;
-    let model = settings.chat_model.trim().to_string();
-    if model.is_empty() {
-        return Err("Chat model is not configured. Check Settings → Recap → AI Assistant.".into());
-    }
-
+    crate::text_provider::validate_configuration(settings, crate::text_provider::Purpose::Chat)?;
     let messages = chat_messages(system_content, history, user_message);
-    let region = settings.assembly_ai_llm_gateway_region.as_str();
-    request_local_chat(api_key, region, &model, &messages)
+    let reply = request_local_chat_detailed(settings, &messages)?;
+    if reply.finish_reason.as_deref() == Some("length") {
+        return Err("The AI answer reached its length limit. Ask a more specific question.".into());
+    }
+    Ok(reply.content)
 }
 
 // ---------------------------------------------------------------------------
@@ -2180,21 +2070,29 @@ mod tests {
         every_factual_unit_has_evidence, filter_units_to_evidence, finish_byok_ordinary_reply,
         finish_decision_audit, finish_managed_ordinary_reply, finish_ordinary_reply,
         fit_transcript_lines, guard_assistant_reply, guard_assistant_reply_with_stop,
-        guard_decision_reply, local_chat_request, ordinary_second_pass, recent_history,
-        transcript_max_timestamp_s, with_capture_notice, AssistantSecondPass, ChatTurn,
-        DecisionAuditRejection, RawCompletion, ABSTENTION_AUDIT_INSTRUCTION,
-        ASSISTANT_SERVICE_ERROR, DECISION_AUDIT_INSTRUCTION, IDENTITY_REPLY_HEAD,
-        IDENTITY_REPLY_TAIL, INCOMPLETE_CAPTURE_NOTICE, MAX_HISTORY_TURNS, PARTIAL_EVIDENCE_NOTICE,
-        REDIRECT_REPLY, TRANSCRIPT_CLOSE, TRUNCATED_ANSWER_NOTICE, UNVERIFIED_ASSISTANT_REPLY,
+        guard_decision_reply, ordinary_second_pass, recent_history, transcript_max_timestamp_s,
+        with_capture_notice, AssistantSecondPass, ChatTurn, DecisionAuditRejection, RawCompletion,
+        ABSTENTION_AUDIT_INSTRUCTION, ASSISTANT_SERVICE_ERROR, DECISION_AUDIT_INSTRUCTION,
+        IDENTITY_REPLY_HEAD, IDENTITY_REPLY_TAIL, INCOMPLETE_CAPTURE_NOTICE, MAX_HISTORY_TURNS,
+        PARTIAL_EVIDENCE_NOTICE, REDIRECT_REPLY, TRANSCRIPT_CLOSE, TRUNCATED_ANSWER_NOTICE,
+        UNVERIFIED_ASSISTANT_REPLY,
     };
 
     #[test]
     fn a_direct_chat_asks_a_default_reasoning_model_for_low_effort() {
         // LUM-0298: the chat budget is 2,048 tokens, which a GPT-5 model at its
         // default reasoning effort can spend before writing a word.
-        let body = serde_json::to_value(local_chat_request("gpt-5-nano", &[])).unwrap();
+        let body = crate::text_provider::gateway_request(
+            "gpt-5-nano",
+            &[],
+            crate::text_provider::Purpose::Chat,
+        );
         assert_eq!(body["reasoning_effort"], "low");
-        let body = serde_json::to_value(local_chat_request("gemini-2.5-flash-lite", &[])).unwrap();
+        let body = crate::text_provider::gateway_request(
+            "gemini-2.5-flash-lite",
+            &[],
+            crate::text_provider::Purpose::Chat,
+        );
         assert!(body.get("reasoning_effort").is_none());
     }
     use crate::transcript_reliability::TranscriptCoverage;

@@ -1,0 +1,582 @@
+//! Personal text generation. Vendor credentials and requests stay in the native process.
+
+use std::io::Read;
+use std::time::Duration;
+
+use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE};
+use serde_json::{json, Value};
+
+use crate::ipc::settings::Settings;
+use crate::meeting_abort::POST_PROCESSING_ABORTED_MSG;
+
+pub(crate) const MAX_INPUT_BYTES: usize = 2 * 1024 * 1024;
+const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Purpose {
+    Summary,
+    Chat,
+}
+
+impl Purpose {
+    fn max_tokens(self) -> u32 {
+        match self {
+            Self::Summary => 16_384,
+            Self::Chat => 2_048,
+        }
+    }
+
+    fn timeout(self) -> Duration {
+        Duration::from_secs(match self {
+            Self::Summary => 300,
+            Self::Chat => 60,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Provider {
+    AssemblyAi,
+    OpenAi,
+    Anthropic,
+    ClaudeCode,
+}
+
+impl Provider {
+    fn parse(value: &str) -> Result<Self, String> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "assemblyai" => Ok(Self::AssemblyAi),
+            "openai" => Ok(Self::OpenAi),
+            "anthropic" => Ok(Self::Anthropic),
+            "claude-code" => Ok(Self::ClaudeCode),
+            _ => Err("Choose a supported personal AI provider in Settings → Summary.".into()),
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::AssemblyAi => "AssemblyAI",
+            Self::OpenAi => "OpenAI",
+            Self::Anthropic => "Anthropic",
+            Self::ClaudeCode => "Claude Code",
+        }
+    }
+}
+
+pub(crate) struct Completion {
+    pub(crate) content: String,
+    pub(crate) finish_reason: Option<String>,
+}
+
+fn model(settings: &Settings, purpose: Purpose) -> &str {
+    match Provider::parse(&settings.personal_ai_provider) {
+        Ok(Provider::OpenAi) => settings.openai_model.trim(),
+        Ok(Provider::Anthropic) => settings.anthropic_model.trim(),
+        Ok(Provider::ClaudeCode) => "",
+        _ => match purpose {
+            Purpose::Summary => settings.assembly_ai_llm_gateway_model.trim(),
+            Purpose::Chat => settings.chat_model.trim(),
+        },
+    }
+}
+
+pub(crate) fn summary_identity(settings: &Settings) -> (String, Option<String>) {
+    let provider = match Provider::parse(&settings.personal_ai_provider) {
+        Ok(Provider::AssemblyAi) => "assemblyai_llm_gateway",
+        Ok(Provider::OpenAi) => "openai",
+        Ok(Provider::Anthropic) => "anthropic",
+        Ok(Provider::ClaudeCode) => "claude_code",
+        Err(_) => "unknown",
+    };
+    let model = model(settings, Purpose::Summary);
+    (provider.into(), (!model.is_empty()).then(|| model.into()))
+}
+
+fn key(settings: &Settings, provider: Provider) -> Result<&str, String> {
+    let key = match provider {
+        Provider::AssemblyAi => settings.assembly_ai_api_key.as_deref(),
+        Provider::OpenAi => settings.openai_api_key.as_deref(),
+        Provider::Anthropic => settings.anthropic_api_key.as_deref(),
+        Provider::ClaudeCode => None,
+    };
+    key.map(str::trim)
+        .filter(|key| !key.is_empty())
+        .ok_or_else(|| {
+            format!(
+                "Add your {} API key in Settings → Summary → Personal AI.",
+                provider.name()
+            )
+        })
+}
+
+/// Validate configuration without inference, token discovery, or network access.
+pub(crate) fn validate_configuration(settings: &Settings, purpose: Purpose) -> Result<(), String> {
+    let provider = Provider::parse(&settings.personal_ai_provider)?;
+    if provider == Provider::ClaudeCode {
+        if !settings.claude_code_enabled {
+            return Err("Enable sending meeting text to Claude Code in Settings → Summary → Personal AI first.".into());
+        }
+        if settings.claude_code_path.trim().is_empty() {
+            return Err(
+                "Set the Claude Code executable in Settings → Summary → Personal AI.".into(),
+            );
+        }
+    } else {
+        key(settings, provider)?;
+        let model = model(settings, purpose);
+        if model.is_empty() || model.len() > 200 || model.chars().any(char::is_control) {
+            return Err(format!(
+                "Enter a valid {} model ID in Settings → Summary → Personal AI.",
+                provider.name()
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_messages(messages: &[(&str, &str)]) -> Result<(), String> {
+    if messages.is_empty()
+        || messages
+            .iter()
+            .any(|(role, _)| !matches!(*role, "system" | "user" | "assistant"))
+    {
+        return Err("The AI request has an unsupported message format.".into());
+    }
+    let bytes = messages
+        .iter()
+        .try_fold(0usize, |total, (_, text)| total.checked_add(text.len()));
+    if bytes.is_none_or(|bytes| bytes > MAX_INPUT_BYTES) {
+        return Err(
+            "The AI request is too large. Use a shorter transcript or conversation.".into(),
+        );
+    }
+    Ok(())
+}
+
+pub(crate) fn complete(
+    settings: &Settings,
+    messages: &[(&str, &str)],
+    purpose: Purpose,
+    should_abort: &mut impl FnMut() -> bool,
+) -> Result<Completion, String> {
+    // Callers route managed requests before arriving here. Keep this boundary
+    // fail-closed too, so a new caller cannot accidentally bypass managed auth.
+    if crate::cloud::api_client::cloud_platform_configured()
+        || crate::cloud::api_client::managed_release_build()
+    {
+        return Err(crate::cloud::api_client::managed_sign_in_required_message());
+    }
+    validate_configuration(settings, purpose)?;
+    validate_messages(messages)?;
+    if should_abort() {
+        return Err(POST_PROCESSING_ABORTED_MSG.into());
+    }
+    let provider = Provider::parse(&settings.personal_ai_provider)?;
+    if provider == Provider::ClaudeCode {
+        return crate::assistant_cli::complete(settings, messages, purpose.timeout(), should_abort);
+    }
+    let request = api_request(settings, messages, purpose, provider)?;
+    let client = reqwest::blocking::Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(purpose.timeout())
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|_| "Could not initialize the personal AI connection.".to_string())?;
+    let mut response = client
+        .post(request.url)
+        .headers(request.headers)
+        .json(&request.body)
+        .send()
+        .map_err(|_| {
+            format!(
+                "{} could not be reached. Check your connection and try again.",
+                provider.name()
+            )
+        })?;
+    if should_abort() {
+        return Err(POST_PROCESSING_ABORTED_MSG.into());
+    }
+    if !response.status().is_success() {
+        // Error bodies may echo prompts, keys, or account details. Never surface them.
+        return Err(http_error(provider, response.status().as_u16()));
+    }
+    let bytes = read_bounded(&mut response, MAX_RESPONSE_BYTES, should_abort)?;
+    let value: Value = serde_json::from_slice(&bytes)
+        .map_err(|_| format!("{} returned an unreadable response.", provider.name()))?;
+    parse_completion(provider, &value)
+}
+
+struct ApiRequest {
+    url: &'static str,
+    headers: HeaderMap,
+    body: Value,
+}
+
+fn api_request(
+    settings: &Settings,
+    messages: &[(&str, &str)],
+    purpose: Purpose,
+    provider: Provider,
+) -> Result<ApiRequest, String> {
+    let key = key(settings, provider)?;
+    let mut headers = HeaderMap::new();
+    let auth = if provider == Provider::AssemblyAi {
+        key.to_string()
+    } else {
+        format!("Bearer {key}")
+    };
+    let mut auth = HeaderValue::from_str(&auth).map_err(|_| {
+        "The API key contains invalid characters. Re-enter it in Settings → Summary.".to_string()
+    })?;
+    auth.set_sensitive(true);
+    headers.insert(AUTHORIZATION, auth);
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    let model = model(settings, purpose);
+    let (url, body) = match provider {
+        Provider::AssemblyAi => {
+            let url = if settings
+                .assembly_ai_llm_gateway_region
+                .trim()
+                .eq_ignore_ascii_case("eu")
+            {
+                "https://llm-gateway.eu.assemblyai.com/v1/chat/completions"
+            } else {
+                "https://llm-gateway.assemblyai.com/v1/chat/completions"
+            };
+            (url, gateway_request(model, messages, purpose))
+        }
+        Provider::OpenAi => {
+            let mut body = json!({
+                "model": model,
+                "messages": messages.iter().map(|(role, content)| json!({"role": role, "content": content})).collect::<Vec<_>>(),
+                "max_completion_tokens": purpose.max_tokens(),
+                "store": false,
+            });
+            if purpose == Purpose::Summary {
+                body["response_format"] = json!({"type": "json_object"});
+            }
+            if let Some(effort) = crate::assemblyai_gateway_recap::default_reasoning_effort(model) {
+                body["reasoning_effort"] = json!(effort);
+            }
+            ("https://api.openai.com/v1/chat/completions", body)
+        }
+        Provider::Anthropic => {
+            // The established version preserves the text-only Messages contract.
+            headers.insert("anthropic-version", HeaderValue::from_static("2023-06-01"));
+            if !settings.anthropic_workspace_id.trim().is_empty() {
+                headers.insert(
+                    "anthropic-workspace-id",
+                    HeaderValue::from_str(settings.anthropic_workspace_id.trim())
+                        .map_err(|_| "The Anthropic workspace ID is invalid.".to_string())?,
+                );
+            }
+            let system = messages
+                .iter()
+                .filter(|(role, _)| *role == "system")
+                .map(|(_, content)| *content)
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            (
+                "https://api.anthropic.com/v1/messages",
+                json!({
+                    "model": model,
+                    "system": system,
+                    "messages": messages.iter().filter(|(role, _)| *role != "system")
+                        .map(|(role, content)| json!({"role": role, "content": content})).collect::<Vec<_>>(),
+                    "max_tokens": purpose.max_tokens(),
+                }),
+            )
+        }
+        Provider::ClaudeCode => return Err("Claude Code does not use an API request.".into()),
+    };
+    Ok(ApiRequest { url, headers, body })
+}
+
+pub(crate) fn gateway_request(model: &str, messages: &[(&str, &str)], purpose: Purpose) -> Value {
+    let mut body = json!({
+        "model": model,
+        "messages": messages.iter().map(|(role, content)| json!({"role": role, "content": content})).collect::<Vec<_>>(),
+        "temperature": if purpose == Purpose::Summary { 0.25 } else { 0.3 },
+        "max_tokens": purpose.max_tokens(),
+    });
+    if purpose == Purpose::Summary {
+        body["response_format"] = json!({"type": "json_object"});
+    }
+    if let Some(effort) = crate::assemblyai_gateway_recap::default_reasoning_effort(model) {
+        body["reasoning_effort"] = json!(effort);
+    }
+    body
+}
+
+fn http_error(provider: Provider, status: u16) -> String {
+    let action = match status {
+        401 | 403 => {
+            "Check the API key, workspace and model access in Settings → Summary → Personal AI."
+        }
+        429 => "Your provider's usage limit was reached. Check its billing or try again later.",
+        400 | 404 => "Check the selected model ID and your provider's supported capabilities.",
+        _ => "Try again later or select another provider explicitly in Settings → Summary.",
+    };
+    format!(
+        "{} request failed (HTTP {status}). {action}",
+        provider.name()
+    )
+}
+
+fn read_bounded(
+    reader: &mut impl Read,
+    limit: usize,
+    should_abort: &mut impl FnMut() -> bool,
+) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    let mut chunk = [0; 8192];
+    loop {
+        if should_abort() {
+            return Err(POST_PROCESSING_ABORTED_MSG.into());
+        }
+        let count = reader
+            .read(&mut chunk)
+            .map_err(|_| "The AI response could not be read.".to_string())?;
+        if count == 0 {
+            break;
+        }
+        if bytes.len().saturating_add(count) > limit {
+            return Err("The AI response exceeded the size limit.".into());
+        }
+        bytes.extend_from_slice(&chunk[..count]);
+    }
+    Ok(bytes)
+}
+
+fn parse_completion(provider: Provider, value: &Value) -> Result<Completion, String> {
+    let invalid = || {
+        format!(
+            "{} returned an unsupported or empty text response.",
+            provider.name()
+        )
+    };
+    if value.get("error").is_some_and(|v| !v.is_null()) {
+        return Err(invalid());
+    }
+    let (content, reason) = if provider == Provider::Anthropic {
+        let blocks = value["content"].as_array().ok_or_else(invalid)?;
+        if blocks.iter().any(|block| block["type"] != "text") {
+            return Err(invalid());
+        }
+        let content = blocks
+            .iter()
+            .map(|block| block["text"].as_str().ok_or_else(invalid))
+            .collect::<Result<Vec<_>, _>>()?
+            .join("\n");
+        let reason = match value["stop_reason"].as_str() {
+            Some("end_turn" | "stop_sequence") => Some("stop".into()),
+            Some("max_tokens") => Some("length".into()),
+            _ => return Err(invalid()),
+        };
+        (content, reason)
+    } else {
+        let choice = value["choices"]
+            .as_array()
+            .and_then(|v| v.first())
+            .ok_or_else(invalid)?;
+        let message = &choice["message"];
+        if ["tool_calls", "function_call", "refusal"]
+            .iter()
+            .any(|field| {
+                message
+                    .get(*field)
+                    .is_some_and(|v| !v.is_null() && v.as_array().is_none_or(|v| !v.is_empty()))
+            })
+        {
+            return Err(invalid());
+        }
+        let reason = match choice["finish_reason"].as_str() {
+            Some("stop") => Some("stop".into()),
+            Some("length") => Some("length".into()),
+            None => None,
+            _ => return Err(invalid()),
+        };
+        (
+            message["content"].as_str().ok_or_else(invalid)?.to_string(),
+            reason,
+        )
+    };
+    if content.trim().is_empty() {
+        return Err(invalid());
+    }
+    Ok(Completion {
+        content: content.trim().to_string(),
+        finish_reason: reason,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn settings() -> Settings {
+        Settings {
+            assembly_ai_api_key: Some("synthetic-assembly-key".into()),
+            openai_api_key: Some("synthetic-openai-key".into()),
+            openai_model: "configured-model".into(),
+            anthropic_api_key: Some("synthetic-anthropic-key".into()),
+            anthropic_model: "configured-model".into(),
+            ..Settings::default()
+        }
+    }
+
+    #[test]
+    fn providers_use_only_their_own_key_and_fixed_endpoint() {
+        let settings = settings();
+        for (provider, host, secret) in [
+            (
+                Provider::AssemblyAi,
+                "https://llm-gateway.assemblyai.com/v1/chat/completions",
+                "synthetic-assembly-key",
+            ),
+            (
+                Provider::OpenAi,
+                "https://api.openai.com/v1/chat/completions",
+                "Bearer synthetic-openai-key",
+            ),
+            (
+                Provider::Anthropic,
+                "https://api.anthropic.com/v1/messages",
+                "Bearer synthetic-anthropic-key",
+            ),
+        ] {
+            let mut settings = settings.clone();
+            settings.personal_ai_provider = match provider {
+                Provider::OpenAi => "openai",
+                Provider::Anthropic => "anthropic",
+                _ => "assemblyai",
+            }
+            .into();
+            let request = api_request(
+                &settings,
+                &[("system", "policy"), ("user", "synthetic source")],
+                Purpose::Summary,
+                provider,
+            )
+            .unwrap();
+            assert_eq!(request.url, host);
+            assert_eq!(request.headers[AUTHORIZATION], secret);
+            assert!(request.headers[AUTHORIZATION].is_sensitive());
+            assert!(request.body.get("tools").is_none());
+            assert!(!request.body.to_string().contains("synthetic-openai-key"));
+            if provider == Provider::Anthropic {
+                assert_eq!(request.body["system"], "policy");
+                assert_eq!(request.body["messages"].as_array().unwrap().len(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn selected_provider_missing_credentials_never_falls_back() {
+        let mut settings = settings();
+        settings.personal_ai_provider = "openai".into();
+        settings.openai_api_key = None;
+        assert!(validate_configuration(&settings, Purpose::Chat)
+            .unwrap_err()
+            .contains("OpenAI API key"));
+        settings.personal_ai_provider = "future-vendor".into();
+        assert!(validate_configuration(&settings, Purpose::Chat).is_err());
+        settings.personal_ai_provider = "claude-code".into();
+        assert!(validate_configuration(&settings, Purpose::Chat)
+            .unwrap_err()
+            .contains("Enable sending"));
+    }
+
+    #[test]
+    fn personal_keys_work_without_assemblyai_and_metadata_names_the_selected_vendor() {
+        let mut settings = settings();
+        settings.assembly_ai_api_key = None;
+        for provider in ["openai", "anthropic"] {
+            settings.personal_ai_provider = provider.into();
+            assert!(validate_configuration(&settings, Purpose::Summary).is_ok());
+            assert!(validate_configuration(&settings, Purpose::Chat).is_ok());
+            assert_eq!(
+                summary_identity(&settings),
+                (provider.into(), Some("configured-model".into()))
+            );
+        }
+    }
+
+    #[test]
+    fn gateway_preserves_reasoning_and_response_contracts() {
+        let summary = gateway_request("gpt-5-nano", &[("user", "source")], Purpose::Summary);
+        assert_eq!(summary["reasoning_effort"], "low");
+        assert_eq!(summary["max_tokens"], 16_384);
+        assert_eq!(summary["response_format"]["type"], "json_object");
+        let chat = gateway_request("gpt-5-nano", &[], Purpose::Chat);
+        assert_eq!(chat["reasoning_effort"], "low");
+        assert_eq!(chat["max_tokens"], 2_048);
+        assert!(chat.get("response_format").is_none());
+        assert!(gateway_request("another-model", &[], Purpose::Chat)
+            .get("reasoning_effort")
+            .is_none());
+    }
+
+    #[test]
+    fn provider_stop_reasons_remain_visible_to_grounding_guards() {
+        let openai =
+            json!({"choices":[{"message":{"content":"partial"},"finish_reason":"length"}]});
+        assert_eq!(
+            parse_completion(Provider::OpenAi, &openai)
+                .unwrap()
+                .finish_reason
+                .as_deref(),
+            Some("length")
+        );
+        let anthropic = json!({"content":[{"type":"text","text":"one"},{"type":"text","text":"two"}],"stop_reason":"end_turn"});
+        assert_eq!(
+            parse_completion(Provider::Anthropic, &anthropic)
+                .unwrap()
+                .content,
+            "one\ntwo"
+        );
+        let truncated =
+            json!({"content":[{"type":"text","text":"partial"}],"stop_reason":"max_tokens"});
+        assert_eq!(
+            parse_completion(Provider::Anthropic, &truncated)
+                .unwrap()
+                .finish_reason
+                .as_deref(),
+            Some("length")
+        );
+    }
+
+    #[test]
+    fn tool_calls_errors_and_empty_text_are_not_completion_results() {
+        for value in [
+            json!({"choices":[{"message":{"content":"text","tool_calls":[{}]},"finish_reason":"stop"}]}),
+            json!({"choices":[{"message":{"content":"text"},"finish_reason":"tool_calls"}]}),
+            json!({"choices":[{"message":{"content":" "},"finish_reason":"stop"}]}),
+            json!({"error":{"message":"sensitive error body"}}),
+        ] {
+            let error = parse_completion(Provider::OpenAi, &value).err().unwrap();
+            assert!(!error.contains("sensitive"));
+        }
+        assert!(parse_completion(
+            Provider::Anthropic,
+            &json!({"content":[{"type":"tool_use"}],"stop_reason":"end_turn"})
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn reads_are_bounded_and_cancellable_and_errors_are_redacted() {
+        assert!(read_bounded(&mut &b"12345"[..], 4, &mut || false).is_err());
+        assert_eq!(
+            read_bounded(&mut &b"1234"[..], 4, &mut || false).unwrap(),
+            b"1234"
+        );
+        assert_eq!(
+            read_bounded(&mut &b"1234"[..], 4, &mut || true).unwrap_err(),
+            POST_PROCESSING_ABORTED_MSG
+        );
+        assert!(http_error(Provider::OpenAi, 401).contains("Check the API key"));
+        assert!(validate_messages(&[("tool", "result")]).is_err());
+        assert!(validate_messages(&[("user", &"x".repeat(MAX_INPUT_BYTES + 1))]).is_err());
+    }
+}

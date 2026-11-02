@@ -1,4 +1,4 @@
-//! Decrypt recording → Speechmatics batch transcription → recap persist (AssemblyAI LLM Gateway).
+//! Decrypt recording → Speechmatics batch transcription → managed or personal AI recap.
 
 /// LUM-0152 — durable "why did this session produce nothing". Declared here
 /// rather than in `main.rs` because command registration and the module list
@@ -463,7 +463,7 @@ fn run_recap_and_persist(
     let sections = if out.sections.is_empty() {
         vec![SummarySectionDraft {
             title: primary_recap_section_title(recap_tpl),
-            content: "(No recap sections returned from LLM Gateway.)".into(),
+            content: "(No summary sections returned from the AI provider.)".into(),
             speakers: vec![],
             anchor_time_s: None,
             end_time_s: None,
@@ -472,14 +472,14 @@ fn run_recap_and_persist(
     } else {
         out.sections
     };
-    let provider = "assemblyai_llm_gateway".to_string();
-    let model = {
-        let m = settings.assembly_ai_llm_gateway_model.trim().to_string();
-        if m.is_empty() {
-            None
-        } else {
-            Some(m)
-        }
+    let (provider, model) = if crate::cloud::api_client::is_managed_mode() {
+        let model = settings.assembly_ai_llm_gateway_model.trim();
+        (
+            "assemblyai_llm_gateway".into(),
+            (!model.is_empty()).then(|| model.into()),
+        )
+    } else {
+        crate::text_provider::summary_identity(settings)
     };
     // LUM-0171 / LUM-0172: the recap's own degradation signal. `summary.fallback_notice` was
     // already plumbed through the schema, both sync directions and the recap tab
@@ -734,21 +734,22 @@ pub fn run_post_meeting_with_options(
                 return Ok(outcome.transcript_lines);
             }
 
-            let (api_key, region_override) =
-                if cloud_configured || crate::cloud::api_client::managed_release_build() {
-                    return Err(crate::cloud::api_client::managed_sign_in_required_message());
-                } else {
-                    let key = settings
+            let (api_key, region_override) = if cloud_configured
+                || crate::cloud::api_client::managed_release_build()
+            {
+                return Err(crate::cloud::api_client::managed_sign_in_required_message());
+            } else {
+                let key = settings
                         .speechmatics_api_key
                         .as_deref()
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .ok_or_else(|| {
-                            "Set LUMEN_API_URL and sign in to transcribe with your Lumen plan."
+                            "Add your Speechmatics API key in Settings → Transcription to transcribe saved audio."
                                 .to_string()
                         })?;
-                    (key.to_string(), None::<String>)
-                };
+                (key.to_string(), None::<String>)
+            };
 
             let sm_fallback = settings.summary_output_language.trim();
             let sm_fallback = if sm_fallback.is_empty() {

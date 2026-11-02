@@ -4,6 +4,7 @@
 mod ai_latency;
 mod app_menu;
 mod assemblyai_gateway_recap;
+mod assistant_cli;
 mod audio;
 mod batch_transcript_persist;
 mod calendar;
@@ -43,6 +44,7 @@ mod speaker_rederivation;
 mod speechmatics_batch;
 mod sync;
 mod sync_util;
+mod text_provider;
 mod theme_surface;
 mod transcript_reliability;
 mod transcription;
