@@ -188,7 +188,7 @@ cat <<EOF
   Dashboard:  http://127.0.0.1:${DASHBOARD_PORT}
   Landing:    http://127.0.0.1:${LANDING_PORT}
 
-  Desktop:    restart ./scripts/start.sh (or apps/desktop pnpm dev)
+  Desktop:    restart pnpm dev:managed-desktop (or apps/desktop pnpm dev)
               after the first run so Settings hides BYOK keys.
 
   Keys:       ${DEV_DIR}/  (gitignored via .dev/)

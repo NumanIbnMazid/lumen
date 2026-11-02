@@ -3,7 +3,7 @@
   "version": "1.0.0",
   "private": true,
   "scripts": {
-    "dev": "turbo dev",
+    "dev": "node scripts/desktop-personal.mjs",
     "build": "node scripts/with-cargo-env.mjs pnpm exec turbo build",
     "test": "vitest run",
     "test:watch": "vitest",
@@ -45,7 +45,16 @@
     "smoke:launch:summary": "node tests/e2e/scripts/launch-smoke-summary.mjs",
     "smoke:launch:summary:test": "node --test tests/e2e/scripts/launch-smoke-summary.test.mjs",
     "desktop:personal": "node scripts/desktop-personal.mjs",
-    "desktop:personal:test": "node --test scripts/desktop-personal.test.mjs scripts/personal-vite.test.mjs"
+    "desktop:personal:test": "node --test scripts/desktop-personal.test.mjs scripts/personal-vite.test.mjs",
+    "start": "node scripts/desktop-personal.mjs",
+    "doctor": "node scripts/doctor.mjs",
+    "doctor:test": "node --test scripts/doctor.test.mjs",
+    "dev:all": "turbo dev",
+    "dev:api": "pnpm --filter @lumen/api dev",
+    "dev:dashboard": "pnpm --filter @lumen/dashboard dev",
+    "dev:landing": "pnpm --filter @lumen/landing dev",
+    "dev:docs": "pnpm --filter @lumen/website-docs dev",
+    "dev:managed-desktop": "pnpm --filter @lumen/desktop dev"
   },
   "devDependencies": {
     "@biomejs/biome": "^1.9.4",

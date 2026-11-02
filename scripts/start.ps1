@@ -24,12 +24,9 @@ Set-Location $Root
 $desktopNodeModules = Join-Path $Root 'apps/desktop/node_modules'
 if (-not (Test-Path -LiteralPath $desktopNodeModules)) {
   Write-Host '[lumen] installing JS dependencies…'
-  pnpm install
+  pnpm install --frozen-lockfile
+  if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }
 
-Push-Location (Join-Path $Root 'apps/desktop')
-try {
-  pnpm dev
-} finally {
-  Pop-Location
-}
+pnpm start
+exit $LASTEXITCODE
