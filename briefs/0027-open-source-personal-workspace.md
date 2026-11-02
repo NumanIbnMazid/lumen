@@ -1,6 +1,6 @@
 # Open-source personal workspace
 
-Tracked by LUM-0345 / #560. Status: implemented on feature branch; integration verification in progress.
+Tracked by LUM-0345 / #560. Status: delivered on main through PR #561; publication and release verification remain tracked in #562 and #563.
 
 ## Outcome
 

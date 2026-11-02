@@ -6,11 +6,11 @@ This board is a compact status index. Detailed scope, acceptance criteria, and v
 
 **Rule:** Update the ticket, GitHub issue, Project fields, and this board together whenever status changes.
 
-## In Progress — Open-source personal workspace — 2026-11-02
+## Done — Open-source personal workspace — 2026-11-03
 
 | Ticket | Status | Priority | Outcome |
 | --- | --- | --- | --- |
-| [LUM-0345](./tickets/desktop-quality/LUM-0345-open-source-personal-workspace.md) | In Progress | P1 | Personal providers, portable backup and open-source setup implemented; independent review and 17 browser checks passed. JS advisories 25→0; native 26→8 with upstream findings retained. Final integration and CI in PR #561; #560. |
+| [LUM-0345](./tickets/desktop-quality/LUM-0345-open-source-personal-workspace.md) | Done | P1 | Personal providers, portable backup and open-source setup merged in PR #561 with all hosted checks green. Integrated verification passed 3,153 TypeScript and 2,479 native tests. JS advisories 25→0; native 26→8. Release follow-ups remain #562/#563; #560. |
 
 ## Todo — Open-source release follow-ups — 2026-11-03
 
