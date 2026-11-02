@@ -41,7 +41,7 @@ pub(crate) fn complete(
 ) -> Result<Completion, String> {
     if !settings.claude_code_enabled {
         return Err(
-            "Enable sending meeting text to Claude Code in Settings → Summary first.".into(),
+            "Enable sending meeting text to Claude Code in Settings → AI & summaries first.".into(),
         );
     }
     let executable = resolve_executable(settings.claude_code_path.trim())?;
@@ -76,7 +76,7 @@ pub(crate) fn complete(
 
 fn resolve_executable(configured: &str) -> Result<PathBuf, String> {
     let missing = || {
-        "Claude Code was not found. Install it, sign in using its own app, and set its executable path in Settings → Summary → Personal AI.".to_string()
+        "Claude Code was not found. Install it, sign in using its own app, and set its executable path in Settings → AI & summaries → Personal AI.".to_string()
     };
     let path = if configured == "claude" {
         std::env::var_os("PATH")

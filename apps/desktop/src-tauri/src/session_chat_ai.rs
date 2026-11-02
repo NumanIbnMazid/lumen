@@ -216,10 +216,20 @@ impl AssistantSecondPass {
     }
 }
 
+/// Only the personal transport can construct this error in production: its
+/// messages are actionable and exclude upstream bodies, prompts and credentials.
+struct PersonalChatError(String);
+
+impl From<PersonalChatError> for String {
+    fn from(error: PersonalChatError) -> Self {
+        error.0
+    }
+}
+
 fn request_local_chat_detailed(
     settings: &Settings,
     messages: &[ChatMessageBody],
-) -> Result<RawCompletion, String> {
+) -> Result<RawCompletion, PersonalChatError> {
     let messages = proxy_message_refs(messages);
     crate::text_provider::complete(
         settings,
@@ -231,6 +241,7 @@ fn request_local_chat_detailed(
         content: reply.content,
         finish_reason: reply.finish_reason,
     })
+    .map_err(PersonalChatError)
 }
 
 // ---------------------------------------------------------------------------
@@ -453,8 +464,7 @@ pub fn send_chat(
 
     crate::text_provider::validate_configuration(settings, crate::text_provider::Purpose::Chat)?;
     if asks_about_decision_state(user_message) {
-        let completion = request_local_chat_detailed(settings, &messages)
-            .map_err(|_| ASSISTANT_SERVICE_ERROR.to_string())?;
+        let completion = request_local_chat_detailed(settings, &messages)?;
         let reply = completion.content;
         let audit_messages = vec![
             ChatMessageBody {
@@ -475,7 +485,8 @@ pub fn send_chat(
             },
         ];
         let audited = request_local_chat_detailed(settings, &audit_messages)
-            .map(|completion| (completion.content, completion.finish_reason));
+            .map(|completion| (completion.content, completion.finish_reason))
+            .map_err(String::from);
         return Ok(finish_decision_audit(audited, source_max_s, coverage));
     }
     finish_byok_ordinary_reply(
@@ -1607,9 +1618,9 @@ fn finish_byok_ordinary_reply<F>(
     mut request: F,
 ) -> Result<String, String>
 where
-    F: FnMut(&[ChatMessageBody]) -> Result<RawCompletion, String>,
+    F: FnMut(&[ChatMessageBody]) -> Result<RawCompletion, PersonalChatError>,
 {
-    let first = request(messages).map_err(|_| ASSISTANT_SERVICE_ERROR.to_string())?;
+    let first = request(messages)?;
     Ok(finish_ordinary_reply(
         first,
         question,
@@ -1618,7 +1629,7 @@ where
         coverage,
         |second_pass, first| {
             let messages = second_pass_messages(messages, first, second_pass);
-            request(&messages)
+            request(&messages).map_err(String::from)
         },
     ))
 }
@@ -2071,11 +2082,11 @@ mod tests {
         finish_decision_audit, finish_managed_ordinary_reply, finish_ordinary_reply,
         fit_transcript_lines, guard_assistant_reply, guard_assistant_reply_with_stop,
         guard_decision_reply, ordinary_second_pass, recent_history, transcript_max_timestamp_s,
-        with_capture_notice, AssistantSecondPass, ChatTurn, DecisionAuditRejection, RawCompletion,
-        ABSTENTION_AUDIT_INSTRUCTION, ASSISTANT_SERVICE_ERROR, DECISION_AUDIT_INSTRUCTION,
-        IDENTITY_REPLY_HEAD, IDENTITY_REPLY_TAIL, INCOMPLETE_CAPTURE_NOTICE, MAX_HISTORY_TURNS,
-        PARTIAL_EVIDENCE_NOTICE, REDIRECT_REPLY, TRANSCRIPT_CLOSE, TRUNCATED_ANSWER_NOTICE,
-        UNVERIFIED_ASSISTANT_REPLY,
+        with_capture_notice, AssistantSecondPass, ChatTurn, DecisionAuditRejection,
+        PersonalChatError, RawCompletion, ABSTENTION_AUDIT_INSTRUCTION, ASSISTANT_SERVICE_ERROR,
+        DECISION_AUDIT_INSTRUCTION, IDENTITY_REPLY_HEAD, IDENTITY_REPLY_TAIL,
+        INCOMPLETE_CAPTURE_NOTICE, MAX_HISTORY_TURNS, PARTIAL_EVIDENCE_NOTICE, REDIRECT_REPLY,
+        TRANSCRIPT_CLOSE, TRUNCATED_ANSWER_NOTICE, UNVERIFIED_ASSISTANT_REPLY,
     };
 
     #[test]
@@ -2651,6 +2662,8 @@ mod tests {
                         .borrow_mut()
                         .pop_front()
                         .expect("fake BYO-key response")
+                        // The real personal transport redacts raw upstream errors.
+                        .map_err(|_| PersonalChatError(ASSISTANT_SERVICE_ERROR.into()))
                 },
             ),
         };
@@ -2659,6 +2672,30 @@ mod tests {
             "{adapter:?} did not consume the expected provider calls"
         );
         (result, calls.into_inner())
+    }
+
+    #[test]
+    fn personal_first_request_preserves_sanitized_setup_guidance_without_retry() {
+        for guidance in [
+            "Claude Code was not found. Set its executable in Settings → AI & summaries.",
+            "This Claude Code version lacks required privacy controls. Update the official CLI.",
+            "OpenAI request failed (HTTP 401). Check the API key in Settings → AI & summaries.",
+        ] {
+            let mut calls = 0;
+            let reply = finish_byok_ordinary_reply(
+                &chat_messages("system", &[], "question"),
+                "question",
+                "transcript",
+                Some(1),
+                TranscriptCoverage::NotKnownIncomplete,
+                |_| {
+                    calls += 1;
+                    Err(PersonalChatError(guidance.into()))
+                },
+            );
+            assert_eq!(reply.unwrap_err(), guidance);
+            assert_eq!(calls, 1);
+        }
     }
 
     #[test]

@@ -49,7 +49,9 @@ impl Provider {
             "openai" => Ok(Self::OpenAi),
             "anthropic" => Ok(Self::Anthropic),
             "claude-code" => Ok(Self::ClaudeCode),
-            _ => Err("Choose a supported personal AI provider in Settings → Summary.".into()),
+            _ => {
+                Err("Choose a supported personal AI provider in Settings → AI & summaries.".into())
+            }
         }
     }
 
@@ -103,7 +105,7 @@ fn key(settings: &Settings, provider: Provider) -> Result<&str, String> {
         .filter(|key| !key.is_empty())
         .ok_or_else(|| {
             format!(
-                "Add your {} API key in Settings → Summary → Personal AI.",
+                "Add your {} API key in Settings → AI & summaries → Personal AI.",
                 provider.name()
             )
         })
@@ -114,11 +116,11 @@ pub(crate) fn validate_configuration(settings: &Settings, purpose: Purpose) -> R
     let provider = Provider::parse(&settings.personal_ai_provider)?;
     if provider == Provider::ClaudeCode {
         if !settings.claude_code_enabled {
-            return Err("Enable sending meeting text to Claude Code in Settings → Summary → Personal AI first.".into());
+            return Err("Enable sending meeting text to Claude Code in Settings → AI & summaries → Personal AI first.".into());
         }
         if settings.claude_code_path.trim().is_empty() {
             return Err(
-                "Set the Claude Code executable in Settings → Summary → Personal AI.".into(),
+                "Set the Claude Code executable in Settings → AI & summaries → Personal AI.".into(),
             );
         }
     } else {
@@ -126,7 +128,7 @@ pub(crate) fn validate_configuration(settings: &Settings, purpose: Purpose) -> R
         let model = model(settings, purpose);
         if model.is_empty() || model.len() > 200 || model.chars().any(char::is_control) {
             return Err(format!(
-                "Enter a valid {} model ID in Settings → Summary → Personal AI.",
+                "Enter a valid {} model ID in Settings → AI & summaries → Personal AI.",
                 provider.name()
             ));
         }
@@ -226,7 +228,8 @@ fn api_request(
         format!("Bearer {key}")
     };
     let mut auth = HeaderValue::from_str(&auth).map_err(|_| {
-        "The API key contains invalid characters. Re-enter it in Settings → Summary.".to_string()
+        "The API key contains invalid characters. Re-enter it in Settings → AI & summaries."
+            .to_string()
     })?;
     auth.set_sensitive(true);
     headers.insert(AUTHORIZATION, auth);
@@ -311,11 +314,11 @@ pub(crate) fn gateway_request(model: &str, messages: &[(&str, &str)], purpose: P
 fn http_error(provider: Provider, status: u16) -> String {
     let action = match status {
         401 | 403 => {
-            "Check the API key, workspace and model access in Settings → Summary → Personal AI."
+            "Check the API key, workspace and model access in Settings → AI & summaries → Personal AI."
         }
         429 => "Your provider's usage limit was reached. Check its billing or try again later.",
         400 | 404 => "Check the selected model ID and your provider's supported capabilities.",
-        _ => "Try again later or select another provider explicitly in Settings → Summary.",
+        _ => "Try again later or select another provider explicitly in Settings → AI & summaries.",
     };
     format!(
         "{} request failed (HTTP {status}). {action}",
