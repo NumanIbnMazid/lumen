@@ -4,9 +4,13 @@ Record meetings on your computer, follow live captions, and turn transcripts int
 
 The personal edition uses your own provider accounts. It needs no Lumen account, hosted database or managed subscription. Recordings and the library stay on your device unless you choose a transcription provider, AI service or backup destination.
 
+![Choose your own AI provider](docs/images/personal-workspace/personal-ai.png)
+
+![Back up to storage you control](docs/images/personal-workspace/personal-backup.png)
+
 ## Start from source
 
-Install Node.js 20+, pnpm 9, stable Rust, and the [Tauri system prerequisites](https://v2.tauri.app/start/prerequisites/) for your operating system. macOS needs Xcode Command Line Tools; Windows needs C++ Build Tools and WebView2; Linux needs its documented WebKit/GTK packages.
+Install Node.js 20+, pnpm 9, Rust 1.89 or newer, and the [Tauri system prerequisites](https://v2.tauri.app/start/prerequisites/) for your operating system. macOS needs Xcode Command Line Tools; Windows needs C++ Build Tools and WebView2; Linux needs its documented WebKit/GTK packages.
 
 ```sh
 git clone https://github.com/NumanIbnMazid/lumen.git

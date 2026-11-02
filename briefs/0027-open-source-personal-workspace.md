@@ -1,6 +1,6 @@
 # Open-source personal workspace
 
-Tracked by LUM-0345 / #560. Status: implementation planning.
+Tracked by LUM-0345 / #560. Status: implemented on feature branch; integration verification in progress.
 
 ## Outcome
 
@@ -47,7 +47,7 @@ must describe the software that actually ships.
 6. Separate cleanup, independent correctness/security review, focused tests,
    repository verification, light/dark browser QA, and a reviewable PR.
 
-Units 3–5 receive exact module ownership after the audit. Shared settings and
+Units 3–5 own native text transport/CLI, portable backup/import, and onboarding/build/docs respectively. Shared settings and
 IPC registration changes integrate sequentially. Each implementation unit uses
 its own branch/worktree; Rust builds share the governed cache sequentially.
 

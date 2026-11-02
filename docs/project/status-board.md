@@ -10,7 +10,7 @@ This board is a compact status index. Detailed scope, acceptance criteria, and v
 
 | Ticket | Status | Priority | Outcome |
 | --- | --- | --- | --- |
-| [LUM-0345](./tickets/desktop-quality/LUM-0345-open-source-personal-workspace.md) | In Progress | P1 | Whole-project audit and implementation of user-owned providers, personal backup, and open-source setup; tracked in #560. |
+| [LUM-0345](./tickets/desktop-quality/LUM-0345-open-source-personal-workspace.md) | In Progress | P1 | Personal providers, portable backup and open-source setup implemented; independent review and 17 browser checks passed. Native dependency remediation and final gates underway; #560. |
 
 ## In Review — Review and integration of open PRs — 2026-09-26
 

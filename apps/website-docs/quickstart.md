@@ -2,7 +2,7 @@
 
 ## Build the personal edition
 
-Install Node.js 20+, pnpm 9, stable Rust and the [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/) for your platform.
+Install Node.js 20+, pnpm 9, Rust 1.89 or newer and the [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/) for your platform.
 
 ```sh
 git clone https://github.com/NumanIbnMazid/lumen.git
