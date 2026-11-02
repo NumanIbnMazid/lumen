@@ -186,7 +186,7 @@ export function CloudSyncSettingsPanel() {
     );
   }
 
-  if (!auth.supabaseUrlConfigured && summary?.status === 'disabled') {
+  if (!auth.supabaseUrlConfigured) {
     return (
       <div className="space-y-4">
         <h2 className="text-lg font-semibold" style={{ color: 'var(--lumen-text-primary)' }}>
@@ -194,8 +194,8 @@ export function CloudSyncSettingsPanel() {
         </h2>
         <div className="glass rounded-2xl p-5">
           <p className="text-sm leading-relaxed" style={{ color: 'var(--lumen-text-secondary)' }}>
-            Cloud sync is not enabled for this install. Your sessions stay on this device only. Your
-            administrator can turn on cloud sync to back up your library across machines.
+            Managed account sync is not configured for this install. Your working library stays on
+            this device. Use Personal backup above to save portable copies to your own storage.
           </p>
         </div>
       </div>

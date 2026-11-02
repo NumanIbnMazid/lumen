@@ -39,7 +39,7 @@ function render(props: Partial<React.ComponentProps<typeof PulsePlanNotice>> = {
 function goToCloudSyncButton(): HTMLButtonElement | null {
   const buttons = container?.querySelectorAll('button') ?? [];
   for (const button of Array.from(buttons)) {
-    if (button.textContent?.includes('Cloud & sync')) return button as HTMLButtonElement;
+    if (button.textContent?.includes('Storage & backup')) return button as HTMLButtonElement;
   }
   return null;
 }
@@ -63,7 +63,7 @@ describe('PulsePlanNotice (LUM-0174 / LUM-0236)', () => {
     expect(onDismiss).toHaveBeenCalledTimes(1);
   });
 
-  it('does not offer the Cloud & sync route for a plan-limit refusal', () => {
+  it('does not offer the Storage & backup route for a plan-limit refusal', () => {
     render({
       message: 'Live captions need an active Lumen plan. Claim a free trial or subscribe.',
     });
@@ -84,7 +84,7 @@ describe('PulsePlanNotice (LUM-0174 / LUM-0236)', () => {
    * the button-finder helper's own return type, which can only ever be a
    * `<button>` since it searches `querySelectorAll('button')`.
    */
-  it('offers a Cloud & sync route for the sign-in precondition, and it invokes the callback', () => {
+  it('offers a Storage & backup route for the sign-in precondition, and it invokes the callback', () => {
     const onGoToCloudSync = vi.fn();
     render({ message: MANAGED_SIGNIN_REQUIRED_MESSAGE, onGoToCloudSync });
     const button = goToCloudSyncButton();

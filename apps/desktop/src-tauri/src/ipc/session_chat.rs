@@ -1,7 +1,7 @@
 //! IPC commands for the AI Assistant chat feature (brief 0020).
 //!
 //! `send_chat_message` returns immediately and dispatches a worker thread
-//! that calls the AssemblyAI LLM Gateway, then emits a `chat-response` event.
+//! that calls the selected managed or personal provider, then emits a `chat-response` event.
 //! This matches the non-blocking pattern used by `generate_summary`.
 
 use std::collections::HashSet;
@@ -137,7 +137,13 @@ pub fn send_chat_message(
     let db_arc = db.inner().clone();
     let meeting_id_clone = meeting_id.clone();
     let assistant_id_clone = assistant_msg_id.clone();
-    let model = settings.chat_model.trim().to_string();
+    let model = if crate::cloud::api_client::cloud_platform_configured()
+        || crate::cloud::api_client::managed_release_build()
+    {
+        Some(settings.chat_model.trim().to_string())
+    } else {
+        crate::text_provider::chat_model_identity(&settings)
+    };
     let user_msg_id_clone = user_msg_id.clone();
 
     std::thread::Builder::new()
@@ -185,7 +191,7 @@ pub fn send_chat_message(
                         &meeting_id_clone,
                         "assistant",
                         &reply,
-                        Some(&model),
+                        model.as_deref(),
                     ) {
                         log::error!("[lumen] chat: failed to persist assistant message: {e}");
                     }

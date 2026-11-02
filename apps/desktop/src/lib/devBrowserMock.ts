@@ -48,6 +48,21 @@ const MOCK_SETTINGS = {
 // on reload (no real persistence) — that's fine for QA.
 let currentSettings: Record<string, unknown> = { ...MOCK_SETTINGS };
 
+let personalBackupStatus = {
+  config: {
+    destination: '',
+    automatic: false,
+    includeAudio: false,
+    readableContentAcknowledged: false,
+  },
+  running: false,
+  savedCount: 0,
+  failedCount: 0,
+  lastSavedAt: null as number | null,
+  lastSavedPath: null as string | null,
+  lastError: null as string | null,
+};
+
 // A tiny fixture so the design-QA harness shows POPULATED states (meeting rows,
 // participant avatars, speaker strips) — not only empty states. Not real data.
 const DAY = 86_400_000;
@@ -670,6 +685,17 @@ function mockInvoke(cmd: string, args?: unknown): Promise<unknown> {
   if (cmd === 'is_recording_active') return Promise.resolve(sim != null);
   if (cmd === 'get_active_meeting_id') return Promise.resolve(sim != null ? LIVE_MEETING_ID : null);
 
+  if (cmd === 'get_personal_backup_status') return Promise.resolve(personalBackupStatus);
+  if (cmd === 'set_personal_backup_config') {
+    const config = (args as { config: typeof personalBackupStatus.config }).config;
+    personalBackupStatus = { ...personalBackupStatus, config: { ...config } };
+    return Promise.resolve(personalBackupStatus);
+  }
+  if (cmd === 'run_personal_backup') {
+    return Promise.reject(
+      new Error('Browser preview cannot write backup files. Use the desktop app.')
+    );
+  }
   if (cmd === 'get_settings' || cmd === 'get_settings_boot') {
     return Promise.resolve(currentSettings);
   }

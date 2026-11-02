@@ -12,13 +12,14 @@ In Settings → Storage & backup, choose an existing folder. This may be a Googl
 
 Portable recording revisions contain structured recording data, readable transcript/summary/notes, a completion manifest with integrity hashes, and optional WAV audio. Filenames use generated identifiers rather than meeting titles. Existing complete revisions are retained when a new revision is written.
 
-The intended structure is:
+Each completed revision uses this structure:
 
 ```text
 Lumen/
-  Recordings/YYYY/MM/<recording-id>/<revision-id>/
+  Recordings/YYYY/MM/<hashed-recording-id>/<revision-id>/
     recording.json
     transcript.md
+    transcript.srt
     summary.md
     notes.md
     audio.wav       # only when included
@@ -32,6 +33,8 @@ A manifest marks a complete local export. Checksums detect corruption; they are 
 ## Restore
 
 Choose a completed revision and review its preview before confirming restore. Lumen validates the format and files, imports an independent recording with new IDs, and re-encrypts included audio for the current device. It does not replace an existing recording or restore provider credentials. A text-only backup restores text without playback audio.
+
+Restoring does not enable account sync. If you later enable a managed account, its existing library-sync rules can include the restored recording.
 
 Keep the original backup until you have verified the restored recording. Restored copies are separate records; folder transport is not a conflict-resolution system for simultaneous editing.
 

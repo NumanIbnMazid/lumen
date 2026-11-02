@@ -34,7 +34,7 @@ function render(props: Partial<React.ComponentProps<typeof LiveCaptionsQuotaBann
 function goToCloudSyncButton(): HTMLButtonElement | null {
   const buttons = container?.querySelectorAll('button') ?? [];
   for (const button of Array.from(buttons)) {
-    if (button.textContent?.includes('Cloud & sync')) return button as HTMLButtonElement;
+    if (button.textContent?.includes('Storage & backup')) return button as HTMLButtonElement;
   }
   return null;
 }
@@ -47,7 +47,7 @@ describe('LiveCaptionsQuotaBanner', () => {
     expect(container?.textContent).toContain('Audio is still recording');
   });
 
-  it('does not offer a Cloud & sync route when no callback is supplied, even for the sign-in sentence', () => {
+  it('does not offer a Storage & backup route when no callback is supplied, even for the sign-in sentence', () => {
     render({ message: MANAGED_SIGNIN_REQUIRED_MESSAGE });
     expect(goToCloudSyncButton()).toBeNull();
   });
@@ -66,7 +66,7 @@ describe('LiveCaptionsQuotaBanner', () => {
    * not only on Pulse's top-level `PulsePlanNotice` banner, which can be dismissed while
    * this one, substituting for the transcript itself, stays on screen.
    */
-  it('offers the Cloud & sync route for the sign-in precondition when a callback is supplied', () => {
+  it('offers the Storage & backup route for the sign-in precondition when a callback is supplied', () => {
     const onGoToCloudSync = vi.fn();
     render({ message: MANAGED_SIGNIN_REQUIRED_MESSAGE, onGoToCloudSync });
     const button = goToCloudSyncButton();

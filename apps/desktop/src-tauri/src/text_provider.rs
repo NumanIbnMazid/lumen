@@ -82,6 +82,12 @@ fn model(settings: &Settings, purpose: Purpose) -> &str {
     }
 }
 
+pub(crate) fn chat_model_identity(settings: &Settings) -> Option<String> {
+    Provider::parse(&settings.personal_ai_provider).ok()?;
+    let selected = model(settings, Purpose::Chat);
+    (!selected.is_empty()).then(|| selected.into())
+}
+
 pub(crate) fn summary_identity(settings: &Settings) -> (String, Option<String>) {
     let provider = match Provider::parse(&settings.personal_ai_provider) {
         Ok(Provider::AssemblyAi) => "assemblyai_llm_gateway",
@@ -425,6 +431,23 @@ mod tests {
             anthropic_api_key: Some("synthetic-anthropic-key".into()),
             anthropic_model: "configured-model".into(),
             ..Settings::default()
+        }
+    }
+
+    #[test]
+    fn chat_identity_matches_selected_transport_and_leaves_cli_default_unknown() {
+        let mut selected = settings();
+        selected.chat_model = "gateway-model".into();
+        selected.openai_model = "openai-model".into();
+        selected.anthropic_model = "anthropic-model".into();
+        for (provider, expected) in [
+            ("assemblyai", Some("gateway-model")),
+            ("openai", Some("openai-model")),
+            ("anthropic", Some("anthropic-model")),
+            ("claude-code", None),
+        ] {
+            selected.personal_ai_provider = provider.into();
+            assert_eq!(chat_model_identity(&selected).as_deref(), expected);
         }
     }
 

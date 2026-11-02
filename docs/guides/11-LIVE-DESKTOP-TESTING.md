@@ -1992,6 +1992,10 @@ command for that lane.
 - First run: Welcome → Your transcription provider → Ready. Select each live
   provider and verify its own optional password field; recording-only setup
   must finish without a trial claim or account. Returning users keep settings.
+- Personal installs: the sidebar shows Personal workspace and opens Storage & backup.
+  General has no account-plan upsell. A configured managed account retains its
+  account controls; even a speech BYOK entitlement must not expose personal AI
+  selection while calls route through the managed service.
 - Settings → AI & summaries: select each API provider and Claude Code; verify
   only relevant fields, masked keys, explicit CLI sharing consent and actionable
   missing configuration. Installed CLI policy hooks may still process input;

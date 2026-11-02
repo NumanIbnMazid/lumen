@@ -222,7 +222,7 @@ struct PersonalChatError(String);
 
 impl From<PersonalChatError> for String {
     fn from(error: PersonalChatError) -> Self {
-        error.0
+        format!("PERSONAL_AI: {}", error.0)
     }
 }
 
@@ -462,7 +462,8 @@ pub fn send_chat(
         return Err(crate::cloud::api_client::managed_sign_in_required_message());
     }
 
-    crate::text_provider::validate_configuration(settings, crate::text_provider::Purpose::Chat)?;
+    crate::text_provider::validate_configuration(settings, crate::text_provider::Purpose::Chat)
+        .map_err(PersonalChatError)?;
     if asks_about_decision_state(user_message) {
         let completion = request_local_chat_detailed(settings, &messages)?;
         let reply = completion.content;
@@ -544,7 +545,8 @@ pub(crate) fn complete_chat_raw_with_op(
         return Err(crate::cloud::api_client::managed_sign_in_required_message());
     }
 
-    crate::text_provider::validate_configuration(settings, crate::text_provider::Purpose::Chat)?;
+    crate::text_provider::validate_configuration(settings, crate::text_provider::Purpose::Chat)
+        .map_err(PersonalChatError)?;
     let messages = chat_messages(system_content, history, user_message);
     let reply = request_local_chat_detailed(settings, &messages)?;
     if reply.finish_reason.as_deref() == Some("length") {
@@ -2693,7 +2695,7 @@ mod tests {
                     Err(PersonalChatError(guidance.into()))
                 },
             );
-            assert_eq!(reply.unwrap_err(), guidance);
+            assert_eq!(reply.unwrap_err(), format!("PERSONAL_AI: {guidance}"));
             assert_eq!(calls, 1);
         }
     }
@@ -2782,7 +2784,12 @@ mod tests {
                 )],
             );
             let first_call_failed = first_call_failed.expect_err("first call must fail");
-            assert_eq!(first_call_failed, ASSISTANT_SERVICE_ERROR);
+            assert_eq!(
+                first_call_failed
+                    .strip_prefix("PERSONAL_AI: ")
+                    .unwrap_or(&first_call_failed),
+                ASSISTANT_SERVICE_ERROR
+            );
             assert!(!first_call_failed.contains("sensitive"));
             assert_eq!(
                 calls.len(),

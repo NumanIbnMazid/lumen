@@ -5,7 +5,7 @@ import { shouldOfferCloudSyncRoute } from '../lib/userFacingError.js';
  * recording are never a detail" — unlike the collapsed-by-default `Details`
  * disclosure the rest of the recording chrome lives behind.
  *
- * LUM-0236: offers a "Go to Cloud & sync" route when `reason`/`message`
+ * LUM-0236: offers a "Go to Storage & backup" route when `reason`/`message`
  * identify the sign-in precondition — see `shouldOfferCloudSyncRoute`'s doc
  * comment for how that is decided, and `src/lib/crossWindowEvents.ts` for why
  * Pulse needs `onGoToCloudSync` as a callback rather than an in-place route.
@@ -44,7 +44,7 @@ export function PulsePlanNotice({
                 border: '1px solid var(--lumen-glass-border)',
               }}
             >
-              Go to Cloud & sync
+              Go to Storage & backup
             </button>
           ) : null}
         </div>

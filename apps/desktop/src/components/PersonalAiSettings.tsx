@@ -41,7 +41,7 @@ export function PersonalAiSettings({ settings, onChange }: Props) {
         aria-describedby={hint ? `${id}-hint` : undefined}
       />
       {hint && (
-        <p id={`${id}-hint`} className="text-xs" style={{ color: 'var(--lumen-text-muted)' }}>
+        <p id={`${id}-hint`} className="text-xs" style={{ color: 'var(--lumen-text-secondary)' }}>
           {hint}
         </p>
       )}
@@ -58,7 +58,7 @@ export function PersonalAiSettings({ settings, onChange }: Props) {
         <h3 id="personal-ai-title" className="text-base font-semibold">
           Personal AI
         </h3>
-        <p className="mt-1 text-sm" style={{ color: 'var(--lumen-text-muted)' }}>
+        <p className="mt-1 text-sm" style={{ color: 'var(--lumen-text-secondary)' }}>
           Choose who receives meeting text for summaries and assistant answers. Speech transcription
           has its own provider in Transcription settings. Lumen never switches AI providers on
           failure.
@@ -85,7 +85,7 @@ export function PersonalAiSettings({ settings, onChange }: Props) {
         </select>
       </div>
       {!supported && (
-        <p role="alert" className="text-sm" style={{ color: 'var(--lumen-text-muted)' }}>
+        <p role="alert" className="text-sm" style={{ color: 'var(--lumen-text-secondary)' }}>
           Choose a supported provider before requesting AI output.
         </p>
       )}
@@ -176,7 +176,7 @@ export function PersonalAiSettings({ settings, onChange }: Props) {
       )}
       {isCli && (
         <>
-          <p className="text-sm" style={{ color: 'var(--lumen-text-muted)' }}>
+          <p className="text-sm" style={{ color: 'var(--lumen-text-secondary)' }}>
             Install the official Claude Code CLI and sign in there yourself. Lumen uses that
             unmodified executable and never reads or copies its login tokens. Your CLI account may
             use a subscription or API billing; its own plan limits and data policies apply. This is
@@ -205,7 +205,7 @@ export function PersonalAiSettings({ settings, onChange }: Props) {
               organization-managed hooks and settings for summaries and assistant answers.
             </span>
           </label>
-          <output className="block text-xs" style={{ color: 'var(--lumen-text-muted)' }}>
+          <output className="block text-xs" style={{ color: 'var(--lumen-text-secondary)' }}>
             {settings.claudeCodeEnabled
               ? 'Enabled. Before each request, Lumen checks for required privacy controls. Model tools, user/project customizations and saved CLI sessions are disabled; organization-managed policies remain active. Unsupported versions are refused.'
               : 'Disabled. No meeting text is sent to Claude Code until you enable this option.'}
@@ -213,7 +213,7 @@ export function PersonalAiSettings({ settings, onChange }: Props) {
         </>
       )}
       {supported && !isCli && (
-        <p className="text-xs" style={{ color: 'var(--lumen-text-muted)' }}>
+        <p className="text-xs" style={{ color: 'var(--lumen-text-secondary)' }}>
           API requests are billed by the selected provider. A chat subscription is not an API key.
           Keys are stored in Lumen settings on this device and excluded from synced preferences and
           personal backups. Lumen does not encrypt these settings; protect access to your computer.

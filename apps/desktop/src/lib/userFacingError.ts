@@ -23,14 +23,14 @@ const C_SIGNIN_REQUIRED = 'SIGNIN_REQUIRED';
 /**
  * The Managed transcription & AI panel's own explanation (Settings →
  * Transcription, `ManagedConfigPanel.tsx`) for why there is no live caption
- * backend when Cloud & sync is configured but the reader has not signed in —
+ * backend when Storage & backup is configured but the reader has not signed in —
  * the same precondition that panel reports as `Live caption backend: None
  * (idle)`. Exported as one constant, imported by that panel and by every
  * other surface that needs to say the same thing (LUM-0236), so the wording
  * cannot drift between "one tab away" and the Record path.
  */
 export const MANAGED_SIGNIN_REQUIRED_MESSAGE =
-  'Sign in under Cloud & sync to use live captions, recaps, and the AI Assistant with your Lumen plan. No API keys are required — your subscription covers vendor access.';
+  'Sign in under Storage & backup to use live captions, recaps, and the AI Assistant with your Lumen plan. No API keys are required — your subscription covers vendor access.';
 
 /**
  * Message-only fallback for {@link shouldOfferCloudSyncRoute} — prefer that
@@ -44,7 +44,7 @@ export function isManagedSignInRequiredMessage(message: string | null | undefine
 }
 
 /**
- * True when a live-captions refusal should offer the Settings → Cloud & sync
+ * True when a live-captions refusal should offer the Settings → Storage & backup
  * route. `HomeLiveCaptions`, `PulsePlanNotice`, and `LiveCaptionsQuotaBanner`
  * all render whatever `liveCaptionsWarning` the backend sent, but only this
  * one precondition has a concrete, one-click remedy — a plan-limit or
@@ -111,7 +111,7 @@ export function isQuotaBlockedError(reason: unknown): boolean {
 export function userMessageForQuotaReason(reason: string | null): string {
   switch (reason) {
     case 'subscription_inactive':
-      return 'Live captions need an active Lumen plan. Claim a free trial or subscribe at lumen.app, then open Settings → Cloud & sync and tap Refresh plan.';
+      return 'Live captions need an active Lumen plan. Claim a free trial or subscribe at lumen.app, then open Settings → Storage & backup and tap Refresh plan.';
     case 'minutes_exhausted':
       return 'You have used all transcription minutes on your plan. Upgrade or wait for your billing period to renew.';
     case 'credits_exhausted':
@@ -119,11 +119,11 @@ export function userMessageForQuotaReason(reason: string | null): string {
     case 'concurrency_limit':
       return 'Another live transcription session is already running on your account. Stop it first, then try again.';
     case 'snapshot_expired':
-      return 'Your plan snapshot expired. Open Settings → Cloud & sync and tap Refresh plan, then try again.';
+      return 'Your plan snapshot expired. Open Settings → Storage & backup and tap Refresh plan, then try again.';
     case 'feature_not_in_plan':
-      return 'High-accuracy batch re-transcription is not included on your current plan. Upgrade at lumen.app, then refresh under Settings → Cloud & sync.';
+      return 'High-accuracy batch re-transcription is not included on your current plan. Upgrade at lumen.app, then refresh under Settings → Storage & backup.';
     default:
-      return 'Cloud transcription is unavailable on your current plan. Check Settings → Cloud & sync.';
+      return 'Cloud transcription is unavailable on your current plan. Check Settings → Storage & backup.';
   }
 }
 
@@ -250,7 +250,10 @@ export function describeUnknownError(reason: unknown): UserFacingError {
   // wrapped or prefixed. `shouldOfferCloudSyncRoute`'s doc comment (above)
   // explains why the store-value path instead needs an exact match, and is
   // the rule that governs `liveCaptionsWarning`, not this one.
-  if (lower.includes('sign in under') && lower.includes('cloud & sync')) {
+  if (
+    lower.includes('sign in under') &&
+    (lower.includes('storage & backup') || lower.includes('cloud & sync'))
+  ) {
     return {
       title: 'Sign in required',
       userMessage: MANAGED_SIGNIN_REQUIRED_MESSAGE,

@@ -503,7 +503,7 @@ function ReadyStep({
           {!snapshotUsable ? (
             <p className="mt-1" style={{ color: 'var(--lumen-status-warn-text)' }}>
               This snapshot is not usable for managed transcription yet. You can finish setup and
-              refresh later in Settings → Cloud & sync.
+              refresh later in Settings → Storage & backup.
             </p>
           ) : null}
         </div>

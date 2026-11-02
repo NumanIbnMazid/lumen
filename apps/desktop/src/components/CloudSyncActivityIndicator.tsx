@@ -14,10 +14,10 @@ function resolveMode(
   summary: ReturnType<typeof useSyncStatus>,
   auth: ReturnType<typeof useSupabaseAuth>
 ): IndicatorMode {
+  if (auth !== undefined && !auth.supabaseUrlConfigured) return 'hidden';
   if (summary === null || auth === undefined) return 'progress';
   if (summary.status === 'unavailable') return 'unavailable';
   if (summary.status === 'disabled') return 'hidden';
-  if (!auth?.supabaseUrlConfigured) return 'hidden';
   if (summary.status === 'signed_out' || !auth.signedIn) return 'sign_in';
   if (summary.cloudSyncPaused) return 'paused';
   if (summary.status === 'synced') return 'hidden';
@@ -67,7 +67,7 @@ function CloudIcon({ mode }: { mode: IndicatorMode }) {
 }
 
 /**
- * Compact cloud control in the main window header. Opens Cloud & sync settings; shows only when
+ * Compact cloud control in the main window header. Opens Storage & backup settings; shows only when
  * the user should notice sync (sign-in, pause, activity, or errors) — steady "saved" stays hidden.
  */
 export function CloudSyncActivityIndicator() {

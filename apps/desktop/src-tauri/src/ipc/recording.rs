@@ -951,7 +951,7 @@ pub fn focus_main_window(app: tauri::AppHandle) -> Result<(), String> {
 /// silently inert.
 const OPEN_CLOUD_SYNC_SETTINGS_EVENT: &str = "open-cloud-sync-settings";
 
-/// Asks the main window to open Settings → Cloud & sync (LUM-0236). See
+/// Asks the main window to open Settings → Storage & backup (LUM-0236). See
 /// `OPEN_CLOUD_SYNC_SETTINGS_EVENT`'s doc comment for the cross-window
 /// contract this is one half of.
 #[tauri::command]

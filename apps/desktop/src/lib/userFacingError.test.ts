@@ -71,7 +71,7 @@ describe('describeUnknownError', () => {
     ['sqlite', 'rusqlite error: disk I/O error', 'DATABASE_ERROR'],
     [
       'sign-in required for managed cloud',
-      'Sign in under Settings → Cloud & sync to use transcription and AI with your Lumen plan.',
+      'Sign in under Settings → Storage & backup to use transcription and AI with your Lumen plan.',
       'SIGNIN_REQUIRED',
     ],
     ['unrecognized', 'something totally unexpected happened', 'UNEXPECTED'],
@@ -89,7 +89,7 @@ describe('describeUnknownError', () => {
   // mistaken for a message that merely mentions the same words in passing.
   it('classifies the sign-in-required precondition with the reused Settings copy, not UNEXPECTED', () => {
     const described = describeUnknownError(
-      'Sign in under Settings → Cloud & sync to use transcription and AI with your Lumen plan.'
+      'Sign in under Settings → Storage & backup to use transcription and AI with your Lumen plan.'
     );
     expect(described.code).toBe('SIGNIN_REQUIRED');
     expect(described.code).not.toBe('UNEXPECTED');
@@ -102,7 +102,9 @@ describe('describeUnknownError', () => {
   it('does not classify an unrelated cloud-sync failure as sign-in-required', () => {
     // Contains "cloud & sync" but not "sign in under" — must not false-positive
     // into a message that tells a reachability problem to sign in instead.
-    const described = describeUnknownError('Cloud & sync could not reach the server: timed out');
+    const described = describeUnknownError(
+      'Storage & backup could not reach the server: timed out'
+    );
     expect(described.code).not.toBe('SIGNIN_REQUIRED');
   });
 
@@ -209,8 +211,8 @@ describe('userMessageForQuotaReason', () => {
     expect(userMessageForQuotaReason(reason).length).toBeGreaterThan(0);
   });
   it('falls back to generic plan copy for an unknown or null reason', () => {
-    expect(userMessageForQuotaReason(null)).toContain('Cloud & sync');
-    expect(userMessageForQuotaReason('brand_new_reason')).toContain('Cloud & sync');
+    expect(userMessageForQuotaReason(null)).toContain('Storage & backup');
+    expect(userMessageForQuotaReason('brand_new_reason')).toContain('Storage & backup');
   });
   it('maps each known reason to a different message', () => {
     const msgs = [
