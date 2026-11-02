@@ -1,7 +1,8 @@
 # LUM-0345: User-owned providers and personal storage for open-source Lumen
 
-**Status:** In Progress
+**Status:** Done
 **Issue:** #560
+**Landed:** f329ba88f6bb19244b57f7c8f974aa062772b6fd
 **Created:** 2026-11-02
 **Updated:** 2026-11-03
 **Owner:** Numan Ibn Mazid
@@ -45,7 +46,7 @@ Implementation units own database startup, personal AI transport/CLI, portable b
 
 ## Rollout and decisions
 
-Keep existing AGPL-3.0-only licensing. Preserve existing user data and managed-account security. User authorized product/implementation decisions on 2026-11-02. Research may narrow unsupported integration claims; implementation scope remains reviewable on a feature branch.
+Keep existing AGPL-3.0-only licensing. Preserve existing user data and managed-account security. User authorized product/implementation decisions on 2026-11-02. Research may narrow unsupported integration claims; implementation landed through reviewed PR #561.
 
 ## Work record
 
@@ -59,12 +60,12 @@ Focused synthetic tests cover unsupported database preservation, provider protoc
 
 2026-11-03: Integrated personal build/startup isolation, recording-only onboarding, native OpenAI/Anthropic/AssemblyAI and consented Claude Code, deliberate assistant-handoff JSON export, versioned personal folder backup and transactional independent-copy restore. Local SQLite remains authoritative; reusable voice profiles, credentials and device keys never enter portable bundles. Unsupported populated schemas fail without deleting the database. Settings now groups AI & summaries and Storage & backup, with unavailable managed controls hidden.
 
-Independent reviews caught and corrected handoff export logging, inherited managed configuration, replay isolation, backup retry/identity/reliability preservation, provider error propagation and managed-provider selection. Production JavaScript dependency advisories reduced from 25 to zero with independent review and compatibility tests. Browser design QA passed 17 checks in daybreak/midnight. Native compatible updates reduce 26 vulnerability instances to 8 retained upstream libsql findings, with ten maintenance warnings and one Linux glib unsoundness warning. No advisories were suppressed. Rust minimum is now 1.89. Full native tests and strict Clippy passed in the reviewed dependency unit and in the final integrated `pnpm verify`. Hosted CI is being rerun after the report-only privacy correction. No publication or real account/native verification is claimed.
+Independent reviews caught and corrected handoff export logging, inherited managed configuration, replay isolation, backup retry/identity/reliability preservation, provider error propagation and managed-provider selection. Production JavaScript dependency advisories reduced from 25 to zero with independent review and compatibility tests. Browser design QA passed 17 checks in daybreak/midnight. Native compatible updates reduce 26 vulnerability instances to 8 retained upstream libsql findings, with ten maintenance warnings and one Linux glib unsoundness warning. No advisories were suppressed. Rust minimum is now 1.89. Full native tests and strict Clippy passed in the reviewed dependency unit and in the final integrated `pnpm verify`. All hosted checks passed on the final implementation head, including native tests and the speaker regression harness. No publication or real account/native verification is claimed.
 
 
 ## Delivery and follow-ups
 
-Implementation is in [PR #561](https://github.com/NumanIbnMazid/lumen/pull/561), not yet landed. The full integrated feature/JavaScript gate passed 3,153 TypeScript and 2,479 native tests, with 84/79 configured skips. The native dependency unit also passed 2,479 tests, with 79 skips and one passing test with a background-thread cleanup warning; no baseline cause is asserted. Browser QA passed 17 checks plus two final screenshot checks. Current production JavaScript audit reports zero advisories. The new-commit secret scan passed; the historical scan's 36 findings were individually triaged as synthetic/noncredential material.
+Implementation merged through [PR #561](https://github.com/NumanIbnMazid/lumen/pull/561) as commit `f329ba88f6bb19244b57f7c8f974aa062772b6fd`. All required hosted checks were green before the squash merge; PR Checks run 41508865246 and speaker harness run 41508865319 provide the final CI evidence. The full integrated feature/JavaScript gate passed 3,153 TypeScript and 2,479 native tests, with 84/79 configured skips. The native dependency unit also passed 2,479 tests, with 79 skips and one passing test with a background-thread cleanup warning; no baseline cause is asserted. Browser QA passed 17 checks plus two final screenshot checks. Current production JavaScript audit reports zero advisories. The new-commit secret scan passed; the historical scan's 36 findings were individually triaged as synthetic/noncredential material.
 
 - [LUM-0346 / #562](../cloud-platform/LUM-0346-resolve-legacy-native-transport-advisories.md) tracks residual native dependencies and framework warnings.
 - [LUM-0347 / #563](../operations/LUM-0347-verify-open-source-publication-and-installers.md) tracks hosting privacy, security reporting, exact redistribution notices and signed/native/account release evidence. Repository visibility is unchanged.

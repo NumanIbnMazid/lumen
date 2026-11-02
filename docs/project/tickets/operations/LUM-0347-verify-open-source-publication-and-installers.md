@@ -46,3 +46,9 @@ The existing all-local-refs history scan triaged 36 synthetic/noncredential find
 ## Work record
 
 2026-11-03: Follow-up from the open-source audit. Select official upstream research and independent security review when implementation begins; no implementation or release verification is claimed here.
+
+## Initial hosting inventory
+
+2026-11-03: A bounded read-only inventory confirmed the repository is private. It covered 110 issue and 90 PR titles/bodies, 100 issue comments, one release description and ten asset names. The Actions API reported 1,295 visible runs and 66 unexpired artifacts; artifact, log and release asset contents remain unreviewed. This is an inventory, not publication clearance.
+
+Three historical items need further review: [#473](https://github.com/NumanIbnMazid/lumen/issues/473) for personal runtime provenance, [#218](https://github.com/NumanIbnMazid/lumen/issues/218) for device/environment context, and [PR #418](https://github.com/NumanIbnMazid/lumen/pull/418) for a private-runtime report reference. These are review priorities, not confirmed exposure claims. No private examples are retained in this record. The security-reporting API returned 404, so its status and the SECURITY.md contact remain unverified. No hosting settings or content were changed.
