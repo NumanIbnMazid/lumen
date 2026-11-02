@@ -12,7 +12,7 @@ Personal AI model choice and setup, 2026-11-03.
 
 | Ticket | Status | Priority | Outcome |
 | --- | --- | --- | --- |
-| [LUM-0348](./tickets/desktop-quality/LUM-0348-personal-ai-model-choice-and-setup.md) | In Progress | P1 | Research supported model/effort selection, direct chat, simpler startup and in-app guidance; #565. |
+| [LUM-0348](./tickets/desktop-quality/LUM-0348-personal-ai-model-choice-and-setup.md) | In Progress | P1 | Direct chat, model/effort, startup and Help reviewed; synthetic light/dark QA passed; final gates and PR pending; #565. |
 
 ## Done — Open-source personal workspace — 2026-11-03
 
@@ -26,6 +26,13 @@ Personal AI model choice and setup, 2026-11-03.
 | --- | --- | --- | --- |
 | [LUM-0346](./tickets/cloud-platform/LUM-0346-resolve-legacy-native-transport-advisories.md) | Todo | P1 | Resolve remaining legacy native transport advisories and assess framework warnings; #562. |
 | [LUM-0347](./tickets/operations/LUM-0347-verify-open-source-publication-and-installers.md) | Todo | P1 | Verify hosting privacy, security reporting, notices, signed installers and real-account recovery before publication; #563. |
+
+## Todo — Personal subscription and credential follow-ups — 2026-11-03
+
+| Ticket | Status | Priority | Outcome |
+| --- | --- | --- | --- |
+| [LUM-0349](./tickets/cloud-platform/LUM-0349-durable-native-credential-storage.md) | Todo | P1 | Configure durable native credential backends and safe migration before relying on keychain success; #566. |
+| [LUM-0350](./tickets/desktop-quality/LUM-0350-chatgpt-plan-connection.md) | Todo | P1 | Implement official app-owned ChatGPT plan OAuth, catalog and streaming after credential security prerequisites; #567. |
 
 ## In Review — Review and integration of open PRs — 2026-09-26
 

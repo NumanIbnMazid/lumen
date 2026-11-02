@@ -2299,3 +2299,42 @@ Use these paths to check the procedure when the app changes:
 
 When a label, route, replay guard, or permission behavior changes, update this
 runbook in the same change. Do not leave operators following a remembered UI.
+
+
+### Personal setup and Help (LUM-0348)
+
+`pnpm start` and `pnpm dev` now select the personal desktop launcher. They are
+ordinary user startup commands, not isolated QA commands. Do not launch them
+against the normal library for testing. `pnpm run doctor` checks tools without
+opening that library. Browser design QA still uses `pnpm desktop:personal frontend`.
+Its dev-only account mock now follows the build mode, so personal preview does not
+show configured managed sign-in. For managed sign-in design QA, use
+`LUMEN_MANAGED_RELEASE=1 pnpm --filter @lumen/desktop dev:frontend` in a separate
+preview. Both remain synthetic browser previews, not authentication tests.
+
+Settings → Help starts with an offline Getting started guide, followed by the
+existing diagnostics. Check recording-only guidance, AI billing/context guidance,
+and Storage & backup limits. Follow each settings link and verify its tab opens.
+Check keyboard focus, hover and wrapping in daybreak and a dark theme. These
+browser checks do not prove native permissions, provider access or persistence.
+
+AI chat is now a sidebar destination (`/chat`). Verify its default context is
+No meetings, and that opening the view performs no meeting query or inference.
+Choose a recording explicitly to include it; after sending, context stays locked
+until New chat. Leaving the view clears the ephemeral conversation. Check the
+connection/model/requested effort summary near both chat composers, the Settings
+link, missing-key state, Stop response and late-result discard. In Settings → AI
+& summaries, verify suggested/manual model entry, Provider default, invalid saved
+effort and refresh error states. Synthetic browser mocks are not live model access.
+
+Personal native acceptance remains unverified: the normal library, keychain,
+avatars and logs are not isolated by a data-directory override alone. Do not add
+or use a partial personal QA root or spoof HOME. This run uses browser design QA
+and synthetic native unit tests; an actual personal launch needs a separately
+reviewed whole-process isolation design.
+
+For standalone AI chat, verify that the context card becomes compact after the
+first turn and the newest reply is visible when already following the bottom.
+Scroll up before a second reply arrives: the reader's position must remain fixed,
+with a keyboard-accessible Jump to latest reply action. Retest at1280×720 in
+daybreak and midnight.
