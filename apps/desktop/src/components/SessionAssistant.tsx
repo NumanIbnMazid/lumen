@@ -1,5 +1,5 @@
 import { marked } from 'marked';
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { type ReactNode, memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useMargins } from '../hooks/useMargins.js';
 import { type ChatMessage, useSessionChat } from '../hooks/useSessionChat.js';
 import { APP_NAME } from '../lib/brand.js';
@@ -52,6 +52,7 @@ function isAssistantEvidenceFallback(content: string): boolean {
 }
 
 interface Props {
+  connectionControls?: ReactNode;
   meetingId: string;
   isLive: boolean;
   captureDurationMs?: number | null;
@@ -518,6 +519,7 @@ export function SessionAssistant({
   captureDurationMs,
   onClose,
   onJumpToTranscript,
+  connectionControls,
 }: Props) {
   const { messages, sending, historyLoading, historyError, send, clearHistory, stop, reload } =
     useSessionChat(meetingId);
@@ -729,6 +731,7 @@ export function SessionAssistant({
           </div>
         ) : empty ? (
           <div className="mx-auto max-w-4xl">
+            {connectionControls}
             <div className="max-w-2xl">
               <p
                 className="text-xs font-semibold uppercase tracking-[0.12em]"
@@ -892,6 +895,7 @@ export function SessionAssistant({
         style={{ borderColor: 'var(--lumen-glass-border)' }}
       >
         <div className="mx-auto max-w-4xl">
+          {connectionControls}
           <div
             className="flex items-end gap-2 rounded-2xl p-2 pl-4"
             style={{

@@ -29,12 +29,24 @@ interface NavItem {
 export const NAV_DESTINATIONS: { to: string; label: string; exact?: boolean }[] = [
   { to: '/', label: 'Live', exact: true },
   { to: '/sessions', label: 'Meetings' },
+  { to: '/chat', label: 'AI chat' },
   { to: '/voices-library', label: 'Speakers' },
   { to: '/automations', label: 'Automations' },
   { to: '/settings', label: 'Settings' },
 ];
 
 const NAV_ICONS: Record<string, React.ReactNode> = {
+  '/chat': (
+    <svg
+      viewBox="0 0 20 20"
+      fill="none"
+      stroke="currentColor"
+      className="h-4.5 w-4.5"
+      aria-hidden="true"
+    >
+      <path d="M3 3h14v10H8l-5 4V3Z" />
+    </svg>
+  ),
   '/': (
     <svg viewBox="0 0 20 20" fill="currentColor" className="h-4.5 w-4.5" aria-hidden="true">
       <path d="M10 3a4 4 0 00-4 4v3a4 4 0 008 0V7a4 4 0 00-4-4z" />

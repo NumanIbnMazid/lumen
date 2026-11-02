@@ -1,4 +1,5 @@
 import type { PersonalAiProvider, Settings } from '../hooks/useSettings.js';
+import { PersonalAiModelPicker } from './PersonalAiModelPicker.js';
 
 type Props = {
   settings: Settings;
@@ -128,25 +129,14 @@ export function PersonalAiSettings({ settings, onChange }: Props) {
           </div>
         </>
       )}
-      {provider === 'openai' && (
-        <>
-          {field(
-            'personal-ai-openai-key',
-            'OpenAI API key',
-            settings.openaiApiKey ?? '',
-            (value) => onChange('openaiApiKey', value || null),
-            true
-          )}
-          {field(
-            'personal-ai-openai-model',
-            'OpenAI model ID',
-            settings.openaiModel ?? '',
-            (value) => onChange('openaiModel', value),
-            false,
-            'Use a text model available to your API project that supports Chat Completions and JSON output. Used for summaries and assistant answers.'
-          )}
-        </>
-      )}
+      {provider === 'openai' &&
+        field(
+          'personal-ai-openai-key',
+          'OpenAI API key',
+          settings.openaiApiKey ?? '',
+          (value) => onChange('openaiApiKey', value || null),
+          true
+        )}
       {provider === 'anthropic' && (
         <>
           {field(
@@ -156,14 +146,7 @@ export function PersonalAiSettings({ settings, onChange }: Props) {
             (value) => onChange('anthropicApiKey', value || null),
             true
           )}
-          {field(
-            'personal-ai-anthropic-model',
-            'Anthropic model ID',
-            settings.anthropicModel ?? '',
-            (value) => onChange('anthropicModel', value),
-            false,
-            'Use a model available to your Claude API account. Used for summaries and assistant answers.'
-          )}
+
           {field(
             'personal-ai-anthropic-workspace',
             'Anthropic workspace ID (if required)',
@@ -211,6 +194,9 @@ export function PersonalAiSettings({ settings, onChange }: Props) {
               : 'Disabled. No meeting text is sent to Claude Code until you enable this option.'}
           </output>
         </>
+      )}
+      {supported && provider !== 'assemblyai' && (
+        <PersonalAiModelPicker settings={settings} onChange={onChange} />
       )}
       {supported && !isCli && (
         <p className="text-xs" style={{ color: 'var(--lumen-text-secondary)' }}>
