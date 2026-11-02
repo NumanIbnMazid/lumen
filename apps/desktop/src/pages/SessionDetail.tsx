@@ -3,6 +3,7 @@ import { listen } from '@tauri-apps/api/event';
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { AddSelectionToVocabulary } from '../components/AddSelectionToVocabulary.js';
+import { AiConnectionSummary } from '../components/AiConnectionSummary.js';
 import {
   ConversationAnalyticsPanel,
   conversationInsightSpeakerName,
@@ -728,6 +729,7 @@ export function SessionDetail() {
             }}
           >
             <SessionAssistant
+              connectionControls={<AiConnectionSummary />}
               meetingId={id}
               isLive={isLive}
               captureDurationMs={session?.durationMs ?? null}

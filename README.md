@@ -16,8 +16,11 @@ Install Node.js 20+, pnpm 9, Rust 1.89 or newer, and the [Tauri system prerequis
 git clone https://github.com/NumanIbnMazid/lumen.git
 cd lumen
 pnpm install --frozen-lockfile
-pnpm desktop:personal
+pnpm run doctor
+pnpm start
 ```
+
+`pnpm dev` is the same personal desktop startup. `pnpm run doctor` only checks prerequisites; it does not install tools or access your library.
 
 There is no Python sidecar or Docker requirement. The personal launcher excludes managed deployment credentials and ignores local `.env` files. Configure providers inside the app. To build an installer, run `pnpm desktop:personal build`.
 
@@ -67,6 +70,8 @@ pnpm verify
 | `packages/` | Shared domain, contracts, provider and presentation code; some packages are scaffolds |
 | `fixtures/` | Registered public test audio and attribution |
 | `docs/`, `briefs/` | Developer guides, architecture decisions and historical project records |
+
+Optional development commands are `pnpm dev:api`, `pnpm dev:dashboard`, `pnpm dev:landing`, and `pnpm dev:docs`. `pnpm dev:all` starts all workspace development tasks and requires their separate configuration. `pnpm dev:managed-desktop` retains the managed desktop development path. None is needed for personal startup.
 
 Managed deployment is documented separately in the [operator guide](docs/guides/09-CLOUD_MONETIZATION_SETUP.md). It is optional for personal use. Historical briefs describe intent at the time they were written; current user guides describe supported behavior.
 

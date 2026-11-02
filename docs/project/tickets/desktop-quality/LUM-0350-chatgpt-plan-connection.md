@@ -1,0 +1,46 @@
+# LUM-0350: Connect ChatGPT plan models through official personal OAuth
+
+**Status:** Todo
+**Issue:** #567
+**Created:** 2026-11-03
+**Updated:** 2026-11-03
+**Owner:** Numan Ibn Mazid
+**Track:** desktop-quality
+**Priority:** P1
+**Type:** feature
+**Related:** LUM-0348 / #565; LUM-0349 / #566
+
+## Problem
+Personal AI chat currently supports API keys and installed Claude Code. A ChatGPT subscription is not an API key, and the app must not read another application's login tokens. OpenAI now documents an open-source Sign in with ChatGPT preview flow with dynamic registration. Users need an explicit plan connection with honest account/model/effort and billing boundaries.
+
+## Scope
+Implement a separate personal ChatGPT plan provider using official dynamic OAuth registration, app-owned protected credentials, account model listing and Responses streaming. Keep managed Lumen authentication separate. Exclude token extraction, coding-agent tool access, audio/transcription entitlement claims and fabricated Ultra support. No partner API key is required by the documented open-source flow.
+
+## Implementation plan
+1. Resolve LUM-0349 credential persistence requirements, review a maintained OIDC/JWT dependency and define an injected store/HTTP test interface.
+2. Add a native chatgpt_plan module and personal-auth IPC with loopback PKCE, independent state/nonce, signature/issuer/audience/expiry validation, cancellation, refresh rotation and logout. Secrets never enter React Settings, logs, diagnostics, sync or backups.
+3. Parse the plan catalog's models array, visibility, display_name and slug. Invalidate on account changes. Offer only documented model effort intersections; API Max is distinct from Codex Ultra.
+4. Implement bounded Responses SSE with stream:true, store:false and full input arrays. Omit fields unsupported by the preview, commit answers only on response.completed, and preserve cancellation and grounded recording checks.
+5. Add account lifecycle controls to PersonalAiSettings, model picker and composer provenance. Keep incomplete connections unavailable and describe preview/account validation limits.
+
+## Acceptance criteria
+- Registration, callback and ID-token validation fail closed; tokens remain native and app-owned.
+- Refresh/logout races cannot resurrect or cross account credentials.
+- Listed models and supported effort controls describe the actual connection; no copied Codex catalog or assumed access.
+- General chat sends no implicit library context; selected recording uses existing evidence validators.
+- Partial/failed/disconnected streams never become successful answers; Stop prevents later requests.
+- Setup/error/logout states are usable in light/dark themes with clear plan usage disclosure.
+
+## Verification
+Synthetic PKCE/callback/JWT/JWKS, token-store/migration/concurrency, account isolation, SSE chunk/error/limit/cancel and UI tests; dependency review; independent security review; full pnpm verify and ticket/rules/privacy checks. User-controlled real sign-in and separately authorized inference remain explicit account-validation gates, never implied by mocks.
+
+## Rollout
+Deliver after secure storage and protocol review. Do not enable a partial OAuth UI to imply working subscription support. Local abort limits memory/time but cannot promise a server token or billing cap because the preview rejects max_output_tokens.
+
+## Sources and work record
+2026-11-03: Official OpenAI documentation research and independent security architecture review completed without registration, sign-in or inference. A tested cross-platform OAuth/streaming release is a separate work unit from LUM-0348 setup/chat.
+
+- [Open-source Sign in with ChatGPT](https://developers.openai.com/siwc/token-sharing-open-source)
+- [Registration and authorization](https://developers.openai.com/siwc/token-sharing-open-source/sign-in)
+- [Models and inference](https://developers.openai.com/siwc/token-sharing-open-source/models-and-inference)
+- [Preview limitations](https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations)

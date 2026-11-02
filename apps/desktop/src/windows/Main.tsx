@@ -3,6 +3,7 @@ import { listen } from '@tauri-apps/api/event';
 import { useEffect } from 'react';
 import { Outlet, useNavigate } from 'react-router-dom';
 import { CloudSyncActivityIndicator } from '../components/CloudSyncActivityIndicator.js';
+import { SettingsSaveStatus } from '../components/SettingsSaveStatus.js';
 import { Sidebar } from '../components/Sidebar.js';
 import { useDesktopNotificationWarmup } from '../hooks/useDesktopNotificationWarmup.js';
 import { useKeyboardShortcuts } from '../hooks/useKeyboardShortcuts.js';
@@ -55,6 +56,7 @@ export function Main() {
       <Sidebar />
       <main className="app-canvas relative flex min-h-0 flex-1 flex-col overflow-hidden rounded-[20px]">
         <CloudSyncActivityIndicator />
+        <SettingsSaveStatus />
         {/* min-h-0 lets nested overflow-y-auto routes (e.g. Settings) paint instead of collapsing to 0 height */}
         <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
           <Outlet />

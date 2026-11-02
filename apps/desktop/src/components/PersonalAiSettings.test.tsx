@@ -96,6 +96,7 @@ describe('PersonalAiSettings', () => {
       'password'
     );
     expect(host.textContent).toContain('A chat subscription is not an API key');
-    expect(host.querySelector('button')).toBeNull();
+    expect(host.querySelector('button')?.textContent).toBe('Refresh models');
+    expect(host.querySelector('button')?.disabled).toBe(true);
   });
 });

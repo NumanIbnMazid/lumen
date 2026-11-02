@@ -8,6 +8,7 @@ import { useSettings } from './hooks/useSettings.js';
 import { AccountProfilePage } from './pages/AccountProfilePage.js';
 import { AutomationsPage } from './pages/Automations.js';
 import { Home } from './pages/Home.js';
+import { PersonalChat } from './pages/PersonalChat.js';
 import { SessionDetail } from './pages/SessionDetail.js';
 import { SessionsList } from './pages/SessionsList.js';
 import { SettingsPage } from './pages/Settings.js';
@@ -45,6 +46,7 @@ function GatedAppBody() {
               existing pages; legacy paths are kept so deep links + the
               recording-stopped navigation keep working. */}
           <Route path="live" element={<Home />} />
+          <Route path="chat" element={<PersonalChat />} />
           <Route path="meetings" element={<SessionsList />} />
           <Route path="speakers" element={<VoicesLibraryPage />} />
           <Route path="automations" element={<AutomationsPage />} />

@@ -18,6 +18,7 @@
  * data fixture; never use it to reason about real content.
  */
 
+import { suggestedModels } from './personalAiModels.js';
 import { compareSessionNameText, compareSessionOrdinalText } from './sessionNameCollation.js';
 
 type TauriInternals = {
@@ -707,14 +708,16 @@ function mockInvoke(cmd: string, args?: unknown): Promise<unknown> {
     if (saved) currentSettings = { ...MOCK_SETTINGS, ...saved };
     return Promise.resolve(currentSettings);
   }
-  // Configured-but-signed-out so the sign-in form (not the "not configured"
-  // fallback) renders for design QA.
+  // Only managed previews expose configured-but-signed-out account controls.
+  // Personal previews retain the same no-account setup as the native edition.
   if (cmd === 'get_supabase_auth_status') {
     return Promise.resolve({
       signedIn: false,
       userId: null,
       userEmail: null,
-      supabaseUrlConfigured: true,
+      supabaseUrlConfigured: ['true', '1'].includes(
+        import.meta.env.VITE_LUMEN_MANAGED_RELEASE ?? ''
+      ),
     });
   }
   // Sample fixtures so populated states (meeting rows, participant avatars,
@@ -968,6 +971,23 @@ function mockInvoke(cmd: string, args?: unknown): Promise<unknown> {
       actionItems: syncArgs.actionItems ?? currentMockSummary.actionItems,
     };
     return Promise.resolve(currentMockSummary);
+  }
+  if (cmd === 'list_personal_ai_models') {
+    const provider = (args as { provider: string }).provider;
+    return Promise.resolve(suggestedModels.filter((choice) => choice.provider === provider));
+  }
+  if (cmd === 'send_personal_chat') {
+    const { requestId } = args as { requestId: string };
+    return new Promise((resolve, reject) =>
+      window.setTimeout(() => {
+        if (cancelledMockChatMeetings.delete(requestId)) reject('Response stopped.');
+        else resolve('Synthetic browser preview answer. No provider request was made.');
+      }, 800)
+    );
+  }
+  if (cmd === 'cancel_personal_chat') {
+    cancelledMockChatMeetings.add((args as { requestId: string }).requestId);
+    return Promise.resolve(null);
   }
   if (cmd === 'list_chat_messages') return Promise.resolve([]);
   if (cmd === 'send_chat_message') {

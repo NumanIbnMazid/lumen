@@ -1,11 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import { NAV_DESTINATIONS } from './Sidebar.js';
 
-describe('five-surface IA (LUM-0034 phase C)', () => {
-  it('exposes exactly the five surfaces in order', () => {
+describe('desktop navigation', () => {
+  it('exposes AI chat alongside the existing surfaces', () => {
     expect(NAV_DESTINATIONS.map((d) => d.label)).toEqual([
       'Live',
       'Meetings',
+      'AI chat',
       'Speakers',
       'Automations',
       'Settings',
