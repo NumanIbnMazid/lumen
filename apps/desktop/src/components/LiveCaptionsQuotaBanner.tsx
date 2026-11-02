@@ -3,7 +3,7 @@ import { shouldOfferCloudSyncRoute } from '../lib/userFacingError.js';
 /**
  * Inline notice when cloud live captions stop because plan minutes / credits ran out.
  *
- * LUM-0236: `onGoToCloudSync`, when supplied, offers the "Go to Cloud & sync"
+ * LUM-0236: `onGoToCloudSync`, when supplied, offers the "Go to Storage & backup"
  * route for the sign-in precondition — see `PulsePlanNotice`'s doc comment,
  * which explains the mechanism this shares.
  */
@@ -49,7 +49,7 @@ export function LiveCaptionsQuotaBanner({
             border: '1px solid var(--lumen-glass-border)',
           }}
         >
-          Go to Cloud & sync
+          Go to Storage & backup
         </button>
       ) : null}
       <p

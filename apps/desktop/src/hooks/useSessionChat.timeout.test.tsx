@@ -78,8 +78,14 @@ async function flush() {
 describe('useSessionChat response fail-safe', () => {
   it('maps backend failures to actionable copy without exposing transport payloads', () => {
     expect(assistantErrorMessage('chat http 401 Unauthorized: {"error":"unauthorized"}')).toBe(
-      'Sign in to Lumen, refresh your plan in Settings → Cloud & sync, then retry.'
+      'Sign in to Lumen, refresh your plan in Settings → Storage & backup, then retry.'
     );
+    expect(
+      assistantErrorMessage('PERSONAL_AI: OpenAI request failed (HTTP 401). Check your API key.')
+    ).toBe('OpenAI request failed (HTTP 401). Check your API key.');
+    expect(
+      assistantErrorMessage('PERSONAL_AI: Claude Code was not found. Install the official CLI.')
+    ).toContain('Install the official CLI');
     expect(assistantErrorMessage('connection refused')).toContain('Check your connection');
     expect(assistantErrorMessage('provider exploded: internal stack')).not.toContain('stack');
     expect(assistantErrorMessage('provider exploded: internal stack')).toContain('AI provider');

@@ -96,7 +96,7 @@ it('preserves the typed sign-in remedy when the backend refuses the stream', asy
   expect(container.querySelector('[data-kind="blocked"]')).not.toBeNull();
   expect(
     [...container.querySelectorAll('button')].some((node) =>
-      node.textContent?.includes('Go to Cloud & sync')
+      node.textContent?.includes('Go to Storage & backup')
     )
   ).toBe(true);
 });

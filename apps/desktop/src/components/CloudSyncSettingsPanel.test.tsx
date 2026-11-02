@@ -6,6 +6,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
+const authFixture = vi.hoisted(() => ({ configured: true }));
+
 vi.mock('@tauri-apps/api/core', () => ({
   invoke: vi.fn((cmd: string) => {
     if (cmd === 'get_supabase_auth_status') {
@@ -13,7 +15,7 @@ vi.mock('@tauri-apps/api/core', () => ({
         signedIn: false,
         userId: null,
         userEmail: null,
-        supabaseUrlConfigured: true,
+        supabaseUrlConfigured: authFixture.configured,
       });
     }
     if (cmd === 'get_sync_status_summary') {
@@ -78,6 +80,7 @@ let container: HTMLDivElement | null = null;
 let root: Root | null = null;
 
 beforeEach(() => {
+  authFixture.configured = true;
   container = document.createElement('div');
   document.body.appendChild(container);
   root = createRoot(container);
@@ -100,6 +103,23 @@ async function flushMicrotasks(): Promise<void> {
 }
 
 describe('CloudSyncSettingsPanel', () => {
+  it('shows only optional-service guidance when personal builds have no account backend', async () => {
+    authFixture.configured = false;
+    act(() => {
+      root?.render(
+        <MemoryRouter>
+          <CloudSyncSettingsPanel />
+        </MemoryRouter>
+      );
+    });
+    await flushMicrotasks();
+    const text = container?.textContent ?? '';
+    expect(text).toContain('Managed account sync is not configured');
+    expect(text).toContain('Personal backup above');
+    expect(text).not.toContain('Unlock');
+    expect(text).not.toContain('Pause sync');
+  });
+
   it('shows sign-in guidance and avoids leaking queue internals', async () => {
     act(() => {
       root?.render(

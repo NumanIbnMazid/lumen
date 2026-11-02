@@ -50,7 +50,7 @@ function PassphraseField({
 }
 
 /**
- * Settings › Cloud & sync › "Transcript backup" (LUM-0269).
+ * Settings › Storage & backup › "Transcript backup" (LUM-0269).
  *
  * This section exists because a reinstall restores the meeting list
  * and none of their meetings. Transcripts are sealed with a key only this

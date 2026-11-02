@@ -1,239 +1,79 @@
-# Lumen — AI meeting companion (desktop)
+# Lumen
 
-A local-first **Tauri** desktop app that records system + microphone audio (no “meeting bot”), shows **live captions** over your work, runs **post-meeting batch transcription** and **AI recaps**, and keeps **encrypted recordings** and **SQLite** data on your machine. Cloud vendors only receive audio or text when you use their APIs.
+Record meetings on your computer, follow live captions, and turn transcripts into searchable notes and summaries. Lumen is an **AGPL-3.0-only** desktop application built with Tauri, Rust and React.
 
-> **Stack:** Tauri 2 (Rust) · React 18 · Vite · Tailwind CSS 4 · **Speechmatics** (real-time WebSocket + batch REST) · **AssemblyAI** (LLM Gateway for recaps)
+The personal edition uses your own provider accounts. It needs no Lumen account, hosted database or managed subscription. Recordings and the library stay on your device unless you choose a transcription provider, AI service or backup destination.
 
-> **Platform:** macOS and Windows (Tauri bundle targets); Linux-friendly Rust paths exist — validate capture APIs on your distro before relying on them.
+![Choose your own AI provider](docs/images/personal-workspace/personal-ai.png)
 
-> **Status:** Live captions, Speechmatics batch transcription, AssemblyAI-powered session recaps, voice library / speaker matching, trash & restore, diagnostics — actively iterated in-repo.
+![Back up to storage you control](docs/images/personal-workspace/personal-backup.png)
 
-**Capabilities today:** multi-window UX (main browser, floating live transcript overlay, in-session Pulse), encrypted recording storage, searchable meeting library, per-session transcript / recap / playback / notes, customizable recap templates, settings with clear required vs optional API fields, and built-in help / diagnostics for support.
+## Start from source
 
----
+Install Node.js 20+, pnpm 9, Rust 1.89 or newer, and the [Tauri system prerequisites](https://v2.tauri.app/start/prerequisites/) for your operating system. macOS needs Xcode Command Line Tools; Windows needs C++ Build Tools and WebView2; Linux needs its documented WebKit/GTK packages.
 
-## Product terminology
-
-Standard UI terms:
-
-| Previous term | Standard term |
-|---------------|---------------|
-| Sessions | Recordings |
-| Spark | Record |
-| Echo | Transcript |
-| Margins | Notes |
-| Recap | Summary |
-
----
-
-## Table of contents
-
-- [Lumen — AI meeting companion (desktop)](#lumen--ai-meeting-companion-desktop)
-  - [Product terminology](#product-terminology)
-  - [Table of contents](#table-of-contents)
-  - [Prerequisites](#prerequisites)
-  - [First-time setup](#first-time-setup)
-  - [Running the app](#running-the-app)
-    - [Option A — Convenience script (recommended for dev)](#option-a--convenience-script-recommended-for-dev)
-    - [Option B — Desktop package directly](#option-b--desktop-package-directly)
-    - [Production build](#production-build)
-  - [Configuration](#configuration)
-  - [Architecture](#architecture)
-  - [Project structure](#project-structure)
-  - [Development workflow](#development-workflow)
-    - [Versioning \& GitHub releases](#versioning--github-releases)
-  - [Documentation](#documentation)
-
----
-
-## Prerequisites
-
-| Tool | Version | Purpose |
-|------|---------|---------|
-| [Rust](https://rustup.rs) | stable (≥ 1.82) | Tauri / native backend |
-| [Node.js](https://nodejs.org) | ≥ 20 | Frontend build |
-| [pnpm](https://pnpm.io) | ≥ 9 | Monorepo package manager |
-
-**macOS:** Xcode Command Line Tools are required for native builds (`xcode-select --install`).
-
----
-
-## First-time setup
-
-```bash
-git clone https://github.com/NumanIbnMazid/lumen.git && cd lumen
-
-pnpm install
+```sh
+git clone https://github.com/NumanIbnMazid/lumen.git
+cd lumen
+pnpm install --frozen-lockfile
+pnpm desktop:personal
 ```
 
-**Windows:** from the cloned folder in **PowerShell** or **cmd**, run the same `pnpm install` line.
+There is no Python sidecar or Docker requirement. The personal launcher excludes managed deployment credentials and ignores local `.env` files. Configure providers inside the app. To build an installer, run `pnpm desktop:personal build`.
 
----
+macOS and Windows have native audio capture implementations. Linux installer targets exist, but system-audio capture and desktop integration require validation on the chosen distribution. A build target is not a claim of tested platform support.
 
-## Running the app
+## Choose what you use
 
-### Option A — Convenience script (recommended for dev)
+| Capability | Personal edition |
+| --- | --- |
+| Local recording and playback | No provider account required |
+| Live captions | Your Speechmatics, Soniox or ElevenLabs API key |
+| Batch re-transcription | Your Speechmatics API key |
+| Summaries and meeting chat | Your AssemblyAI Gateway, OpenAI or Anthropic API key; supported installed Claude Code |
+| Existing ChatGPT/Codex or other assistant | Export a transcript for a user-controlled session; subscription use depends on the vendor and integration |
+| Personal backup | Optional portable exports to your selected local or storage-client folder |
+| Managed accounts and multi-device sync | Separate optional self-hosted/managed deployment |
 
-```bash
-./scripts/start.sh
+A vendor supporting a feature does not mean every vendor feature is implemented here. AssemblyAI and Muse live relay support belongs to the managed service. A chat subscription is not an API key, and speech APIs have separate billing. Lumen never extracts another application's login tokens.
+
+First-run setup lets you configure captions or continue with recording only. Use Settings to choose AI, templates, privacy options and backup. Automatic post-meeting batch transcription is off by default to avoid unexpected API usage.
+
+## Your data
+
+SQLite is the local library. Audio recordings are encrypted with a device-local key; database text and saved vendor keys are protected by local file permissions, **not whole-library encryption**. Use operating-system disk encryption for device protection. Keys and account credentials are excluded from personal backups and synchronized preferences.
+
+Personal backup is separate from managed sync. A Google Drive for desktop, OneDrive, Dropbox or mounted folder can transport Lumen's portable exports. Lumen confirms a local write; your storage client confirms remote upload. Do not put the working database or application data directory in a synced folder. Read the [data and recovery guide](apps/website-docs/data-and-backup.md) before enabling exports.
+
+Speaker names in a recording and reusable acoustic signatures are different. Portable recording backups preserve display labels; reusable voice profiles remain local under the existing consent policy. Restored recordings are independent copies, not simultaneous multi-device editing.
+
+## Development
+
+```sh
+pnpm typecheck
+pnpm test
+pnpm verify
 ```
 
-**Windows:**
+`pnpm verify` also needs `cargo-nextest` and runs Rust formatting, Clippy and tests. Start with the tests relevant to your change. See [CONTRIBUTING](CONTRIBUTING.md), [SECURITY](SECURITY.md), [third-party notices](THIRD_PARTY_NOTICES.md) and [the license](LICENSE).
 
-```powershell
-# cmd.exe, from repo root
-scripts\start.cmd
-```
+| Directory | Purpose |
+| --- | --- |
+| `apps/desktop` | Personal desktop UI and native recording, transcription, AI and storage |
+| `apps/api` | Optional managed authentication, entitlements, provider relay and billing |
+| `apps/dashboard` | Optional managed-service administration |
+| `apps/landing` | Website and optional managed account/billing pages |
+| `apps/website-docs` | Current user documentation |
+| `packages/` | Shared domain, contracts, provider and presentation code; some packages are scaffolds |
+| `fixtures/` | Registered public test audio and attribution |
+| `docs/`, `briefs/` | Developer guides, architecture decisions and historical project records |
 
-```powershell
-# PowerShell, from repo root
-powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\start.ps1
-```
+Managed deployment is documented separately in the [operator guide](docs/guides/09-CLOUD_MONETIZATION_SETUP.md). It is optional for personal use. Historical briefs describe intent at the time they were written; current user guides describe supported behavior.
 
-On Windows, if script execution is restricted, either pass `-ExecutionPolicy Bypass` as above or run once:
-`Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser`.
+## Releases
 
-### Option B — Desktop package directly
+The release workflow builds personal installers and creates a draft release for review. Signing depends on the maintainer's configured certificates. Treat unsigned artifacts as test builds and follow normal operating-system trust controls.
 
-```bash
-cd apps/desktop
-pnpm dev          # Vite + `tauri dev` (Rust rebuilds as needed)
-```
+The native audit still reports eight findings through the optional managed-sync dependency chain, plus framework warnings. See [the tracked native security work](https://github.com/NumanIbnMazid/lumen/issues/562). Personal builds disable managed-service configuration; this distinction does not make the native audit clean.
 
-Same from **PowerShell** on Windows: `cd apps\desktop` then `pnpm dev`.
-
-### Production build
-
-```bash
-cd apps/desktop
-pnpm build          # artifacts under src-tauri/target/release/bundle/
-```
-
----
-
-## Configuration
-
-Settings live in **`~/.lumen/config.json`** (auto-saved from the in-app **Settings** page). Fields marked **required** in the UI are mandatory **for that integration** (for example, Speechmatics keys for captions/transcription; AssemblyAI key for LLM recaps).
-
-| Area | Setting | Notes |
-|------|---------|--------|
-| General | Theme | Optional; supports system-aware themes. |
-| General | Recordings folder | Optional; default `~/.lumen/recordings`. |
-| Transcription | Spoken language | Optional; drives live + batch language selection (`auto` supported). |
-| Speechmatics | API key | **Required** for live captions and Speechmatics batch jobs. |
-| Speechmatics | Portal region | **Required**; must match where the API key was issued. |
-| Speechmatics | Speaker match sensitivity | Optional; cosine threshold for voice-library auto-match (0.6–0.95). |
-| AssemblyAI | API key | **Required** for session recaps via the **LLM Gateway** (not used for Speechmatics transcription). |
-| Recap | LLM Gateway model / region | Optional; defaults are tuned for fast recaps (see in-app hints). |
-| Recap | First-recap defaults | Template, output language, length — optional defaults for the first automatic recap. |
-
-**Privacy:** API keys and recordings stay local unless you configure cloud keys; vendor APIs process only the requests you trigger.
-
----
-
-## Architecture
-
-```
-┌─────────────────────────────────────────────────────────────┐
-│  Tauri desktop (native window + WebView)                     │
-│                                                              │
-│  ┌──────────────┐   Tauri IPC   ┌──────────────────────────┐│
-│  │ React + Vite │ ◄──────────► │ Rust: audio, crypto, DB,    ││
-│  │ + Tailwind   │               │ Speechmatics RT/batch,      ││
-│  └──────────────┘               │ AssemblyAI recap HTTP, IPC  ││
-│                                 └─────────────┬────────────┘│
-└─────────────────────────────────────────────────┼─────────────┘
-                                                  │
-                                                  │ HTTPS / WSS
-                                                  ▼
-                                       ┌───────────────────────────┐
-                                       │ Speechmatics + AssemblyAI │
-                                       │ (customer API accounts)   │
-                                       └───────────────────────────┘
-```
-
-**Typical flow after you stop recording**
-
-1. Rust decrypts session audio as needed and runs **Speechmatics batch** transcription; results persist to **SQLite** (`transcript_segments`, speakers, etc.).
-2. Recap text is produced via **AssemblyAI unified LLM Gateway** (OpenAI-compatible chat completions from Rust), using recap prompts and template contracts embedded at compile time from `apps/desktop/src-tauri/prompts/`.
-3. The UI updates session views (transcript, recap, playback with timed highlights); optional **desktop notifications** fire when a recap is ready.
-
-**Local data under `~/.lumen/`** (high level):
-
-| Path | Role |
-|------|------|
-| `lumen.db` | SQLite — meetings, segments, speakers, summaries, notes, … |
-| `recordings/` | Encrypted audio artifacts |
-| `config.json` | User settings |
-| `tmp/` | Short-lived decrypted audio for processing / playback where applicable |
-
----
-
-## Project structure
-
-```
-lumen/
-├── apps/
-│   ├── desktop/                 Primary Tauri application
-│   │   ├── src/                 React UI (pages, components, hooks)
-│   │   │   ├── pages/           Home, sessions, session detail, settings, trash, voices…
-│   │   │   ├── windows/         Main shell, Pulse (in-session), overlay entrypoints
-│   │   │   └── components/      Shared UI (recap editor, transcript, diagnostics, …)
-│   │   └── src-tauri/           Rust: IPC, audio, DB, Speechmatics, AssemblyAI recap
-│   │       └── prompts/         Recap prompt-library Markdown + manifest (embedded via include_str!)
-│   └── website-docs/            VitePress docs site (optional)
-├── packages/                    Shared TypeScript workspaces (domain, UI tokens, …)
-│   ├── core/
-│   ├── ui/
-│   ├── storage/
-│   ├── ai-providers/
-│   ├── exporters/
-│   ├── i18n/
-│   └── config/                  Shared tsconfig / biome presets
-├── docs/                        Deep-dive architecture & product docs
-├── scripts/                     Dev helpers (e.g. `start.sh`)
-└── briefs/                      Implementation briefs / phases
-```
-
-The desktop app’s UI state is built from **React hooks and context** (no Zustand / TanStack Query in the current desktop package).
-
----
-
-## Development workflow
-
-```bash
-pnpm install
-pnpm test                    # Vitest (workspace tests)
-pnpm typecheck               # Turbo: TS projects
-pnpm lint                    # Biome + package linters (see turbo pipeline)
-
-# Rust (from desktop crate)
-cd apps/desktop/src-tauri && cargo test
-```
-
-Full contributor setup and conventions: [`docs/07-DEVELOPMENT.md`](docs/07-DEVELOPMENT.md) · [`CONTRIBUTING.md`](CONTRIBUTING.md).
-
-### Versioning & GitHub releases
-
-- **Source of truth:** `apps/desktop/package.json` `version` (also mirrored in the repo root `package.json`, `apps/desktop/src-tauri/Cargo.toml`, and `tauri.conf.json`). The in-app **Settings → About** page shows the Rust crate version (`CARGO_PKG_VERSION`), which stays aligned via the sync script.
-
-```bash
-pnpm sync-version              # write Cargo + Tauri + root package.json from desktop package.json
-pnpm check-version             # fail if any manifest disagrees (runs in CI)
-node scripts/sync-app-version.mjs --set 0.2.0   # bump all manifests to 0.2.0
-```
-
-- **Shipping:** Push an annotated tag `v*` (for example `v0.2.0`). [`.github/workflows/release.yml`](.github/workflows/release.yml) aligns manifests to the tag, then builds **six** native targets: **macOS** (`aarch64-apple-darwin`, `x86_64-apple-darwin`), **Linux** (`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`), **Windows** (`x86_64-pc-windows-msvc`, `aarch64-pc-windows-msvc`). Each job uploads installers under an artifact folder named **`lumen-<rust-target-triple>`** (for example `lumen-aarch64-pc-windows-msvc`). macOS ships `.dmg`; Linux ships `.deb` and `.AppImage`; Windows ships **`*-setup.exe`** (NSIS) and **`.msi`** (WiX). A **published** GitHub Release attaches all artifacts. Tags containing `-` (for example `v1.0.0-rc.1`) are marked **prerelease**. Regenerate branded installer bitmaps after changing colors: `pnpm generate-installer-assets`.
-
----
-
-## Documentation
-
-| Doc | Topic |
-|-----|--------|
-| [`docs/03-ARCHITECTURE.md`](docs/03-ARCHITECTURE.md) | High-level architecture (includes Speechmatics-centric desktop notes) |
-| [`docs/07-DEVELOPMENT.md`](docs/07-DEVELOPMENT.md) | Toolchain, verify scripts, contribution workflow |
-| [`docs/04-DATABASE.md`](docs/04-DATABASE.md) | SQLite-oriented data model |
-| [`docs/guides/11-LIVE-DESKTOP-TESTING.md`](docs/guides/11-LIVE-DESKTOP-TESTING.md) | Canonical live desktop/dashboard operator runbook, test accounts, vendor switching, labelled audio, and evidence |
-| [`docs/project/`](docs/project/) | Canonical roadmap, status board, and Jira/Asana-style implementation tickets |
-| [`briefs/`](briefs/) | Per-phase implementation briefs (numbered) |
+Public release readiness includes dependency/model notices, privacy and history checks, signed installer validation, and a verified private security-reporting route. Changing repository visibility is a separate maintainer action.

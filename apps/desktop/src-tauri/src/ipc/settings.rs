@@ -201,6 +201,24 @@ pub struct Settings {
     /// `us` or `eu` — LLM Gateway host region per AssemblyAI docs.
     #[serde(default = "default_assembly_ai_llm_gateway_region")]
     pub assembly_ai_llm_gateway_region: String,
+    /// Local AI selection and credentials never enter SyncedSettingsPayload.
+    #[serde(default = "default_personal_ai_provider")]
+    pub personal_ai_provider: String,
+    #[serde(default)]
+    pub openai_api_key: Option<String>,
+    #[serde(default)]
+    pub openai_model: String,
+    #[serde(default)]
+    pub anthropic_api_key: Option<String>,
+    #[serde(default)]
+    pub anthropic_model: String,
+    #[serde(default)]
+    pub anthropic_workspace_id: String,
+    /// User-selected unmodified Claude Code executable. Never a shell command.
+    #[serde(default = "default_claude_code_path")]
+    pub claude_code_path: String,
+    #[serde(default)]
+    pub claude_code_enabled: bool,
     /// Speechmatics API key — live captions and batch transcription.
     pub speechmatics_api_key: Option<String>,
     /// Speechmatics portal/batch region. Realtime routing maps these values to
@@ -734,6 +752,13 @@ fn default_summary_detail_level() -> String {
 fn default_transcription_language() -> String {
     "auto".to_string()
 }
+fn default_personal_ai_provider() -> String {
+    "assemblyai".into()
+}
+fn default_claude_code_path() -> String {
+    "claude".into()
+}
+
 fn default_transcription_backend() -> String {
     "speechmatics".to_string()
 }
@@ -969,6 +994,14 @@ impl Default for Settings {
             assembly_ai_api_key: None,
             assembly_ai_llm_gateway_model: default_assembly_ai_llm_gateway_model(),
             assembly_ai_llm_gateway_region: default_assembly_ai_llm_gateway_region(),
+            personal_ai_provider: default_personal_ai_provider(),
+            openai_api_key: None,
+            openai_model: String::new(),
+            anthropic_api_key: None,
+            anthropic_model: String::new(),
+            anthropic_workspace_id: String::new(),
+            claude_code_path: default_claude_code_path(),
+            claude_code_enabled: false,
             speechmatics_api_key: None,
             speechmatics_region: default_speechmatics_region(),
             live_transcription_backend: default_live_transcription_backend(),
@@ -1036,6 +1069,7 @@ fn settings_path() -> PathBuf {
 ///
 /// `std::fs::write` creates at the process umask — 0644 on a default macOS or
 /// Linux account. This file carries `hf_token`, `assembly_ai_api_key`,
+/// `openai_api_key`, `anthropic_api_key`,
 /// `speechmatics_api_key`, `soniox_api_key` and `elevenlabs_api_key` as
 /// plaintext `Option<String>`, so at 0644 every other local account can read
 /// whichever of them the user has set.
@@ -1335,6 +1369,11 @@ pub fn save_settings_inner(
     };
     settings.live_transcription_backend =
         normalize_live_transcription_backend(&settings.live_transcription_backend);
+    settings.personal_ai_provider = settings.personal_ai_provider.trim().to_ascii_lowercase();
+    settings.openai_model = settings.openai_model.trim().to_string();
+    settings.anthropic_model = settings.anthropic_model.trim().to_string();
+    settings.anthropic_workspace_id = settings.anthropic_workspace_id.trim().to_string();
+    settings.claude_code_path = settings.claude_code_path.trim().to_string();
     settings.speechmatics_region = normalize_speechmatics_region(&settings.speechmatics_region);
     let rg = settings
         .assembly_ai_llm_gateway_region
@@ -1667,6 +1706,12 @@ mod synced_settings_payload_tests {
         let mut local = Settings {
             speechmatics_api_key: Some("secret-key".into()),
             assembly_ai_api_key: Some("aai-secret".into()),
+            personal_ai_provider: "anthropic".into(),
+            openai_api_key: Some("synthetic-openai-secret".into()),
+            anthropic_api_key: Some("synthetic-anthropic-secret".into()),
+            anthropic_model: "local-model".into(),
+            claude_code_enabled: true,
+            claude_code_path: "/local/claude".into(),
             hf_token: Some("hf-secret".into()),
             recordings_directory: "/only/local".into(),
             theme: "midnight".into(),
@@ -1690,8 +1735,53 @@ mod synced_settings_payload_tests {
         assert!((local.speaker_match_threshold - 0.5).abs() < 0.001);
         assert_eq!(local.speechmatics_api_key.as_deref(), Some("secret-key"));
         assert_eq!(local.assembly_ai_api_key.as_deref(), Some("aai-secret"));
+        assert_eq!(local.personal_ai_provider, "anthropic");
+        assert_eq!(
+            local.openai_api_key.as_deref(),
+            Some("synthetic-openai-secret")
+        );
+        assert_eq!(
+            local.anthropic_api_key.as_deref(),
+            Some("synthetic-anthropic-secret")
+        );
+        assert_eq!(local.anthropic_model, "local-model");
+        assert!(local.claude_code_enabled);
+        assert_eq!(local.claude_code_path, "/local/claude");
         assert_eq!(local.hf_token.as_deref(), Some("hf-secret"));
         assert_eq!(local.recordings_directory, "/only/local");
+    }
+
+    #[test]
+    fn personal_ai_settings_are_local_only_and_old_configs_still_load() {
+        let settings = Settings {
+            openai_api_key: Some("synthetic-openai-secret".into()),
+            anthropic_api_key: Some("synthetic-anthropic-secret".into()),
+            ..Settings::default()
+        };
+        let fields = [
+            "personalAiProvider",
+            "openaiApiKey",
+            "openaiModel",
+            "anthropicApiKey",
+            "anthropicModel",
+            "anthropicWorkspaceId",
+            "claudeCodePath",
+            "claudeCodeEnabled",
+        ];
+        let synced = serde_json::to_value(SyncedSettingsPayload::from_settings(&settings)).unwrap();
+        for field in fields {
+            assert!(synced.get(field).is_none(), "{field} must remain local");
+        }
+        let mut legacy = serde_json::to_value(&settings).unwrap();
+        for field in fields {
+            legacy.as_object_mut().unwrap().remove(field);
+        }
+        let loaded: Settings = serde_json::from_value(legacy).unwrap();
+        assert_eq!(loaded.personal_ai_provider, "assemblyai");
+        assert_eq!(loaded.claude_code_path, "claude");
+        assert!(!loaded.claude_code_enabled);
+        assert!(loaded.openai_api_key.is_none());
+        assert!(loaded.anthropic_api_key.is_none());
     }
 
     #[test]

@@ -521,7 +521,7 @@ fn turns_from_masks(turns: &mut Vec<SegmentedTurn>, win_start: usize, masks: &[u
             // be at least two-thirds its own speaker's solo speech; a spaced
             // "yeah" across a monologue still costs nothing.
             solo_streak += 1;
-            if solo_streak % 2 == 0 {
+            if solo_streak.is_multiple_of(2) {
                 overlap_frames = overlap_frames.saturating_sub(1);
             }
             continue; // extend current run

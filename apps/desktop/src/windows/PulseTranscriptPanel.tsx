@@ -37,7 +37,7 @@ interface PulseTranscriptPanelProps {
   planNotice?: string | null;
   /** The typed cause behind `planNotice` — see `LiveCaptionsQuotaBanner`'s doc comment. */
   planNoticeReason?: string | null;
-  /** LUM-0236: routes the sign-in precondition to Settings → Cloud & sync — see `LiveCaptionsQuotaBanner`. */
+  /** LUM-0236: routes the sign-in precondition to Settings → Storage & backup — see `LiveCaptionsQuotaBanner`. */
   onGoToCloudSync?: () => void;
   onMinimize?: () => void;
 }

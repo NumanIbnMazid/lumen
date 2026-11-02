@@ -277,7 +277,7 @@ export function HomeLiveCaptions() {
                     border: '1px solid var(--lumen-glass-border)',
                   }}
                 >
-                  Go to Cloud & sync
+                  Go to Storage & backup
                 </Link>
               )}
             </div>

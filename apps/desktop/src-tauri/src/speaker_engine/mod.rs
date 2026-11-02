@@ -1143,7 +1143,7 @@ impl SpeakerEngine {
                 if primitive_visits > 800_000 {
                     return Err(BoundaryPlanError::OverCapacity);
                 }
-                if primitive_visits % 64 == 0 && cancelled.cancelled() {
+                if primitive_visits.is_multiple_of(64) && cancelled.cancelled() {
                     return Err(BoundaryPlanError::Cancelled);
                 }
                 if !allowed[candidate_index] {

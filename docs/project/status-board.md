@@ -1,10 +1,23 @@
 # Lumen ticket status board
 
-**Updated:** 2026-10-14
+**Updated:** 2026-11-03
 
 This board is a compact status index. Detailed scope, acceptance criteria, and verification evidence live in each ticket. Repository evidence must use registered public-labelled or fully synthetic fixtures; private runtime data and raw agent handoffs are prohibited.
 
 **Rule:** Update the ticket, GitHub issue, Project fields, and this board together whenever status changes.
+
+## In Progress — Open-source personal workspace — 2026-11-02
+
+| Ticket | Status | Priority | Outcome |
+| --- | --- | --- | --- |
+| [LUM-0345](./tickets/desktop-quality/LUM-0345-open-source-personal-workspace.md) | In Progress | P1 | Personal providers, portable backup and open-source setup implemented; independent review and 17 browser checks passed. JS advisories 25→0; native 26→8 with upstream findings retained. Final integration and CI in PR #561; #560. |
+
+## Todo — Open-source release follow-ups — 2026-11-03
+
+| Ticket | Status | Priority | Outcome |
+| --- | --- | --- | --- |
+| [LUM-0346](./tickets/cloud-platform/LUM-0346-resolve-legacy-native-transport-advisories.md) | Todo | P1 | Resolve remaining legacy native transport advisories and assess framework warnings; #562. |
+| [LUM-0347](./tickets/operations/LUM-0347-verify-open-source-publication-and-installers.md) | Todo | P1 | Verify hosting privacy, security reporting, notices, signed installers and real-account recovery before publication; #563. |
 
 ## In Review — Review and integration of open PRs — 2026-09-26
 

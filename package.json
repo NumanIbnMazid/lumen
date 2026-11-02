@@ -43,7 +43,9 @@
     "transcription:qa": "node scripts/transcription-qa/metrics.mjs docs/project/redesign/quality-fixtures/transcription-qa-*.json",
     "transcription:qa:test": "node --test \"scripts/transcription-qa/*.test.mjs\"",
     "smoke:launch:summary": "node tests/e2e/scripts/launch-smoke-summary.mjs",
-    "smoke:launch:summary:test": "node --test tests/e2e/scripts/launch-smoke-summary.test.mjs"
+    "smoke:launch:summary:test": "node --test tests/e2e/scripts/launch-smoke-summary.test.mjs",
+    "desktop:personal": "node scripts/desktop-personal.mjs",
+    "desktop:personal:test": "node --test scripts/desktop-personal.test.mjs scripts/personal-vite.test.mjs"
   },
   "devDependencies": {
     "@biomejs/biome": "^1.9.4",
@@ -62,6 +64,7 @@
   },
   "packageManager": "pnpm@9.15.0",
   "dependencies": {
-    "zod": "^4.4.3"
-  }
+    "zod": "^4.6.6"
+  },
+  "license": "AGPL-3.0-only"
 }

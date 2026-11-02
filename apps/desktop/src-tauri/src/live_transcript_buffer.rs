@@ -4349,7 +4349,7 @@ impl LiveTranscriptBuffer {
             if *primitive_visits > MAX_SONIOX_BOUNDARY_PLANNER_VISITS {
                 return Err(SonioxBoundaryCommitError::Capacity);
             }
-            if *primitive_visits % 64 == 0 && cancelled.cancelled() {
+            if (*primitive_visits).is_multiple_of(64) && cancelled.cancelled() {
                 return Err(SonioxBoundaryCommitError::Stopped);
             }
             // One accumulator per candidate, both on the stack: the row's own
@@ -4366,7 +4366,7 @@ impl LiveTranscriptBuffer {
                 if *primitive_visits > MAX_SONIOX_BOUNDARY_PLANNER_VISITS {
                     return Err(SonioxBoundaryCommitError::Capacity);
                 }
-                if *primitive_visits % 64 == 0 && cancelled.cancelled() {
+                if (*primitive_visits).is_multiple_of(64) && cancelled.cancelled() {
                     return Err(SonioxBoundaryCommitError::Stopped);
                 }
                 #[cfg(test)]
