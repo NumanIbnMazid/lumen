@@ -4,6 +4,7 @@
 mod ai_latency;
 mod app_menu;
 mod assemblyai_gateway_recap;
+mod assistant_cli;
 mod audio;
 mod batch_transcript_persist;
 mod calendar;
@@ -25,6 +26,8 @@ mod live_transcript_hostile_input;
 mod meeting_abort;
 mod model_transcript;
 mod observability;
+mod personal_backup;
+mod personal_mode;
 mod pipeline;
 mod playback_http;
 mod post_meeting;
@@ -41,6 +44,7 @@ mod speaker_rederivation;
 mod speechmatics_batch;
 mod sync;
 mod sync_util;
+mod text_provider;
 mod theme_surface;
 mod transcript_reliability;
 mod transcription;
@@ -166,6 +170,12 @@ fn install_bootstrap_panic_hook() {
 /// already exported in the shell are not overwritten. **Desktop** and **src-tauri** use
 /// [`dotenvy::from_path_override`] so they can replace empty placeholders from earlier files.
 fn load_optional_dotenv_files() {
+    if crate::personal_mode::is_personal_build() {
+        // Before any worker starts: prevent an inherited service environment
+        // from turning an installed personal build into a managed client.
+        crate::personal_mode::clear_managed_environment();
+        return;
+    }
     let user_env = dirs::home_dir().map(|h| h.join(".lumen").join(".env"));
     let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let chain: &[(std::path::PathBuf, bool)] = &[
@@ -509,6 +519,14 @@ fn main() {
                 );
             }
             app.manage(db.clone());
+            let personal_backup = Arc::new(personal_backup::PersonalBackup::new(
+                crate::runtime_paths::lumen_data_dir(),
+                crate::ipc::settings::resolved_recordings_directory,
+            ));
+            if !isolated_debug_replay {
+                personal_backup.clone().spawn(db.clone());
+            }
+            app.manage(personal_backup);
 
             // LUM-0176 — install the real application menu. Until this line the
             // app shipped Tauri's stock default, which carries no application
@@ -776,6 +794,13 @@ fn main() {
             export_transcript,
             export_clip,
             export_audio,
+            personal_backup::get_personal_backup_status,
+            personal_backup::set_personal_backup_config,
+            personal_backup::run_personal_backup,
+            personal_backup::export_personal_recording,
+            personal_backup::preview_personal_backup,
+            personal_backup::restore_personal_backup,
+            personal_backup::open_personal_backup_folder,
             ipc::voiceprint_sync::get_voiceprint_sync_state,
             ipc::voiceprint_sync::enable_voiceprint_sync,
             ipc::voiceprint_sync::disable_voiceprint_sync,

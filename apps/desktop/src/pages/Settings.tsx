@@ -25,10 +25,13 @@ import { CloudSyncSettingsPanel } from '../components/CloudSyncSettingsPanel.js'
 import { DevicesSettingsPanel } from '../components/DevicesSettingsPanel.js';
 import { HelpDiagnosticsPanel } from '../components/HelpDiagnosticsPanel.js';
 import { ManagedConfigPanel } from '../components/ManagedConfigPanel.js';
+import { PersonalAiSettings } from '../components/PersonalAiSettings.js';
+import { PersonalBackupSettings } from '../components/PersonalBackupSettings.js';
 import { PlanUsagePanel } from '../components/PlanUsagePanel.js';
 import { RecapTemplatePicker } from '../components/RecapTemplatePicker.js';
 import { SummaryTemplateManagerModal } from '../components/SummaryTemplateManagerModal.js';
 import { ThemePicker } from '../components/ThemePicker.js';
+import { vendorLabel } from '../components/VendorIndicator.js';
 import { VocabularyLibrary } from '../components/VocabularyLibrary.js';
 import { PageHeader } from '../components/ui/index.js';
 import { useCloudEntitlements } from '../hooks/useCloudEntitlements.js';
@@ -108,10 +111,10 @@ class SettingsErrorBoundary extends Component<{ children: ReactNode }, SettingsE
 
 const SETTINGS_TABS: { id: SettingsTabId; label: string; hint: string }[] = [
   { id: 'general', label: 'General', hint: 'Theme' },
-  { id: 'cloudSync', label: 'Cloud & sync', hint: 'Account & library sync' },
+  { id: 'cloudSync', label: 'Storage & backup', hint: 'Personal backup & account sync' },
   { id: 'devices', label: 'Devices', hint: 'Registered machines' },
   { id: 'transcription', label: 'Transcription', hint: 'Providers & API keys' },
-  { id: 'recap', label: 'Recap', hint: 'AI recap engine & defaults' },
+  { id: 'recap', label: 'AI & summaries', hint: 'Providers, assistant & recap defaults' },
   { id: 'about', label: 'About', hint: 'Version & links' },
   { id: 'help', label: 'Help', hint: 'Diagnostics & report a problem' },
 ];
@@ -172,6 +175,7 @@ export function SettingsPage() {
   // (a per-user permission set from the dashboard) — never because a key happens
   // to be present. A non-managed dev/self-host build with no cloud still shows
   // them, since local keys are the only transcription path there.
+  const personalAiAvailable = !cloudConfigured && !managedRelease && !cloudStatus.managedMode;
   const byokPermitted = Boolean(cloudStatus.entitlement?.byokEnabled);
   const hideByokKeys = (cloudConfigured || managedRelease) && !byokPermitted;
   const [form, setForm] = useState<Settings | null>(null);
@@ -220,8 +224,9 @@ export function SettingsPage() {
   }, []);
 
   const activeBackendEffective = activeTranscriptionBackend ?? '';
-  const activeBackendLabel =
-    activeBackendEffective === 'speechmatics' ? 'Speechmatics' : 'None (idle)';
+  const activeBackendLabel = activeBackendEffective
+    ? vendorLabel(activeBackendEffective)
+    : 'None (idle)';
 
   useEffect(() => {
     if (!settings || form) return;
@@ -338,7 +343,10 @@ export function SettingsPage() {
       <div className="flex min-h-0 w-full flex-1 flex-col overflow-y-auto px-8 py-8">
         <div className="fade-up mx-auto max-w-xl space-y-8">
           <div>
-            <PageHeader title="Settings" subtitle="Stored at ~/.lumen/config.json" />
+            <PageHeader
+              title="Settings"
+              subtitle="Configure your workspace, providers and storage."
+            />
             <p
               className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-2 text-[10px] leading-snug"
               style={{ color: 'var(--lumen-text-muted)' }}
@@ -463,7 +471,12 @@ export function SettingsPage() {
               </>
             ) : null}
 
-            {activeTab === 'cloudSync' ? <CloudSyncSettingsPanel /> : null}
+            {activeTab === 'cloudSync' ? (
+              <>
+                <PersonalBackupSettings />
+                <CloudSyncSettingsPanel />
+              </>
+            ) : null}
 
             {activeTab === 'devices' ? <DevicesSettingsPanel /> : null}
 
@@ -1087,26 +1100,6 @@ export function SettingsPage() {
                         </p>
                       </Field>
                     </Section>
-
-                    <Section
-                      title="AssemblyAI"
-                      description="Recap text is generated through AssemblyAI's LLM Gateway (not on Speechmatics servers)."
-                    >
-                      <Field
-                        label="API key"
-                        requirement="required"
-                        hint="Used for session recaps via the LLM Gateway"
-                      >
-                        <input
-                          type="password"
-                          className="glass-input w-full rounded-xl px-3.5 py-2.5 font-mono text-sm placeholder-white/30 outline-none focus:glass-input-focus"
-                          style={{ color: 'var(--lumen-text-primary)' }}
-                          placeholder="…"
-                          value={form.assemblyAiApiKey ?? ''}
-                          onChange={(e) => set('assemblyAiApiKey', e.target.value || null)}
-                        />
-                      </Field>
-                    </Section>
                   </>
                 )}
               </>
@@ -1114,63 +1107,11 @@ export function SettingsPage() {
 
             {activeTab === 'recap' ? (
               <>
-                {hideByokKeys ? <ManagedConfigPanel /> : null}
-                {!hideByokKeys ? (
-                  <>
-                    <Section
-                      title="Recap engine"
-                      description='First recap after recording uses defaults below plus "Recap defaults". Regenerate uses the Session Recap tab (template, language, detail). Recaps use AssemblyAI LLM Gateway.'
-                    >
-                      <Field
-                        label="LLM Gateway model"
-                        requirement="optional"
-                        hint='AssemblyAI model slug (default "gpt-5-nano"); check AssemblyAI docs for current ids'
-                      >
-                        <input
-                          type="text"
-                          className="glass-input w-full rounded-xl px-3.5 py-2.5 font-mono text-sm outline-none focus:glass-input-focus"
-                          style={{ color: 'var(--lumen-text-primary)' }}
-                          value={form.assemblyAiLlmGatewayModel}
-                          onChange={(e) => set('assemblyAiLlmGatewayModel', e.target.value)}
-                        />
-                      </Field>
-                      <Field
-                        label="LLM Gateway region"
-                        requirement="optional"
-                        hint="API host locality"
-                      >
-                        <select
-                          className="glass-input w-full rounded-xl px-3.5 py-2.5 text-sm outline-none focus:glass-input-focus"
-                          style={{ color: 'var(--lumen-text-primary)' }}
-                          value={form.assemblyAiLlmGatewayRegion}
-                          onChange={(e) => set('assemblyAiLlmGatewayRegion', e.target.value)}
-                        >
-                          <option value="us">United States</option>
-                          <option value="eu">European Union</option>
-                        </select>
-                      </Field>
-                    </Section>
-
-                    <Section
-                      title="AI Assistant"
-                      description="Chat with the AI inside any session to ask questions about the transcript. Uses the same AssemblyAI LLM Gateway as recaps."
-                    >
-                      <Field
-                        label="Chat model"
-                        requirement="optional"
-                        hint="AssemblyAI model slug for chat (default: gemini-2.5-flash-lite)"
-                      >
-                        <input
-                          type="text"
-                          className="glass-input w-full rounded-xl px-3.5 py-2.5 font-mono text-sm outline-none focus:glass-input-focus"
-                          style={{ color: 'var(--lumen-text-primary)' }}
-                          value={form.chatModel}
-                          onChange={(e) => set('chatModel', e.target.value)}
-                        />
-                      </Field>
-                    </Section>
-                  </>
-                ) : null}
+                {personalAiAvailable ? (
+                  <PersonalAiSettings settings={form} onChange={set} />
+                ) : (
+                  <ManagedConfigPanel />
+                )}
 
                 <Section
                   title="First recap defaults"
@@ -1243,7 +1184,11 @@ export function SettingsPage() {
             {activeTab === 'help' ? <HelpDiagnosticsPanel /> : null}
 
             <div className="pb-2 pt-2 text-xs" style={{ color: 'var(--lumen-text-muted)' }}>
-              {saving ? 'Saving changes…' : 'Changes are auto-saved.'}
+              {activeTab === 'cloudSync'
+                ? 'Use Save backup settings to apply personal backup changes.'
+                : saving
+                  ? 'Saving changes…'
+                  : 'Changes are auto-saved.'}
             </div>
           </div>
         </div>

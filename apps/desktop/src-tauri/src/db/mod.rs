@@ -18,6 +18,7 @@ mod long_text_backfill;
 mod long_text_codec;
 mod materialised_view;
 mod organisation;
+mod personal_backup;
 mod recording_finalization;
 pub(crate) mod transcript_backup_backfill;
 pub use organisation::{FolderRow, TagRow};
@@ -58,10 +59,12 @@ fn embedding_to_blob(embedding: &[f32]) -> Vec<u8> {
 /// Inverse of [`embedding_to_blob`]. Truncated/corrupt blobs yield an empty
 /// vector (callers treat that as "no embedding", never an error).
 fn blob_to_embedding(blob: &[u8]) -> Vec<f32> {
-    if blob.is_empty() || blob.len() % 4 != 0 {
+    if blob.is_empty() || !blob.len().is_multiple_of(4) {
         return Vec::new();
     }
-    blob.chunks_exact(4)
+    blob.as_chunks::<4>()
+        .0
+        .iter()
         .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
         .collect()
 }
@@ -199,6 +202,8 @@ pub enum DbError {
     Io(#[from] std::io::Error),
     #[error("not found")]
     NotFound,
+    #[error("This library uses database version {found}, but this Lumen build supports version {supported}. Your library has not been replaced. Open it with a compatible Lumen version or restore a portable recording backup into a new library.")]
+    UnsupportedSchema { found: i64, supported: i64 },
     #[error("cannot remove the device registered for this install")]
     CannotRemoveOwnInstall,
     /// Claimed `pending_push` keys did not all update — should not happen on the single-writer path.
@@ -245,13 +250,8 @@ PRAGMA busy_timeout = 5000;
 PRAGMA foreign_keys = ON;
 ";
 
-/// Schema version baked into every fresh database. On launch, any DB whose
-/// `PRAGMA user_version` is non-zero and not equal to `LUMEN_SCHEMA_VERSION`
-/// is backed up to `<path>.legacy-<unix-ts>.sqlite.bak` and recreated from
-/// scratch — see [`DbHandle::open`]. This is the forward-only migration
-/// strategy: every release ships one cumulative schema, and incompatible
-/// on-disk state is preserved as a side-by-side backup rather than mutated
-/// through a chain of incremental ALTERs.
+/// Schema version baked into every fresh database. Unsupported populated
+/// libraries must be preserved; a version change requires an explicit migration.
 const LUMEN_SCHEMA_VERSION: i64 = 101;
 
 /// Indexes used by the IPC hot paths. Idempotent (`IF NOT EXISTS`) so this
@@ -549,11 +549,11 @@ CREATE TABLE IF NOT EXISTS summary_timestamp (
 
 -- Library organisation (LUM-0258).
 --
--- Added as new tables rather than behind a schema-version bump on purpose:
+-- Added as compatible tables without changing the schema version:
 -- `SCHEMA` runs on every open and every statement here is IF NOT EXISTS, so
--- these materialise on an existing database with no data loss. Bumping
--- LUMEN_SCHEMA_VERSION would take the backup-and-recreate path above and
--- destroy every local-only library.
+-- these materialise on an existing database with no data loss. Changing
+-- LUMEN_SCHEMA_VERSION requires an explicit migration; unsupported versions
+-- are refused without replacing the library.
 --
 -- Folders and tags are deliberately different shapes. A meeting sits in at most
 -- one folder, the way a file sits in one directory, so that is a column on the
@@ -800,11 +800,6 @@ CREATE TABLE IF NOT EXISTS voiceprint_wipe_outbox (
 );
 ";
 
-/// Back up a legacy SQLite file (different `user_version` than the target)
-/// before we drop it on the floor and recreate from `SCHEMA`. We never
-/// silently destroy a user's data — the `.legacy-<ts>.sqlite.bak` copy
-/// sits beside the live DB and can be inspected with any SQLite tool.
-///
 /// LUM-0084 slice 2: relaxes `sync_conflict.meeting_id` from `NOT NULL` to nullable so
 /// the conflict ledger can store conflicts for tables not keyed by a meeting (e.g.
 /// `voice_profile`). SQLite can't drop a column's `NOT NULL` in place, so this recreates
@@ -895,40 +890,6 @@ fn migrate_sync_conflict_meeting_id_nullable(conn: &Connection) -> Result<(), Db
     }
     conn.execute_batch("PRAGMA foreign_keys=ON;")?;
     recreate?;
-    Ok(())
-}
-
-/// Removes the original DB file and its `-wal` / `-shm` / `-journal`
-/// sidecars so the freshly-opened connection starts on truly empty state.
-fn backup_and_remove_legacy_db(path: &std::path::Path) -> Result<(), DbError> {
-    if !path.exists() {
-        return Ok(());
-    }
-    let ts = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let file_name = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("lumen.db");
-    let backup_name = format!("{file_name}.legacy-{ts}.sqlite.bak");
-    let backup_path = path.with_file_name(&backup_name);
-    std::fs::copy(path, &backup_path)?;
-    // A backup is a full second copy of every transcript in the DB. `fs::copy`
-    // reproduces the SOURCE mode, so a 0644 original silently minted a 0644
-    // backup. Tighten explicitly
-    // rather than relying on the source already being correct (LUM-0145).
-    restrict_file_permissions(&backup_path);
-    log::warn!(
-        "[lumen] DB schema mismatch; backed up legacy file to {} and recreating",
-        backup_path.display()
-    );
-    std::fs::remove_file(path)?;
-    for ext in &["-wal", "-shm", "-journal"] {
-        let sidecar = path.with_file_name(format!("{file_name}{ext}"));
-        let _ = std::fs::remove_file(&sidecar);
-    }
     Ok(())
 }
 
@@ -2325,35 +2286,22 @@ impl DbHandle {
             std::fs::create_dir_all(p)?;
         }
 
-        // Forward-only bootstrap. If an existing DB has a `user_version`
-        // that doesn't match `LUMEN_SCHEMA_VERSION`, back it up and
-        // recreate from scratch — we no longer chain incremental
-        // ALTERs. Fresh installs (no file, or user_version = 0) fall
-        // through and apply `SCHEMA` cleanly.
-        //
-        // We preserve `install_device_id` across the recreation so that
-        // recordings stamped with the old device ID continue to match
-        // `audio_on_this_install` on the rebuilt DB.
-        let mut preserved_device_id: Option<String> = None;
+        // Probe read-only before any schema or journal changes. In particular,
+        // copying just the main file and deleting WAL can lose committed rows.
         if path.exists() {
-            let probe = Connection::open(&path)?;
-            let v: i64 = probe
-                .query_row("PRAGMA user_version", [], |r| r.get(0))
-                .unwrap_or(0);
-            if v != LUMEN_SCHEMA_VERSION {
-                preserved_device_id = probe
-                    .query_row(
-                        "SELECT value FROM app_meta WHERE key = ?1 LIMIT 1",
-                        params![INSTALL_DEVICE_ID_META_KEY],
-                        |r| r.get::<_, String>(0),
-                    )
-                    .optional()
-                    .unwrap_or(None)
-                    .filter(|s| !s.trim().is_empty());
-                drop(probe);
-                backup_and_remove_legacy_db(&path)?;
-            } else {
-                drop(probe);
+            let probe =
+                Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            let version: i64 = probe.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+            let populated: bool = probe.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name NOT GLOB 'sqlite_*')",
+                [],
+                |r| r.get(0),
+            )?;
+            if version != LUMEN_SCHEMA_VERSION && (version != 0 || populated) {
+                return Err(DbError::UnsupportedSchema {
+                    found: version,
+                    supported: LUMEN_SCHEMA_VERSION,
+                });
             }
         }
 
@@ -2433,16 +2381,6 @@ impl DbHandle {
         );
 
         conn.execute_batch(SCHEMA)?;
-
-        // Restore install_device_id if we just recreated the DB from a backup, so
-        // existing recordings (which reference the old origin_device_id) still match
-        // audio_on_this_install on the new DB.
-        if let Some(ref old_id) = preserved_device_id {
-            let _ = conn.execute(
-                "INSERT OR IGNORE INTO app_meta (key, value) VALUES (?1, ?2)",
-                params![INSTALL_DEVICE_ID_META_KEY, old_id],
-            );
-        }
 
         // Drop tables that were removed from the schema. `sync_cursor` was a
         // single-cursor predecessor to `sync_pull_cursor`. Existing DBs get
@@ -12173,7 +12111,9 @@ impl DbHandle {
                 let blob: Option<Vec<u8>> = r.get(0)?;
                 Ok(VoiceProfileAcousticState {
                     embedding: blob.filter(|b| !b.is_empty()).map(|b| {
-                        b.chunks_exact(4)
+                        b.as_chunks::<4>()
+                            .0
+                            .iter()
                             .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
                             .collect()
                     }),
@@ -19666,5 +19606,122 @@ mod transcript_pull_rebuilds_the_library_tests {
             segments[0].text, "what this device knows",
             "a legacy body must never overwrite a transcript that is already here"
         );
+    }
+}
+
+#[cfg(test)]
+mod schema_preservation_tests {
+    use super::{Connection, DbError, DbHandle, LUMEN_SCHEMA_VERSION};
+    use std::path::PathBuf;
+
+    fn scratch() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("lumen-schema-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn unsupported_populated_versions_preserve_committed_wal_and_database() {
+        for version in [0, LUMEN_SCHEMA_VERSION - 1, LUMEN_SCHEMA_VERSION + 1] {
+            let dir = scratch();
+            let path = dir.join("library.db");
+            let seed = Connection::open(&path).unwrap();
+            seed.execute_batch(&format!(
+                "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;
+                 PRAGMA user_version={version};
+                 CREATE TABLE sentinel (value TEXT NOT NULL);
+                 INSERT INTO sentinel VALUES ('synthetic retained content');"
+            ))
+            .unwrap();
+            let wal = dir.join("library.db-wal");
+            let before_db = std::fs::read(&path).unwrap();
+            let before_wal = std::fs::read(&wal).unwrap();
+            assert!(!before_wal.is_empty());
+            assert!(matches!(DbHandle::open_at(path.clone()),
+                Err(DbError::UnsupportedSchema { found, supported })
+                    if found == version && supported == LUMEN_SCHEMA_VERSION));
+            assert_eq!(std::fs::read(&path).unwrap(), before_db);
+            assert_eq!(std::fs::read(&wal).unwrap(), before_wal);
+            let check =
+                Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                    .unwrap();
+            assert_eq!(
+                check
+                    .query_row("SELECT value FROM sentinel", [], |r| r.get::<_, String>(0))
+                    .unwrap(),
+                "synthetic retained content"
+            );
+            assert_eq!(
+                check
+                    .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+                    .unwrap(),
+                version
+            );
+            assert!(!std::fs::read_dir(&dir).unwrap().any(|entry| entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .contains("legacy")));
+            drop(check);
+            drop(seed);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn new_and_current_libraries_open_without_losing_rows() {
+        let dir = scratch();
+        let path = dir.join("library.db");
+        let db = DbHandle::open_at(path.clone()).unwrap();
+        db.insert_meeting("synthetic-preserved-recording").unwrap();
+        drop(db);
+        let reopened = DbHandle::open_at(path).unwrap();
+        assert!(reopened
+            .get_meeting("synthetic-preserved-recording")
+            .unwrap()
+            .is_some());
+        drop(reopened);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn empty_unversioned_database_can_be_initialized() {
+        let dir = scratch();
+        let path = dir.join("library.db");
+        drop(Connection::open(&path).unwrap());
+        let db = DbHandle::open_at(path).unwrap();
+        assert!(db.list_meetings().unwrap().is_empty());
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn unversioned_user_table_with_sqlite_prefix_is_not_empty() {
+        let dir = scratch();
+        let path = dir.join("library.db");
+        let seed = Connection::open(&path).unwrap();
+        seed.execute_batch(
+            "CREATE TABLE sqliteData (value TEXT); INSERT INTO sqliteData VALUES ('retained');",
+        )
+        .unwrap();
+        drop(seed);
+        let before = std::fs::read(&path).unwrap();
+        assert!(matches!(
+            DbHandle::open_at(path.clone()),
+            Err(DbError::UnsupportedSchema { found: 0, .. })
+        ));
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn malformed_database_is_not_replaced() {
+        let dir = scratch();
+        let path = dir.join("library.db");
+        let content = b"synthetic invalid database";
+        std::fs::write(&path, content).unwrap();
+        assert!(DbHandle::open_at(path.clone()).is_err());
+        assert_eq!(std::fs::read(path).unwrap(), content);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

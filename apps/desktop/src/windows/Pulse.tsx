@@ -806,7 +806,7 @@ export function Pulse() {
         ) : null}
 
         {/* LUM-0174: this used to live inside the `Details` disclosure, which is
-            collapsed by default — so "Sign in under Settings → Cloud & sync…",
+            collapsed by default — so "Sign in under Settings → Storage & backup…",
             a failed session-token mint, and a stuck-streamer give-up were all
             shown to nobody. Errors during a recording are never a detail. */}
         {error ? (

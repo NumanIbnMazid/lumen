@@ -76,7 +76,10 @@ export const JOBS = {
   'lint-ts': {
     name: 'Lint (TS)',
     setup: [['pnpm', 'install', '--frozen-lockfile']],
-    commands: [['pnpm', 'biome', 'check', '.']],
+    commands: [
+      ['pnpm', 'biome', 'check', '.'],
+      ['pnpm', 'desktop:personal:test'],
+    ],
   },
   typecheck: {
     name: 'Typecheck (TS)',

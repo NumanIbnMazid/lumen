@@ -294,20 +294,20 @@ describe('HomeLiveCaptions (LUM-0197)', () => {
    * shows for the same precondition (`ManagedConfigPanel.tsx`), and gets a
    * route to that tab instead of leaving the reader to find it themselves.
    */
-  it('offers a route to Cloud & sync when the block is the sign-in precondition', () => {
+  it('offers a route to Storage & backup when the block is the sign-in precondition', () => {
     // No explicit choice recorded, so the panel opens itself while recording
     // (LUM-0197's default) — unlike the toggle test above, nothing here needs
     // a click to see the panel.
     recordingState.status = 'recording';
     recordingState.meetingId = 'meeting-1';
     recordingState.liveCaptionsWarning =
-      'Sign in under Cloud & sync to use live captions, recaps, and the AI Assistant with your Lumen plan. No API keys are required — your subscription covers vendor access.';
+      'Sign in under Storage & backup to use live captions, recaps, and the AI Assistant with your Lumen plan. No API keys are required — your subscription covers vendor access.';
     render();
 
     const panel = container?.querySelector('#home-live-captions-panel');
     const link = panel?.querySelector('a');
     expect(link).not.toBeNull();
-    expect(link?.textContent).toContain('Cloud & sync');
+    expect(link?.textContent).toContain('Storage & backup');
     expect(link?.getAttribute('href')).toBe('/settings?tab=cloudSync');
   });
 

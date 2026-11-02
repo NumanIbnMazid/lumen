@@ -226,7 +226,7 @@ pnpm audit --json              # machine-readable
 #### Rust dependencies (cargo-audit)
 
 ```bash
-cargo audit --file apps/desktop/src-tauri/Cargo.lock
+cargo audit --file Cargo.lock
 ```
 
 First-time install: `cargo install cargo-audit`.

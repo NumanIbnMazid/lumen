@@ -11,11 +11,12 @@ vi.mock('@tauri-apps/api/core', () => ({
 }));
 
 const refreshMock = vi.fn();
+const mode = vi.hoisted(() => ({ personal: false }));
 
 vi.mock('../hooks/useCloudEntitlements.js', () => ({
   useCloudEntitlements: () => ({
     status: {
-      managedMode: true,
+      managedMode: !mode.personal,
       entitlement: {
         userId: 'user_1',
         planSlug: 'trial',
@@ -41,7 +42,7 @@ vi.mock('../hooks/useCloudEntitlements.js', () => ({
       },
       config: null,
       snapshotUsable: true,
-      apiBase: 'https://api.lumen.test',
+      apiBase: mode.personal ? null : 'https://api.lumen.test',
       accountPortalUrl: null,
     },
     loading: false,
@@ -71,6 +72,7 @@ const initialSettings = {
 } as Settings;
 
 beforeEach(() => {
+  mode.personal = false;
   container = document.createElement('div');
   document.body.appendChild(container);
   root = createRoot(container);
@@ -174,6 +176,78 @@ describe('FirstRunWizard', () => {
       expect.objectContaining({
         firstRunComplete: true,
         transcriptionBackend: 'speechmatics',
+      })
+    );
+  });
+  it('lets a personal user configure Soniox without a managed sign-in', async () => {
+    mode.personal = true;
+    const onComplete = vi.fn();
+    vi.mocked(invoke).mockResolvedValue({ signedIn: false, supabaseUrlConfigured: false });
+    await act(async () => {
+      root?.render(<FirstRunWizard initialSettings={initialSettings} onComplete={onComplete} />);
+    });
+    await act(async () => {
+      button('Continue').click();
+    });
+    const select = container?.querySelector('select') as HTMLSelectElement;
+    await act(async () => {
+      select.value = 'soniox';
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    const input = container?.querySelector('input[type="password"]') as HTMLInputElement;
+    await act(async () => {
+      setInputValue(input, 'synthetic-soniox-key');
+    });
+    await act(async () => {
+      button('Continue with this provider').click();
+    });
+    expect(container?.textContent).toContain('Backups are off');
+    expect(container?.textContent).not.toContain('60 minutes');
+    await act(async () => {
+      button('Finish setup').click();
+    });
+    expect(onComplete).toHaveBeenCalledWith(
+      expect.objectContaining({
+        liveTranscriptionBackend: 'soniox',
+        sonioxApiKey: 'synthetic-soniox-key',
+        firstRunComplete: true,
+      })
+    );
+    expect(
+      vi.mocked(invoke).mock.calls.every(([command]) => command === 'get_supabase_auth_status')
+    ).toBe(true);
+  });
+
+  it('allows recording-only personal setup and preserves existing transcription preferences', async () => {
+    mode.personal = true;
+    const onComplete = vi.fn();
+    vi.mocked(invoke).mockResolvedValue({ signedIn: false, supabaseUrlConfigured: false });
+    await act(async () => {
+      root?.render(
+        <FirstRunWizard
+          initialSettings={{
+            ...initialSettings,
+            transcriptionBackend: 'existing-selection',
+            liveTranscriptionBackend: 'elevenlabs',
+          }}
+          onComplete={onComplete}
+        />
+      );
+    });
+    await act(async () => {
+      button('Continue').click();
+    });
+    await act(async () => {
+      button('Continue with recording only').click();
+    });
+    await act(async () => {
+      button('Finish setup').click();
+    });
+    expect(onComplete).toHaveBeenCalledWith(
+      expect.objectContaining({
+        transcriptionBackend: 'existing-selection',
+        liveTranscriptionBackend: 'elevenlabs',
+        firstRunComplete: true,
       })
     );
   });

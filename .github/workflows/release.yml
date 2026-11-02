@@ -15,7 +15,6 @@ concurrency:
 jobs:
   # ------------------------------------------------------------------
   # Build one installer per OS + CPU (Rust target triple).
-  # Python sidecar was removed (e5489d2); build.rs writes a 0-byte stub if needed.
   # Each job: pnpm tauri build -> .dmg / .deb / .AppImage / .msi / .exe.
   # ------------------------------------------------------------------
   build:
@@ -205,14 +204,7 @@ jobs:
       # Pass `--target` to the Tauri CLI (`tauri build -t`), not after `--` as runner-only args.
       # Otherwise Cargo emits `target/<triple>/release/` but the bundler resolves `target/release/` -> ENOENT.
       - name: Build Tauri app
-        working-directory: apps/desktop
-        run: pnpm tauri build --target ${{ matrix.target }}
-        env:
-          LUMEN_API_URL: ${{ vars.LUMEN_API_URL }}
-          LUMEN_ENTITLEMENT_PUBLIC_KEY: ${{ secrets.LUMEN_ENTITLEMENT_PUBLIC_KEY }}
-          LUMEN_SUPABASE_URL: ${{ vars.LUMEN_SUPABASE_URL }}
-          LUMEN_SUPABASE_ANON_KEY: ${{ secrets.LUMEN_SUPABASE_ANON_KEY }}
-          LUMEN_MANAGED_RELEASE: '1'
+        run: pnpm desktop:personal build --target ${{ matrix.target }}
 
       # Authenticode-sign Windows installers so Smart App Control / SmartScreen trust them
       # without Defender exclusions. Configure repo secrets WINDOWS_CODESIGN_PFX_BASE64 + PASSWORD.
@@ -256,15 +248,15 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           name: Lumen ${{ github.ref_name }}
-          draft: false
+          draft: true
           prerelease: ${{ contains(github.ref_name, '-') }}
           generate_release_notes: true
           body: |
-            ### Lumen v1 — managed desktop (Paddle **sandbox**)
+            ### Lumen personal edition
 
-            This is the first public desktop release. Cloud billing uses **Paddle Sandbox** only — no live payment processing. Sign in with your Lumen account to use managed transcription, recap, and chat; local-first recording works offline without cloud.
+            Record locally and connect your own speech and AI providers in Settings. No Lumen account or managed-service subscription is required. Vendor API usage is billed by the provider; subscription eligibility depends on the assistant integration you select.
 
-            Configure the control-plane API URL at build time via the `LUMEN_API_URL` repository variable. The entitlement verification public key and Supabase auth settings are baked into the binary at compile time.
+            Personal backups can be saved to a folder managed by your own storage client. Review the data and recovery guide before enabling automatic exports.
 
             ### Installers
 
@@ -281,11 +273,7 @@ jobs:
 
             ### macOS first launch
 
-            Unsigned builds may show Gatekeeper warnings. After installing to `/Applications`:
-
-            ```bash
-            xattr -dr com.apple.quarantine /Applications/Lumen.app
-            ```
+            Use a signed release when available. Check the release source and operating-system trust prompts before installing. Unsigned artifacts are test builds; this project does not ask you to disable operating-system protections.
 
             ### Windows trust
 

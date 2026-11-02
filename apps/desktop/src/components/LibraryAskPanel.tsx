@@ -2,6 +2,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { marked } from 'marked';
 import { useCallback, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
+import { assistantErrorMessage } from '../hooks/useSessionChat.js';
 import {
   type CrossMeetingAnswer,
   linkifyCrossMeetingCitations,
@@ -50,7 +51,8 @@ export function LibraryAskPanel({ onClose }: { onClose: () => void }) {
       }
       setAnswer(result);
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      const message = e instanceof Error ? e.message : String(e);
+      setError(message.startsWith('PERSONAL_AI: ') ? assistantErrorMessage(message) : message);
     } finally {
       setAsking(false);
     }

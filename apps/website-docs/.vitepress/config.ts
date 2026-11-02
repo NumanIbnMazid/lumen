@@ -11,7 +11,12 @@ export default defineConfig({
     sidebar: [
       {
         text: 'Getting Started',
-        items: [{ text: 'Welcome', link: '/' }],
+        items: [
+          { text: 'Welcome', link: '/' },
+          { text: 'Quickstart', link: '/quickstart' },
+          { text: 'Providers', link: '/providers' },
+          { text: 'Data and backup', link: '/data-and-backup' },
+        ],
       },
     ],
     socialLinks: [{ icon: 'github', link: 'https://github.com/numanibnmazid/lumen' }],

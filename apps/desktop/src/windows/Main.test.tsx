@@ -66,7 +66,7 @@ afterEach(() => {
   root = null;
 });
 
-describe('Main — the cross-window Cloud & sync route (LUM-0236)', () => {
+describe('Main — the cross-window Storage & backup route (LUM-0236)', () => {
   it('registers a listener for the exact event name Rust emits', async () => {
     await act(async () => {
       root?.render(<Main />);
@@ -79,7 +79,7 @@ describe('Main — the cross-window Cloud & sync route (LUM-0236)', () => {
     expect(handlers.has('open-cloud-sync-settings')).toBe(true);
   });
 
-  it('navigates to Settings → Cloud & sync when the event fires', async () => {
+  it('navigates to Settings → Storage & backup when the event fires', async () => {
     await act(async () => {
       root?.render(<Main />);
       await flush();

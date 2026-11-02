@@ -2,25 +2,21 @@
 layout: home
 hero:
   name: Lumen
-  text: Your meetings, your data, your AI choice.
-  tagline: Privacy-first AI meeting companion — records, transcribes, and summarises without joining the call as a bot.
+  text: Your meetings, your providers.
+  tagline: Local recording, live captions and grounded summaries with accounts you control.
   actions:
     - theme: brand
-      text: Get Started
+      text: Get started
       link: /quickstart
     - theme: alt
-      text: View on GitHub
-      link: https://github.com/numanibnmazid/lumen
+      text: View source
+      link: https://github.com/NumanIbnMazid/lumen
 ---
 
-## Welcome to Lumen
+## A personal meeting workspace
 
-Lumen is a cross-platform desktop application that:
+Record system and microphone audio without inviting a meeting bot. Add a Speechmatics, Soniox or ElevenLabs key for live captions. Choose your own AI provider for summaries and meeting chat, or export a transcript to an assistant you already use.
 
-- **Records** any meeting — Zoom, Meet, Teams, in-person — by capturing system audio and microphone, without joining as a bot.
-- **Transcribes live** with near-instant latency, supporting English, Bengali, and 50+ languages.
-- **Identifies speakers** using on-device diarization and remembers them across meetings.
-- **Summarises** using local models (Ollama) or your own cloud API keys (Claude, OpenAI, Gemini).
-- **Stores everything locally**, encrypted, searchable, and exportable.
+The personal edition requires no Lumen account. Audio and SQLite data stay local by default. Audio recordings are encrypted; database content and local settings rely on file permissions and your operating system's device protection. Provider APIs receive the audio or text needed for the features you enable.
 
-Documentation is growing alongside the app. Check back as features ship.
+[Provider choices](/providers) explains API billing and supported installed-assistant behavior. [Data and backup](/data-and-backup) explains portable exports, restore, speaker data and the difference between a local save and completed cloud upload.

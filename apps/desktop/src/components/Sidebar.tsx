@@ -106,7 +106,7 @@ function SidebarAccountSection({ collapsed }: { collapsed: boolean }) {
       return 'Signed in';
     }
     if (auth === undefined) return 'Account';
-    return 'Sign in';
+    return auth.supabaseUrlConfigured ? 'Sign in' : 'Personal workspace';
   }, [auth, settings?.cloudAccountProfile?.displayName]);
 
   const avatarFileName = auth?.signedIn ? settings?.cloudAccountProfile?.avatarFileName : null;
@@ -138,7 +138,7 @@ function SidebarAccountSection({ collapsed }: { collapsed: boolean }) {
     }
   };
 
-  if (!auth?.supabaseUrlConfigured) {
+  if (auth === undefined) {
     return null;
   }
 
@@ -288,13 +288,15 @@ function SidebarAccountSection({ collapsed }: { collapsed: boolean }) {
             <>
               <div className="px-3.5 py-3">
                 <p className="text-sm font-medium" style={{ color: 'var(--lumen-text-primary)' }}>
-                  Cloud backup
+                  {auth?.supabaseUrlConfigured ? 'Cloud backup' : 'Personal workspace'}
                 </p>
                 <p
                   className="mt-1 text-xs leading-relaxed"
                   style={{ color: 'var(--lumen-text-secondary)' }}
                 >
-                  Sign in to sync transcripts and recaps across your devices.
+                  {auth?.supabaseUrlConfigured
+                    ? 'Sign in to sync transcripts and recaps across your devices.'
+                    : 'Your library stays on this device. Set up portable backups to your own storage.'}
                 </p>
               </div>
               <button
@@ -308,10 +310,10 @@ function SidebarAccountSection({ collapsed }: { collapsed: boolean }) {
                 }}
                 onClick={() => {
                   setOpen(false);
-                  navigate('/sign-in');
+                  navigate(auth?.supabaseUrlConfigured ? '/sign-in' : '/settings?tab=cloudSync');
                 }}
               >
-                Sign in
+                {auth?.supabaseUrlConfigured ? 'Sign in' : 'Storage & backup'}
               </button>
             </>
           )}

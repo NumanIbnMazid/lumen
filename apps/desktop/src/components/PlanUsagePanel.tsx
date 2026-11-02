@@ -48,6 +48,8 @@ export function PlanUsagePanel({ variant = 'full' }: PlanUsagePanelProps) {
     );
   }
 
+  if (!status.managedMode && !status.apiBase) return null;
+
   if (!status.managedMode) {
     if (variant === 'compact') return null;
     return (
@@ -56,7 +58,7 @@ export function PlanUsagePanel({ variant = 'full' }: PlanUsagePanelProps) {
           Plan &amp; usage
         </h3>
         <p className="text-sm leading-relaxed" style={{ color: 'var(--lumen-text-secondary)' }}>
-          Sign in under Cloud &amp; sync to see your Lumen plan and usage. Local recording works
+          Sign in under Storage &amp; backup to see your Lumen plan and usage. Local recording works
           without a subscription.
         </p>
       </section>

@@ -1,5 +1,5 @@
 /**
- * Cross-window contract for LUM-0236: Pulse's "Go to Cloud & sync" affordance.
+ * Cross-window contract for LUM-0236: Pulse's "Go to Storage & backup" affordance.
  *
  * Pulse is a bare webview with no client-side router — `App.tsx`'s `isPulse`
  * branch renders only `<Pulse />`, never a `BrowserRouter`, so it has no
@@ -22,7 +22,7 @@
  * silently inert.
  */
 
-/** Tauri command Pulse invokes to ask the main window to open Settings → Cloud & sync. */
+/** Tauri command Pulse invokes to ask the main window to open Settings → Storage & backup. */
 export const OPEN_CLOUD_SYNC_SETTINGS_COMMAND = 'open_cloud_sync_settings';
 
 /** Event the above command emits to the main window; see the module doc for the full contract. */

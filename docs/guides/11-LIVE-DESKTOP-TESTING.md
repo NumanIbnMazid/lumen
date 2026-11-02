@@ -452,7 +452,7 @@ require a real, existing UUID-backed test user.
 Use a dedicated, non-production Supabase account created through the normal
 product sign-in flow.
 
-1. In the desktop first-run flow or **Settings → Cloud & sync**, sign in with
+1. In the desktop first-run flow or **Settings → Storage & backup**, sign in with
    the test account. Keep its email and UUID out of reports.
 2. If eligible, use **Claim trial & refresh plan** (or **Sign in, claim trial &
    refresh plan**) in the first-run flow. Trial claims still enforce one claim
@@ -460,7 +460,7 @@ product sign-in flow.
 3. If the trial is already claimed, the device was already used, or the account
    has a subscription, do not reset the fingerprint or alter the database.
    Use the existing test subscription or an audited admin bonus grant.
-4. In **Settings → Cloud & sync**, use **Refresh plan** and confirm the displayed
+4. In **Settings → Storage & backup**, use **Refresh plan** and confirm the displayed
    plan, included minutes/credits, and managed/BYOK state.
 5. In dashboard **Users**, find the same test account and verify account status,
    subscription/trial, active sessions, usage, and effective managed config.
@@ -1260,7 +1260,7 @@ must not prevent downloads once the uploadable backlog has fallen to the
 pull-deferral threshold or below; entering the recovery passphrase through the existing
 controls wakes transcript sync again.
 
-In **Settings → Cloud & sync → Transcript backup**, a device without a local
+In **Settings → Storage & backup → Transcript backup**, a device without a local
 key offers **Unlock** and **Set up backup**. For a synthetic account that has
 never configured backup, choose **Set up backup**, enter and repeat the recovery
 passphrase, then **Save recovery passphrase**. For a reinstall, choose **Unlock**
@@ -1424,7 +1424,7 @@ Verify in both states:
    placeholder — since the latter substitutes for the whole transcript view
    and is not dismissible the way the top banner is. Verify all three read
    the identical sentence. Click each Pulse button in turn and confirm the
-   **main window** comes forward already on **Settings → Cloud & sync**.
+   **main window** comes forward already on **Settings → Storage & backup**.
    **Run this specific check in the watched lane, not the background lane**:
    `focus_main_window`'s LUM-0237 guard deliberately skips `set_focus` while
    a background replay is active, so the main window never comes forward in
@@ -1979,6 +1979,38 @@ record repetitions/cost boundaries. Do not run either file's legs to "check
 something quickly".
 
 ### 5. Browser design-QA lane
+
+#### Personal setup, providers and backup (LUM-0345)
+
+Use the personal launcher (`pnpm desktop:personal frontend --port 1437`) for
+browser design QA, on a free port. This lane uses synthetic bridge data and
+proves UI behavior, not a native recording or an actual cloud upload. Personal
+launchers and native personal builds reject managed replay/data-root environment
+variables before opening a library; use the existing isolated managed replay
+command for that lane.
+
+- First run: Welcome → Your transcription provider → Ready. Select each live
+  provider and verify its own optional password field; recording-only setup
+  must finish without a trial claim or account. Returning users keep settings.
+- Personal installs: the sidebar shows Personal workspace and opens Storage & backup.
+  General has no account-plan upsell. A configured managed account retains its
+  account controls; even a speech BYOK entitlement must not expose personal AI
+  selection while calls route through the managed service.
+- Settings → AI & summaries: select each API provider and Claude Code; verify
+  only relevant fields, masked keys, explicit CLI sharing consent and actionable
+  missing configuration. Installed CLI policy hooks may still process input;
+  do not describe this as a complete filesystem or organization-policy sandbox.
+- Settings → Storage & backup: check loading, folder selection, readable-export
+  consent, audio choice, automatic off/on, local save, error/retry and restore
+  preview/confirmation. Changing destination resets consent and automation.
+  Never use the normal application data root or a real cloud folder for tests.
+- Export → Assistant handoff — ChatGPT / Codex / Claude: the native save dialog
+  produces a reviewable file. Export alone must not invoke an assistant or send
+  the meeting to a provider.
+- Check daybreak and midnight at narrow and wide widths, keyboard focus,
+  disabled/loading/error/empty states. A valid backup restore needs separate
+  synthetic native/core evidence; a mocked preview is not evidence of recovery.
+
 
 Run the real desktop React frontend without native Tauri:
 

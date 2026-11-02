@@ -181,7 +181,7 @@ describe('Recap tab on a session that captured nothing', () => {
 
     expect(container.textContent).toContain('Live captions were blocked for this session');
     expect(container.textContent).toContain('Live captions need an active Lumen plan');
-    expect(container.textContent).toContain('Settings → Cloud & sync');
+    expect(container.textContent).toContain('Settings → Storage & backup');
     expect(container.textContent).not.toContain('An unexpected problem occurred');
   });
 

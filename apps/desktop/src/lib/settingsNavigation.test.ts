@@ -21,7 +21,7 @@ describe('settingsTabFromLocation', () => {
 });
 
 describe('transcript backup navigation', () => {
-  it('selects Cloud & sync for the backup hash', () => {
+  it('selects Storage & backup for the backup hash', () => {
     expect(settingsTabFromLocation('', '#transcript-backup', null)).toBe('cloudSync');
   });
 

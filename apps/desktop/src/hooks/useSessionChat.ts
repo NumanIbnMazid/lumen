@@ -1,7 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { describeQuotaBlockedError } from '../lib/userFacingError.js';
+import { describeQuotaBlockedError, redactSensitive } from '../lib/userFacingError.js';
 
 export interface ChatMessage {
   id: string;
@@ -38,9 +38,11 @@ export function assistantErrorMessage(reason: unknown): string {
   if (quota) return quota.userMessage;
 
   const raw = reason instanceof Error ? reason.message : String(reason ?? '');
+  // Native personal transports only attach this marker to sanitized setup errors.
+  if (raw.startsWith('PERSONAL_AI: ')) return redactSensitive(raw.slice('PERSONAL_AI: '.length));
   const lower = raw.toLowerCase();
   if (lower.includes('401') || lower.includes('unauthorized') || lower.includes('not signed in')) {
-    return 'Sign in to Lumen, refresh your plan in Settings → Cloud & sync, then retry.';
+    return 'Sign in to Lumen, refresh your plan in Settings → Storage & backup, then retry.';
   }
   if (
     lower.includes('network') ||

@@ -27,6 +27,13 @@ interface ExportItem {
 
 const EXPORT_ITEMS: ExportItem[] = [
   {
+    label: 'Assistant handoff — ChatGPT / Codex / Claude',
+    group: 'transcript',
+    format: 'assistant',
+    extension: 'json',
+    filterName: 'Assistant handoff (review before sharing)',
+  },
+  {
     label: 'Transcript — Plain text',
     group: 'transcript',
     format: 'txt',
@@ -118,7 +125,7 @@ export function ExportMenu({ meetingId, sessionTitle }: Props) {
       setOpen(false);
       setLastError(null);
       const slug = safeTitleSlug(sessionTitle);
-      const defaultName = `${slug}-${item.group}.${item.extension}`;
+      const defaultName = `${slug}-${item.format === 'assistant' ? 'assistant-handoff' : item.group}.${item.extension}`;
 
       const outputPath = await save({
         defaultPath: defaultName,

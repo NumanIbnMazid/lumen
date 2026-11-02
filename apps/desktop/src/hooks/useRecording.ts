@@ -41,7 +41,7 @@ interface RecordingState {
    * for an untyped/generic refusal (LUM-0236 review finding 4). Sourced from
    * the `live-captions-blocked` event's `reason` field, the same one Rust
    * types via `is_not_signed_in_kickoff_failure`. Surfaces should key any
-   * type-specific behaviour (like the Cloud & sync route) on this, not on
+   * type-specific behaviour (like the Storage & backup route) on this, not on
    * comparing `liveCaptionsWarning` text — see
    * `userFacingError.ts`'s `shouldOfferCloudSyncRoute`.
    */

@@ -37,6 +37,8 @@ export interface CloudAccountProfile {
   avatarFileName: string | null;
 }
 
+export type PersonalAiProvider = 'assemblyai' | 'openai' | 'anthropic' | 'claude-code';
+
 export interface Settings {
   /** Monotonic revision used for optimistic settings writes */
   configRevision: number;
@@ -62,6 +64,15 @@ export interface Settings {
   assemblyAiApiKey: string | null;
   assemblyAiLlmGatewayModel: string;
   assemblyAiLlmGatewayRegion: string;
+  /** Local provider selection and credentials. Never included in cloud preferences. */
+  personalAiProvider?: PersonalAiProvider;
+  openaiApiKey?: string | null;
+  openaiModel?: string;
+  anthropicApiKey?: string | null;
+  anthropicModel?: string;
+  anthropicWorkspaceId?: string;
+  claudeCodePath?: string;
+  claudeCodeEnabled?: boolean;
   /** Speechmatics API key — live captions and batch transcription. */
   speechmaticsApiKey: string | null;
   /** Portal region slug (eu2, eu1, us1, …). Must match where the API key was issued. */

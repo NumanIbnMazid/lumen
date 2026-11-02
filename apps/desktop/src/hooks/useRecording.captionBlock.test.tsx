@@ -182,7 +182,7 @@ describe('useRecording — a refusal is the backend’s to clear (LUM-0174)', ()
       meetingId: 'm-1',
       reason: 'not_signed_in',
       message:
-        'Sign in under Settings → Cloud & sync to use transcription and AI with your Lumen plan.',
+        'Sign in under Settings → Storage & backup to use transcription and AI with your Lumen plan.',
     });
     expect(latest?.liveCaptionsWarning).toBe(MANAGED_SIGNIN_REQUIRED_MESSAGE);
     // The type a surface should key its route decision on (review finding 4) —

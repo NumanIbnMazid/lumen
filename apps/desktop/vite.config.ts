@@ -7,6 +7,7 @@ const host = process.env.TAURI_DEV_HOST;
 const debug = Boolean(process.env.TAURI_DEBUG);
 
 export default defineConfig({
+  envDir: ['1', 'true'].includes(process.env.LUMEN_PERSONAL_BUILD ?? '') ? false : process.cwd(),
   plugins: [react(), tailwindcss()],
   resolve: {
     alias: { '@': path.resolve(__dirname, './src') },
@@ -55,7 +56,7 @@ export default defineConfig({
   },
   define: {
     'import.meta.env.VITE_LUMEN_MANAGED_RELEASE': JSON.stringify(
-      process.env.LUMEN_MANAGED_RELEASE === '1' ? 'true' : 'false'
+      ['1', 'true', 'TRUE'].includes(process.env.LUMEN_MANAGED_RELEASE ?? '') ? 'true' : 'false'
     ),
   },
 });

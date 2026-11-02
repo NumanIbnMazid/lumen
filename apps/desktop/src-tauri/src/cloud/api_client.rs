@@ -123,7 +123,7 @@ pub fn is_managed_mode() -> bool {
 }
 
 pub fn managed_sign_in_required_message() -> String {
-    "Sign in under Settings → Cloud & sync to use transcription and AI with your Lumen plan."
+    "Sign in under Settings → Storage & backup to use transcription and AI with your Lumen plan."
         .to_string()
 }
 

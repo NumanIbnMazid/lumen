@@ -1,4 +1,4 @@
-/** Deep link to Settings → Cloud & sync → conflict resolution section. */
+/** Deep link to Settings → Storage & backup → conflict resolution section. */
 export const CLOUD_SYNC_CONFLICTS_SETTINGS_LINK = {
   pathname: '/settings',
   search: '?tab=cloudSync',
