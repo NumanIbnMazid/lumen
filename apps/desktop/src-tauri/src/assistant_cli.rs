@@ -56,6 +56,7 @@ pub(crate) fn complete(
         should_abort,
     )?;
     check_flags(&help.stdout)?;
+    check_selection_flags(&help.stdout, settings)?;
     let prompt = serde_json::to_vec(&json!({"messages": messages.iter()
         .map(|(role, content)| json!({"role": role, "content": content})).collect::<Vec<_>>()}))
     .map_err(|_| "Could not prepare the Claude Code request.".to_string())?;
@@ -64,7 +65,7 @@ pub(crate) fn complete(
     }
     let result = run_child(
         &executable,
-        &inference_args(),
+        &inference_args(settings),
         &prompt,
         &working.0,
         timeout,
@@ -125,8 +126,8 @@ fn unsupported_version() -> String {
     "This Claude Code version does not support all required privacy controls. Update the official CLI; Lumen will not send meeting text without those controls.".into()
 }
 
-fn inference_args() -> Vec<OsString> {
-    [
+fn inference_args(settings: &Settings) -> Vec<OsString> {
+    let mut args: Vec<OsString> = [
         "--print",
         "--output-format",
         "json",
@@ -147,7 +148,34 @@ fn inference_args() -> Vec<OsString> {
     ]
     .into_iter()
     .map(OsString::from)
-    .collect()
+    .collect();
+    if !settings.claude_code_model.trim().is_empty() {
+        args.extend(["--model".into(), settings.claude_code_model.trim().into()]);
+    }
+    if !matches!(settings.claude_code_effort.trim(), "" | "default") {
+        args.extend(["--effort".into(), settings.claude_code_effort.trim().into()]);
+    }
+    args
+}
+
+fn check_selection_flags(help: &[u8], settings: &Settings) -> Result<(), String> {
+    let help = std::str::from_utf8(help).map_err(|_| unsupported_version())?;
+    for (needed, flag) in [
+        (!settings.claude_code_model.trim().is_empty(), "--model"),
+        (
+            !matches!(settings.claude_code_effort.trim(), "" | "default"),
+            "--effort",
+        ),
+    ] {
+        if needed
+            && !help
+                .split_whitespace()
+                .any(|word| word.trim_end_matches(',') == flag)
+        {
+            return Err(unsupported_version());
+        }
+    }
+    Ok(())
 }
 
 struct WorkingDirectory(PathBuf);
@@ -367,8 +395,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn explicit_model_and_effort_require_supported_flags_and_never_enter_prompt_args() {
+        let settings = Settings {
+            claude_code_model: "claude-opus-5-5".into(),
+            claude_code_effort: "max".into(),
+            ..Default::default()
+        };
+        let args = inference_args(&settings);
+        assert!(args
+            .windows(2)
+            .any(|pair| pair == [OsString::from("--model"), OsString::from("claude-opus-5-5")]));
+        assert!(args
+            .windows(2)
+            .any(|pair| pair == [OsString::from("--effort"), OsString::from("max")]));
+        assert!(check_selection_flags(b"--model --effort", &settings).is_ok());
+        assert!(check_selection_flags(b"--model", &settings).is_err());
+        assert!(check_selection_flags(b"", &Settings::default()).is_ok());
+    }
+
+    #[test]
     fn flags_remove_tools_user_customizations_and_history_without_bypassing_permissions() {
-        let args = inference_args();
+        let args = inference_args(&Settings::default());
         let args: Vec<_> = args.iter().map(|v| v.to_str().unwrap()).collect();
         assert!(args.windows(2).any(|v| v == ["--tools", ""]));
         assert!(args

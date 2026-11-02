@@ -2,6 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod ai_latency;
+mod ai_models;
 mod app_menu;
 mod assemblyai_gateway_recap;
 mod assistant_cli;
@@ -27,6 +28,7 @@ mod meeting_abort;
 mod model_transcript;
 mod observability;
 mod personal_backup;
+mod personal_chat;
 mod personal_mode;
 mod pipeline;
 mod playback_http;
@@ -785,6 +787,9 @@ fn main() {
             update_note,
             delete_note,
             // AI assistant chat (brief 0020)
+            ai_models::list_personal_ai_models,
+            personal_chat::send_personal_chat,
+            personal_chat::cancel_personal_chat,
             list_chat_messages,
             send_chat_message,
             ask_across_meetings,

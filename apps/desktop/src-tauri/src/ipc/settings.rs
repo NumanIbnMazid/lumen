@@ -209,9 +209,13 @@ pub struct Settings {
     #[serde(default)]
     pub openai_model: String,
     #[serde(default)]
+    pub openai_effort: String,
+    #[serde(default)]
     pub anthropic_api_key: Option<String>,
     #[serde(default)]
     pub anthropic_model: String,
+    #[serde(default)]
+    pub anthropic_effort: String,
     #[serde(default)]
     pub anthropic_workspace_id: String,
     /// User-selected unmodified Claude Code executable. Never a shell command.
@@ -219,6 +223,10 @@ pub struct Settings {
     pub claude_code_path: String,
     #[serde(default)]
     pub claude_code_enabled: bool,
+    #[serde(default)]
+    pub claude_code_model: String,
+    #[serde(default)]
+    pub claude_code_effort: String,
     /// Speechmatics API key — live captions and batch transcription.
     pub speechmatics_api_key: Option<String>,
     /// Speechmatics portal/batch region. Realtime routing maps these values to
@@ -997,11 +1005,15 @@ impl Default for Settings {
             personal_ai_provider: default_personal_ai_provider(),
             openai_api_key: None,
             openai_model: String::new(),
+            openai_effort: String::new(),
             anthropic_api_key: None,
             anthropic_model: String::new(),
+            anthropic_effort: String::new(),
             anthropic_workspace_id: String::new(),
             claude_code_path: default_claude_code_path(),
             claude_code_enabled: false,
+            claude_code_model: String::new(),
+            claude_code_effort: String::new(),
             speechmatics_api_key: None,
             speechmatics_region: default_speechmatics_region(),
             live_transcription_backend: default_live_transcription_backend(),
@@ -1374,6 +1386,10 @@ pub fn save_settings_inner(
     settings.anthropic_model = settings.anthropic_model.trim().to_string();
     settings.anthropic_workspace_id = settings.anthropic_workspace_id.trim().to_string();
     settings.claude_code_path = settings.claude_code_path.trim().to_string();
+    settings.claude_code_model = settings.claude_code_model.trim().to_string();
+    settings.openai_effort = settings.openai_effort.trim().to_string();
+    settings.anthropic_effort = settings.anthropic_effort.trim().to_string();
+    settings.claude_code_effort = settings.claude_code_effort.trim().to_string();
     settings.speechmatics_region = normalize_speechmatics_region(&settings.speechmatics_region);
     let rg = settings
         .assembly_ai_llm_gateway_region
@@ -1767,6 +1783,10 @@ mod synced_settings_payload_tests {
             "anthropicWorkspaceId",
             "claudeCodePath",
             "claudeCodeEnabled",
+            "claudeCodeModel",
+            "claudeCodeEffort",
+            "openaiEffort",
+            "anthropicEffort",
         ];
         let synced = serde_json::to_value(SyncedSettingsPayload::from_settings(&settings)).unwrap();
         for field in fields {
@@ -1780,6 +1800,10 @@ mod synced_settings_payload_tests {
         assert_eq!(loaded.personal_ai_provider, "assemblyai");
         assert_eq!(loaded.claude_code_path, "claude");
         assert!(!loaded.claude_code_enabled);
+        assert!(loaded.claude_code_model.is_empty());
+        assert!(loaded.claude_code_effort.is_empty());
+        assert!(loaded.openai_effort.is_empty());
+        assert!(loaded.anthropic_effort.is_empty());
         assert!(loaded.openai_api_key.is_none());
         assert!(loaded.anthropic_api_key.is_none());
     }

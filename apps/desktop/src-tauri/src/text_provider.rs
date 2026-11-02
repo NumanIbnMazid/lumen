@@ -74,7 +74,7 @@ fn model(settings: &Settings, purpose: Purpose) -> &str {
     match Provider::parse(&settings.personal_ai_provider) {
         Ok(Provider::OpenAi) => settings.openai_model.trim(),
         Ok(Provider::Anthropic) => settings.anthropic_model.trim(),
-        Ok(Provider::ClaudeCode) => "",
+        Ok(Provider::ClaudeCode) => settings.claude_code_model.trim(),
         _ => match purpose {
             Purpose::Summary => settings.assembly_ai_llm_gateway_model.trim(),
             Purpose::Chat => settings.chat_model.trim(),
@@ -132,14 +132,59 @@ pub(crate) fn validate_configuration(settings: &Settings, purpose: Purpose) -> R
     } else {
         key(settings, provider)?;
         let model = model(settings, purpose);
-        if model.is_empty() || model.len() > 200 || model.chars().any(char::is_control) {
+        if !crate::ai_models::valid_model_id(model) {
             return Err(format!(
                 "Enter a valid {} model ID in Settings → AI & summaries → Personal AI.",
                 provider.name()
             ));
         }
     }
+    let selected = model(settings, purpose);
+    if provider == Provider::ClaudeCode
+        && !selected.is_empty()
+        && !crate::ai_models::valid_model_id(selected)
+    {
+        return Err("Enter a valid Claude Code model ID.".into());
+    }
+    crate::ai_models::validate_effort(
+        settings.personal_ai_provider.trim(),
+        selected,
+        effort(settings),
+    )?;
     Ok(())
+}
+
+pub(crate) fn effort(settings: &Settings) -> &str {
+    match settings.personal_ai_provider.as_str() {
+        "openai" if settings.openai_effort.trim().is_empty() => {
+            crate::assemblyai_gateway_recap::default_reasoning_effort(&settings.openai_model)
+                .unwrap_or("")
+        }
+        "openai" => settings.openai_effort.trim(),
+        "anthropic" => settings.anthropic_effort.trim(),
+        "claude-code" => settings.claude_code_effort.trim(),
+        _ => "",
+    }
+}
+
+fn is_reasoning_model(settings: &Settings, purpose: Purpose) -> bool {
+    crate::ai_models::suggestions().iter().any(|choice| {
+        choice.provider == settings.personal_ai_provider
+            && choice.id == model(settings, purpose)
+            && !choice.efforts.is_empty()
+    })
+}
+
+fn reasoning_output_limit(settings: &Settings, purpose: Purpose) -> u32 {
+    if is_reasoning_model(settings, purpose) {
+        if matches!(effort(settings), "high" | "xhigh" | "max" | "" | "default") {
+            32_768
+        } else {
+            16_384
+        }
+    } else {
+        purpose.max_tokens()
+    }
 }
 
 fn validate_messages(messages: &[(&str, &str)]) -> Result<(), String> {
@@ -181,12 +226,22 @@ pub(crate) fn complete(
     }
     let provider = Provider::parse(&settings.personal_ai_provider)?;
     if provider == Provider::ClaudeCode {
-        return crate::assistant_cli::complete(settings, messages, purpose.timeout(), should_abort);
+        return crate::assistant_cli::complete(
+            settings,
+            messages,
+            Duration::from_secs(300),
+            should_abort,
+        );
     }
     let request = api_request(settings, messages, purpose, provider)?;
+    let timeout = if is_reasoning_model(settings, purpose) {
+        Duration::from_secs(300)
+    } else {
+        purpose.timeout()
+    };
     let client = reqwest::blocking::Client::builder()
         .connect_timeout(Duration::from_secs(15))
-        .timeout(purpose.timeout())
+        .timeout(timeout)
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|_| "Could not initialize the personal AI connection.".to_string())?;
@@ -258,14 +313,14 @@ fn api_request(
             let mut body = json!({
                 "model": model,
                 "messages": messages.iter().map(|(role, content)| json!({"role": role, "content": content})).collect::<Vec<_>>(),
-                "max_completion_tokens": purpose.max_tokens(),
+                "max_completion_tokens": reasoning_output_limit(settings, purpose),
                 "store": false,
             });
             if purpose == Purpose::Summary {
                 body["response_format"] = json!({"type": "json_object"});
             }
-            if let Some(effort) = crate::assemblyai_gateway_recap::default_reasoning_effort(model) {
-                body["reasoning_effort"] = json!(effort);
+            if !matches!(effort(settings), "" | "default") {
+                body["reasoning_effort"] = json!(effort(settings));
             }
             ("https://api.openai.com/v1/chat/completions", body)
         }
@@ -292,12 +347,16 @@ fn api_request(
                     "system": system,
                     "messages": messages.iter().filter(|(role, _)| *role != "system")
                         .map(|(role, content)| json!({"role": role, "content": content})).collect::<Vec<_>>(),
-                    "max_tokens": purpose.max_tokens(),
+                    "max_tokens": reasoning_output_limit(settings, purpose),
                 }),
             )
         }
         Provider::ClaudeCode => return Err("Claude Code does not use an API request.".into()),
     };
+    let mut body = body;
+    if provider == Provider::Anthropic && !matches!(effort(settings), "" | "default") {
+        body["output_config"] = json!({"effort": effort(settings)});
+    }
     Ok(ApiRequest { url, headers, body })
 }
 
@@ -369,11 +428,17 @@ fn parse_completion(provider: Provider, value: &Value) -> Result<Completion, Str
     }
     let (content, reason) = if provider == Provider::Anthropic {
         let blocks = value["content"].as_array().ok_or_else(invalid)?;
-        if blocks.iter().any(|block| block["type"] != "text") {
+        if blocks.iter().any(|block| {
+            !matches!(
+                block["type"].as_str(),
+                Some("text" | "thinking" | "redacted_thinking")
+            )
+        }) {
             return Err(invalid());
         }
         let content = blocks
             .iter()
+            .filter(|block| block["type"] == "text")
             .map(|block| block["text"].as_str().ok_or_else(invalid))
             .collect::<Result<Vec<_>, _>>()?
             .join("\n");
@@ -419,9 +484,215 @@ fn parse_completion(provider: Provider, value: &Value) -> Result<Completion, Str
     })
 }
 
+/// User-initiated catalog lookup only. Never performs inference or returns credentials.
+pub(crate) fn list_models(
+    settings: &Settings,
+    selected_provider: &str,
+) -> Result<Vec<crate::ai_models::ModelChoice>, String> {
+    let provider = Provider::parse(selected_provider)?;
+    let endpoint = match provider {
+        Provider::OpenAi => "https://api.openai.com/v1/models",
+        Provider::Anthropic => "https://api.anthropic.com/v1/models",
+        _ => return Err("This connection has no supported live model listing. Use suggested models or enter a model ID.".into()),
+    };
+    let mut selected = settings.clone();
+    selected.personal_ai_provider = selected_provider.into();
+    let mut headers = api_request(&selected, &[], Purpose::Chat, provider)?.headers;
+    if provider == Provider::Anthropic {
+        headers.insert("anthropic-version", HeaderValue::from_static("2026-10-21"));
+    }
+    let client = reqwest::blocking::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(15))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|_| "Could not initialize model discovery.".to_string())?;
+    let mut models = Vec::new();
+    let mut cursor: Option<String> = None;
+    for _ in 0..10 {
+        let mut request = client.get(endpoint).headers(headers.clone());
+        if provider == Provider::Anthropic {
+            request = request.query(&[("limit", "100")]);
+            if let Some(ref cursor) = cursor {
+                request = request.query(&[("after_id", cursor)]);
+            }
+        }
+        let mut response = request
+            .send()
+            .map_err(|_| "Could not reach the model catalog. Check your connection.".to_string())?;
+        if !response.status().is_success() {
+            return Err(http_error(provider, response.status().as_u16()));
+        }
+        let bytes = read_bounded(&mut response, 512 * 1024, &mut || false)?;
+        let page: Value = serde_json::from_slice(&bytes)
+            .map_err(|_| "The provider returned an unreadable model catalog.".to_string())?;
+        models.extend(parse_model_page(&page, selected_provider)?);
+        if models.len() > 2000 {
+            return Err("The provider model catalog exceeded the limit.".into());
+        }
+        if provider != Provider::Anthropic || page["has_more"] == false {
+            models.sort_by(|a, b| a.id.cmp(&b.id));
+            models.dedup_by(|a, b| a.id == b.id);
+            return Ok(models);
+        }
+        let next = page["last_id"]
+            .as_str()
+            .filter(|id| crate::ai_models::valid_model_id(id))
+            .ok_or_else(|| "The provider returned an invalid model catalog cursor.".to_string())?;
+        if cursor.as_deref() == Some(next) {
+            return Err("Model catalog pagination did not advance.".into());
+        }
+        cursor = Some(next.into());
+    }
+    Err("The model catalog has too many pages. Use a model ID instead.".into())
+}
+
+fn parse_model_page(
+    page: &Value,
+    provider: &str,
+) -> Result<Vec<crate::ai_models::ModelChoice>, String> {
+    let entries = page["data"]
+        .as_array()
+        .ok_or_else(|| "The provider returned an unsupported model catalog.".to_string())?;
+    let suggestions = crate::ai_models::suggestions();
+    Ok(entries
+        .iter()
+        .filter_map(|entry| {
+            let id = entry["id"]
+                .as_str()
+                .filter(|id| crate::ai_models::valid_model_id(id))?;
+            let label = entry["display_name"]
+                .as_str()
+                .filter(|s| s.len() <= 200 && !s.chars().any(char::is_control))
+                .unwrap_or(id);
+            let efforts = suggestions
+                .iter()
+                .find(|choice| choice.provider == provider && choice.id == id)
+                .map(|choice| choice.efforts.clone())
+                .unwrap_or_default();
+            Some(crate::ai_models::ModelChoice {
+                provider: provider.into(),
+                id: id.into(),
+                label: label.into(),
+                efforts,
+            })
+        })
+        .collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_serialized_openai_settings_preserve_low_but_explicit_default_omits_it() {
+        for model in ["gpt-5", "gpt-5-mini", "gpt-5-nano", "gpt-5-mini-2025-08-07"] {
+            let mut legacy = serde_json::to_value(Settings::default()).unwrap();
+            legacy.as_object_mut().unwrap().remove("openaiEffort");
+            legacy["personalAiProvider"] = json!("openai");
+            legacy["openaiApiKey"] = json!("synthetic");
+            legacy["openaiModel"] = json!(model);
+            let mut settings: Settings = serde_json::from_value(legacy).unwrap();
+            assert!(settings.openai_effort.is_empty());
+            assert!(validate_configuration(&settings, Purpose::Chat).is_ok());
+            let request = api_request(&settings, &[], Purpose::Chat, Provider::OpenAi).unwrap();
+            assert_eq!(request.body["reasoning_effort"], "low");
+            assert_eq!(request.body["max_completion_tokens"], 2048);
+            settings.openai_effort = "low".into();
+            assert!(validate_configuration(&settings, Purpose::Chat).is_ok());
+            settings.openai_effort = "default".into();
+            assert!(api_request(&settings, &[], Purpose::Chat, Provider::OpenAi)
+                .unwrap()
+                .body
+                .get("reasoning_effort")
+                .is_none());
+        }
+    }
+
+    #[test]
+    fn thinking_blocks_are_not_answers_and_tools_still_fail_closed() {
+        let value = json!({"content":[{"type":"thinking","thinking":"not user output"}, {"type":"redacted_thinking","data":"private"}, {"type":"text","text":"answer"}], "stop_reason":"end_turn"});
+        assert_eq!(
+            parse_completion(Provider::Anthropic, &value)
+                .unwrap()
+                .content,
+            "answer"
+        );
+        assert!(parse_completion(Provider::Anthropic, &json!({"content":[{"type":"thinking","thinking":"only reasoning"}],"stop_reason":"end_turn"})).is_err());
+        assert!(parse_completion(
+            Provider::Anthropic,
+            &json!({"content":[{"type":"tool_use","name":"read"}],"stop_reason":"end_turn"})
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn explicit_effort_uses_each_providers_wire_contract() {
+        let mut settings = Settings {
+            personal_ai_provider: "openai".into(),
+            openai_api_key: Some("synthetic".into()),
+            openai_model: "gpt-6-astra".into(),
+            openai_effort: "max".into(),
+            anthropic_api_key: Some("synthetic".into()),
+            anthropic_model: "claude-opus-5-5".into(),
+            anthropic_effort: "max".into(),
+            ..Default::default()
+        };
+        assert!(validate_configuration(&settings, Purpose::Chat).is_ok());
+        let request = api_request(
+            &settings,
+            &[("user", "synthetic question")],
+            Purpose::Chat,
+            Provider::OpenAi,
+        )
+        .unwrap();
+        assert_eq!(request.body["reasoning_effort"], "max");
+        assert_eq!(request.body["store"], false);
+        assert_eq!(request.body["max_completion_tokens"], 32_768);
+        assert!(request.body.get("temperature").is_none());
+        settings.openai_effort = "ultra".into();
+        assert!(validate_configuration(&settings, Purpose::Chat).is_err());
+        settings.personal_ai_provider = "anthropic".into();
+        let request = api_request(
+            &settings,
+            &[("user", "synthetic question")],
+            Purpose::Chat,
+            Provider::Anthropic,
+        )
+        .unwrap();
+        assert_eq!(request.body["output_config"]["effort"], "max");
+        assert!(request.body.get("reasoning_effort").is_none());
+        settings.anthropic_effort = "default".into();
+        assert!(
+            api_request(&settings, &[], Purpose::Chat, Provider::Anthropic)
+                .unwrap()
+                .body
+                .get("output_config")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn catalog_only_returns_safe_choices_and_unknown_efforts_stay_unknown() {
+        let choices = parse_model_page(
+            &json!({"data":[
+            {"id":"gpt-6-astra", "secret":"never return"},
+            {"id":"future-model", "capabilities":null},
+            {"id":"invalid\nmodel"}]}),
+            "openai",
+        )
+        .unwrap();
+        assert_eq!(choices.len(), 2);
+        assert_eq!(choices[0].efforts.last().unwrap(), "max");
+        assert!(choices[1].efforts.is_empty());
+        assert!(!serde_json::to_string(&choices)
+            .unwrap()
+            .contains("never return"));
+        assert!(parse_model_page(&json!({"error":"private response"}), "openai").is_err());
+        assert!(parse_model_page(&json!({"data":[]}), "anthropic")
+            .unwrap()
+            .is_empty());
+    }
 
     fn settings() -> Settings {
         Settings {
