@@ -1,7 +1,8 @@
 # LUM-0348: Personal AI model choice and simple setup
 
-**Status:** In Progress
+**Status:** Done
 **Issue:** #565
+**Landed:** 31598d11482305b5cb638e3c62bcd232e3f06b9f
 **Created:** 2026-11-03
 **Updated:** 2026-11-03
 **Owner:** Numan Ibn Mazid
@@ -29,7 +30,9 @@ Unsupported subscription token extraction, fake model access, private library te
 - Focused tests, full verification, independent review and light/dark browser QA pass; native isolated testing is attempted when feasible and its limits reported.
 
 ## Verification
-Synthetic fixtures and mocked provider contracts; pnpm verify; ticket/rules/privacy checks; safe browser/native tests. No personal content or credentials in evidence.
+Product verification at commit 5e305f57 passed all five exact canonical gates: `pnpm verify`, `pnpm tickets:issues`, `pnpm tickets:check`, `pnpm rules:check`, and `pnpm privacy:check`. Full verification passed 3,184 TypeScript tests (84 skipped) and 2,488 Rust tests (79 skipped), including lint, typecheck, strict Clippy and the unchanged watchdog harness. [All hosted checks](https://github.com/NumanIbnMazid/lumen/actions/runs/41536679452) passed before [PR #568](https://github.com/NumanIbnMazid/lumen/pull/568) was squash-merged.
+
+Independent native correctness/security, startup/help, settings persistence, chat layout and recording-assistant reviews accepted the final changes. [Synthetic browser QA evidence](../../testing/evidence/lum-0348/README.md) covers Daybreak and Midnight, keyboard/focus, narrow layout, Help links, saved choices, replies and cancellation. Native IPC, private-library isolation, real accounts and paid provider inference were not tested. No personal content or credentials appear in evidence.
 
 ## Work record
 2026-11-03: Owner explicitly requested unattended work and delegated routine product decisions, implementation and testing. Deep research, official OpenAI documentation, independent review and isolated desktop testing selected. Maximum four-hour supervised execution window, thirty work units, default USD25 recorded-cost ceiling; actual cost may be unmeasured. Publication remains a separate reviewed action.
@@ -65,3 +68,12 @@ ASSUMPTIONS: Default personal startup is authorized; optional services remain ex
 2026-11-03 Browser QA follow-up: corrected Settings tab URL synchronization and moved pending autosaves into the shared provider so immediate navigation preserves choices. Writes are serialized, revision retries retain unrelated external changes, and failed drafts remain in memory with a safe retry banner. Focused page/provider tests cover the reported Help route sequence, immediate Max-to-chat navigation, concurrent edits and persistence failure. Minor effort provenance and personal/managed preview parity fixed. An unchanged Pulse follow assertion failed once in parent full verification; twenty isolated runs did not reproduce it. Its test now awaits mutation delivery instead of a timer, preserving every assertion; full TypeScript rerun passed before later Settings fixes. Fresh preview HTTP readback now matches disk. Final re-review, fresh visual QA and canonical full verification remain pending.
 
 2026-11-03 Integration boundary: all independent native, startup/help, settings persistence, compact chat and test-synchronization reviews approve. Fresh synthetic browser QA passed in Daybreak and Midnight, including immediate model/effort navigation, Help links, visible replies, keyboard, disabled/loading and Stop recovery states. Narrow960px and reduced-motion/transparency/high-contrast emulation checked; native/account access remains untested. Full TypeScript gate passed3182 tests with84 skipped. Final canonical full verification and green-CI PR integration remain. Follow-ups LUM-0349/#566 (durable credentials) and LUM-0350/#567 (official ChatGPT plan OAuth) are synchronized Todo; neither is claimed delivered by this ticket.
+
+
+## Delivery
+
+2026-11-03: Merged in PR #568 after every hosted check passed. Direct personal chat, explicit recording context, supported API and Claude Code model/effort choices, simpler personal startup and bundled Help are delivered. The final browser follow-up removed duplicate AI controls in the recording Assistant. Settings changes survive immediate navigation and preserve later user intent during queued saves.
+
+The final pass used the existing independent reviewers and canonical run-state verification/completion commands; no additional implementation workers were started. Product code is frozen. This ticket's completed scope does not claim a ready-to-publish distribution or universal subscription access.
+
+Remaining work is tracked separately: durable credential backends in LUM-0349/#566; official app-owned ChatGPT plan connection in LUM-0350/#567; native dependency advisories in LUM-0346/#562; publication, installers and real-account recovery in LUM-0347/#563. Native interactive QA remains unavailable until whole-process storage isolation is reviewed. API Max is not Codex Ultra, and listed models do not establish account entitlement. Folder backup does not establish remote Drive upload or multi-device database/speaker synchronization.
