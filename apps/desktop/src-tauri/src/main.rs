@@ -26,6 +26,7 @@ mod meeting_abort;
 mod model_transcript;
 mod observability;
 mod personal_backup;
+mod personal_mode;
 mod pipeline;
 mod playback_http;
 mod post_meeting;
@@ -167,6 +168,12 @@ fn install_bootstrap_panic_hook() {
 /// already exported in the shell are not overwritten. **Desktop** and **src-tauri** use
 /// [`dotenvy::from_path_override`] so they can replace empty placeholders from earlier files.
 fn load_optional_dotenv_files() {
+    if crate::personal_mode::is_personal_build() {
+        // Before any worker starts: prevent an inherited service environment
+        // from turning an installed personal build into a managed client.
+        crate::personal_mode::clear_managed_environment();
+        return;
+    }
     let user_env = dirs::home_dir().map(|h| h.join(".lumen").join(".env"));
     let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let chain: &[(std::path::PathBuf, bool)] = &[

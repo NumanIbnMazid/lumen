@@ -15,17 +15,21 @@ interface Props {
 }
 
 /** Ordered steps — cloud sign-in optional; managed plans use Lumen cloud keys. */
-type Step = 'welcome' | 'cloud' | 'ready';
+type Step = 'welcome' | 'cloud' | 'providers' | 'ready';
 
 export function FirstRunWizard({ initialSettings, onComplete, onSignIn }: Props) {
   const [step, setStep] = useState<Step>('welcome');
-  const [draft, _setDraft] = useState<Settings>(initialSettings);
+  const [draft, setDraft] = useState<Settings>(initialSettings);
   const {
     status: cloudStatus,
     loading: cloudLoading,
     refresh,
     refreshing,
   } = useCloudEntitlements();
+  const personalSetup =
+    !cloudStatus.apiBase &&
+    !cloudStatus.managedMode &&
+    !['true', '1'].includes(import.meta.env.VITE_LUMEN_MANAGED_RELEASE ?? '');
   const [authStatus, setAuthStatus] = useState<SupabaseAuthStatus | null>(null);
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -143,7 +147,18 @@ export function FirstRunWizard({ initialSettings, onComplete, onSignIn }: Props)
       <div className="glass-strong w-full max-w-xl rounded-3xl p-8 shadow-2xl">
         <Header step={step} />
 
-        {step === 'welcome' && <Welcome onNext={() => setStep('cloud')} />}
+        {step === 'welcome' && (
+          <Welcome onNext={() => setStep(personalSetup ? 'providers' : 'cloud')} />
+        )}
+
+        {step === 'providers' && (
+          <PersonalProvidersStep
+            draft={draft}
+            onChange={setDraft}
+            onBack={() => setStep('welcome')}
+            onNext={() => setStep('ready')}
+          />
+        )}
 
         {step === 'cloud' && (
           <CloudStep
@@ -167,7 +182,6 @@ export function FirstRunWizard({ initialSettings, onComplete, onSignIn }: Props)
                   onOpenStandaloneSignIn: () =>
                     onSignIn({
                       ...draft,
-                      transcriptionBackend: 'speechmatics',
                       firstRunComplete: true,
                     }),
                 }
@@ -177,14 +191,14 @@ export function FirstRunWizard({ initialSettings, onComplete, onSignIn }: Props)
 
         {step === 'ready' && (
           <ReadyStep
-            onBack={() => setStep('cloud')}
+            onBack={() => setStep(personalSetup ? 'providers' : 'cloud')}
+            personalSetup={personalSetup}
             cloudLoading={cloudLoading || refreshing}
             entitlement={cloudStatus.entitlement}
             snapshotUsable={cloudStatus.snapshotUsable}
             onFinish={() =>
               onComplete({
                 ...draft,
-                transcriptionBackend: 'speechmatics',
                 firstRunComplete: true,
               })
             }
@@ -196,7 +210,7 @@ export function FirstRunWizard({ initialSettings, onComplete, onSignIn }: Props)
 }
 
 function Header({ step }: { step: Step }) {
-  const stepNum = step === 'welcome' ? 1 : step === 'cloud' ? 2 : 3;
+  const stepNum = step === 'welcome' ? 1 : step === 'ready' ? 3 : 2;
   return (
     <div className="mb-6 flex items-baseline justify-between gap-4">
       <h1
@@ -225,9 +239,9 @@ function Welcome({ onNext }: { onNext: () => void }) {
   return (
     <div className="flex flex-col gap-5">
       <p className="text-sm leading-relaxed" style={{ color: 'var(--lumen-text-secondary)' }}>
-        {APP_NAME} records meetings on your machine with optional cloud sync and managed AI
-        transcription when you sign in with a Lumen plan. Next you can choose cloud sync; then
-        finish setup.
+        {APP_NAME} records on your machine. Connect your own speech provider for captions, configure
+        AI when you need it, and choose whether to back up recordings. Managed accounts are optional
+        when your build supports them.
       </p>
       <button
         type="button"
@@ -438,12 +452,14 @@ function ReadyStep({
   cloudLoading,
   entitlement,
   snapshotUsable,
+  personalSetup,
 }: {
   onBack: () => void;
   onFinish: () => void;
   cloudLoading: boolean;
   entitlement: EntitlementSnapshot | null;
   snapshotUsable: boolean;
+  personalSetup: boolean;
 }) {
   return (
     <div className="flex flex-col gap-5">
@@ -455,15 +471,16 @@ function ReadyStep({
           className="mt-2 text-sm leading-relaxed"
           style={{ color: 'var(--lumen-text-secondary)' }}
         >
-          You can record locally anytime. If you signed in, Lumen refreshed the signed plan snapshot
-          before finishing setup.
+          {personalSetup
+            ? 'You can record without an account. Configure AI in Settings → AI & summaries and optional backups in Settings → Storage & backup.'
+            : 'You can record locally anytime. Your managed plan applies when you use managed transcription and AI.'}
         </p>
       </div>
-      {cloudLoading ? (
+      {!personalSetup && cloudLoading ? (
         <p className="text-xs" style={{ color: 'var(--lumen-text-muted)' }}>
           Refreshing plan snapshot…
         </p>
-      ) : entitlement ? (
+      ) : !personalSetup && entitlement ? (
         <div
           className="rounded-2xl border p-4 text-sm"
           style={{
@@ -499,7 +516,9 @@ function ReadyStep({
             color: 'var(--lumen-text-secondary)',
           }}
         >
-          Local-only setup selected. You can sign in later from Settings → Cloud & sync.
+          {personalSetup
+            ? 'Your library stays on this device. Adding a speech key enables captions; recording without a key is also supported. Backups are off until you enable them.'
+            : 'Local recording selected. You can sign in later from Settings → Storage & backup.'}
         </div>
       )}
       <div className="flex justify-between gap-2 pt-2">
@@ -518,6 +537,102 @@ function ReadyStep({
           style={primaryCtaStyle}
         >
           Finish setup
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function PersonalProvidersStep({
+  draft,
+  onChange,
+  onBack,
+  onNext,
+}: {
+  draft: Settings;
+  onChange: (settings: Settings) => void;
+  onBack: () => void;
+  onNext: () => void;
+}) {
+  const provider = draft.liveTranscriptionBackend ?? 'speechmatics';
+  const keyField =
+    provider === 'soniox'
+      ? 'sonioxApiKey'
+      : provider === 'elevenlabs'
+        ? 'elevenlabsApiKey'
+        : 'speechmaticsApiKey';
+  const label =
+    provider === 'soniox' ? 'Soniox' : provider === 'elevenlabs' ? 'ElevenLabs' : 'Speechmatics';
+  return (
+    <div className="flex flex-col gap-5" style={{ color: 'var(--lumen-text-secondary)' }}>
+      <div>
+        <h2 className="text-base font-medium" style={{ color: 'var(--lumen-text-primary)' }}>
+          Your transcription provider
+        </h2>
+        <p className="mt-2 text-sm">
+          Add your own API key for live captions, or continue with recording only. Audio is sent to
+          the selected provider while captions run. Vendor usage is billed to your account.
+        </p>
+      </div>
+      <label className="flex flex-col gap-2 text-sm">
+        Live captions
+        <select
+          className="glass-input rounded-xl px-3 py-2"
+          value={provider}
+          onChange={(event) =>
+            onChange({
+              ...draft,
+              liveTranscriptionBackend: event.target.value as Settings['liveTranscriptionBackend'],
+            })
+          }
+        >
+          <option value="speechmatics">Speechmatics</option>
+          <option value="soniox">Soniox</option>
+          <option value="elevenlabs">ElevenLabs</option>
+        </select>
+      </label>
+      <label className="flex flex-col gap-2 text-sm">
+        {label} API key (optional)
+        <input
+          type="password"
+          autoComplete="off"
+          spellCheck={false}
+          className="glass-input rounded-xl px-3 py-2"
+          value={draft[keyField] ?? ''}
+          onChange={(event) => onChange({ ...draft, [keyField]: event.target.value || null })}
+        />
+      </label>
+      {provider === 'speechmatics' && (
+        <label className="flex flex-col gap-2 text-sm">
+          Speechmatics region
+          <input
+            className="glass-input rounded-xl px-3 py-2"
+            value={draft.speechmaticsRegion ?? ''}
+            placeholder="Use the region supplied with your key"
+            onChange={(event) => onChange({ ...draft, speechmaticsRegion: event.target.value })}
+          />
+        </label>
+      )}
+      <p className="text-xs">
+        Keys stay in this device's local settings and are excluded from backup and sync. Batch
+        re-transcription separately requires Speechmatics. AI and backup setup are available in
+        Settings.
+      </p>
+      <div className="flex justify-between gap-2 pt-2">
+        <button
+          type="button"
+          onClick={onBack}
+          className="rounded-full px-5 py-2.5 text-sm lumen-interactive-hover"
+        >
+          Back
+        </button>
+        <button
+          type="button"
+          onClick={onNext}
+          className="rounded-full px-6 py-2.5 text-sm font-semibold text-white"
+          style={primaryCtaStyle}
+        >
+          {draft[keyField]?.trim() ? 'Continue with this provider' : 'Continue with recording only'}
         </button>
       </div>
     </div>

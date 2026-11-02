@@ -1,40 +1,42 @@
 # Contributing to Lumen
 
-## Before you start
+Start with an issue describing the user-visible problem or proposed feature. For larger changes, agree on scope before implementation. Maintainers handle project-board fields and release decisions; contributors do not need access to production services or credentials.
 
-Read `docs/07-MAAGS.md` — every contribution follows the Map → Architect → Atomize → Generate → Sanitize process.
+## Set up
 
-## Setup
+Follow the [README](README.md#start-from-source) prerequisites, then:
 
-```bash
-git clone git@github.com:<you>/lumen.git
-cd lumen
-pnpm install
-pnpm sidecar:install
+```sh
+pnpm install --frozen-lockfile
+pnpm desktop:personal
+```
+
+Use synthetic data or the attributed public fixtures. Do not test against someone else's recordings, transcript database, API keys or voice profiles. The optional managed service is not required for desktop contributions.
+
+## Make a change
+
+1. Work on a focused branch such as `fix/caption-timing` or `feat/export-format`.
+2. Read [the repository rules](.rules/README.md) and the relevant architecture/feature brief. Maintainers coordinate the ticket and issue record for nontrivial work.
+3. Include tests for changed behavior and update current user/operator documentation.
+4. Use theme tokens for desktop UI and check daybreak and a dark theme, including keyboard focus and error states.
+5. Run focused tests, then relevant package checks. Before handoff, run `pnpm verify` when the native toolchain is available; report skipped or failed checks accurately.
+6. Use Conventional Commits and open a PR with the repository template. Preserve hooks and branch protection. Maintainers integrate through a reviewed PR.
+
+Useful commands:
+
+```sh
+pnpm typecheck
+pnpm test
+cargo fmt --check
+cargo clippy -- -D warnings
+cargo nextest run
 pnpm verify
 ```
 
-## Making a change
+Install `cargo-nextest` for the full native gate. TypeScript formatting uses Biome. There is no Python sidecar to install. Substantial features need a brief; add a changeset when the change affects a releasable package or the maintainer requests one.
 
-1. Open or find an issue.
-2. Create a branch: `feat/<slug>` / `fix/<slug>` / `chore/<slug>`.
-3. For anything beyond a trivial one-file fix: skim **impact analysis** in [`docs/guides/01-DEVELOPER_GUIDE.md`](docs/guides/01-DEVELOPER_GUIDE.md) §7.5 — list affected user flows and contracts so existing behavior is not dropped accidentally.
-4. Write a brief in `briefs/NNNN-<slug>.md` before writing code (substantial features).
-5. Follow TDD: failing test first, then implementation. **New features must include automated tests** at the right layer (see [`docs/07-DEVELOPMENT.md`](docs/07-DEVELOPMENT.md) §4).
-6. Commit with [Conventional Commits](https://www.conventionalcommits.org/).
-7. Add a changeset: `pnpm changeset`.
-8. **Open a pull request to `main`** using the template — do not merge feature work by pushing directly to `main`. **All CI checks must pass** on the PR before merge.
+Never include credentials, private audio, transcripts, names learned from private meetings, biometric templates or personal filesystem paths in issues, fixtures, commits or screenshots. See [SECURITY.md](SECURITY.md).
 
-## Code style
+## License and attribution
 
-- TypeScript: `biome check` enforces everything.
-- Rust: `cargo fmt` + `cargo clippy -- -D warnings`.
-- Python: `ruff check` + `mypy`.
-
-## Architecture rules
-
-Never break the invariants in `docs/10-CLAUDE_CODE_BRIEF.md` Section 3. If in doubt, ask in the issue before writing code.
-
-## License
-
-By contributing you agree your changes are licensed under AGPL-3.0.
+The project is licensed under **AGPL-3.0-only**. Contributions must be compatible with that license. Retain third-party copyright and license notices. Do not add tool signatures to commits or documentation. Keep existing attribution intact; maintainers coordinate author metadata during review.

@@ -1,0 +1,40 @@
+# Get started
+
+## Build the personal edition
+
+Install Node.js 20+, pnpm 9, stable Rust and the [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/) for your platform.
+
+```sh
+git clone https://github.com/NumanIbnMazid/lumen.git
+cd lumen
+pnpm install --frozen-lockfile
+pnpm desktop:personal
+```
+
+No `.env`, Docker, Python sidecar, Lumen account or hosted database is required. The personal launcher strips managed-service variables and personal builds ignore `.env` files. Your existing configuration and library are not deleted.
+
+To create an installer:
+
+```sh
+pnpm desktop:personal build
+```
+
+## First recording
+
+1. Choose a live transcription provider and enter your own key, or choose recording only.
+2. Grant microphone and system-audio permissions through your operating system when needed.
+3. Check the selected microphone and capture options before recording. Lumen's microphone mute is separate from your meeting application's mute.
+4. Stop recording before exporting or backing up it. Review captions and speaker labels; recognition is not guaranteed to be correct.
+5. Configure summaries in Settings → AI & summaries. Optional storage is in Settings → Storage & backup.
+
+Batch re-transcription requires Speechmatics even if live captions use Soniox or ElevenLabs. Automatic batch transcription starts disabled. Provider calls may incur charges from your own account.
+
+## Platforms and troubleshooting
+
+macOS and Windows have native capture implementations. Linux build targets exist; capture and desktop behavior need validation on your distribution. OS permissions, missing keys and vendor quota failures should be resolved through the relevant provider or system settings, not by disabling security controls.
+
+An unsupported database version now stops startup with an explanation instead of creating an empty library. Preserve the library and use a compatible application version. Do not delete the database or its WAL files to make an upgrade proceed.
+
+For an optional managed deployment, consult the repository's operator guide. Use its standard desktop development command with the deployment's own configuration; personal and managed distributions have different purposes.
+
+The developer managed-replay harness uses the standard isolated replay build, not the personal launcher. Personal builds refuse that harness before opening the normal library.
