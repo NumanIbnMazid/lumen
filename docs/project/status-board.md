@@ -6,13 +6,13 @@ This board is a compact status index. Detailed scope, acceptance criteria, and v
 
 **Rule:** Update the ticket, GitHub issue, Project fields, and this board together whenever status changes.
 
-## In Progress
+## Done
 
 Personal AI model choice and setup, 2026-11-03.
 
 | Ticket | Status | Priority | Outcome |
 | --- | --- | --- | --- |
-| [LUM-0348](./tickets/desktop-quality/LUM-0348-personal-ai-model-choice-and-setup.md) | In Progress | P1 | Direct chat, model/effort, startup and Help reviewed; synthetic light/dark QA passed; final gates and PR pending; #565. |
+| [LUM-0348](./tickets/desktop-quality/LUM-0348-personal-ai-model-choice-and-setup.md) | Done | P1 | Direct chat, API/Claude model and effort choices, simple startup and Help merged in PR #568 after green CI; 3,184 TS and 2,488 Rust tests passed; synthetic light/dark QA accepted. Credential and ChatGPT plan follow-ups #566/#567 remain Todo; #565. |
 
 ## Done — Open-source personal workspace — 2026-11-03
 
