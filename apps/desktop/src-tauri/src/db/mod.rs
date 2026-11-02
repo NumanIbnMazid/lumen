@@ -59,10 +59,12 @@ fn embedding_to_blob(embedding: &[f32]) -> Vec<u8> {
 /// Inverse of [`embedding_to_blob`]. Truncated/corrupt blobs yield an empty
 /// vector (callers treat that as "no embedding", never an error).
 fn blob_to_embedding(blob: &[u8]) -> Vec<f32> {
-    if blob.is_empty() || blob.len() % 4 != 0 {
+    if blob.is_empty() || !blob.len().is_multiple_of(4) {
         return Vec::new();
     }
-    blob.chunks_exact(4)
+    blob.as_chunks::<4>()
+        .0
+        .iter()
         .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
         .collect()
 }
@@ -12109,7 +12111,9 @@ impl DbHandle {
                 let blob: Option<Vec<u8>> = r.get(0)?;
                 Ok(VoiceProfileAcousticState {
                     embedding: blob.filter(|b| !b.is_empty()).map(|b| {
-                        b.chunks_exact(4)
+                        b.as_chunks::<4>()
+                            .0
+                            .iter()
                             .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
                             .collect()
                     }),

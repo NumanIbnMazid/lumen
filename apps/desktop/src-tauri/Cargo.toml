@@ -3,7 +3,7 @@ name = "lumen"
 version = "1.0.0"
 edition = "2021"
 license = "AGPL-3.0-only"
-rust-version = "1.82"
+rust-version = "1.89"
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
@@ -95,7 +95,7 @@ ort = { version = "=2.0.0-rc.10", features = ["coreml"] }
 
 # Windows: WASAPI loopback capture (system audio without extra software).
 [target.'cfg(target_os = "windows")'.dependencies]
-wasapi = "0.23"
+wasapi = "0.25"
 
 [features]
 default = ["secure_token_storage"]

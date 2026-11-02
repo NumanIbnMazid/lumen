@@ -310,7 +310,7 @@ pub async fn start_recording(
                     },
                 );
                 ticks += 1;
-                if ticks % 100 == 0 {
+                if ticks.is_multiple_of(100) {
                     let recording_billable = duration_ms.div_ceil(1000) as i64;
                     let billable_seconds = crate::cloud::usage::effective_live_stt_billable_seconds(
                         recording_billable,

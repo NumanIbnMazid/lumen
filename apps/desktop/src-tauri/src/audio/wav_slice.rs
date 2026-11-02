@@ -136,7 +136,9 @@ pub fn read_wav_pcm16(bytes: &[u8]) -> Option<(Vec<i16>, u32, u16)> {
     let usable = l.data_len - (l.data_len % 2);
     let raw = bytes.get(l.data_start..l.data_start + usable)?;
     let samples: Vec<i16> = raw
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|b| i16::from_le_bytes([b[0], b[1]]))
         .collect();
     Some((samples, l.sample_rate, l.channels))

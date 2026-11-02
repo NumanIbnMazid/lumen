@@ -242,12 +242,14 @@ pub fn decode_voiceprint_envelope(
         return Err(VoiceprintCryptoError::Malformed);
     }
     let body = &payload[5..];
-    if body.len() % 4 != 0 {
+    if !body.len().is_multiple_of(4) {
         return Err(VoiceprintCryptoError::Malformed);
     }
     let count = u32::from_le_bytes([payload[1], payload[2], payload[3], payload[4]]);
     let embedding = body
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
         .collect();
     Ok((count, embedding))
