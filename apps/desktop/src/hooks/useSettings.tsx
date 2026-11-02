@@ -7,6 +7,7 @@ import {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
 } from 'react';
 import { normalizeRecapTemplateId } from '../lib/summaryTemplateCatalog.js';
@@ -68,11 +69,15 @@ export interface Settings {
   personalAiProvider?: PersonalAiProvider;
   openaiApiKey?: string | null;
   openaiModel?: string;
+  openaiEffort?: string;
   anthropicApiKey?: string | null;
   anthropicModel?: string;
+  anthropicEffort?: string;
   anthropicWorkspaceId?: string;
   claudeCodePath?: string;
   claudeCodeEnabled?: boolean;
+  claudeCodeModel?: string;
+  claudeCodeEffort?: string;
   /** Speechmatics API key — live captions and batch transcription. */
   speechmaticsApiKey: string | null;
   /** Portal region slug (eu2, eu1, us1, …). Must match where the API key was issued. */
@@ -163,6 +168,11 @@ interface UseSettingsReturn {
   /** Persists settings; returns normalized payload on success (updates context). Retries once on stale revision. */
   save: (s: Settings) => Promise<Settings>;
   reload: () => Promise<void>;
+  queueSave: (s: Settings, previous?: Settings) => void;
+  pendingSettings: Settings | null;
+  flushQueuedSave: () => Promise<void>;
+  autosavePending: boolean;
+  saveError: string | null;
 }
 
 const SettingsContext = createContext<UseSettingsReturn | null>(null);
@@ -358,18 +368,32 @@ export function normalizeSettingsInbound(s: Settings): Settings {
 export function SettingsProvider({ children }: { children: ReactNode }) {
   const [settings, setSettings] = useState<Settings | null>(null);
   const [saving, setSaving] = useState(false);
+  const [autosavePending, setAutosavePending] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const [pendingSettings, setPendingSettings] = useState<Settings | null>(null);
+  const settingsRef = useRef<Settings | null>(null);
+  const writes = useRef(Promise.resolve());
+  const writeCount = useRef(0);
+  const projected = useRef<Settings | null>(null);
+  const queued = useRef<Partial<Settings> | null>(null);
+  const queueTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const draining = useRef<Promise<void> | null>(null);
+  const accept = useCallback((next: Settings) => {
+    settingsRef.current = next;
+    setSettings(next);
+  }, []);
 
   const reload = useCallback(async () => {
     const s = await invoke<Settings>('get_settings');
-    setSettings(normalizeSettingsInbound(s));
-  }, []);
+    accept(normalizeSettingsInbound(s));
+  }, [accept]);
 
   useEffect(() => {
     invoke<Settings>('get_settings_boot')
-      .then((boot) => setSettings(normalizeSettingsInbound(boot)))
+      .then((boot) => accept(normalizeSettingsInbound(boot)))
       .catch(console.error);
     reload().catch(console.error);
-  }, [reload]);
+  }, [reload, accept]);
 
   // Other webview windows (e.g. Pulse) persist settings via `save_settings`; Rust emits
   // `settings-changed` so every window reloads from disk and stays in sync.
@@ -385,34 +409,131 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
     };
   }, [reload]);
 
-  const save = useCallback(async (s: Settings): Promise<Settings> => {
-    setSaving(true);
-    try {
-      const attempt = async (payload: Settings) => {
-        const raw = await invoke<Settings>('save_settings', { settings: payload });
-        return normalizeSettingsInbound(raw);
-      };
+  const persistEdits = useCallback(
+    (edits: Partial<Settings>, fallback?: Settings): Promise<Settings> => {
+      projected.current = {
+        ...(projected.current ?? settingsRef.current ?? fallback),
+        ...edits,
+      } as Settings;
+      writeCount.current++;
+      setSaving(true);
+      const result = writes.current.then(async () => {
+        const attempt = async (latest: Settings) =>
+          normalizeSettingsInbound(
+            await invoke<Settings>('save_settings', {
+              settings: { ...latest, ...edits, configRevision: latest.configRevision },
+            })
+          );
+        try {
+          let norm: Settings;
+          try {
+            const latest = settingsRef.current ?? fallback;
+            if (!latest) throw new Error('Settings have not loaded yet.');
+            norm = await attempt(latest);
+          } catch (error) {
+            if (!String(error).toLowerCase().includes('stale settings revision')) throw error;
+            const latest = normalizeSettingsInbound(await invoke<Settings>('get_settings'));
+            norm = await attempt(latest);
+          }
+          accept(norm);
+          return norm;
+        } finally {
+          writeCount.current--;
+          if (writeCount.current === 0) projected.current = null;
+          setSaving(writeCount.current > 0);
+        }
+      });
+      writes.current = result.then(
+        () => {},
+        () => {}
+      );
+      return result;
+    },
+    [accept]
+  );
 
-      try {
-        const norm = await attempt(s);
-        setSettings(norm);
-        return norm;
-      } catch (e) {
-        const msg = String(e).toLowerCase();
-        if (!msg.includes('stale settings revision')) throw e;
+  const save = useCallback(
+    (s: Settings): Promise<Settings> => {
+      const base = settingsRef.current;
+      const pending = projected.current ?? base;
+      // Include reversals of queued writes as well as edits to persisted values.
+      // A failed predecessor must not erase values still requested by a later save.
+      const edits = Object.fromEntries(
+        Object.entries(s).filter(
+          ([key, value]) =>
+            key !== 'configRevision' &&
+            (!base ||
+              !pending ||
+              JSON.stringify(value) !== JSON.stringify(base[key as keyof Settings]) ||
+              JSON.stringify(value) !== JSON.stringify(pending[key as keyof Settings]))
+        )
+      );
+      return persistEdits(edits, s);
+    },
+    [persistEdits]
+  );
 
-        const latest = normalizeSettingsInbound(await invoke<Settings>('get_settings'));
-        setSettings(latest);
-        // Merge server revision so this write wins once (fixes autosave races with other windows / rapid edits).
-        const merged: Settings = { ...s, configRevision: latest.configRevision };
-        const norm = await attempt(merged);
-        setSettings(norm);
-        return norm;
+  const flushQueuedSave = useCallback((): Promise<void> => {
+    if (queueTimer.current) clearTimeout(queueTimer.current);
+    queueTimer.current = null;
+    if (draining.current) return draining.current;
+    const drain = async () => {
+      setSaveError(null);
+      while (queued.current) {
+        const payload = queued.current;
+        queued.current = null;
+        try {
+          await persistEdits(payload);
+        } catch {
+          // Keep the latest draft in memory across routes; never put credentials in an error.
+          queued.current = { ...payload, ...(queued.current ?? {}) };
+          setSaveError(
+            'Settings could not be saved. Your pending changes are kept while Lumen stays open. Retry before closing the app.'
+          );
+          break;
+        }
       }
-    } finally {
-      setSaving(false);
-    }
-  }, []);
+      setAutosavePending(queued.current !== null);
+      setPendingSettings(
+        queued.current ? ({ ...settingsRef.current, ...queued.current } as Settings) : null
+      );
+    };
+    draining.current = drain().finally(() => {
+      draining.current = null;
+    });
+    return draining.current;
+  }, [persistEdits]);
+
+  const queueSave = useCallback(
+    (s: Settings, previous?: Settings) => {
+      const base = previous ?? settingsRef.current;
+      const edits = Object.fromEntries(
+        Object.entries(s).filter(
+          ([key, value]) =>
+            key !== 'configRevision' &&
+            (!base || JSON.stringify(value) !== JSON.stringify(base[key as keyof Settings]))
+        )
+      );
+      queued.current = { ...queued.current, ...edits };
+      setPendingSettings({
+        ...(projected.current ?? settingsRef.current),
+        ...queued.current,
+      } as Settings);
+      setAutosavePending(true);
+      if (queueTimer.current) clearTimeout(queueTimer.current);
+      queueTimer.current = setTimeout(() => {
+        void flushQueuedSave();
+      }, 420);
+    },
+    [flushQueuedSave]
+  );
+
+  useEffect(
+    () => () => {
+      if (queueTimer.current) clearTimeout(queueTimer.current);
+    },
+    []
+  );
 
   // Drop a saved mic name that no longer exists on this machine (e.g. after hardware change).
   useEffect(() => {
@@ -435,8 +556,23 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
       saving,
       save,
       reload,
+      queueSave,
+      flushQueuedSave,
+      autosavePending,
+      saveError,
+      pendingSettings,
     }),
-    [settings, saving, save, reload]
+    [
+      settings,
+      saving,
+      save,
+      reload,
+      queueSave,
+      flushQueuedSave,
+      autosavePending,
+      saveError,
+      pendingSettings,
+    ]
   );
 
   return <SettingsContext.Provider value={value}>{children}</SettingsContext.Provider>;

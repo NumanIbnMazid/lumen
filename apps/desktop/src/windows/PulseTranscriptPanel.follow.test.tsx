@@ -66,8 +66,15 @@ function jumpPillVisible(): boolean {
 }
 
 async function listChanges(scroller: HTMLDivElement): Promise<void> {
-  scroller.appendChild(document.createElement('p'));
-  await new Promise((resolve) => setTimeout(resolve, 0));
+  // Wait for mutation delivery, not a timer that can race the DOM emulator's queue.
+  await new Promise<void>((resolve) => {
+    const observer = new MutationObserver(() => {
+      observer.disconnect();
+      resolve();
+    });
+    observer.observe(scroller, { childList: true });
+    scroller.appendChild(document.createElement('p'));
+  });
 }
 
 function scrollTo(scroller: HTMLDivElement, top: number): void {

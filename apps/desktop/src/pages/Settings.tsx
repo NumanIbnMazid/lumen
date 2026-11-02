@@ -13,7 +13,7 @@ import {
   useRef,
   useState,
 } from 'react';
-import { useLocation } from 'react-router-dom';
+import { useLocation, useNavigate } from 'react-router-dom';
 import { AboutPanel } from '../components/AboutPanel.js';
 import {
   AccentPicker,
@@ -24,6 +24,7 @@ import { CalendarSubscription } from '../components/CalendarSubscription.js';
 import { CloudSyncSettingsPanel } from '../components/CloudSyncSettingsPanel.js';
 import { DevicesSettingsPanel } from '../components/DevicesSettingsPanel.js';
 import { HelpDiagnosticsPanel } from '../components/HelpDiagnosticsPanel.js';
+import { HelpGuide } from '../components/HelpGuide.js';
 import { ManagedConfigPanel } from '../components/ManagedConfigPanel.js';
 import { PersonalAiSettings } from '../components/PersonalAiSettings.js';
 import { PersonalBackupSettings } from '../components/PersonalBackupSettings.js';
@@ -116,7 +117,7 @@ const SETTINGS_TABS: { id: SettingsTabId; label: string; hint: string }[] = [
   { id: 'transcription', label: 'Transcription', hint: 'Providers & API keys' },
   { id: 'recap', label: 'AI & summaries', hint: 'Providers, assistant & recap defaults' },
   { id: 'about', label: 'About', hint: 'Version & links' },
-  { id: 'help', label: 'Help', hint: 'Diagnostics & report a problem' },
+  { id: 'help', label: 'Help', hint: 'Getting started, AI, storage & diagnostics' },
 ];
 
 /**
@@ -164,7 +165,9 @@ const SettingsTabStrip = memo(function SettingsTabStrip({
 
 export function SettingsPage() {
   const location = useLocation();
-  const { settings, saving, save } = useSettings();
+  const navigate = useNavigate();
+  const { settings, saving, save, queueSave, flushQueuedSave, autosavePending, pendingSettings } =
+    useSettings();
   const { status: cloudStatus } = useCloudEntitlements();
   const cloudConfigured = Boolean(cloudStatus.apiBase);
   const managedRelease =
@@ -179,19 +182,22 @@ export function SettingsPage() {
   const byokPermitted = Boolean(cloudStatus.entitlement?.byokEnabled);
   const hideByokKeys = (cloudConfigured || managedRelease) && !byokPermitted;
   const [form, setForm] = useState<Settings | null>(null);
-  const [activeTab, setActiveTab] = useState<SettingsTabId>('general');
+  const activeTab =
+    settingsTabFromLocation(location.search, location.hash, location.state) ?? 'general';
+  const selectTab = useCallback(
+    (tab: SettingsTabId) => {
+      navigate(`/settings?tab=${tab}`, { replace: true });
+    },
+    [navigate]
+  );
   const [activeTranscriptionBackend, setActiveTranscriptionBackend] = useState<string | null>(null);
   const [templateModalOpen, setTemplateModalOpen] = useState(false);
   const [templateModalCreate, setTemplateModalCreate] = useState(false);
-  const lastSavedRef = useRef<string>('');
-  /** Always latest form for debounced save (avoids persisting a stale snapshot). */
+  const lastQueuedSnapshotRef = useRef<string>('');
+  const lastQueuedFormRef = useRef<Settings | null>(null);
+  /** Latest form for file-picker callbacks. */
   const formRef = useRef<Settings | null>(null);
   formRef.current = form;
-
-  useEffect(() => {
-    const tab = settingsTabFromLocation(location.search, location.hash, location.state);
-    if (tab) setActiveTab(tab);
-  }, [location.search, location.hash, location.state]);
 
   useEffect(() => {
     if (activeTab !== 'cloudSync') return;
@@ -232,14 +238,15 @@ export function SettingsPage() {
     if (!settings || form) return;
     try {
       const normalized = normalizeSettingsInbound({
-        ...settings,
-        summaryCustomTemplates: settings.summaryCustomTemplates ?? [],
+        ...(pendingSettings ?? settings),
+        summaryCustomTemplates: (pendingSettings ?? settings).summaryCustomTemplates ?? [],
       });
       try {
-        lastSavedRef.current = JSON.stringify(normalized);
+        lastQueuedSnapshotRef.current = JSON.stringify(normalized);
       } catch {
-        lastSavedRef.current = '';
+        lastQueuedSnapshotRef.current = '';
       }
+      lastQueuedFormRef.current = normalized;
       setForm(normalized);
     } catch (e) {
       console.error('[lumen] normalize settings failed:', e);
@@ -250,15 +257,16 @@ export function SettingsPage() {
             summaryCustomTemplates: raw.summaryCustomTemplates ?? [],
           });
           try {
-            lastSavedRef.current = JSON.stringify(normalized);
+            lastQueuedSnapshotRef.current = JSON.stringify(normalized);
           } catch {
-            lastSavedRef.current = '';
+            lastQueuedSnapshotRef.current = '';
           }
+          lastQueuedFormRef.current = normalized;
           setForm(normalized);
         })
         .catch((err) => console.error('[lumen] settings reload after normalize failed:', err));
     }
-  }, [settings, form]);
+  }, [settings, form, pendingSettings]);
 
   const set = useCallback(<K extends keyof Settings>(key: K, value: Settings[K]) => {
     setForm((f) => (f ? { ...f, [key]: value } : f));
@@ -286,47 +294,21 @@ export function SettingsPage() {
 
   useEffect(() => {
     if (!form) return;
-    let serialized: string;
-    try {
-      serialized = JSON.stringify(form);
-    } catch (e) {
-      console.error('[lumen] settings form serialize failed:', e);
-      return;
-    }
-    if (!serialized || serialized === lastSavedRef.current) return;
+    const snapshot = JSON.stringify(form);
+    if (snapshot === lastQueuedSnapshotRef.current) return;
+    lastQueuedSnapshotRef.current = snapshot;
+    const previous = lastQueuedFormRef.current;
+    lastQueuedFormRef.current = form;
+    queueSave(form, previous ?? undefined);
+  }, [form, queueSave]);
 
-    const timer = window.setTimeout(() => {
-      const payload = formRef.current;
-      if (!payload) return;
-      let snap: string;
-      try {
-        snap = JSON.stringify(payload);
-      } catch (e) {
-        console.error('[lumen] settings autosave serialize failed:', e);
-        return;
-      }
-      if (snap === lastSavedRef.current) return;
-
-      void save(payload)
-        .then((saved) => {
-          setForm((current) => {
-            if (!current) return current;
-            const merged = { ...current, configRevision: saved.configRevision };
-            try {
-              lastSavedRef.current = JSON.stringify(merged);
-            } catch {
-              lastSavedRef.current = '';
-            }
-            return merged;
-          });
-        })
-        .catch((err) => {
-          console.error('[lumen] settings autosave failed:', err);
-        });
-    }, 420);
-
-    return () => window.clearTimeout(timer);
-  }, [form, save]);
+  // The provider owns the queue, so navigating away cannot discard a pending edit.
+  useEffect(
+    () => () => {
+      void flushQueuedSave();
+    },
+    [flushQueuedSave]
+  );
 
   if (!form) {
     return (
@@ -365,7 +347,7 @@ export function SettingsPage() {
             </p>
           </div>
 
-          <SettingsTabStrip activeTab={activeTab} onSelect={setActiveTab} />
+          <SettingsTabStrip activeTab={activeTab} onSelect={selectTab} />
 
           <div className="mt-6 space-y-8">
             {activeTab === 'general' ? (
@@ -1181,12 +1163,17 @@ export function SettingsPage() {
 
             {activeTab === 'about' ? <AboutPanel /> : null}
 
-            {activeTab === 'help' ? <HelpDiagnosticsPanel /> : null}
+            {activeTab === 'help' ? (
+              <div className="space-y-10">
+                <HelpGuide />
+                <HelpDiagnosticsPanel />
+              </div>
+            ) : null}
 
             <div className="pb-2 pt-2 text-xs" style={{ color: 'var(--lumen-text-muted)' }}>
               {activeTab === 'cloudSync'
                 ? 'Use Save backup settings to apply personal backup changes.'
-                : saving
+                : saving || autosavePending
                   ? 'Saving changes…'
                   : 'Changes are auto-saved.'}
             </div>

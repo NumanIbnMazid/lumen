@@ -226,22 +226,37 @@ impl From<PersonalChatError> for String {
     }
 }
 
+fn request_if_active<T>(
+    should_abort: &mut impl FnMut() -> bool,
+    request: impl FnOnce(&mut dyn FnMut() -> bool) -> Result<T, PersonalChatError>,
+) -> Result<T, PersonalChatError> {
+    if should_abort() {
+        return Err(PersonalChatError(
+            crate::meeting_abort::POST_PROCESSING_ABORTED_MSG.into(),
+        ));
+    }
+    request(should_abort)
+}
+
 fn request_local_chat_detailed(
     settings: &Settings,
     messages: &[ChatMessageBody],
+    should_abort: &mut impl FnMut() -> bool,
 ) -> Result<RawCompletion, PersonalChatError> {
-    let messages = proxy_message_refs(messages);
-    crate::text_provider::complete(
-        settings,
-        &messages,
-        crate::text_provider::Purpose::Chat,
-        &mut || false,
-    )
-    .map(|reply| RawCompletion {
-        content: reply.content,
-        finish_reason: reply.finish_reason,
+    request_if_active(should_abort, |should_abort| {
+        let messages = proxy_message_refs(messages);
+        crate::text_provider::complete(
+            settings,
+            &messages,
+            crate::text_provider::Purpose::Chat,
+            &mut || should_abort(),
+        )
+        .map(|reply| RawCompletion {
+            content: reply.content,
+            finish_reason: reply.finish_reason,
+        })
+        .map_err(PersonalChatError)
     })
-    .map_err(PersonalChatError)
 }
 
 // ---------------------------------------------------------------------------
@@ -384,6 +399,35 @@ pub fn send_chat(
     user_message: &str,
     live: Option<LiveSnapshot>,
 ) -> Result<String, String> {
+    send_chat_cancellable(
+        settings,
+        db,
+        meeting_id,
+        app_name,
+        history,
+        user_message,
+        live,
+        &mut || false,
+    )
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "preserve the existing grounded chat inputs and make cancellation explicit"
+)]
+pub(crate) fn send_chat_cancellable(
+    settings: &Settings,
+    db: &DbHandle,
+    meeting_id: &str,
+    app_name: &str,
+    history: &[ChatTurn],
+    user_message: &str,
+    live: Option<LiveSnapshot>,
+    should_abort: &mut impl FnMut() -> bool,
+) -> Result<String, String> {
+    if should_abort() {
+        return Err(crate::meeting_abort::POST_PROCESSING_ABORTED_MSG.into());
+    }
     let history = recent_history(history); // bound multi-turn context (token budget)
     let (transcript, is_live, elapsed_s, coverage, source_max_s) = match live {
         Some(snapshot) => {
@@ -465,7 +509,7 @@ pub fn send_chat(
     crate::text_provider::validate_configuration(settings, crate::text_provider::Purpose::Chat)
         .map_err(PersonalChatError)?;
     if asks_about_decision_state(user_message) {
-        let completion = request_local_chat_detailed(settings, &messages)?;
+        let completion = request_local_chat_detailed(settings, &messages, should_abort)?;
         let reply = completion.content;
         let audit_messages = vec![
             ChatMessageBody {
@@ -485,7 +529,7 @@ pub fn send_chat(
                 content: DECISION_AUDIT_INSTRUCTION.into(),
             },
         ];
-        let audited = request_local_chat_detailed(settings, &audit_messages)
+        let audited = request_local_chat_detailed(settings, &audit_messages, should_abort)
             .map(|completion| (completion.content, completion.finish_reason))
             .map_err(String::from);
         return Ok(finish_decision_audit(audited, source_max_s, coverage));
@@ -496,7 +540,7 @@ pub fn send_chat(
         &transcript,
         source_max_s,
         coverage,
-        |request_messages| request_local_chat_detailed(settings, request_messages),
+        |request_messages| request_local_chat_detailed(settings, request_messages, should_abort),
     )
 }
 
@@ -548,7 +592,7 @@ pub(crate) fn complete_chat_raw_with_op(
     crate::text_provider::validate_configuration(settings, crate::text_provider::Purpose::Chat)
         .map_err(PersonalChatError)?;
     let messages = chat_messages(system_content, history, user_message);
-    let reply = request_local_chat_detailed(settings, &messages)?;
+    let reply = request_local_chat_detailed(settings, &messages, &mut || false)?;
     if reply.finish_reason.as_deref() == Some("length") {
         return Err("The AI answer reached its length limit. Ask a more specific question.".into());
     }
@@ -2090,6 +2134,49 @@ mod tests {
         INCOMPLETE_CAPTURE_NOTICE, MAX_HISTORY_TURNS, PARTIAL_EVIDENCE_NOTICE, REDIRECT_REPLY,
         TRANSCRIPT_CLOSE, TRUNCATED_ANSWER_NOTICE, UNVERIFIED_ASSISTANT_REPLY,
     };
+
+    #[test]
+    fn cancellation_after_first_local_result_prevents_audit_or_repair_transport() {
+        use std::cell::Cell;
+        let cancelled = Cell::new(false);
+        let calls = Cell::new(0);
+        let messages = vec![super::ChatMessageBody {
+            role: "user".into(),
+            content: "synthetic question".into(),
+        }];
+        let _ = super::finish_byok_ordinary_reply(
+            &messages,
+            "synthetic question",
+            "[00:01] Synthetic evidence.",
+            Some(10),
+            crate::transcript_reliability::TranscriptCoverage::NotKnownIncomplete,
+            |_| {
+                super::request_if_active(&mut || cancelled.get(), |_| {
+                    calls.set(calls.get() + 1);
+                    cancelled.set(true);
+                    Ok(RawCompletion {
+                        content: "uncited answer requiring repair".into(),
+                        finish_reason: Some("stop".into()),
+                    })
+                })
+            },
+        );
+        assert_eq!(
+            calls.get(),
+            1,
+            "no paid repair may start after cancellation"
+        );
+        let audit = super::request_if_active(&mut || cancelled.get(), |_| {
+            calls.set(calls.get() + 1);
+            Ok(())
+        });
+        assert!(audit.is_err());
+        assert_eq!(
+            calls.get(),
+            1,
+            "no paid decision audit may start after cancellation"
+        );
+    }
 
     #[test]
     fn a_direct_chat_asks_a_default_reasoning_model_for_low_effort() {

@@ -1,0 +1,26 @@
+[
+  {
+    "provider": "openai",
+    "id": "gpt-6-astra",
+    "label": "GPT-6 Astra",
+    "efforts": ["low", "medium", "high", "xhigh", "max"]
+  },
+  {
+    "provider": "openai",
+    "id": "gpt-6.1-sol",
+    "label": "GPT-6.1 Sol",
+    "efforts": ["low", "medium", "high", "xhigh", "max"]
+  },
+  {
+    "provider": "anthropic",
+    "id": "claude-opus-5-5",
+    "label": "Claude Opus 5.5",
+    "efforts": ["low", "medium", "high", "xhigh", "max"]
+  },
+  {
+    "provider": "claude-code",
+    "id": "claude-opus-5-5",
+    "label": "Claude Opus 5.5",
+    "efforts": ["low", "medium", "high", "xhigh", "max"]
+  }
+]

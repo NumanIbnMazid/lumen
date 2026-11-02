@@ -35,6 +35,7 @@ vi.mock('../hooks/useDesktopNotificationWarmup.js', () => ({
   useDesktopNotificationWarmup: () => {},
 }));
 vi.mock('../hooks/useOnlineCloudSync.js', () => ({ useOnlineCloudSync: () => {} }));
+vi.mock('../components/SettingsSaveStatus.js', () => ({ SettingsSaveStatus: () => null }));
 vi.mock('../components/Sidebar.js', () => ({ Sidebar: () => null }));
 vi.mock('../components/CloudSyncActivityIndicator.js', () => ({
   CloudSyncActivityIndicator: () => null,

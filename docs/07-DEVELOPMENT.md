@@ -13,9 +13,7 @@
 | Node.js | ≥ 20 LTS | Frontend build |
 | pnpm | ≥ 9 | Monorepo package manager |
 | Rust | ≥ 1.89 stable | Tauri backend |
-| Python | 3.11.x exactly | Sidecar (3.12 has torch ABI quirks at writing) |
-| uv | latest | Fast Python resolver |
-| Tauri CLI | 2.x | `cargo install tauri-cli --version "^2.0.0"` |
+| Tauri CLI | 2.x | Installed by the workspace with pnpm |
 | ffmpeg | system install | Video encoding |
 | **Mac:** Xcode CLT | latest | Code signing, ScreenCaptureKit |
 | **Win:** Visual Studio Build Tools | 2022 | Rust MSVC linker |
@@ -61,9 +59,9 @@ git clone git@github.com:<you>/lumen.git
 cd lumen
 
 # Install everything
-pnpm install                  # JS deps across all workspaces
-pnpm sidecar:install          # creates .venv and pip installs
-pnpm tauri:setup              # rust deps + tauri prerequisites check
+pnpm install --frozen-lockfile # JS deps across all workspaces
+pnpm run doctor               # read-only prerequisite checks
+pnpm start                    # personal desktop only
 
 # Verify
 pnpm verify                   # runs all linters, typecheck, unit tests
@@ -72,14 +70,18 @@ pnpm verify                   # runs all linters, typecheck, unit tests
 ### Daily commands
 
 ```bash
-pnpm dev                      # launches app in dev mode (hot reload + sidecar autostart)
+pnpm dev                      # personal desktop with hot reload (same as pnpm start)
 pnpm test                     # all tests across all packages
 pnpm test:watch               # watch mode (per-package)
 pnpm typecheck                # tsc --noEmit across all packages
-pnpm lint                     # biome + ruff + clippy
+pnpm lint                     # workspace TypeScript/JavaScript checks
 pnpm format                   # auto-fix
-pnpm bench                    # micro-benchmarks
+pnpm dev:docs                 # optional documentation site
 ```
+
+There is no Python sidecar or Docker requirement for personal use. No Lumen account or `.env` file is needed. Configure providers in Settings, and open Settings → Help for bundled guidance. The doctor does not install anything, open the library, test credentials or certify recording permissions.
+
+Optional services have explicit commands: `pnpm dev:api`, `pnpm dev:dashboard`, `pnpm dev:landing`, `pnpm dev:docs`. `pnpm dev:all` retains the all-workspace startup and needs each service’s configuration. Use `pnpm dev:managed-desktop` for the separately configured managed desktop.
 
 ### Logging and error reporting
 
@@ -105,8 +107,10 @@ Local `user_version` migrations, file layout, and how to pair Turso DDL without 
 lumen/
 ├── apps/
 │   ├── desktop/              # Tauri app (React + Rust)
-│   ├── sidecar/              # Python AI services
-│   └── website/              # Marketing (later)
+│   ├── api/                  # Optional managed service
+│   ├── dashboard/            # Optional service administration
+│   ├── landing/              # Website
+│   └── website-docs/         # Current user documentation
 ├── packages/                 # Shared libs
 ├── docs/                     # Specs (this folder), VitePress source
 ├── scripts/                  # CI/build helpers
@@ -398,24 +402,10 @@ A bug template asks for: OS, app version, repro steps, expected vs actual, logs 
 ## 12. Local quick-reference
 
 ```bash
-# Start dev (sidecar autostarted)
-pnpm dev
-
-# Dev with cloud-only AI (skips loading local models)
-LUMEN_LOCAL_MODELS=0 pnpm dev
-
-# Reset local data
-pnpm reset
-
-# Lint + format everything
-pnpm format
-
-# Generate Rust→TS bindings after adding a Tauri command
-pnpm gen:bindings
-
-# Build production bundle for current OS
-pnpm tauri build
-
-# Build production bundle, all OSes (uses CI workflow locally via act)
-pnpm release:dryrun
+pnpm run doctor               # read-only source-build prerequisites
+pnpm start                    # personal desktop
+pnpm desktop:personal frontend # browser UI development, no native capture
+pnpm desktop:personal build   # personal installer for this platform
+pnpm format                   # format workspace source
+pnpm gen:bindings             # regenerate Rust-to-TypeScript bindings
 ```

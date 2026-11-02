@@ -8,8 +8,11 @@ Install Node.js 20+, pnpm 9, Rust 1.89 or newer and the [Tauri prerequisites](ht
 git clone https://github.com/NumanIbnMazid/lumen.git
 cd lumen
 pnpm install --frozen-lockfile
-pnpm desktop:personal
+pnpm run doctor
+pnpm start
 ```
+
+`pnpm dev` also starts only the personal desktop. For offline guidance, open Settings → Help.
 
 No `.env`, Docker, Python sidecar, Lumen account or hosted database is required. The personal launcher strips managed-service variables and personal builds ignore `.env` files. Your existing configuration and library are not deleted.
 
@@ -28,6 +31,17 @@ pnpm desktop:personal build
 5. Configure summaries in Settings → AI & summaries. Optional storage is in Settings → Storage & backup.
 
 Batch re-transcription requires Speechmatics even if live captions use Soniox or ElevenLabs. Automatic batch transcription starts disabled. Provider calls may incur charges from your own account.
+
+## AI chat
+
+Open AI chat in the sidebar for general questions. No meetings are included by
+default. Choose a recording explicitly before sending to ask grounded questions
+about it. New chat clears the conversation and context; leaving the view also
+clears it. Configure your connection, model and supported reasoning effort in
+Settings → AI & summaries. OpenAI and Anthropic can refresh their model catalogs;
+suggestions and manually entered IDs are not proof of account access. API Max is
+not Codex Ultra. Higher effort can use more quota and time. Use Settings → Help
+for offline setup, privacy and backup guidance.
 
 ## Platforms and troubleshooting
 

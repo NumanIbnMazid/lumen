@@ -11,7 +11,7 @@ cd "$(dirname "$0")/.."
 # Install JS deps once.
 if [[ ! -d apps/desktop/node_modules ]]; then
   echo "[lumen] installing JS dependencies…"
-  pnpm install
+  pnpm install --frozen-lockfile
 fi
 
-cd apps/desktop && exec pnpm dev
+exec pnpm start
