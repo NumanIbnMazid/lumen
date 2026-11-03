@@ -13,10 +13,11 @@ This board is a compact status index. Detailed scope, acceptance criteria, and v
 
 ## Done
 
-Claude sign-in preservation, 2026-11-04.
+Personal desktop reliability and setup, 2026-11-04.
 
 | Ticket | Status | Priority | Outcome |
 | --- | --- | --- | --- |
+| [LUM-0354](./tickets/desktop-quality/LUM-0354-readable-backup-and-storage-controls.md) | Done | P1 | Selective local/cloud-client backups, readable folders, storage limits and safe cleanup merged in PR #587, commit 1b5f321d. All 13 CI checks and full local verification passed; updated app installed. Direct cloud integration remains #581. |
 | [LUM-0350](./tickets/desktop-quality/LUM-0350-chatgpt-plan-connection.md) | Done | P1 | Official ChatGPT plan connection, account model catalog and recap/chat transport merged in PR #585, commit 35226d32; local verification and all 13 CI checks passed. Live sign-in and inference remain untested. |
 | [LUM-0349](./tickets/cloud-platform/LUM-0349-durable-native-credential-storage.md) | Done | P1 | Durable native credential backends and safe migration merged in PR #580, commit df370ab6; 13 CI checks and full local verification passed. Dependency audit follow-up #562. |
 | [LUM-0353](./tickets/desktop-quality/LUM-0353-claude-sign-in-diagnostics.md) | Done | P1 | Preserve official CLI sign-in for recaps/chat and add safe auth guidance; PR #577, commit ea5272c0, 13 CI checks green, local 3,257 TS and 2,495 Rust tests passed. App updated; user recap retry pending. |
@@ -300,7 +301,6 @@ this queue true at once.
 
 | Ticket | Status | Priority | Current focus |
 | --- | --- | --- | --- |
-| [LUM-0354](./tickets/desktop-quality/LUM-0354-readable-backup-and-storage-controls.md) | In Progress | P1 | Make backup contents and folders readable, selective and space-aware; distinguish cloud transport from a local write. |
 
 | Ticket | Title | Track | Priority | Issue |
 | --- | --- | --- | --- | --- |
