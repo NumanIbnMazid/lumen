@@ -82,10 +82,10 @@ describe('useSessionChat response fail-safe', () => {
     );
     expect(
       assistantErrorMessage('PERSONAL_AI: OpenAI request failed (HTTP 401). Check your API key.')
-    ).toBe('OpenAI request failed (HTTP 401). Check your API key.');
+    ).toContain('API key');
     expect(
       assistantErrorMessage('PERSONAL_AI: Claude Code was not found. Install the official CLI.')
-    ).toContain('Install the official CLI');
+    ).toContain('official Claude Code CLI');
     expect(assistantErrorMessage('connection refused')).toContain('Check your connection');
     expect(assistantErrorMessage('provider exploded: internal stack')).not.toContain('stack');
     expect(assistantErrorMessage('provider exploded: internal stack')).toContain('AI provider');
@@ -220,4 +220,13 @@ describe('useSessionChat response fail-safe', () => {
     expect(api?.messages.some((message) => message.pending)).toBe(false);
     expect(vi.mocked(invoke)).toHaveBeenCalledWith('cancel_chat_response', { meetingId: 'm1' });
   });
+});
+
+it('preserves quota-envelope plan guidance without exposing unknown reason text', () => {
+  expect(assistantErrorMessage('quota_blocked: {"reason":"credits_exhausted"}')).toContain(
+    'used all AI credits'
+  );
+  const unknown = assistantErrorMessage('quota_blocked: {"reason":"SYNTHETIC_PRIVATE_QUOTA"}');
+  expect(unknown).toContain('current plan');
+  expect(unknown).not.toContain('SYNTHETIC_PRIVATE_QUOTA');
 });

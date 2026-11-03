@@ -65,6 +65,23 @@ export function HelpGuide() {
           </Link>
         </article>
       ))}
+      <article className="glass rounded-2xl p-5 space-y-3">
+        <h3 className="text-sm font-semibold" style={{ color: 'var(--lumen-text-primary)' }}>
+          Understand and report a problem
+        </h3>
+        <p className="text-sm leading-relaxed" style={{ color: 'var(--lumen-text-secondary)' }}>
+          Error messages name the failed action and suggest a next step. Open Details to see the
+          error code, time and reference, then use Copy details when reporting the problem. The
+          reference connects the message to the local diagnostic record. Raw errors, meeting text,
+          request contents and private paths are excluded from these reports. If copying fails,
+          select the report and copy it manually. Include what you were trying to do.
+        </p>
+        <p className="text-sm leading-relaxed" style={{ color: 'var(--lumen-text-secondary)' }}>
+          Captions off does not mean recording failed. Without a transcription key, audio keeps
+          recording; configure your provider before the next recording. If Stop fails, keep the
+          recording controls open and retry. Lumen only hides them after confirming capture ended.
+        </p>
+      </article>
       <p className="text-sm leading-relaxed" style={{ color: 'var(--lumen-text-secondary)' }}>
         Permission denied? Open your operating system’s privacy settings. Missing backup folder?
         Reconnect the drive or choose an available folder in Storage &amp; backup. For a source

@@ -119,7 +119,7 @@ it('shows setup and provider failures without losing the question', async () => 
   act(() => root.unmount());
   root = createRoot(host);
   mocks.settings.openaiApiKey = 'synthetic';
-  mocks.invoke.mockRejectedValue('Provider usage limit reached.');
+  mocks.invoke.mockRejectedValue('PERSONAL_AI: OpenAI request failed (HTTP 429). Wait and retry.');
   render();
   enter('Keep this question');
   await act(async () => button('Send')?.click());
@@ -149,7 +149,7 @@ it('shows safe personal provider guidance for selected-recording failures', asyn
   mocks.invoke
     .mockResolvedValueOnce({ items: [{ id: 'synthetic-meeting', title: 'Synthetic recording' }] })
     .mockRejectedValueOnce(
-      'PERSONAL_AI: Provider sign-in expired. Contact synthetic@example.invalid.'
+      'PERSONAL_AI: OpenAI request failed (HTTP 401). Contact synthetic@example.invalid.'
     );
   render();
   await act(async () => button('Choose a recording to include')?.click());
@@ -162,8 +162,10 @@ it('shows safe personal provider guidance for selected-recording failures', asyn
   });
   enter('Synthetic question');
   await act(async () => button('Send')?.click());
-  expect(host.querySelector('[role="alert"]')?.textContent).toBe(
-    'Provider sign-in expired. Contact [email].'
+  expect(host.querySelector('[role="alert"]')?.textContent).toContain('API key');
+  expect(host.querySelector('[role="alert"]')?.textContent).not.toContain('Contact');
+  expect(host.querySelector('[role="alert"]')?.textContent).not.toContain(
+    'synthetic@example.invalid'
   );
   expect(host.querySelector('textarea')?.value).toBe('Synthetic question');
 });

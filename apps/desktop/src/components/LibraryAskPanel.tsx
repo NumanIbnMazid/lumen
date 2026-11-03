@@ -2,12 +2,14 @@ import { invoke } from '@tauri-apps/api/core';
 import { marked } from 'marked';
 import { useCallback, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { assistantErrorMessage } from '../hooks/useSessionChat.js';
 import {
   type CrossMeetingAnswer,
   linkifyCrossMeetingCitations,
   resolveCrossMeetingHref,
 } from '../lib/crossMeetingCitations.js';
+import { reportAppError } from '../lib/globalErrorHandlers.js';
+import type { UserFacingError } from '../lib/userFacingError.js';
+import { ErrorNotice } from './ErrorNotice.js';
 import { sanitizeAssistantHtml } from './SessionAssistant.js';
 
 /** Mirrors the Rust abstention/withheld sentinels (cross_meeting_chat.rs). */
@@ -28,7 +30,7 @@ export function LibraryAskPanel({ onClose }: { onClose: () => void }) {
   const [query, setQuery] = useState('');
   const [asking, setAsking] = useState(false);
   const [answer, setAnswer] = useState<CrossMeetingAnswer | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<UserFacingError | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
 
   const ask = useCallback(async () => {
@@ -47,12 +49,11 @@ export function LibraryAskPanel({ onClose }: { onClose: () => void }) {
         typeof result.reply !== 'string' ||
         !Array.isArray(result.snippets)
       ) {
-        throw new Error('Ask is unavailable in this environment.');
+        throw new Error('INVALID_AI_RESPONSE');
       }
       setAnswer(result);
     } catch (e) {
-      const message = e instanceof Error ? e.message : String(e);
-      setError(message.startsWith('PERSONAL_AI: ') ? assistantErrorMessage(message) : message);
+      setError(reportAppError(e, { command: 'ask_across_meetings' }));
     } finally {
       setAsking(false);
     }
@@ -143,16 +144,13 @@ export function LibraryAskPanel({ onClose }: { onClose: () => void }) {
       </div>
 
       {error ? (
-        <div
-          className="mt-3 rounded-xl border px-3 py-2 text-sm"
-          role="alert"
-          style={{
-            borderColor: 'var(--lumen-status-warn-border)',
-            background: 'var(--lumen-status-warn-bg)',
-            color: 'var(--lumen-status-warn-text)',
-          }}
-        >
-          {error}
+        <div className="mt-3">
+          <ErrorNotice
+            key={error.reference}
+            error={error}
+            onRetry={() => void ask()}
+            busy={asking}
+          />
         </div>
       ) : null}
 

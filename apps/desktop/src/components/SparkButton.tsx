@@ -6,7 +6,7 @@ interface Props {
 }
 
 export function SparkButton({ collapsed = false }: Props) {
-  const { status, elapsedMs, meetingId, start } = useRecording();
+  const { status, elapsedMs, meetingId, start, stop, error } = useRecording();
   const resumeOrStart = async () => {
     const mid = await invokeWithFeedback<string | null>('get_active_meeting_id');
     const activeId = mid.ok ? mid.data : null;
@@ -46,6 +46,20 @@ export function SparkButton({ collapsed = false }: Props) {
         />
         {!collapsed && <span className="truncate">Stopping…</span>}
       </div>
+    );
+  }
+
+  if (error && (status === 'recording' || status === 'paused')) {
+    return (
+      <button
+        type="button"
+        aria-label="Stop recording"
+        title="Stop the active recording"
+        onClick={() => void stop()}
+        className="lumen-btn-danger w-full rounded-xl px-3 py-2.5 text-sm font-medium"
+      >
+        {collapsed ? 'Stop' : 'Stop recording'}
+      </button>
     );
   }
 

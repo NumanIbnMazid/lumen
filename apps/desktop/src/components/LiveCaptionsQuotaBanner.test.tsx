@@ -47,6 +47,18 @@ describe('LiveCaptionsQuotaBanner', () => {
     expect(container?.textContent).toContain('Audio is still recording');
   });
 
+  it('names recording-only setup without presenting a plan problem', () => {
+    render({
+      reason: 'no_live_transcription_key',
+      message: 'Add your Soniox key in Settings → Transcription.',
+      onGoToCloudSync: vi.fn(),
+    });
+    expect(container?.textContent).toContain('Live captions off');
+    expect(container?.textContent).toContain('Audio is still recording');
+    expect(container?.textContent).toContain('Soniox');
+    expect(goToCloudSyncButton()).toBeNull();
+  });
+
   it('does not offer a Storage & backup route when no callback is supplied, even for the sign-in sentence', () => {
     render({ message: MANAGED_SIGNIN_REQUIRED_MESSAGE });
     expect(goToCloudSyncButton()).toBeNull();

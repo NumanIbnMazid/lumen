@@ -43,6 +43,23 @@ suggestions and manually entered IDs are not proof of account access. API Max is
 not Codex Ultra. Higher effort can use more quota and time. Use Settings → Help
 for offline setup, privacy and backup guidance.
 
+## Understand errors
+
+Recording without a transcription key is supported. **Captions off** explains
+which provider needs setup; audio continues recording. Add the selected provider's
+key in Settings → Transcription before your next recording.
+
+When an action fails, read its explanation and recovery step. Open **Details**
+and select **Copy details** to share the action, error code, time and reference.
+The reference matches the local diagnostic record. These reports exclude raw
+error text, request contents and private paths. If copying fails, select the
+report and copy it manually. Settings → Help includes this guidance offline.
+
+A failed library read offers **Retry** and keeps previously loaded rows visible.
+A failed Stop leaves recording controls available until capture is confirmed
+stopped. If the floating recording window cannot open, the sidebar offers Stop
+when recovery fails.
+
 ## Platforms and troubleshooting
 
 macOS and Windows have native capture implementations. Linux build targets exist; capture and desktop behavior need validation on your distribution. OS permissions, missing keys and vendor quota failures should be resolved through the relevant provider or system settings, not by disabling security controls.

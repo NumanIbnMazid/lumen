@@ -10,7 +10,9 @@ import {
   useRef,
   useState,
 } from 'react';
+import { reportAppError } from '../lib/globalErrorHandlers.js';
 import { normalizeRecapTemplateId } from '../lib/summaryTemplateCatalog.js';
+import type { UserFacingError } from '../lib/userFacingError.js';
 
 export interface SummaryCustomTemplate {
   id: string;
@@ -164,6 +166,8 @@ export interface Settings {
 
 interface UseSettingsReturn {
   settings: Settings | null;
+  loadError: UserFacingError | null;
+  retryLoad: () => Promise<void>;
   saving: boolean;
   /** Persists settings; returns normalized payload on success (updates context). Retries once on stale revision. */
   save: (s: Settings) => Promise<Settings>;
@@ -367,6 +371,8 @@ export function normalizeSettingsInbound(s: Settings): Settings {
 /** One shared desktop settings store — avoids repeating `get_settings` in every pane (e.g. Summary tab). */
 export function SettingsProvider({ children }: { children: ReactNode }) {
   const [settings, setSettings] = useState<Settings | null>(null);
+  const [loadError, setLoadError] = useState<UserFacingError | null>(null);
+  const loadEpoch = useRef(0);
   const [saving, setSaving] = useState(false);
   const [autosavePending, setAutosavePending] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
@@ -381,6 +387,7 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
   const accept = useCallback((next: Settings) => {
     settingsRef.current = next;
     setSettings(next);
+    setLoadError(null);
   }, []);
 
   const reload = useCallback(async () => {
@@ -388,19 +395,41 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
     accept(normalizeSettingsInbound(s));
   }, [accept]);
 
+  const retryLoad = useCallback(async () => {
+    const epoch = ++loadEpoch.current;
+    setLoadError(null);
+    let fullLoaded = false;
+    const results = await Promise.allSettled([
+      invoke<Settings>('get_settings_boot').then((boot) => {
+        if (epoch === loadEpoch.current && !fullLoaded) accept(normalizeSettingsInbound(boot));
+      }),
+      invoke<Settings>('get_settings').then((full) => {
+        if (epoch !== loadEpoch.current) return;
+        const normalized = normalizeSettingsInbound(full);
+        fullLoaded = true;
+        accept(normalized);
+      }),
+    ]);
+    if (epoch !== loadEpoch.current || settingsRef.current !== null) return;
+    const failed = results[1];
+    if (failed?.status === 'rejected') {
+      setLoadError(reportAppError(failed.reason, { command: 'get_settings' }));
+    }
+  }, [accept]);
+
   useEffect(() => {
-    invoke<Settings>('get_settings_boot')
-      .then((boot) => accept(normalizeSettingsInbound(boot)))
-      .catch(console.error);
-    reload().catch(console.error);
-  }, [reload, accept]);
+    void retryLoad();
+    return () => {
+      ++loadEpoch.current;
+    };
+  }, [retryLoad]);
 
   // Other webview windows (e.g. Pulse) persist settings via `save_settings`; Rust emits
   // `settings-changed` so every window reloads from disk and stays in sync.
   useEffect(() => {
     let unlisten: (() => void) | undefined;
     listen('settings-changed', () => {
-      reload().catch(console.error);
+      reload().catch((error) => reportAppError(error, { command: 'get_settings' }));
     }).then((fn) => {
       unlisten = fn;
     });
@@ -543,7 +572,9 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
     void invoke<{ name: string }[]>('list_audio_input_devices').then((devices) => {
       if (cancelled) return;
       if (devices.some((d) => d.name === saved)) return;
-      void save({ ...settings, micDevice: null }).catch(console.error);
+      void save({ ...settings, micDevice: null }).catch((error) =>
+        reportAppError(error, { command: 'save_settings' })
+      );
     });
     return () => {
       cancelled = true;
@@ -553,6 +584,8 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
   const value = useMemo(
     (): UseSettingsReturn => ({
       settings,
+      loadError,
+      retryLoad,
       saving,
       save,
       reload,
@@ -564,6 +597,8 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
     }),
     [
       settings,
+      loadError,
+      retryLoad,
       saving,
       save,
       reload,

@@ -1,5 +1,8 @@
 import { invoke } from '@tauri-apps/api/core';
 import { type FormEvent, useCallback, useEffect, useState } from 'react';
+import { reportAppError } from '../lib/globalErrorHandlers.js';
+import type { UserFacingError } from '../lib/userFacingError.js';
+import { ErrorNotice } from './ErrorNotice.js';
 
 /**
  * Subscribe to a calendar by pasting its secret ICS link (LUM-0259).
@@ -14,14 +17,17 @@ export function CalendarSubscription() {
   const [saved, setSaved] = useState<string | null>(null);
   const [status, setStatus] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<UserFacingError | null>(null);
+  const [verificationFailed, setVerificationFailed] = useState(false);
 
   const load = useCallback(async () => {
     try {
       const current = (await invoke<string | null>('get_calendar_url')) ?? '';
       setUrl(current);
       setSaved(current);
-    } catch {
-      /* Not fatal — the field simply starts empty. */
+      setError(null);
+    } catch (error) {
+      setError(reportAppError(error, { command: 'get_calendar_url' }));
     }
   }, []);
 
@@ -29,24 +35,47 @@ export function CalendarSubscription() {
     void load();
   }, [load]);
 
+  const verify = async () => {
+    try {
+      const events = await invoke<unknown[]>('list_todays_events');
+      setVerificationFailed(false);
+      setStatus(
+        `Connected — ${events.length} ${events.length === 1 ? 'meeting' : 'meetings'} today.`
+      );
+    } catch (error) {
+      setVerificationFailed(true);
+      setStatus(
+        'Calendar link saved, but Lumen could not verify it. Retry checking the saved calendar or edit the link.'
+      );
+      setError(reportAppError(error, { command: 'list_todays_events' }));
+    }
+  };
+
   const submit = async (event: FormEvent) => {
     event.preventDefault();
     if (busy) return;
     setBusy(true);
     setStatus(null);
+    setError(null);
     try {
       await invoke<void>('set_calendar_url', { url });
       setSaved(url);
-      // Prove it works now rather than leaving the reader to discover at the
-      // start of their next meeting that the link was wrong.
-      const events = await invoke<unknown[]>('list_todays_events');
-      setStatus(
-        url.trim() === ''
-          ? 'Calendar removed.'
-          : `Connected — ${events.length} ${events.length === 1 ? 'meeting' : 'meetings'} today.`
-      );
-    } catch (e) {
-      setStatus(typeof e === 'string' ? e : 'That calendar could not be read.');
+      setVerificationFailed(false);
+      if (url.trim() === '') setStatus('Calendar removed.');
+      else await verify();
+    } catch (error) {
+      setError(reportAppError(error, { command: 'set_calendar_url' }));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const retry = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      if (verificationFailed && saved) await verify();
+      else await load();
     } finally {
       setBusy(false);
     }
@@ -69,13 +98,26 @@ export function CalendarSubscription() {
         />
         <button
           type="submit"
-          disabled={busy || url === saved}
+          disabled={busy || saved === null || url === saved}
           className="rounded-lg px-3 py-2 text-xs font-medium lumen-interactive-hover disabled:opacity-40"
           style={{ color: 'var(--lumen-text-secondary)' }}
         >
           {busy ? 'Checking…' : 'Save'}
         </button>
       </div>
+      {error && (
+        <ErrorNotice
+          key={error.reference}
+          error={error}
+          {...(verificationFailed || saved === null
+            ? {
+                onRetry: () => void retry(),
+                retryLabel: verificationFailed ? 'Retry calendar check' : 'Retry loading calendar',
+              }
+            : {})}
+          busy={busy}
+        />
+      )}
       {status ? (
         <output className="block text-xs" style={{ color: 'var(--lumen-text-muted)' }}>
           {status}

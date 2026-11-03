@@ -48,7 +48,10 @@ vi.mock('@tauri-apps/api/event', () => ({
   }),
 }));
 
-vi.mock('../lib/globalErrorHandlers.js', () => ({ presentAppError: vi.fn() }));
+vi.mock('../lib/globalErrorHandlers.js', async () => {
+  const { describeUnknownError } = await import('../lib/userFacingError.js');
+  return { presentAppError: vi.fn(), reportAppError: vi.fn(describeUnknownError) };
+});
 vi.mock('../lib/invokeWithFeedback.js', () => ({
   invokeWithFeedback: vi.fn(async () => ({ ok: true as const, data: undefined })),
 }));
@@ -121,6 +124,32 @@ describe('useRecording — a refusal is the backend’s to clear (LUM-0174)', ()
     // keys route decisions on this, not on comparing message text.
     expect(latest?.liveCaptionsBlockedReason).toBe('subscription_inactive');
     expect(latest?.liveCaptionsWarningDismissed).toBe(false);
+  });
+
+  it('explains missing personal transcription setup without a recording failure', async () => {
+    await emit('live-captions-blocked', {
+      meetingId: 'synthetic-setup',
+      reason: 'no_live_transcription_key',
+      message: 'LIVE_CAPTIONS_NOT_CONFIGURED:soniox',
+    });
+    expect(latest?.liveCaptionsBlockedReason).toBe('no_live_transcription_key');
+    expect(latest?.liveCaptionsWarning).toContain('Soniox');
+    expect(latest?.liveCaptionsWarning).toContain('Settings');
+    expect(latest?.liveCaptionsWarning).not.toMatch(/plan|billing/i);
+    expect(latest?.error).toBeNull();
+  });
+
+  it('keeps streaming failures specific without rendering raw private payloads', async () => {
+    await emit('transcription-error', 'HTTP 401 synthetic private transcript and key-example');
+    expect(latest?.liveCaptionsWarning).toContain('authentication');
+    expect(latest?.liveCaptionsWarning).not.toContain('synthetic private');
+    expect(latest?.error).toBeNull();
+    await emit('recording-finalize-failed', {
+      meetingId: 'synthetic-setup',
+      message: 'ENOSPC /synthetic/private',
+    });
+    expect(latest?.error).toContain('Could not save the recording');
+    expect(latest?.error).not.toContain('/synthetic/private');
   });
 
   it('hides the banner on dismiss but keeps the reason', async () => {

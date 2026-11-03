@@ -23,8 +23,8 @@ const isOverlay = params.has('overlay');
 const isPulse = params.has('pulse');
 
 function GatedAppBody() {
-  const { settings, save } = useSettings();
-  if (settings === null) return <AppBootShell />;
+  const { settings, save, loadError, retryLoad } = useSettings();
+  if (settings === null) return <AppBootShell error={loadError} onRetry={() => void retryLoad()} />;
   if (!settings.firstRunComplete) {
     return (
       <FirstRunWizard

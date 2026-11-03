@@ -1,5 +1,8 @@
 import { invoke } from '@tauri-apps/api/core';
 import { useCallback, useEffect, useState } from 'react';
+import { reportAppError } from '../lib/globalErrorHandlers.js';
+import type { UserFacingError } from '../lib/userFacingError.js';
+import { ErrorNotice } from './ErrorNotice.js';
 import { Section } from './ui/index.js';
 
 /**
@@ -33,13 +36,19 @@ export function VocabularyLibrary() {
   const [soundsLike, setSoundsLike] = useState('');
   const [status, setStatus] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [loadError, setLoadError] = useState<UserFacingError | null>(null);
+  const [saveError, setSaveError] = useState<UserFacingError | null>(null);
 
   const reload = useCallback(async () => {
+    setLoading(true);
     try {
       const loaded = await invoke<VocabularyTerm[]>('get_custom_vocabulary');
       setTerms(loaded ?? []);
-    } catch {
-      setStatus('Could not read your vocabulary. Recording still works without it.');
+      setLoadError(null);
+      setStatus(null);
+    } catch (error) {
+      setLoadError(reportAppError(error, { command: 'get_custom_vocabulary' }));
     } finally {
       setLoading(false);
     }
@@ -50,27 +59,40 @@ export function VocabularyLibrary() {
   }, [reload]);
 
   const persist = useCallback(async (next: VocabularyTerm[]) => {
+    setSaving(true);
+    setSaveError(null);
+    let result: SaveResult;
     try {
-      const result = await invoke<SaveResult>('save_custom_vocabulary', { terms: next });
+      result = await invoke<SaveResult>('save_custom_vocabulary', { terms: next });
+    } catch (error) {
+      setSaveError(reportAppError(error, { command: 'save_custom_vocabulary' }));
+      setStatus('Could not confirm the save. Your draft is still available.');
+      setSaving(false);
+      return false;
+    }
+    try {
       const loaded = await invoke<VocabularyTerm[]>('get_custom_vocabulary');
       setTerms(loaded ?? []);
-      // Say what happened to the terms the reader typed. Dropping some quietly
-      // is the failure this feature has to avoid being.
+      setLoadError(null);
       setStatus(
         result.rejected > 0
           ? `Saved ${result.stored}. ${result.rejected} could not be used — a term needs at least two characters and must not repeat one you already have.`
           : `Saved ${result.stored} ${result.stored === 1 ? 'term' : 'terms'}.`
       );
-      return true;
-    } catch {
-      setStatus('Could not save. Your existing terms are unchanged.');
-      return false;
+    } catch (error) {
+      setLoadError(reportAppError(error, { command: 'get_custom_vocabulary' }));
+      setStatus(
+        `Saved ${result.stored} terms, but the updated list could not be loaded. Refresh the list before making more changes.`
+      );
+    } finally {
+      setSaving(false);
     }
+    return true;
   }, []);
 
   const addTerm = useCallback(async () => {
     const term = draft.trim();
-    if (!term) return;
+    if (!term || loading || saving || loadError) return;
     const pronunciations = soundsLike
       .split(',')
       .map((s) => s.trim())
@@ -80,7 +102,7 @@ export function VocabularyLibrary() {
       setDraft('');
       setSoundsLike('');
     }
-  }, [draft, soundsLike, terms, persist]);
+  }, [draft, soundsLike, terms, persist, loading, saving, loadError]);
 
   const removeTerm = useCallback(
     async (target: string) => {
@@ -134,7 +156,7 @@ export function VocabularyLibrary() {
         <button
           type="button"
           onClick={() => void addTerm()}
-          disabled={!draft.trim()}
+          disabled={!draft.trim() || loading || saving || !!loadError}
           className="rounded-lg px-3 py-1 text-xs font-medium lumen-interactive-hover disabled:opacity-40"
           style={{ color: 'var(--lumen-text-primary)' }}
         >
@@ -142,13 +164,24 @@ export function VocabularyLibrary() {
         </button>
       </div>
 
+      {saveError && <ErrorNotice key={saveError.reference} error={saveError} />}
+      {loadError && (
+        <ErrorNotice
+          key={loadError.reference}
+          error={loadError}
+          title="Could not load vocabulary"
+          onRetry={() => void reload()}
+          retryLabel="Refresh vocabulary"
+          busy={loading || saving}
+        />
+      )}
       {status ? (
         <output className="block text-xs" style={{ color: 'var(--lumen-text-secondary)' }}>
           {status}
         </output>
       ) : null}
 
-      {loading ? null : terms.length === 0 ? (
+      {loading || loadError ? null : terms.length === 0 ? (
         <p className="text-xs" style={{ color: 'var(--lumen-text-tertiary)' }}>
           No terms yet. Words you add here are the ones transcription most often gets wrong —
           product names, colleagues, and internal acronyms.
@@ -173,6 +206,7 @@ export function VocabularyLibrary() {
               <button
                 type="button"
                 onClick={() => void removeTerm(entry.term)}
+                disabled={loading || saving || !!loadError}
                 aria-label={`Remove ${entry.term}`}
                 style={{ color: 'var(--lumen-text-secondary)' }}
               >

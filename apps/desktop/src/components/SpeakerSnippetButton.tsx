@@ -1,6 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { useEffect, useRef, useState } from 'react';
+import { actionErrorMessage } from '../lib/actionErrorMessage.js';
 import {
   playHtmlAudio,
   resolvePlaybackSrc,
@@ -142,7 +143,7 @@ export function SpeakerSnippetButton({
       setState('playing');
     } catch (err) {
       setState('error');
-      setError(err instanceof Error ? err.message : 'Playback failed.');
+      setError(actionErrorMessage(err, 'get_speaker_snippet'));
     }
   };
 

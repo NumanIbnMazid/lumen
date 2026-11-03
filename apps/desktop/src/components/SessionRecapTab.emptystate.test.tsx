@@ -274,7 +274,7 @@ describe('Recap tab on a session that captured nothing', () => {
     expect(container.textContent).not.toContain('An unexpected problem occurred');
   });
 
-  it('still falls back to the unknown copy for a genuinely unclassified error', async () => {
+  it('classifies a storage failure even when the event code is unknown', async () => {
     await render();
 
     await act(async () => {
@@ -286,6 +286,6 @@ describe('Recap tab on a session that captured nothing', () => {
     });
     await flush();
 
-    expect(container.textContent).toContain('An unexpected problem occurred');
+    expect(container.textContent).toContain('The disk is full');
   });
 });

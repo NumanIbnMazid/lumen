@@ -2,14 +2,26 @@ import { useCallback, useEffect, useState } from 'react';
 
 import { getRecentClientErrors } from '../lib/clientErrorBuffer.js';
 import type { DiagnosticInfo } from '../lib/diagnosticsTypes.js';
+import { reportAppError } from '../lib/globalErrorHandlers.js';
 import { invokeWithFeedback } from '../lib/invokeWithFeedback.js';
 
 const ISSUES_URL = 'https://github.com/NumanIbnMazid/lumen/issues/new?labels=bug&template=blank';
+
+function safeBoolean(value: unknown): string {
+  return typeof value === 'boolean' ? String(value) : '?';
+}
+
+function safeThreshold(value: unknown): string {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 1
+    ? String(value)
+    : '?';
+}
 
 export function HelpDiagnosticsPanel() {
   const [info, setInfo] = useState<DiagnosticInfo | null>(null);
   const [loading, setLoading] = useState(true);
   const [copied, setCopied] = useState(false);
+  const [copyFailed, setCopyFailed] = useState(false);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -30,16 +42,15 @@ export function HelpDiagnosticsPanel() {
     const lines: string[] = [
       '=== Lumen diagnostic bundle ===',
       '',
-      `App version: ${info?.appVersion ?? 'unknown'}`,
-      `Platform: ${info?.platform ?? '?'} (${info?.arch ?? '?'})`,
-      `Bundle id: ${info?.bundleIdentifier ?? '?'}`,
-      `Log directory: ${info?.logDirectory ?? '(unknown)'}`,
-      `Primary log file (hint): ${info?.primaryLogFileHint ?? '(see folder)'}`,
+      `App version: ${info?.appVersion && /^\d{1,4}\.\d{1,4}\.\d{1,4}$/.test(info.appVersion) ? info.appVersion : 'unknown'}`,
+      `Platform: ${['macos', 'windows', 'linux'].includes(info?.platform ?? '') ? info?.platform : '?'} (${['aarch64', 'x86_64', 'x86', 'arm'].includes(info?.arch ?? '') ? info?.arch : '?'})`,
+      `Bundle id: ${info?.bundleIdentifier === 'app.lumen.desktop' ? 'app.lumen.desktop' : '?'}`,
+      'Log paths: omitted for privacy',
       '',
       '--- Speaker engine ---',
-      `Embedding model: ${info?.speakerEngine?.embeddingModelTag ?? '?'} (present: ${info?.speakerEngine?.embeddingModelPresent ?? '?'})`,
-      `Segmentation model present: ${info?.speakerEngine?.segmentationModelPresent ?? '?'}`,
-      `Compiled acoustic gates: match≥${info?.speakerEngine?.compiledMatchThreshold ?? '?'}, distinct≤${info?.speakerEngine?.compiledMaxDistinctThreshold ?? '?'}`,
+      `Embedding model: ${info?.speakerEngine?.embeddingModelTag === 'wespeaker-resnet34-lm-v1' ? 'wespeaker-resnet34-lm-v1' : '?'} (present: ${safeBoolean(info?.speakerEngine?.embeddingModelPresent)})`,
+      `Segmentation model present: ${safeBoolean(info?.speakerEngine?.segmentationModelPresent)}`,
+      `Compiled acoustic gates: match≥${safeThreshold(info?.speakerEngine?.compiledMatchThreshold)}, distinct≤${safeThreshold(info?.speakerEngine?.compiledMaxDistinctThreshold)}`,
       '',
       '--- Recent UI errors (buffer) ---',
       getRecentClientErrors(),
@@ -51,11 +62,14 @@ export function HelpDiagnosticsPanel() {
   }, [info]);
 
   const copyDiagnostics = useCallback(async () => {
+    setCopyFailed(false);
     try {
       await navigator.clipboard.writeText(buildReport());
       setCopied(true);
       window.setTimeout(() => setCopied(false), 2500);
-    } catch {
+    } catch (error) {
+      reportAppError(error, { command: 'copy_diagnostics' });
+      setCopyFailed(true);
       setCopied(false);
     }
   }, [buildReport]);
@@ -113,6 +127,20 @@ export function HelpDiagnosticsPanel() {
         </p>
       )}
 
+      {copyFailed && (
+        <p role="alert" className="text-sm" style={{ color: 'var(--lumen-error)' }}>
+          Could not copy diagnostics. Try Copy diagnostic report again.
+        </p>
+      )}
+      {!loading && !info && (
+        <button
+          type="button"
+          className="lumen-interactive-hover rounded-lg px-3 py-2 text-sm"
+          onClick={() => void load()}
+        >
+          Retry loading diagnostics
+        </button>
+      )}
       <section className="flex flex-wrap gap-3">
         <button
           type="button"

@@ -1,61 +1,50 @@
 import { beforeEach, describe, expect, it } from 'vitest';
-
 import {
   clearClientErrorBuffer,
   getRecentClientErrors,
   recordClientError,
 } from './clientErrorBuffer.js';
+import { describeUnknownError } from './userFacingError.js';
 
 describe('clientErrorBuffer', () => {
-  beforeEach(() => {
-    clearClientErrorBuffer();
-  });
-
-  it('shows placeholder when empty', () => {
+  beforeEach(clearClientErrorBuffer);
+  it('shows placeholder when empty and clears captured reports', () => {
     expect(getRecentClientErrors()).toContain('no recent UI errors');
-  });
-
-  it('records lines with ISO timestamps', () => {
-    recordClientError('something failed');
-    const text = getRecentClientErrors();
-    expect(text).toMatch(/\[\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z\]/);
-    expect(text).toContain('something failed');
-  });
-
-  it('retains at most 40 entries (drops oldest)', () => {
-    for (let i = 0; i < 45; i++) {
-      recordClientError(`entry-${i}`);
-    }
-    const text = getRecentClientErrors();
-    const payloads = text.split('\n').map((line) => line.replace(/^\[[^\]]+\]\s*/, ''));
-    expect(payloads).toHaveLength(40);
-    expect(payloads[0]).toBe('entry-5');
-    expect(payloads[39]).toBe('entry-44');
-    expect(payloads).not.toContain('entry-4');
-  });
-
-  it('clear resets buffer', () => {
-    recordClientError('a');
+    recordClientError('network timeout');
     clearClientErrorBuffer();
     expect(getRecentClientErrors()).toContain('no recent UI errors');
   });
-
-  it('redacts paths, emails, and tokens at the sink (bundle stays PII-free from any caller)', () => {
-    recordClientError('open failed: /Users/alice/Documents/meeting.wav');
-    recordClientError('EACCES /home/bob/.config/lumen and C:\\Users\\carol\\logs');
-    recordClientError('auth failed for alice@example.com with Bearer sk-live-abc123');
-    recordClientError('token eyJhbGc.eyJzdWI.sig rejected');
+  it('preserves the exact reference and timestamp of an existing report', () => {
+    const report = describeUnknownError('fetch failed', { command: 'get_settings' });
+    expect(recordClientError(report)).toBe(report);
+    expect(getRecentClientErrors()).toBe(report.copyReportText);
+    expect(getRecentClientErrors()).toContain(`Reference: ${report.reference}`);
+    expect(getRecentClientErrors()).toContain(`Time: ${report.time}`);
+  });
+  it('retains at most 40 reports and drops the oldest', () => {
+    const reports = Array.from({ length: 45 }, () => recordClientError('network timeout'));
     const text = getRecentClientErrors();
-    // paths
-    expect(text).not.toContain('/Users/alice');
-    expect(text).not.toContain('/home/bob');
-    expect(text).not.toContain('C:\\Users\\carol');
-    expect(text).toContain('[folder]');
-    // email + tokens
-    expect(text).not.toContain('alice@example.com');
-    expect(text).not.toContain('sk-live-abc123');
-    expect(text).not.toContain('eyJhbGc.eyJzdWI.sig');
-    expect(text).toContain('[email]');
-    expect(text).toContain('[token]');
+    expect(text.match(/Reference:/g)).toHaveLength(40);
+    expect(text).toContain(reports[5]?.reference);
+    expect(text).toContain(reports[44]?.reference);
+    expect(text).not.toContain(reports[4]?.reference);
+  });
+  it('never retains private text from legacy string callers or forged reports', () => {
+    const privateText = 'Synthetic meeting Orchard merger, Morgan, api_key=synthetic-secret';
+    recordClientError(
+      `EACCES /Users/alice/${privateText}.wav alice@example.com Bearer synthetic-token`
+    );
+    recordClientError(privateText);
+    recordClientError({
+      title: privateText,
+      userMessage: privateText,
+      copyReportText: privateText,
+      reference: privateText,
+    });
+    const text = getRecentClientErrors();
+    for (const value of [privateText, '/Users/alice', 'alice@example.com', 'synthetic-token'])
+      expect(text).not.toContain(value);
+    expect(text).toContain('Code: FILE_ACCESS');
+    expect(text).toContain('Code: UNEXPECTED');
   });
 });

@@ -1,21 +1,46 @@
 import { useEffect, useState } from 'react';
 
+import type { UserFacingError } from '../lib/userFacingError.js';
+import { ErrorNotice } from './ErrorNotice.js';
 import { LumenMark } from './LumenMark.js';
 
 const STEPS = ['Loading your preferences…', 'Preparing your workspace…', 'Almost ready…'] as const;
 
 /** Full-screen startup shell — shown while settings hydrate or before React replaces `#boot-loader`. */
-export function AppBootShell() {
+export function AppBootShell({
+  error,
+  onRetry,
+}: { error?: UserFacingError | null; onRetry?: () => void }) {
   const theme = document.documentElement.dataset.theme;
   const isLight = theme === 'daybreak';
   const [step, setStep] = useState(0);
 
   useEffect(() => {
+    if (error) return;
     const id = window.setInterval(() => {
       setStep((s) => (s + 1) % STEPS.length);
     }, 2200);
     return () => window.clearInterval(id);
-  }, []);
+  }, [error]);
+
+  if (error) {
+    return (
+      <div
+        className="flex min-h-screen items-center justify-center px-6"
+        style={{ background: 'var(--lumen-bg-deep)', color: 'var(--lumen-text-primary)' }}
+      >
+        <div className="w-full max-w-xl">
+          <ErrorNotice
+            key={error.reference}
+            error={error}
+            title="Lumen could not load your settings"
+            onRetry={onRetry}
+            retryLabel="Retry loading settings"
+          />
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div

@@ -7,6 +7,7 @@ import { type KeyboardEvent, useCallback, useEffect, useRef, useState } from 're
 import DatePicker from 'react-datepicker';
 import { createPortal } from 'react-dom';
 import { Link, useNavigate } from 'react-router-dom';
+import { actionErrorMessage } from '../lib/actionErrorMessage.js';
 
 import 'react-datepicker/dist/react-datepicker.css';
 
@@ -130,7 +131,7 @@ export function AccountProfilePage() {
         syncedProfileKeyRef.current = JSON.stringify(next);
         setOkMsg('Saved.');
       } catch (e) {
-        setErr(e instanceof Error ? e.message : String(e));
+        setErr(actionErrorMessage(e, 'save_settings'));
       } finally {
         setBusy(false);
       }
@@ -154,7 +155,7 @@ export function AccountProfilePage() {
       // (the file on disk just changed even if the name re-used an old cache key).
       reloadAvatar();
     } catch (e) {
-      setErr(e instanceof Error ? e.message : String(e));
+      setErr(actionErrorMessage(e, 'import_profile_avatar'));
     }
   }, [form, persistProfile, reloadAvatar]);
 
@@ -500,7 +501,7 @@ export function AccountProfilePage() {
                       'If that address has an account, a reset email is on its way — check your inbox and spam folder.'
                     );
                   } catch (e) {
-                    setErr(e instanceof Error ? e.message : String(e));
+                    setErr(actionErrorMessage(e, 'supabase_request_password_reset'));
                   } finally {
                     setResetBusy(false);
                   }
@@ -567,14 +568,21 @@ export function AccountProfilePage() {
                 onClick={async () => {
                   setDeleteBusy(true);
                   setErr(null);
+                  let accountDeleted = false;
                   try {
                     await invoke('supabase_delete_my_account');
+                    accountDeleted = true;
                     const cleared = emptyProfile();
                     await save({ ...settings, cloudAccountProfile: cleared });
                     setShowDelete(false);
                     navigate('/sign-in', { replace: true });
                   } catch (e) {
-                    setErr(e instanceof Error ? e.message : String(e));
+                    if (accountDeleted) {
+                      setShowDelete(false);
+                      setErr(
+                        `Your account was deleted, but the profile on this device could not be cleared. ${actionErrorMessage(e, 'save_settings')}`
+                      );
+                    } else setErr(actionErrorMessage(e, 'supabase_delete_my_account'));
                   } finally {
                     setDeleteBusy(false);
                   }
