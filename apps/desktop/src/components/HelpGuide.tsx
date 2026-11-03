@@ -33,7 +33,7 @@ const guides = [
   },
   {
     title: 'Keep your data and backups safe',
-    text: 'Your library stays on this device unless you choose a provider or backup destination. Recordings are encrypted, but database text and saved API keys are not protected by whole-library encryption. Use disk encryption. Personal backups exclude credentials, but portable exports are readable by anyone with access to the destination. Account sync is a separate managed service. A successful backup means the export was written locally; your storage client confirms remote upload. Never put the working database in a synced folder. Restores create independent recordings.',
+    text: 'Your library stays on this device unless you choose a provider or backup destination. Recordings are encrypted, but database text and saved API keys are not protected by whole-library encryption. Use disk encryption. Personal backup has separate local and cloud-client folders with independent transcript, recap, note and audio choices. New destinations and audio start off; audio can use substantial space. New folders use dates and titles. Storage usage and size limits help control disk use. Exports are readable and exclude credentials and voice signatures. Your storage client confirms remote upload; direct Drive sign-in is not available yet. Never put the working database in a synced folder. Restores create independent recordings.',
     tab: 'cloudSync',
     action: 'Open Storage & backup',
   },

@@ -28,6 +28,12 @@ pub struct Manifest {
     pub schema: u32,
     pub audio_status: String,
     pub files: BTreeMap<String, FileEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection: Option<ContentSelection>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exported_at: Option<i64>,
 }
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -70,7 +76,7 @@ impl AudioCodec for DeviceAudio {
 pub fn hash(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
-fn file_entry(path: &Path, limit: u64) -> Result<FileEntry, String> {
+pub(super) fn file_entry(path: &Path, limit: u64) -> Result<FileEntry, String> {
     let mut file = regular_file(path, limit)?;
     let mut digest = Sha256::new();
     let mut bytes = 0u64;
@@ -99,7 +105,16 @@ fn regular_file(path: &Path, limit: u64) -> Result<File, String> {
     if !metadata.is_file() || metadata.file_type().is_symlink() || metadata.len() > limit {
         return Err("Backup files must be regular files within the supported size limits.".into());
     }
-    let file = File::open(path).map_err(|_| "Could not open a backup file.")?;
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options
+        .open(path)
+        .map_err(|_| "Could not open a backup file.")?;
     let opened = file
         .metadata()
         .map_err(|_| "Could not inspect a backup file.")?;
@@ -184,6 +199,7 @@ fn private_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
         .map_err(|_| "Could not finish writing the backup file.".into())
 }
 
+#[cfg(test)]
 pub fn write_bundle(
     base: &Path,
     recording_key: &str,
@@ -192,108 +208,247 @@ pub fn write_bundle(
     include_audio: bool,
     codec: &dyn AudioCodec,
 ) -> Result<PathBuf, String> {
-    data.validate()?;
-    let json =
-        serde_json::to_vec_pretty(data).map_err(|_| "Could not prepare the recording backup.")?;
-    if json.len() as u64 > MAX_JSON {
-        return Err("This transcript is too large for a portable backup (32 MiB maximum).".into());
+    write_selected_bundle(
+        base,
+        recording_key,
+        data,
+        audio,
+        ContentSelection {
+            transcript: true,
+            summary: true,
+            notes: true,
+            audio: include_audio,
+        },
+        codec,
+        None,
+    )
+    .map(|result| result.path)
+}
+pub struct BundleWrite {
+    pub path: PathBuf,
+    pub partial: bool,
+}
+fn safe_title(title: &str) -> String {
+    let title: String = title.chars().filter(|c| !c.is_control() && !matches!(c, '/'|'\\'|':'|'*'|'?'|'"'|'<'|'>'|'|'|'\u{061c}'|'\u{200e}'|'\u{200f}'|'\u{2028}'..='\u{202e}'|'\u{2066}'..='\u{2069}'|'\u{feff}')).scan(0usize, |bytes,c| { *bytes+=c.len_utf8(); (*bytes<=120).then_some(c) }).collect();
+    let title = title.trim_matches([' ', '.']);
+    if title.is_empty() {
+        "Recording".into()
+    } else {
+        title.into()
     }
+}
+fn selected_contents(
+    data: &PortableRecording,
+    selection: ContentSelection,
+) -> Result<Vec<(&'static str, Vec<u8>)>, String> {
+    let data = selection.project(data);
+    data.validate()?;
+    let mut contents = vec![(
+        "recording.json",
+        serde_json::to_vec_pretty(&data).map_err(|_| "Could not prepare recording data.")?,
+    )];
+    if selection.transcript {
+        contents.push(("transcript.md", data.transcript_text().into_bytes()));
+        contents.push(("transcript.srt", data.transcript_srt().into_bytes()));
+    }
+    if selection.summary {
+        contents.push(("summary.md", data.summary_text().into_bytes()));
+    }
+    if selection.notes {
+        contents.push(("notes.md", data.notes_text().into_bytes()));
+    }
+    if contents
+        .iter()
+        .any(|(_, bytes)| bytes.len() as u64 > MAX_JSON)
+    {
+        return Err("A readable export exceeds the 32 MiB limit.".into());
+    }
+    Ok(contents)
+}
+pub fn estimated_bytes(
+    data: &PortableRecording,
+    selection: ContentSelection,
+    audio: Option<&Path>,
+) -> Result<u64, String> {
+    let text: u64 = selected_contents(data, selection)?
+        .iter()
+        .map(|(_, bytes)| bytes.len() as u64)
+        .sum();
+    let audio = if selection.audio {
+        audio
+            .and_then(|p| fs::symlink_metadata(p).ok())
+            .filter(|m| m.is_file() && m.len() <= MAX_AUDIO + 28)
+            .map(|m| m.len())
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    Ok(text + audio + 16 * 1024)
+}
+pub fn write_selected_bundle(
+    base: &Path,
+    recording_key: &str,
+    data: &PortableRecording,
+    audio: Option<&Path>,
+    selection: ContentSelection,
+    codec: &dyn AudioCodec,
+    previous_partial: Option<&Path>,
+) -> Result<BundleWrite, String> {
+    let contents = selected_contents(data, selection)?;
     let mut parent = existing_directory(base)?;
     let (year, month) = year_month(data.created_at);
+    let source_key = hash(recording_key.as_bytes());
     for part in [
-        "Lumen".to_string(),
-        "Recordings".to_string(),
+        "Lumen".into(),
+        "Recordings".into(),
         format!("{year:04}"),
         format!("{month:02}"),
-        hash(recording_key.as_bytes()),
+        format!(
+            "{} - {} [{}]",
+            readable_date(data.created_at),
+            safe_title(&data.title),
+            &source_key[..12]
+        ),
     ] {
         parent = child_directory(&parent, &part)?;
     }
-    let revision = Uuid::new_v4().to_string();
-    let staging = parent.join(format!(".partial-{revision}"));
+    let now = crate::db::now_ms();
+    let revision = format!(
+        "{}-{:03} [{}]",
+        readable_date(now),
+        now % 1000,
+        &Uuid::new_v4().to_string()[..8]
+    );
+    let staging = parent.join(format!(".partial-{}", Uuid::new_v4()));
     fs::create_dir(&staging).map_err(|_| "Could not stage this backup.")?;
     let result = (|| {
-        let contents = [
-            json,
-            data.transcript_text().into_bytes(),
-            data.transcript_srt().into_bytes(),
-            data.summary_text().into_bytes(),
-            data.notes_text().into_bytes(),
-        ];
         let mut manifest = Manifest {
-            schema: SCHEMA,
-            audio_status: if include_audio {
+            schema: MANIFEST_SCHEMA,
+            audio_status: if selection.audio {
                 "unavailable"
             } else {
                 "not_requested"
             }
             .into(),
             files: BTreeMap::new(),
+            selection: Some(selection),
+            source_key: Some(source_key),
+            exported_at: Some(now),
         };
-        for (name, bytes) in TEXT_FILES.into_iter().zip(contents) {
-            if bytes.len() as u64 > MAX_JSON {
-                return Err("A readable export exceeds the 32 MiB limit.".into());
-            }
-            private_write(&staging.join(name), &bytes)?;
+        for (name, bytes) in &contents {
+            private_write(&staging.join(name), bytes)?;
             manifest.files.insert(
-                name.into(),
+                (*name).into(),
                 FileEntry {
                     bytes: bytes.len() as u64,
-                    sha256: hash(&bytes),
+                    sha256: hash(bytes),
                 },
             );
         }
-        if include_audio {
-            if let Some(source) = audio {
+        if selection.audio {
+            let path = staging.join("audio.wav");
+            let audio_result = (|| -> Result<FileEntry, String> {
+                let source = audio.ok_or("Recording audio is unavailable.")?;
                 regular_file(source, MAX_AUDIO + 28)?;
-                let path = staging.join("audio.wav");
                 codec.decrypt(source, &path)?;
                 validate_wav(&path)?;
                 File::open(&path)
-                    .and_then(|f| f.sync_all())
-                    .map_err(|_| "Could not finish writing the audio backup.")?;
-                manifest
-                    .files
-                    .insert("audio.wav".into(), file_entry(&path, MAX_AUDIO)?);
-                manifest.audio_status = "included".into();
+                    .and_then(|file| file.sync_all())
+                    .map_err(|_| "Could not finish audio backup.")?;
+                file_entry(&path, MAX_AUDIO)
+            })();
+            match audio_result {
+                Ok(entry) => {
+                    manifest.files.insert("audio.wav".into(), entry);
+                    manifest.audio_status = "included".into();
+                }
+                Err(_) => {
+                    if path.exists() {
+                        fs::remove_file(&path).map_err(|_| {
+                            "Could not remove incomplete audio; this backup was not published."
+                        })?;
+                    }
+                    if !selection.has_text() {
+                        return Err("Audio could not be backed up. The original was kept; select text content or retry after checking the recording.".into());
+                    }
+                    if let Some(previous) = previous_partial {
+                        if previous.starts_with(base)
+                            && verify_bundle(previous).is_ok_and(|bundle| {
+                                bundle.preview.audio_status == "unavailable"
+                                    && bundle.data == selection.project(data)
+                            })
+                        {
+                            return Ok(BundleWrite {
+                                path: previous.to_path_buf(),
+                                partial: true,
+                            });
+                        }
+                    }
+                }
             }
         }
-        let manifest_bytes = serde_json::to_vec_pretty(&manifest)
-            .map_err(|_| "Could not prepare the backup manifest.")?;
-        private_write(&staging.join("manifest.json"), &manifest_bytes)?;
+        let bytes = serde_json::to_vec_pretty(&manifest)
+            .map_err(|_| "Could not prepare backup manifest.")?;
+        private_write(&staging.join("manifest.json"), &bytes)?;
         let final_path = parent.join(revision);
         fs::rename(&staging, &final_path).map_err(|_| "Could not publish the completed backup.")?;
-        Ok(final_path)
+        Ok(BundleWrite {
+            path: final_path,
+            partial: manifest.audio_status == "unavailable",
+        })
     })();
-    if result.is_err() {
+    if staging.exists() {
         let _ = fs::remove_dir_all(&staging);
     }
     result
 }
 
-fn read_manifest(base: &Path) -> Result<(Vec<u8>, Manifest), String> {
+pub(super) fn read_manifest(base: &Path) -> Result<(Vec<u8>, Manifest), String> {
     let manifest_bytes = read_bounded(&base.join("manifest.json"), 16 * 1024)?;
-    let manifest: Manifest = serde_json::from_slice(&manifest_bytes)
+    let manifest = manifest_from_bytes(&manifest_bytes)?;
+    Ok((manifest_bytes, manifest))
+}
+pub(super) fn manifest_from_bytes(manifest_bytes: &[u8]) -> Result<Manifest, String> {
+    let manifest: Manifest = serde_json::from_slice(manifest_bytes)
         .map_err(|_| "This folder does not contain a supported completed backup.")?;
-    if manifest.schema != SCHEMA {
+    let included = manifest.audio_status == "included";
+    let expected = if manifest.schema == 1
+        && manifest.selection.is_none()
+        && manifest.source_key.is_none()
+        && manifest.exported_at.is_none()
+    {
+        TEXT_FILES.to_vec()
+    } else if manifest.schema == MANIFEST_SCHEMA {
+        let selection = manifest
+            .selection
+            .ok_or("The backup selection is missing.")?;
+        if (!selection.has_text() && !selection.audio)
+            || !manifest
+                .source_key
+                .as_ref()
+                .is_some_and(|key| key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit()))
+            || !manifest.exported_at.is_some_and(|time| time > 0)
+            || (selection.audio && manifest.audio_status == "not_requested")
+            || (!selection.audio && manifest.audio_status != "not_requested")
+        {
+            return Err("The backup manifest has invalid content selections.".into());
+        }
+        selection.text_files()
+    } else {
         return Err(
             "This backup version is not supported. Update Lumen before restoring it.".into(),
         );
-    }
-    let included = manifest.audio_status == "included";
+    };
     if !["included", "not_requested", "unavailable"].contains(&manifest.audio_status.as_str())
-        || manifest.files.len() != TEXT_FILES.len() + usize::from(included)
+        || manifest.files.len() != expected.len() + usize::from(included)
+        || expected
+            .into_iter()
+            .chain(included.then_some("audio.wav"))
+            .any(|name| !manifest.files.contains_key(name))
     {
         return Err("The backup manifest has invalid contents.".into());
     }
-    if TEXT_FILES
-        .into_iter()
-        .chain(included.then_some("audio.wav"))
-        .any(|name| !manifest.files.contains_key(name))
-    {
-        return Err("The backup manifest is incomplete.".into());
-    }
-    Ok((manifest_bytes, manifest))
+    Ok(manifest)
 }
 /// A cheap automatic check; manual backup verifies every checksum as well.
 pub fn revision_available(path: &Path) -> bool {
@@ -327,10 +482,7 @@ pub fn verify_bundle(path: &Path) -> Result<VerifiedBundle, String> {
     let base = existing_directory(path)?;
     let (manifest_bytes, manifest) = read_manifest(&base)?;
     let included = manifest.audio_status == "included";
-    for name in TEXT_FILES
-        .into_iter()
-        .chain(included.then_some("audio.wav"))
-    {
+    for name in manifest.files.keys().map(String::as_str) {
         let entry = manifest
             .files
             .get(name)
@@ -355,6 +507,11 @@ pub fn verify_bundle(path: &Path) -> Result<VerifiedBundle, String> {
     let data: PortableRecording = serde_json::from_slice(&recording_bytes)
         .map_err(|_| "The recording data is invalid or contains unsupported fields.")?;
     data.validate()?;
+    if let Some(selection) = manifest.selection {
+        if selection.project(&data) != data {
+            return Err("The backup contains content excluded by its manifest.".into());
+        }
+    }
     let audio = included.then(|| base.join("audio.wav"));
     if let Some(audio) = &audio {
         validate_wav(audio)?;

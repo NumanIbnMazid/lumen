@@ -1,6 +1,48 @@
 use serde::{Deserialize, Serialize};
 
-pub const SCHEMA: u32 = 1;
+pub const SCHEMA: u32 = 1; // logical recording remains compatible with schema-1 restores
+pub const MANIFEST_SCHEMA: u32 = 2;
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ContentSelection {
+    pub transcript: bool,
+    pub summary: bool,
+    pub notes: bool,
+    pub audio: bool,
+}
+impl ContentSelection {
+    pub fn has_text(self) -> bool {
+        self.transcript || self.summary || self.notes
+    }
+    pub fn project(self, source: &PortableRecording) -> PortableRecording {
+        let mut data = source.clone();
+        if !self.transcript {
+            data.segments.clear();
+            data.speakers.clear();
+        }
+        if !self.summary {
+            data.summary = None;
+        }
+        if !self.notes {
+            data.notes.clear();
+        }
+        data
+    }
+    pub fn text_files(self) -> Vec<&'static str> {
+        let mut files = vec!["recording.json"];
+        if self.transcript {
+            files.extend(["transcript.md", "transcript.srt"]);
+        }
+        if self.summary {
+            files.push("summary.md");
+        }
+        if self.notes {
+            files.push("notes.md");
+        }
+        files
+    }
+}
+
 pub const MAX_JSON: u64 = 32 * 1024 * 1024;
 pub const MAX_AUDIO: u64 = 512 * 1024 * 1024;
 const MAX_TIME: i64 = 7 * 24 * 60 * 60 * 1000;
@@ -244,4 +286,21 @@ pub fn year_month(ms: i64) -> (i64, i64) {
         year += 1;
     }
     (year, month)
+}
+
+pub fn readable_date(ms: i64) -> String {
+    let (year, month) = year_month(ms);
+    let z = ms / 86_400_000 + 719_468;
+    let era = z / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}{:02}{:02}",
+        ms / 3_600_000 % 24,
+        ms / 60_000 % 60,
+        ms / 1000 % 60
+    )
 }
