@@ -1,9 +1,9 @@
 # LUM-0349: Make native credential storage durable before adding OAuth
 
-**Status:** Todo
+**Status:** In Progress
 **Issue:** #566
 **Created:** 2026-11-03
-**Updated:** 2026-11-03
+**Updated:** 2026-11-04
 **Owner:** Numan Ibn Mazid
 **Track:** cloud-platform
 **Priority:** P1
@@ -34,3 +34,16 @@ Treat this as a prerequisite for a durable ChatGPT plan connection and open-sour
 
 ## Work record
 2026-11-03: Independent provider/security research identified the backend-feature gap while designing subscription integration. Official upstream documentation and current Cargo manifests inspected; no private data access or real credential probe. Select independent security review and platform verification for implementation. [Upstream keyring 3.6.3 documentation](https://docs.rs/keyring/3.6.3/keyring/) describes backend selection.
+
+2026-11-04: User requested other AI connections including ChatGPT. Selected the existing credential prerequisite before implementing app-owned OAuth. Independent planning found that voiceprint rotation tests can reach the fixed production keyring when backends are enabled, incomplete key/ID pairs can mint replacements, and fallback removal lacks fresh-entry readback. Selected a dedicated native implementer, independent correctness/security review and canonical verification; tests must use injected stores only.
+
+### Refined implementation brief
+GOAL: Make the native credential boundary safe and durable before a separate ChatGPT plan connection.
+CONTEXT: Existing keyring consumers are voiceprint keys, transcript keys and managed auth; default platform feature selection currently allows a mock.
+SCOPE: Explicit platform stores, injected test boundary, preservation and readback checks, accurate documented fallback policies. No private-store migration by this run, OAuth or inference.
+ACCEPTANCE: Existing criteria above, plus tests cannot reach production namespaces; partial/corrupt material and failed deletion cannot be silently replaced.
+VERIFICATION: Focused synthetic storage tests, dependency feature audit, independent security/correctness review, full canonical gates and hosted CI.
+BUDGET: Part of the current four-hour user run ending 2026-11-03T22:19:44Z; stop new units by 21:31Z and reserve delivery time. Costs unmetered.
+ASSUMPTIONS: Existing fix/merge authorization applies. Work in a separate checkout, preserve owner processes/library; credential material remains untouched by tests.
+
+2026-11-04 verification: 58 focused synthetic credential/key/auth/caller tests passed, including fail-before partial-key and interrupted-cleanup regressions, concurrent first mint and cross-process namespace locking. Feature-off production check, formatter and normal Clippy pass; 30 pre-existing test warnings remain. Independent source security/correctness review approved after two findings were fixed. No live OS credential-store access was performed. Cargo audit still reports eight vulnerabilities in unchanged h2/rustls/webpki versions; no package versions were introduced by the native-backend feature edges. This is recorded dependency debt, not a passing audit.

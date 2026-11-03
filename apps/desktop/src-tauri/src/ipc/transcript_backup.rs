@@ -219,7 +219,8 @@ pub async fn set_transcript_recovery_passphrase(
             crate::sync::turso::fetch_transcript_escrow_remote(&conn, &actor.user_id).await?;
         actor.ensure_current()?;
         let (dek, id) = key_for_setup(
-            crate::crypto::transcript_key::load_library_dek(&actor.user_id),
+            crate::crypto::transcript_key::load_library_dek_checked(&actor.user_id)
+                .map_err(|e| e.to_string())?,
             remote.as_ref(),
         )?;
         let escrow = crate::crypto::voiceprint::escrow_dek(&dek, &passphrase)
