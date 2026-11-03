@@ -1,14 +1,16 @@
 //! Account-bound transcript keys. Reading never mints or adopts the old global
 //! key: that key has no provable owner and must be recovered from remote escrow.
 use super::voiceprint::Dek;
+use crate::credential_store::{set_verified, CredentialError, CredentialStore};
 use sha2::{Digest, Sha256};
+#[cfg(test)]
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 use zeroize::{Zeroize, Zeroizing};
 
 const KEY_LEN: usize = 32;
-#[cfg(feature = "secure_token_storage")]
+#[cfg(not(test))]
 const KEYCHAIN_SERVICE: &str = "app.lumen.desktop";
 
 #[derive(Debug, thiserror::Error)]
@@ -17,9 +19,11 @@ pub enum TranscriptKeyError {
     Io(#[from] std::io::Error),
     #[error("invalid transcript key record")]
     Invalid,
+    #[error(transparent)]
+    Store(#[from] CredentialError),
 }
 fn account_name(account: &str) -> Option<String> {
-    if account.is_empty() || account.trim() != account {
+    if account.is_empty() || account.trim() != account || account.len() > 512 {
         return None;
     }
     Some(format!(
@@ -42,7 +46,7 @@ impl Drop for StoredDek {
     }
 }
 fn encode(account: &str, dek: &Dek, id: &str) -> Result<Zeroizing<Vec<u8>>, TranscriptKeyError> {
-    if account_name(account).is_none() || id.is_empty() {
+    if account_name(account).is_none() || id.is_empty() || id.trim() != id || id.len() > 256 {
         return Err(TranscriptKeyError::Invalid);
     }
     serde_json::to_vec(&StoredDek {
@@ -55,7 +59,12 @@ fn encode(account: &str, dek: &Dek, id: &str) -> Result<Zeroizing<Vec<u8>>, Tran
 }
 fn decode(account: &str, bytes: &[u8]) -> Option<(Dek, String)> {
     let stored: StoredDek = serde_json::from_slice(bytes).ok()?;
-    if stored.account != account || stored.id.is_empty() || stored.dek.len() != KEY_LEN {
+    if stored.account != account
+        || stored.id.is_empty()
+        || stored.id.trim() != stored.id
+        || stored.id.len() > 256
+        || stored.dek.len() != KEY_LEN
+    {
         return None;
     }
     let mut key = Zeroizing::new([0u8; KEY_LEN]);
@@ -66,56 +75,136 @@ pub fn mint_library_dek() -> (Dek, String) {
     (Dek::generate(), Uuid::new_v4().to_string())
 }
 
+/// Compatibility for read-only callers. Setup must use the strict checked API.
 pub fn load_library_dek(account: &str) -> Option<(Dek, String)> {
-    let name = account_name(account)?;
-    #[cfg(feature = "secure_token_storage")]
-    if let Ok(entry) = keyring::Entry::new(KEYCHAIN_SERVICE, &name) {
-        if let Ok(json) = entry.get_password() {
-            return decode(account, Zeroizing::new(json).as_bytes());
-        }
-    }
-    let _ = name;
-    load_library_dek_in(&crate::runtime_paths::lumen_data_dir(), account)
+    load_library_dek_checked(account).ok().flatten()
 }
+
+#[cfg(not(test))]
+pub fn load_library_dek_checked(
+    account: &str,
+) -> Result<Option<(Dek, String)>, TranscriptKeyError> {
+    let name = account_name(account).ok_or(TranscriptKeyError::Invalid)?;
+    let _lock = crate::credential_store::NamespaceLock::for_credential(KEYCHAIN_SERVICE, &name)?;
+    load_with_store(
+        &crate::runtime_paths::lumen_data_dir(),
+        account,
+        &crate::credential_store::NativeStore,
+        KEYCHAIN_SERVICE,
+    )
+}
+#[cfg(test)]
+pub fn load_library_dek_checked(_: &str) -> Result<Option<(Dek, String)>, TranscriptKeyError> {
+    // Production wrappers never resolve HOME or access the OS store in tests.
+    Err(CredentialError::Unavailable.into())
+}
+
+fn load_with_store(
+    dir: &Path,
+    account: &str,
+    store: &impl CredentialStore,
+    service: &str,
+) -> Result<Option<(Dek, String)>, TranscriptKeyError> {
+    let name = account_name(account).ok_or(TranscriptKeyError::Invalid)?;
+    let file = load_file_checked(dir, account)?;
+    let payload = match store.get(service, &name) {
+        Ok(value) => value,
+        Err(CredentialError::Unavailable) if file.is_some() => return Ok(file),
+        Err(e) => return Err(e.into()),
+    };
+    match payload {
+        Some(payload) => {
+            if payload.len() > 4096 {
+                return Err(TranscriptKeyError::Invalid);
+            }
+            let protected =
+                decode(account, payload.as_bytes()).ok_or(TranscriptKeyError::Invalid)?;
+            if let Some((key, id)) = file {
+                if id != protected.1 || key.expose_bytes() != protected.0.expose_bytes() {
+                    return Err(TranscriptKeyError::Invalid);
+                }
+            }
+            Ok(Some(protected))
+        }
+        None => Ok(file),
+    }
+}
+
+#[cfg(test)]
 pub fn load_library_dek_in(dir: &Path, account: &str) -> Option<(Dek, String)> {
-    let path = record_path(dir, account)?;
-    let meta = std::fs::symlink_metadata(&path).ok()?;
+    load_file_checked(dir, account).ok().flatten()
+}
+fn load_file_checked(
+    dir: &Path,
+    account: &str,
+) -> Result<Option<(Dek, String)>, TranscriptKeyError> {
+    let path = record_path(dir, account).ok_or(TranscriptKeyError::Invalid)?;
+    let meta = match std::fs::symlink_metadata(&path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
     if !meta.is_file() || meta.len() > 4096 {
-        return None;
+        return Err(TranscriptKeyError::Invalid);
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         if meta.permissions().mode() & 0o077 != 0 {
-            return None;
+            return Err(TranscriptKeyError::Invalid);
         }
     }
-    decode(account, &Zeroizing::new(std::fs::read(path).ok()?))
+    decode(account, &Zeroizing::new(std::fs::read(path)?))
+        .map(Some)
+        .ok_or(TranscriptKeyError::Invalid)
 }
+
+#[cfg(not(test))]
 pub fn install_library_dek(account: &str, dek: &Dek, id: &str) -> Result<(), TranscriptKeyError> {
-    let payload = encode(account, dek, id)?;
-    #[cfg(feature = "secure_token_storage")]
-    if let Ok(entry) = keyring::Entry::new(
+    let name = account_name(account).ok_or(TranscriptKeyError::Invalid)?;
+    let _lock = crate::credential_store::NamespaceLock::for_credential(KEYCHAIN_SERVICE, &name)?;
+    install_with_store(
+        &crate::runtime_paths::lumen_data_dir(),
+        account,
+        dek,
+        id,
+        &crate::credential_store::NativeStore,
         KEYCHAIN_SERVICE,
-        &account_name(account).ok_or(TranscriptKeyError::Invalid)?,
-    ) {
-        let json = std::str::from_utf8(&payload).map_err(|_| TranscriptKeyError::Invalid)?;
-        if entry.set_password(json).is_ok() {
-            if let Some(path) = record_path(&crate::runtime_paths::lumen_data_dir(), account) {
-                let _ = std::fs::remove_file(path);
-            }
-            return Ok(());
-        }
-        // Do not fall back beneath a stale keychain record: it would shadow
-        // the replacement on the next read and silently keep encrypting old keys.
-        match entry.get_password() {
-            Err(keyring::Error::NoEntry) => {}
-            _ => return Err(TranscriptKeyError::Invalid),
+    )
+}
+#[cfg(test)]
+pub fn install_library_dek(_: &str, _: &Dek, _: &str) -> Result<(), TranscriptKeyError> {
+    Err(CredentialError::Unavailable.into())
+}
+fn install_with_store(
+    dir: &Path,
+    account: &str,
+    dek: &Dek,
+    id: &str,
+    store: &impl CredentialStore,
+    service: &str,
+) -> Result<(), TranscriptKeyError> {
+    // Preserve damaged fallback material for recovery, even on explicit restore.
+    load_file_checked(dir, account)?;
+    let name = account_name(account).ok_or(TranscriptKeyError::Invalid)?;
+    if let Some(old) = store.get(service, &name)? {
+        if old.len() > 4096 || decode(account, old.as_bytes()).is_none() {
+            return Err(TranscriptKeyError::Invalid);
         }
     }
-    let _ = payload;
-    install_library_dek_in(&crate::runtime_paths::lumen_data_dir(), account, dek, id)
+    let payload = encode(account, dek, id)?;
+    let value = std::str::from_utf8(&payload).map_err(|_| TranscriptKeyError::Invalid)?;
+    set_verified(store, service, &name, value)?;
+    if let Some(path) = record_path(dir, account) {
+        match std::fs::remove_file(path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
 }
+#[cfg(test)]
 pub fn install_library_dek_in(
     dir: &Path,
     account: &str,
@@ -124,6 +213,7 @@ pub fn install_library_dek_in(
 ) -> Result<(), TranscriptKeyError> {
     install_library_dek_in_with_publish(dir, account, dek, id, |_| Ok(()))
 }
+#[cfg(test)]
 fn install_library_dek_in_with_publish(
     dir: &Path,
     account: &str,
@@ -131,6 +221,7 @@ fn install_library_dek_in_with_publish(
     id: &str,
     before_publish: impl FnOnce(&Path) -> Result<(), TranscriptKeyError>,
 ) -> Result<(), TranscriptKeyError> {
+    load_file_checked(dir, account)?;
     let payload = encode(account, dek, id)?;
     let path = record_path(dir, account).ok_or(TranscriptKeyError::Invalid)?;
     let parent = path.parent().ok_or(TranscriptKeyError::Invalid)?;
@@ -171,6 +262,82 @@ fn install_library_dek_in_with_publish(
 mod tests {
     use super::*;
     use crate::crypto::transcript_seal::{open_transcript_body, seal_transcript_body};
+
+    #[test]
+    fn protected_install_verifies_restart_and_preserves_fallback_on_failure() {
+        use crate::credential_store::testing::Store;
+        let dir = tmp_dir("protected");
+        let (key, id) = mint_library_dek();
+        install_library_dek_in(&dir, "account-a", &key, &id).unwrap();
+        let path = record_path(&dir, "account-a").unwrap();
+        let original = std::fs::read(&path).unwrap();
+        for store in [
+            Store {
+                volatile: true,
+                ..Store::default()
+            },
+            Store {
+                wrong_after_write: true,
+                ..Store::default()
+            },
+            Store {
+                read_error_after_write: Some(CredentialError::Locked),
+                ..Store::default()
+            },
+            Store {
+                write_error: Some(CredentialError::Locked),
+                ..Store::default()
+            },
+            Store {
+                read_error: Some(CredentialError::Unavailable),
+                ..Store::default()
+            },
+        ] {
+            assert!(install_with_store(&dir, "account-a", &key, &id, &store, "synthetic").is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), original);
+        }
+        let store = Store::default();
+        install_with_store(&dir, "account-a", &key, &id, &store, "synthetic").unwrap();
+        assert!(!path.exists());
+        let (loaded, loaded_id) = load_with_store(&dir, "account-a", &store.clone(), "synthetic")
+            .unwrap()
+            .unwrap();
+        assert_eq!(loaded.expose_bytes(), key.expose_bytes());
+        assert_eq!(loaded_id, id);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn corrupt_conflicting_and_locked_transcript_state_is_not_absent() {
+        use crate::credential_store::testing::Store;
+        let dir = tmp_dir("strict");
+        let store = Store::default();
+        let (key, id) = mint_library_dek();
+        install_library_dek_in(&dir, "account-a", &key, &id).unwrap();
+        let (other, other_id) = mint_library_dek();
+        let json = encode("account-a", &other, &other_id).unwrap();
+        store
+            .set(
+                "synthetic",
+                &account_name("account-a").unwrap(),
+                std::str::from_utf8(&json).unwrap(),
+            )
+            .unwrap();
+        assert!(load_with_store(&dir, "account-a", &store, "synthetic").is_err());
+        let locked = Store {
+            read_error: Some(CredentialError::Locked),
+            ..Store::default()
+        };
+        assert!(load_with_store(&dir, "account-a", &locked, "synthetic").is_err());
+        let path = record_path(&dir, "account-a").unwrap();
+        std::fs::write(&path, b"synthetic-corrupt").unwrap();
+        assert!(load_with_store(&dir, "account-a", &store, "synthetic").is_err());
+        assert!(install_with_store(&dir, "account-a", &key, &id, &store, "synthetic").is_err());
+        assert_eq!(std::fs::read(path).unwrap(), b"synthetic-corrupt");
+        assert!(load_library_dek_checked("account-a").is_err());
+        assert!(install_library_dek("account-a", &key, &id).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     fn tmp_dir(tag: &str) -> PathBuf {
         let mut p = std::env::temp_dir();
@@ -414,8 +581,8 @@ mod tests {
         std::fs::write(&target, b"unchanged").unwrap();
         std::os::unix::fs::symlink(&target, record_path(&dir, "account-a").unwrap()).unwrap();
         assert!(load_library_dek_in(&dir, "account-a").is_none());
-        install_library_dek_in(&dir, "account-a", &key, &id).unwrap();
+        assert!(install_library_dek_in(&dir, "account-a", &key, &id).is_err());
         assert_eq!(std::fs::read(target).unwrap(), b"unchanged");
-        assert_eq!(load_library_dek_in(&dir, "account-a").unwrap().1, id);
+        assert!(load_library_dek_in(&dir, "account-a").is_none());
     }
 }
