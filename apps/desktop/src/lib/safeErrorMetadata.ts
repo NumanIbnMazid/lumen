@@ -1,5 +1,11 @@
 /** Only application-owned labels may reach a shareable report. Never include IPC args. */
 const ACTIONS: Readonly<Record<string, string>> = {
+  get_chatgpt_plan_status: 'Check ChatGPT connection',
+  start_chatgpt_plan_sign_in: 'Connect ChatGPT account',
+  cancel_chatgpt_plan_sign_in: 'Cancel ChatGPT sign-in',
+  select_chatgpt_plan_account: 'Switch ChatGPT account',
+  disconnect_chatgpt_plan_account: 'Sign out of ChatGPT connection',
+  list_chatgpt_plan_models: 'Load ChatGPT account models',
   start_recording: 'Start recording',
   stop_recording: 'Stop recording',
   pause_recording: 'Pause recording',

@@ -10,9 +10,18 @@ export interface ModelChoice {
 /** Official documentation reviewed 2026-11-03. Suggestions do not establish account access. */
 export const suggestedModels: ModelChoice[] = JSON.parse(catalog);
 
-export function selectedAi(settings: Settings) {
+export function selectedAi(settings: Settings, chatgptConnected = false) {
   const provider = settings.personalAiProvider ?? 'assemblyai';
   switch (provider) {
+    case 'chatgpt-plan':
+      return {
+        provider,
+        model: settings.chatgptPlanModel ?? '',
+        effort: settings.chatgptPlanEffort ?? 'default',
+        modelKey: 'chatgptPlanModel',
+        effortKey: 'chatgptPlanEffort',
+        configured: chatgptConnected && !!settings.chatgptPlanModel?.trim(),
+      } as const;
     case 'openai':
       return {
         provider,

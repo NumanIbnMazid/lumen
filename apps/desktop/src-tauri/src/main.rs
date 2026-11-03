@@ -9,6 +9,7 @@ mod assistant_cli;
 mod audio;
 mod batch_transcript_persist;
 mod calendar;
+mod chatgpt_plan;
 mod cloud;
 mod credential_store;
 mod cross_meeting_chat;
@@ -789,6 +790,12 @@ fn main() {
             delete_note,
             // AI assistant chat (brief 0020)
             ai_models::list_personal_ai_models,
+            chatgpt_plan::list_chatgpt_plan_models,
+            chatgpt_plan::ipc::get_chatgpt_plan_status,
+            chatgpt_plan::ipc::start_chatgpt_plan_sign_in,
+            chatgpt_plan::ipc::cancel_chatgpt_plan_sign_in,
+            chatgpt_plan::ipc::select_chatgpt_plan_account,
+            chatgpt_plan::ipc::disconnect_chatgpt_plan_account,
             personal_chat::send_personal_chat,
             personal_chat::cancel_personal_chat,
             list_chat_messages,

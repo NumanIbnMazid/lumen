@@ -2386,3 +2386,31 @@ boundaries use the same stable report rather than exposing thrown text.
 Settings → Help documents error reporting; copied diagnostics omit both local
 log-path fields. These checks use synthetic data, with no credentials, uploads,
 paid inference, normal-library writes or owner-process restart.
+
+
+### Personal ChatGPT plan connection (LUM-0350)
+
+In browser design QA, Settings → AI & summaries → Personal AI now offers
+**ChatGPT plan · own sign-in** separately from OpenAI API keys and installed
+Claude Code. Check disconnected, pending, connected, missing plan permission,
+protected-store unavailable and safe error states in daybreak and midnight.
+The dev-only bridge supports `?tab=recap&planPreview=connected`, `permission`,
+`unavailable`, `pending` and `error` on the Settings route. Select the ChatGPT
+provider after loading a scenario. These states contain synthetic accounts and
+make no account or inference request.
+
+Check **Continue with ChatGPT**, **Cancel sign-in**, **Add another account**,
+**ChatGPT account**, **Sign out**, **Refresh account models**, the plan model
+picker and effort picker. A saved model remains visibly unverified until refreshed;
+unknown models have only Provider default, and Ultra must not be invented.
+Refresh and send are disabled when the connection is incomplete. Focus, hover,
+loading/disabled controls and safe Details must remain readable. Help documents
+setup and distinguishes recap omission notices from connection failures.
+
+Synthetic native tests cover OAuth/JWT, callback bounds, protected publication,
+refresh/account races and completed-stream handling. Browser mocks cannot prove
+real sign-in, permission prompts, native IPC or account access. Real OAuth is an
+owner action: never enter credentials, extract another app's tokens, accept new
+permissions, or send meeting content as a QA shortcut. Preserve the personal
+native isolation boundary above. Sign-out cannot claim successful server
+revocation when the network failed; local cleanup failures must be visible.

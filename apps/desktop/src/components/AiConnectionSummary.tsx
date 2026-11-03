@@ -1,4 +1,5 @@
 import { Link } from 'react-router-dom';
+import { useChatgptPlan } from '../hooks/useChatgptPlan.js';
 import { useCloudEntitlements } from '../hooks/useCloudEntitlements.js';
 import { useSettings } from '../hooks/useSettings.js';
 import { legacyOpenAiEffort, selectedAi } from '../lib/personalAiModels.js';
@@ -6,12 +7,23 @@ import { legacyOpenAiEffort, selectedAi } from '../lib/personalAiModels.js';
 export function AiConnectionSummary() {
   const { settings, saving, autosavePending, saveError } = useSettings();
   const { status, loading } = useCloudEntitlements();
-  if (!settings || loading) return <p className="text-xs">Loading AI connection…</p>;
   const managed =
     status.managedMode ||
     !!status.apiBase ||
     ['true', '1'].includes(import.meta.env.VITE_LUMEN_MANAGED_RELEASE ?? '');
-  const selection = selectedAi(settings);
+  const plan = useChatgptPlan(
+    !managed && !loading && settings?.personalAiProvider === 'chatgpt-plan'
+  );
+  if (!settings || loading || plan.loading)
+    return <p className="text-xs">Loading AI connection…</p>;
+  const selection = selectedAi(settings, plan.connected);
+  const providerLabel = {
+    assemblyai: 'AssemblyAI',
+    openai: 'OpenAI API',
+    anthropic: 'Anthropic API',
+    'claude-code': 'Claude Code',
+    'chatgpt-plan': 'ChatGPT plan',
+  }[selection.provider];
   const legacyEffort = legacyOpenAiEffort('openai', selection.model);
   const effortLabel =
     selection.provider === 'assemblyai' && legacyEffort
@@ -35,11 +47,13 @@ export function AiConnectionSummary() {
         <>
           <span>
             {selection.configured
-              ? 'Configured, access checked on send'
+              ? selection.provider === 'chatgpt-plan'
+                ? `ChatGPT plan · ${plan.account?.label}`
+                : 'Configured, access checked on send'
               : 'Disconnected: configure your connection'}
           </span>
           <span>
-            {selection.provider} ·{' '}
+            {providerLabel} ·{' '}
             {selection.model ||
               (selection.provider === 'claude-code' ? 'CLI default' : 'No model selected')}
           </span>

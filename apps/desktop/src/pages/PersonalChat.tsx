@@ -2,6 +2,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { AiConnectionSummary } from '../components/AiConnectionSummary.js';
+import { useChatgptPlan } from '../hooks/useChatgptPlan.js';
 import { useCloudEntitlements } from '../hooks/useCloudEntitlements.js';
 import { useSettings } from '../hooks/useSettings.js';
 import { actionErrorMessage } from '../lib/actionErrorMessage.js';
@@ -46,7 +47,24 @@ export function PersonalChat() {
     status.managedMode ||
     !!status.apiBase ||
     ['true', '1'].includes(import.meta.env.VITE_LUMEN_MANAGED_RELEASE ?? '');
-  const configured = settings && selectedAi(settings).configured;
+  const plan = useChatgptPlan(
+    !managed && !loading && settings?.personalAiProvider === 'chatgpt-plan'
+  );
+  const configured = settings && selectedAi(settings, plan.connected).configured;
+  const conversationGeneration = useRef(0);
+  const previousAccount = useRef<string | null>(null);
+  const activeAccount = plan.status?.activeAccountId ?? null;
+  useEffect(() => {
+    if (previousAccount.current && previousAccount.current !== activeAccount) {
+      conversationGeneration.current++;
+      if (active.current)
+        void invoke('cancel_personal_chat', { requestId: active.current }).catch(() => {});
+      setTurns([]);
+      setContext('');
+      setError('ChatGPT account changed. Start a new conversation with this account.');
+    }
+    previousAccount.current = activeAccount;
+  }, [activeAccount]);
   const chooseMeetings = async () => {
     setShowMeetings(true);
     setMeetingLoading(true);
@@ -79,6 +97,7 @@ export function PersonalChat() {
   const send = async () => {
     if (busy || settingsPending || !input.trim() || !configured || managed) return;
     const requestId = crypto.randomUUID();
+    const generation = conversationGeneration.current;
     active.current = requestId;
     setBusy(true);
     setStopping(false);
@@ -93,7 +112,10 @@ export function PersonalChat() {
         content: question,
         history: prior,
         meetingId: context || null,
+        expectedChatgptAccountId:
+          settings?.personalAiProvider === 'chatgpt-plan' ? activeAccount : null,
       });
+      if (generation !== conversationGeneration.current) return;
       if (mounted.current && active.current !== requestId) {
         setTurns(prior);
         setInput(question);
@@ -101,6 +123,7 @@ export function PersonalChat() {
       } else if (mounted.current)
         setTurns([...prior, { role: 'user', content: question }, { role: 'assistant', content }]);
     } catch (error) {
+      if (generation !== conversationGeneration.current) return;
       if (mounted.current) {
         setTurns(prior);
         setInput(question);
@@ -324,8 +347,12 @@ export function PersonalChat() {
           </button>
         </div>
         <p className="text-xs" style={{ color: 'var(--lumen-text-muted)' }}>
-          Provider usage may be billed. Stopping discards the reply; an API request already sent may
-          finish and still be charged. No tools or library access are granted to the model.
+          {settings?.personalAiProvider === 'chatgpt-plan'
+            ? 'Your ChatGPT plan usage limits and credits apply. Stopping discards the reply, but work already sent may still use your quota.'
+            : settings?.personalAiProvider === 'claude-code'
+              ? 'Your Claude Code account usage limits apply. Stopping discards the reply, but work already sent may still use your quota.'
+              : 'Provider usage may be billed. Stopping discards the reply; a request already sent may finish and still be charged.'}{' '}
+          No tools or library access are granted to the model.
         </p>
       </footer>
     </main>

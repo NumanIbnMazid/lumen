@@ -40,7 +40,12 @@ export interface CloudAccountProfile {
   avatarFileName: string | null;
 }
 
-export type PersonalAiProvider = 'assemblyai' | 'openai' | 'anthropic' | 'claude-code';
+export type PersonalAiProvider =
+  | 'assemblyai'
+  | 'openai'
+  | 'anthropic'
+  | 'claude-code'
+  | 'chatgpt-plan';
 
 export interface Settings {
   /** Monotonic revision used for optimistic settings writes */
@@ -80,6 +85,8 @@ export interface Settings {
   claudeCodeEnabled?: boolean;
   claudeCodeModel?: string;
   claudeCodeEffort?: string;
+  chatgptPlanModel?: string;
+  chatgptPlanEffort?: string;
   /** Speechmatics API key — live captions and batch transcription. */
   speechmaticsApiKey: string | null;
   /** Portal region slug (eu2, eu1, us1, …). Must match where the API key was issued. */

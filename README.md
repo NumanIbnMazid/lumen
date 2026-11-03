@@ -33,8 +33,8 @@ macOS and Windows have native audio capture implementations. Linux installer tar
 | Local recording and playback | No provider account required |
 | Live captions | Your Speechmatics, Soniox or ElevenLabs API key |
 | Batch re-transcription | Your Speechmatics API key |
-| Summaries and meeting chat | Your AssemblyAI Gateway, OpenAI or Anthropic API key; supported installed Claude Code |
-| Existing ChatGPT/Codex or other assistant | Export a transcript for a user-controlled session; subscription use depends on the vendor and integration |
+| Summaries and meeting chat | Your AssemblyAI Gateway, OpenAI or Anthropic API key; installed Claude Code; eligible ChatGPT plan through explicit sign-in |
+| Other assistants, including Codex | Export a transcript for a user-controlled session; installed-app access is separate from ChatGPT plan sign-in |
 | Personal backup | Optional portable exports to your selected local or storage-client folder |
 | Managed accounts and multi-device sync | Separate optional self-hosted/managed deployment |
 
