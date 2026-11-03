@@ -1,6 +1,7 @@
 # LUM-0354: Make personal backups readable, selective and space-aware
 
-**Status:** In Progress
+**Status:** Done
+**Landed:** 1b5f321d198bea63f769e77bfd2500a4da398566
 **Issue:** #579
 **Created:** 2026-11-04
 **Updated:** 2026-11-04
@@ -47,4 +48,8 @@ VERIFICATION: Synthetic unit tests, browser QA, full gates, independent review, 
 BUDGET: Remains within original run ending 2026-11-03T22:19:44Z; no new units after21:31Z. No paid services.
 ASSUMPTIONS: Preserve existing source recordings and backups, cloud and audio opt-in only, report remote verification separately.
 
-2026-11-04 verification:54 synthetic native tests and22 component tests passed;103 combined component/error tests passed. Clippy completed with30 existing diagnostics outside backup code. Independent correctness/security review approved after fixing content completeness, filename limits, consent handling, manifest arithmetic, cleanup coverage and filesystem-race handling. Browser design QA covered defaults, errors, loading, limits, cleanup and keyboard focus in Daybreak/Midnight with synthetic command responses; no real user folders or cloud accounts were touched. Native cleanup executes on Unix only; other platforms show review-only guidance. Full integration gates and hosted CI remain pending.
+2026-11-04 verification: 54 synthetic native tests and 22 component tests passed; 103 combined component/error tests passed. Clippy completed with 30 existing diagnostics outside backup code. Independent correctness/security review approved after fixing content completeness, filename limits, consent handling, manifest arithmetic, cleanup coverage and filesystem-race handling. Browser design QA covered defaults, errors, loading, limits, cleanup and keyboard focus in Daybreak/Midnight with synthetic command responses; no real user folders or cloud accounts were touched. Native cleanup executes on Unix only; other platforms show review-only guidance.
+
+2026-11-04 delivery: PR #587 merged after all 13 hosted CI checks passed. Full local verification passed on the final product branch: 3,301 TypeScript and 2,586 Rust tests, with 84 and 79 skipped respectively. Ticket, rules and privacy checks passed. A separate integration review confirmed the combined ChatGPT and backup surfaces and passed 41 component tests. The personal macOS debug app was built from identical application sources, locally signed, verified and installed under the owner's existing restart authorization after a fresh idle check. Exactly one running instance loaded the verified installed executable; the previous app bundle was retained for rollback. This is local delivery, not a notarized release or native end-to-end QA.
+
+New destinations and audio remain opt-in, with independent local/cloud-client controls, selected text content and a 5 GiB default cap. Existing consent and backups are preserved. Direct cloud sign-in and verified remote uploads remain Todo in LUM-0355 / #581; the current cloud-folder option requires the user's sync client and reports local writes only. No live cloud upload, private recording, backup deletion, restore, credential migration or ChatGPT sign-in/inference was exercised during delivery. Final delivery metadata receives independent review and the same canonical checks before run completion.
