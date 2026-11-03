@@ -160,12 +160,12 @@ export function PersonalAiSettings({ settings, onChange }: Props) {
       {isCli && (
         <>
           <p className="text-sm" style={{ color: 'var(--lumen-text-secondary)' }}>
-            Install the official Claude Code CLI and sign in there yourself. Lumen uses that
-            unmodified executable and never reads or copies its login tokens. Your CLI account may
-            use a subscription or API billing; its own plan limits and data policies apply. This is
-            separate from the Claude Desktop chat app. Lumen disables model tools and user/project
-            customizations. Organization-managed hooks and settings still apply and may process
-            meeting text; this is not a confidentiality sandbox.
+            Install the official Claude Code CLI. In Terminal, check sign-in with claude auth
+            status; if signed out, run claude auth login. Signing in to Claude Desktop does not sign
+            in this CLI. Lumen uses the selected executable without reading or copying login tokens.
+            Its subscription or API billing limits and data policies apply. Lumen disables model
+            tools and user/project customizations. Organization-managed hooks and settings still
+            apply and may process meeting text; this is not a confidentiality sandbox.
           </p>
           {field(
             'personal-ai-claude-path',
@@ -190,7 +190,7 @@ export function PersonalAiSettings({ settings, onChange }: Props) {
           </label>
           <output className="block text-xs" style={{ color: 'var(--lumen-text-secondary)' }}>
             {settings.claudeCodeEnabled
-              ? 'Enabled. Before each request, Lumen checks for required privacy controls. Model tools, user/project customizations and saved CLI sessions are disabled; organization-managed policies remain active. Unsupported versions are refused.'
+              ? 'Enabled. Before sending meeting text, Lumen checks CLI sign-in and required privacy controls. Failed or unreadable sign-in checks stop the request. Model tools, user/project customizations and saved CLI sessions are disabled; organization-managed policies remain active. Unsupported versions are refused.'
               : 'Disabled. No meeting text is sent to Claude Code until you enable this option.'}
           </output>
         </>

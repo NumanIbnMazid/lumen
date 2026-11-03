@@ -1,10 +1,16 @@
 # Lumen ticket status board
 
-**Updated:** 2026-11-03
+**Updated:** 2026-11-04
 
 This board is a compact status index. Detailed scope, acceptance criteria, and verification evidence live in each ticket. Repository evidence must use registered public-labelled or fully synthetic fixtures; private runtime data and raw agent handoffs are prohibited.
 
 **Rule:** Update the ticket, GitHub issue, Project fields, and this board together whenever status changes.
+
+## In Progress
+
+| Ticket | Status | Priority | Outcome |
+| --- | --- | --- | --- |
+| [LUM-0353](./tickets/desktop-quality/LUM-0353-claude-sign-in-diagnostics.md) | In Progress | P1 | Diagnose the current summary failure and explain missing Claude Code sign-in before sending meeting text. |
 
 ## Done
 

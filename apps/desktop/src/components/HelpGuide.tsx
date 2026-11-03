@@ -15,7 +15,7 @@ const guides = [
   },
   {
     title: 'Use AI and choose a model',
-    text: 'In a personal build, connect your own AI API key or a supported installed assistant. A chat subscription is not an API key. Model access and reasoning options depend on the connection and your account. AI sends your prompt and the selected meeting context to that provider. Managed builds use their configured service and account limits.',
+    text: 'In a personal build, connect your own AI API key or a supported installed assistant. A chat subscription is not an API key. Model access and reasoning options depend on the connection and your account. For installed Claude Code, run claude auth status in Terminal; if signed out, run claude auth login. Claude Desktop sign-in is separate. Lumen checks CLI sign-in before sending meeting text. AI sends your prompt and the selected meeting context to that provider. Managed builds use their configured service and account limits.',
     tab: 'recap',
     action: 'Open AI & summaries',
   },
