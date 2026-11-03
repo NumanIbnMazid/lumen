@@ -1,6 +1,6 @@
 # LUM-0356: Refresh vulnerable native network dependencies
 
-**Status:** Todo
+**Status:** Deferred
 **Issue:** #583
 **Created:** 2026-11-04
 **Updated:** 2026-11-04
@@ -9,6 +9,9 @@
 **Priority:** P1
 **Type:** chore
 **Related:** LUM-0349 / #566; LUM-0350 / #567
+
+## Disposition
+This audit follow-up duplicates the already tracked LUM-0346 / #562. Keep implementation and security decisions in that ticket; reopen this record only if a distinct dependency boundary is identified. The newer audit corroborates the same eight findings and does not establish additional exposure.
 
 ## Problem
 Native dependency audits report eight existing vulnerabilities in h2 0.3.27, rustls 0.22.4 and rustls-webpki 0.102.8. The credential backend change did not introduce these versions, but a passing application test suite does not resolve this security debt.

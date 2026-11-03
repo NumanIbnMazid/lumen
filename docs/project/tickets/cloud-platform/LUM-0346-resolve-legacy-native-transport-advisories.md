@@ -3,7 +3,7 @@
 **Status:** Todo
 **Issue:** #562
 **Created:** 2026-11-03
-**Updated:** 2026-11-03
+**Updated:** 2026-11-04
 **Owner:** Numan Ibn Mazid
 **Track:** cloud-platform
 **Priority:** P1
@@ -62,3 +62,5 @@ An unused protocol feature is not proof the entire TLS boundary is safe. The nor
 ## Work record
 
 2026-11-03: Follow-up from the open-source audit. Select official upstream research and independent security review when implementation begins; no implementation or release verification is claimed here.
+
+2026-11-04: Independent audits for native credential storage and ChatGPT plan support corroborate the same eight inherited vulnerability instances and eleven warnings. The native backend feature changes did not introduce vulnerable package versions; ChatGPT JWT dependencies added no advisory findings. LUM-0356 / #583 was consolidated here to avoid a second implementation queue. No advisory was suppressed.
