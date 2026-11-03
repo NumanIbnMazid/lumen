@@ -6,13 +6,13 @@ This board is a compact status index. Detailed scope, acceptance criteria, and v
 
 **Rule:** Update the ticket, GitHub issue, Project fields, and this board together whenever status changes.
 
-## In Progress
+## Done
+
+Installed Claude recap compatibility, 2026-11-03.
 
 | Ticket | Status | Priority | Outcome |
 | --- | --- | --- | --- |
-| [LUM-0352](./tickets/desktop-quality/LUM-0352-installed-claude-recap-compatibility.md) | In Progress | P1 | Repair installed Claude recap preflight without weakening privacy controls; #573. |
-
-## Done
+| [LUM-0352](./tickets/desktop-quality/LUM-0352-installed-claude-recap-compatibility.md) | Done | P1 | Installed Claude preflight repaired in PR #574 after all 13 checks passed; runtime privacy controls retained. Updated installed app and running development binary verified; #573. |
 
 Recording and actionable desktop errors, 2026-11-03.
 
