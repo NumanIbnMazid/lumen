@@ -1,6 +1,7 @@
 # LUM-0352: Installed Claude can generate recaps when documented options are hidden from help
 
-**Status:** In Progress
+**Status:** Done
+**Landed:** 09ebda8e299b4e76d8fc3ba70158944e90d3a95b (PR #574)
 **Issue:** #573
 **Created:** 2026-11-03
 **Updated:** 2026-11-03
@@ -32,7 +33,7 @@ No private recap retries or meeting fixtures, credential access, paid inference,
 4. Run focused and full verification, synchronize issue/Project status, merge through PRs and deliver the update safely.
 
 ## Verification
-The authentic installed-help regression failed before the repair and all nine focused Rust adapter tests pass after it. Full pnpm verify passed, including formatting, Clippy, typecheck and TypeScript/native suites. Independent correctness and security reviews approved the change. Ticket, rules and privacy guards remain required before delivery. Tests use synthetic CLI executables and no live inference. Installed --help/--version are diagnostics only; authentication, account access and an actual generated recap remain untested.
+The authentic installed-help regression failed before the repair and all nine focused Rust adapter tests pass after it. Full pnpm verify passed, including formatting, Clippy, typecheck and TypeScript/native suites. Independent correctness and security reviews approved the change. Ticket, rules and privacy guards passed. The full suite passed 3,253 TypeScript tests and 2,492 Rust tests, with 84 TypeScript and 79 native tests skipped under existing conditions. Product PR #574 merged after all 13 hosted checks passed. Tests use synthetic CLI executables and no live inference. Installed --help/--version are diagnostics only; authentication, account access and an actual generated recap remain untested.
 
 ## Refined brief
 GOAL: The installed Claude recap option accepts a compatible CLI without weakening privacy.
@@ -47,3 +48,5 @@ ASSUMPTIONS: Existing authorization to fix and merge applies; app restart only a
 2026-11-03: Selected repository debugger procedure, independent provider-contract research/review and canonical run-state commands. No additional skill needed for this focused native adapter repair. Isolated worktree preserves the running app. Official CLI and model references confirm the hidden option and supported model/effort contract; authentication and account access remain untested.
 
 2026-11-03: The production change removes only the hidden turn-limit option from help visibility requirements. Every invocation still includes the limit and all privacy flags. A separate cleanup removed help fixtures derived from the required-flags list; observed option signatures now test compatibility. Quickstart documents installed Claude setup. Selected Opus 5.5/high is supported by the documented CLI contract; no user setting was changed.
+
+2026-11-03: Delivered the reviewed repair to main through PR #574. The personal app bundle built and its local ad-hoc signature verified; installed binary matches the prepared artifact. At the authorized restart boundary the running development process held no writable media files or child processes. Updating the clean original checkout allowed its existing launcher to rebuild and relaunch; source, new binary timestamp and running executable inode were verified. No private recap was submitted. Selected computer-use skill for runtime observation; unbundled development app was not exposed to native UI inventory, so no native UI acceptance claim is made.
