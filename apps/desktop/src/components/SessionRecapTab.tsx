@@ -1,9 +1,11 @@
 import { invoke } from '@tauri-apps/api/core';
+import { actionErrorMessage } from '../lib/actionErrorMessage.js';
+import { reportAppError } from '../lib/globalErrorHandlers.js';
+import { errorEvidence } from '../lib/safeErrorMetadata.js';
 
 import { listen } from '@tauri-apps/api/event';
 import {
   Component,
-  type ErrorInfo,
   type ReactNode,
   startTransition,
   useCallback,
@@ -17,7 +19,6 @@ import { useLocation, useNavigate } from 'react-router-dom';
 import { useMeetingRecoveryStatus } from '../hooks/useMeetingRecoveryStatus.js';
 import { useSettings } from '../hooks/useSettings.js';
 import { RECAP_NEEDS_TRANSCRIPT, explainCaptureFailure } from '../lib/captureFailure.js';
-import { presentAppError } from '../lib/globalErrorHandlers.js';
 import {
   clearPipelineState,
   readPipelineState,
@@ -33,11 +34,7 @@ import {
   sectionGroupsAlignedWithSummary,
 } from '../lib/summaryTemplateCatalog.js';
 import { stripTimestampCitations } from '../lib/summaryTimestampCitations.js';
-import {
-  describeQuotaBlockedError,
-  describeUnknownError,
-  userMessageForQuotaReason,
-} from '../lib/userFacingError.js';
+import { describeQuotaBlockedError, userMessageForQuotaReason } from '../lib/userFacingError.js';
 import { RecapTemplatePicker } from './RecapTemplatePicker.js';
 import { SessionRecoveryAction } from './SessionRecoveryAction.js';
 import {
@@ -74,7 +71,7 @@ function readShowCitationsPref(): boolean {
 }
 
 export function recapLoadErrorMessage(reason: unknown): string {
-  const raw = reason instanceof Error ? reason.message : String(reason ?? '');
+  const raw = errorEvidence(reason);
   const lower = raw.toLowerCase();
   if (
     lower.includes('network') ||
@@ -167,8 +164,8 @@ class SessionRecapErrorBoundary extends Component<
     return { hasError: true };
   }
 
-  override componentDidCatch(error: unknown, info: ErrorInfo): void {
-    console.error('[SessionRecapTab] render failure prevented', error, info);
+  override componentDidCatch(error: unknown): void {
+    reportAppError(error, { command: 'render_recap' });
   }
 
   override componentDidUpdate(
@@ -191,7 +188,7 @@ class SessionRecapErrorBoundary extends Component<
             from the Recap tab and back.
           </p>
           <p className="text-xs" style={{ color: 'var(--lumen-text-tertiary)' }}>
-            If this keeps happening, check the developer console for the underlying error.
+            If this keeps happening, copy the safe report from Help → Diagnostics.
           </p>
         </div>
       );
@@ -211,12 +208,8 @@ class RecapMarkdownEditorBoundary extends Component<
     return { hasError: true };
   }
 
-  override componentDidCatch(error: unknown, info: ErrorInfo): void {
-    console.error(
-      '[SessionRecapTab] recap editor failed; showing read-only Markdown fallback',
-      error,
-      info
-    );
+  override componentDidCatch(error: unknown): void {
+    reportAppError(error, { command: 'render_recap' });
   }
 
   override componentDidUpdate(
@@ -508,7 +501,10 @@ function SessionRecapTabInner({
                 ? userMessageForQuotaReason(reason)
                 : quota
                   ? quota.userMessage
-                  : describeUnknownError(rawMessage || 'Recap generation failed.').userMessage;
+                  : actionErrorMessage(
+                      rawMessage || 'Recap generation failed.',
+                      'generate_summary'
+                    );
           setError(msg);
         },
       ],
@@ -622,7 +618,7 @@ function SessionRecapTabInner({
       clearPipelineState(meetingId);
       setPhase('error');
       generationBaselineCreatedAtRef.current = null;
-      setError(typeof e === 'string' && e ? e : 'Could not start recap generation. Try again.');
+      setError(actionErrorMessage(e, 'generate_summary'));
       setRegenBusy(false);
       regenLatchRef.current.release();
       return;
@@ -652,8 +648,7 @@ function SessionRecapTabInner({
       setShowVersionHistory(false);
       await load({ silent: true });
     } catch (e) {
-      presentAppError(e);
-      setError(typeof e === 'string' && e ? e : 'Could not restore this recap version.');
+      setError(actionErrorMessage(e, 'restore_summary_version'));
     } finally {
       setRestoringVersionId(null);
     }
@@ -701,8 +696,9 @@ function SessionRecapTabInner({
       keepGeneratedVersion();
       await load({ silent: true });
     } catch (error) {
-      presentAppError(error);
-      setError('Could not save the merged recap. Both source versions remain in History.');
+      setError(
+        `Could not save the merged recap. Both source versions remain in History. ${actionErrorMessage(error, 'sync_summary_document')}`
+      );
     } finally {
       setRestoringVersionId(null);
     }

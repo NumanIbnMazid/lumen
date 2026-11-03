@@ -3,6 +3,7 @@ import { act } from 'react';
 import { type Root, createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { SessionsFilter } from '../hooks/useSessions.js';
+import { describeUnknownError } from '../lib/userFacingError.js';
 import { RecentSessions } from '../pages/Home.js';
 
 (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -72,4 +73,26 @@ describe('Home recent sessions', () => {
     expect(meetingButtons).toHaveLength(5);
     expect(container.textContent).toContain('View all');
   });
+});
+
+it('shows a load failure and retry rather than the first-recording prompt', () => {
+  const reload = vi.fn();
+  useSessionsMock.mockReturnValue({
+    sessions: [],
+    totalCount: 0,
+    loading: false,
+    reload,
+    loadError: describeUnknownError(new Error('database unavailable'), {
+      command: 'search_meetings_page',
+    }),
+  });
+  act(() => root.render(<RecentSessions onNavigate={() => {}} />));
+  expect(container.textContent).toContain('Could not load recent recordings');
+  expect(container.textContent).not.toContain('Your recordings will appear here');
+  act(() =>
+    [...container.querySelectorAll('button')]
+      .find((button) => button.textContent === 'Retry loading recordings')
+      ?.click()
+  );
+  expect(reload).toHaveBeenCalledOnce();
 });

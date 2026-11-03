@@ -2338,3 +2338,40 @@ first turn and the newest reply is visible when already following the bottom.
 Scroll up before a second reply arrives: the reader's position must remain fixed,
 with a keyboard-accessible Jump to latest reply action. Retest at1280×720 in
 daybreak and midnight.
+
+
+### Recording-only and error recovery (LUM-0351)
+
+Use the browser design-QA lane with synthetic rejected IPC for UI checks. A
+missing selected live-transcription key is a caption setup notice, not a failed
+recording: recording stays active, the message names Soniox, ElevenLabs or
+Speechmatics as selected, and directs setup to Settings → Transcription before
+the next recording. Pulse says **Live captions off**. A late-opened window must
+recover the same notice from `get_live_captions_block`. No plan-upgrade or managed
+sign-in instruction belongs to a missing personal key.
+
+Check a rejected Stop, including Pulse-open failure followed by rejected rollback.
+If native capture is active or unknown, keep the recording state and retryable
+controls. The main sidebar offers **Stop recording** during this failure. If a
+`recording-stopped` event arrives while the state query is pending, a late failed
+query must not resurrect the recording. Headless state tests cover these races;
+browser simulation does not prove microphone capture or file persistence.
+
+For shared errors, check the named action, recovery guidance, code and reference.
+**Details** expands a selectable safe report; **Copy details** confirms success or
+shows manual-copy guidance on clipboard denial. The same reference must appear
+in the bounded diagnostic buffer and log write. Test Tab/Shift+Tab trapping,
+Escape, focus restoration, narrow/short windows, and daybreak plus midnight. The
+panel scrolls within the viewport when expanded. Do not add raw paths, keys,
+request arguments or meeting text to a report to make a failure more specific.
+
+Check Settings boot, Meetings, Home recent sessions, Trash and session details
+with initial/refresh read failures: show Retry and retain loaded rows where
+applicable, never claim an empty library or missing recording on read failure.
+Check export cancellation versus rejected dialog, backup/restore failures,
+calendar saved-but-verification-failed, vocabulary saved-but-refresh-failed,
+recap and chat errors. Partial success must retry only the failed read. Error
+boundaries use the same stable report rather than exposing thrown text.
+Settings → Help documents error reporting; copied diagnostics omit both local
+log-path fields. These checks use synthetic data, with no credentials, uploads,
+paid inference, normal-library writes or owner-process restart.

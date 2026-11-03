@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 const mocks = vi.hoisted(() => ({ invoke: vi.fn(), open: vi.fn() }));
 vi.mock('@tauri-apps/api/core', () => ({ invoke: mocks.invoke }));
 vi.mock('@tauri-apps/plugin-dialog', () => ({ open: mocks.open }));
+vi.mock('@tauri-apps/plugin-log', () => ({ error: vi.fn(async () => {}) }));
 import { PersonalBackupSettings, type PersonalBackupStatus } from './PersonalBackupSettings.js';
 let host: HTMLDivElement;
 let root: Root;
@@ -184,7 +185,8 @@ describe('Personal backup settings', () => {
     status.lastError = 'Reconnect the selected drive.';
     status.savedCount = 2;
     await render();
-    expect(host.querySelector('[role="alert"]')?.textContent).toContain('Reconnect');
+    expect(host.querySelector('[role="alert"]')?.textContent).toContain('Back up library');
+    expect(host.textContent).not.toContain('Reconnect the selected drive.');
     expect(host.textContent).toContain('2 recordings saved to this backup folder');
     expect(host.textContent).toContain('cannot verify cloud delivery');
     await click(button('Retry backup now'));
@@ -200,15 +202,27 @@ describe('Personal backup settings', () => {
       return status;
     });
     await click(button('Restore as a new recording'));
-    expect(host.textContent).toContain('changed after preview');
+    expect(host.querySelector('[role="alert"]')?.textContent).toContain('Restore backup');
+    expect(host.textContent).not.toContain('Backup changed after preview.');
     expect(onRestored).not.toHaveBeenCalled();
     expect(host.textContent).not.toContain('Recording restored as');
   });
   it('provides a retry when settings cannot be loaded', async () => {
     mocks.invoke.mockRejectedValueOnce(new Error('Settings unavailable'));
     await render();
-    expect(host.textContent).toContain('Settings unavailable');
+    expect(host.textContent).toContain('Could not load backup settings');
+    expect(host.textContent).not.toContain('Settings unavailable');
     await click(button('Retry loading'));
     expect(host.textContent).toContain('Backup folder');
   });
+});
+
+it('never echoes a private background backup failure into its visible or copied report', async () => {
+  status.lastError = 'SYNTHETIC_PRIVATE_BACKUP_CONTENT';
+  status.failedCount = 1;
+  await render();
+  const alert = host.querySelector('[role="alert"]');
+  expect(alert?.textContent).toContain('Back up library');
+  expect(alert?.querySelector('pre')?.textContent).toContain('Reference:');
+  expect(host.textContent).not.toContain(status.lastError);
 });

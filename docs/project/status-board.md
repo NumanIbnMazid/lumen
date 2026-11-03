@@ -6,6 +6,12 @@ This board is a compact status index. Detailed scope, acceptance criteria, and v
 
 **Rule:** Update the ticket, GitHub issue, Project fields, and this board together whenever status changes.
 
+## In Progress
+
+| Ticket | Status | Priority | Outcome |
+| --- | --- | --- | --- |
+| [LUM-0351](./tickets/desktop-quality/LUM-0351-actionable-recording-and-app-errors.md) | In Progress | P1 | Repair recording-only startup and make desktop errors actionable, correlated and privacy-safe; #570. |
+
 ## Done
 
 Personal AI model choice and setup, 2026-11-03.

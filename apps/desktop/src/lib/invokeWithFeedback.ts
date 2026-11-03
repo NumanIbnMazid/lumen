@@ -18,7 +18,7 @@ export async function invokeWithFeedback<T>(
     const data = await invoke<T>(cmd, args as never);
     return { ok: true, data };
   } catch (e) {
-    presentAppError(e);
+    presentAppError(e, { command: cmd });
     return { ok: false };
   }
 }

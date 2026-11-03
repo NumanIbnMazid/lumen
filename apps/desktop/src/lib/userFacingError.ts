@@ -1,3 +1,18 @@
+import {
+  type ErrorContext,
+  errorEvidence,
+  safeAction,
+  safeTechnicalSignature,
+} from './safeErrorMetadata.js';
+export type { ErrorContext } from './safeErrorMetadata.js';
+
+type Classification = {
+  title: string;
+  userMessage: string;
+  code: string;
+  summary: string;
+};
+
 export type UserFacingError = {
   title: string;
   userMessage: string;
@@ -5,6 +20,11 @@ export type UserFacingError = {
   code: string;
   /** Text for the Copy button: safe to paste when reporting an issue. */
   copyReportText: string;
+  reference: string;
+  time: string;
+  action: string;
+  command?: string;
+  diagnostic: string;
 };
 
 const C_DATA_CONSTRAINT = 'DATA_CONSTRAINT';
@@ -83,29 +103,49 @@ export function shouldOfferCloudSyncRoute(
   return isManagedSignInRequiredMessage(message);
 }
 
-function compact(s: string): string {
-  return s.replace(/\s+/g, ' ').trim();
-}
+const QUOTA_REASONS = new Set([
+  'subscription_inactive',
+  'minutes_exhausted',
+  'credits_exhausted',
+  'concurrency_limit',
+  'snapshot_expired',
+  'feature_not_in_plan',
+]);
 
 /** Parse `quota_blocked: {"error":"blocked","reason":"…"}` from backend strings. */
-export function parseQuotaBlockedReason(raw: string): string | null {
+export function parseQuotaBlockedReason(input: string): string | null {
+  const raw = input.slice(0, 8192);
   const lower = raw.toLowerCase();
   if (!lower.includes('quota_blocked')) return null;
   const jsonStart = raw.indexOf('{');
   if (jsonStart < 0) return null;
   try {
-    const body = JSON.parse(raw.slice(jsonStart)) as { reason?: string };
-    return body.reason ?? null;
+    let end = jsonStart;
+    let depth = 0;
+    let inString = false;
+    let escaped = false;
+    for (; end < raw.length; end++) {
+      const char = raw[end];
+      if (inString) {
+        if (escaped) escaped = false;
+        else if (char === '\\') escaped = true;
+        else if (char === '"') inString = false;
+      } else if (char === '"') inString = true;
+      else if (char === '{') depth++;
+      else if (char === '}' && --depth === 0) {
+        end++;
+        break;
+      }
+    }
+    const body = JSON.parse(raw.slice(jsonStart, end)) as { reason?: string };
+    return typeof body?.reason === 'string' && QUOTA_REASONS.has(body.reason) ? body.reason : null;
   } catch {
     return null;
   }
 }
 
 export function isQuotaBlockedError(reason: unknown): boolean {
-  return (
-    parseQuotaBlockedReason(stringifyReason(reason)) !== null ||
-    stringifyReason(reason).toLowerCase().includes('quota_blocked')
-  );
+  return errorEvidence(reason).toLowerCase().includes('quota_blocked');
 }
 
 export function userMessageForQuotaReason(reason: string | null): string {
@@ -127,8 +167,7 @@ export function userMessageForQuotaReason(reason: string | null): string {
   }
 }
 
-export function describeQuotaBlockedError(reason: unknown): UserFacingError | null {
-  const raw = redactPaths(compact(stringifyReason(reason)));
+function classifyQuotaBlockedError(raw: string): Classification | null {
   const blockedReason = parseQuotaBlockedReason(raw);
   if (!blockedReason && !raw.toLowerCase().includes('quota_blocked')) return null;
   const userMessage = userMessageForQuotaReason(blockedReason);
@@ -136,21 +175,13 @@ export function describeQuotaBlockedError(reason: unknown): UserFacingError | nu
     title: 'Cloud transcription unavailable',
     userMessage,
     code: C_PLAN,
-    copyReportText: buildCopyBlock(
-      C_PLAN,
-      blockedReason
-        ? `Quota blocked while starting live transcription (${blockedReason}).`
-        : 'Quota blocked while starting live transcription.'
-    ),
+    summary: blockedReason
+      ? `Quota blocked while starting live transcription (${blockedReason}).`
+      : 'Quota blocked while starting live transcription.',
   };
 }
 
-/**
- * Strip absolute home-directory paths (which embed the OS username → PII) from a
- * string before it lands anywhere shareable — a diagnostic bundle, a log line, a
- * copy-report. Exported so raw error text captured outside the `describeUnknownError`
- * path (e.g. the synchronous `window.onerror` handler) can be redacted the same way.
- */
+/** Remove recognizable home paths. This is not a safe-report boundary for arbitrary text. */
 export function redactPaths(s: string): string {
   return s
     .replace(/\/Users\/[^)\s'"]+/g, '[folder]')
@@ -158,20 +189,11 @@ export function redactPaths(s: string): string {
     .replace(/C:\\Users\\[^)\s'"]+/gi, '[folder]');
 }
 
-// Distinctive secret/PII shapes (low false-positive) to strip from raw error text
-// that lands in the shareable diagnostic buffer / logs. JWT before Bearer so a
-// `Bearer eyJ…` collapses cleanly; email last.
 const JWT_RE = /\beyJ[a-z0-9_-]+\.[a-z0-9_-]+\.[a-z0-9_-]+/gi;
 const BEARER_RE = /\bbearer\s+[a-z0-9._-]+/gi;
 const EMAIL_RE = /[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}/gi;
 
-/**
- * {@link redactPaths} plus emails and Bearer/JWT tokens. Use for raw error text
- * headed to the client-error buffer or log file — both feed the "Copy diagnostic
- * report" bundle users paste into public issues, which must never carry a token,
- * email, or username-path (LUM-0060). Patterns are deliberately distinctive to
- * avoid mangling ordinary error prose.
- */
+/** Legacy display redaction only. Use describeUnknownError for shareable diagnostics. */
 export function redactSensitive(s: string): string {
   return redactPaths(s)
     .replace(JWT_RE, '[token]')
@@ -179,22 +201,9 @@ export function redactSensitive(s: string): string {
     .replace(EMAIL_RE, '[email]');
 }
 
-function stringifyReason(reason: unknown): string {
-  if (reason == null) return 'Unknown error';
-  if (typeof reason === 'string') return reason;
-  if (reason instanceof Error) {
-    return compact(`${reason.name}: ${reason.message}`);
-  }
-  try {
-    return JSON.stringify(reason);
-  } catch {
-    return String(reason);
-  }
-}
-
 /** True when a newer Google OAuth attempt replaced this one — not a user-facing error. */
 export function isOAuthFlowSupersededError(reason: unknown): boolean {
-  return stringifyReason(reason).toLowerCase().includes('oauth_flow_superseded');
+  return errorEvidence(reason).toLowerCase().includes('oauth_flow_superseded');
 }
 
 /** User-safe copy for cloud OAuth / loopback failures (no ports, URLs, or vendor strings). */
@@ -229,12 +238,114 @@ function userMessageForCloudSignInFailure(lower: string): string {
  * Maps thrown values (including backend strings) to user-safe copy and a support bundle without
  * exposing implementation details.
  */
-export function describeUnknownError(reason: unknown): UserFacingError {
-  const quota = describeQuotaBlockedError(reason);
+function classifyPersonalAIError(lower: string): Classification | null {
+  const provider = (['AssemblyAI', 'OpenAI', 'Anthropic'] as const).find((name) =>
+    lower.includes(`add your ${name.toLowerCase()} api key`)
+  );
+  if (provider) {
+    return {
+      title: 'Personal AI key needed',
+      code: 'AI_CONFIGURATION',
+      userMessage: `Add your ${provider} API key in Settings → AI & summaries → Personal AI, then retry. API access uses the provider’s API billing.`,
+      summary: 'The selected personal AI provider has no configured API key.',
+    };
+  }
+  if (lower.includes('api key contains invalid characters')) {
+    return {
+      title: 'API key needs attention',
+      code: 'AI_CONFIGURATION',
+      userMessage:
+        'Re-enter the API key in Settings → AI & summaries → Personal AI. Copy only the key itself, without surrounding text or line breaks, then retry.',
+      summary: 'The configured API key contained invalid characters.',
+    };
+  }
+  if (lower.includes('enable sending meeting text to claude code')) {
+    return {
+      title: 'Claude Code sharing needs consent',
+      code: 'AI_CONSENT_REQUIRED',
+      userMessage:
+        'Review and enable sending meeting text to Claude Code in Settings → AI & summaries → Personal AI before using this connection.',
+      summary: 'The user has not enabled meeting-text sharing with Claude Code.',
+    };
+  }
+  if (
+    lower.includes('claude code was not found') ||
+    lower.includes('set the claude code executable') ||
+    lower.includes('could not start claude code')
+  ) {
+    return {
+      title: 'Claude Code setup needed',
+      code: 'AI_CLI_SETUP',
+      userMessage:
+        'Install the official Claude Code CLI, sign in through its own interface, and check its executable path and file permissions in Settings → AI & summaries → Personal AI.',
+      summary: 'The selected Claude Code executable was missing or could not start.',
+    };
+  }
+  if (lower.includes('claude code timed out')) {
+    return {
+      title: 'Claude Code took too long',
+      code: 'AI_TIMEOUT',
+      userMessage:
+        'Try a shorter request. Check Claude Code in its own interface, or choose another configured provider in Settings → AI & summaries.',
+      summary: 'The Claude Code request exceeded its time limit.',
+    };
+  }
+  if (
+    lower.includes('claude code did not accept the request') ||
+    lower.includes('claude code could not complete the request') ||
+    lower.includes('claude code did not return a completed text result')
+  ) {
+    return {
+      title: 'Claude Code could not complete the request',
+      code: 'AI_CLI_REQUEST',
+      userMessage:
+        'Open the official Claude Code CLI and check its sign-in, usage limits and installation. Once it can accept a request there, retry in Lumen.',
+      summary:
+        'Claude Code did not produce a completed response; the exact cause was not reported.',
+    };
+  }
+  if (
+    /enter a valid (?:assemblyai|openai|anthropic|claude code) model id/.test(lower) ||
+    lower.includes('does not have verified support for that reasoning effort')
+  ) {
+    return {
+      title: 'Model or effort needs attention',
+      code: 'AI_MODEL_CONFIGURATION',
+      userMessage:
+        'Check the model ID in Settings → AI & summaries → Personal AI. Choose Provider default effort or a supported model and effort combination; availability depends on your selected connection.',
+      summary: 'The selected model ID or reasoning effort did not pass configuration validation.',
+    };
+  }
+  if (lower.includes('choose a supported personal ai provider')) {
+    return {
+      title: 'Choose a Personal AI provider',
+      code: 'AI_CONFIGURATION',
+      userMessage:
+        'Select a supported provider in Settings → AI & summaries → Personal AI, configure its connection, then retry.',
+      summary: 'The personal AI provider selection was unsupported.',
+    };
+  }
+  if (
+    lower.includes('the ai request is too large') ||
+    lower.includes('the ai response exceeded the size limit')
+  ) {
+    return {
+      title: 'AI request or response is too large',
+      code: 'AI_REQUEST_LIMIT',
+      userMessage: 'Use a shorter conversation or a smaller transcript selection, then retry.',
+      summary: 'The AI request or response exceeded the supported size limit.',
+    };
+  }
+  return null;
+}
+
+function classifyUnknownError(raw: string, command?: string): Classification {
+  const quota = classifyQuotaBlockedError(raw);
   if (quota) return quota;
 
-  const raw = redactPaths(compact(stringifyReason(reason)));
   const lower = raw.toLowerCase();
+  const personalAI = classifyPersonalAIError(lower);
+  if (personalAI) return personalAI;
 
   // LUM-0236: managed cloud is configured but no session is active. Rust's
   // `require_managed_cloud_session` (and the reused Settings → Transcription
@@ -258,10 +369,8 @@ export function describeUnknownError(reason: unknown): UserFacingError {
       title: 'Sign in required',
       userMessage: MANAGED_SIGNIN_REQUIRED_MESSAGE,
       code: C_SIGNIN_REQUIRED,
-      copyReportText: buildCopyBlock(
-        C_SIGNIN_REQUIRED,
-        'Action needs a signed-in Lumen account — managed cloud is configured but no session is active.'
-      ),
+      summary:
+        'Action needs a signed-in Lumen account — managed cloud is configured but no session is active.',
     };
   }
 
@@ -271,10 +380,7 @@ export function describeUnknownError(reason: unknown): UserFacingError {
       userMessage:
         'Cloud transcription is not configured on the Lumen API server yet. If you self-host apps/api, set LUMEN_SPEECHMATICS_API_KEY from the Speechmatics portal and restart the API.',
       code: C_NETWORK,
-      copyReportText: buildCopyBlock(
-        C_NETWORK,
-        'Speechmatics vendor key missing on apps/api (speechmatics_unconfigured).'
-      ),
+      summary: 'Speechmatics vendor key missing on apps/api (speechmatics_unconfigured).',
     };
   }
 
@@ -284,10 +390,7 @@ export function describeUnknownError(reason: unknown): UserFacingError {
       userMessage:
         'Cloud transcription is not configured on the Lumen API server yet. Set LUMEN_SPEECHMATICS_API_KEY on apps/api and restart it.',
       code: C_NETWORK,
-      copyReportText: buildCopyBlock(
-        C_NETWORK,
-        'Desktop received a fake batch token from apps/api.'
-      ),
+      summary: 'Desktop received a fake batch token from apps/api.',
     };
   }
 
@@ -297,10 +400,88 @@ export function describeUnknownError(reason: unknown): UserFacingError {
       userMessage:
         'Cloud recap and chat are not configured on the Lumen API server yet. If you self-host apps/api, set LUMEN_ASSEMBLYAI_API_KEY and restart the API.',
       code: C_NETWORK,
-      copyReportText: buildCopyBlock(
-        C_NETWORK,
-        'AssemblyAI vendor key missing on apps/api (assemblyai_unconfigured).'
-      ),
+      summary: 'AssemblyAI vendor key missing on apps/api (assemblyai_unconfigured).',
+    };
+  }
+
+  if (
+    lower.includes('browser preview cannot') ||
+    lower.includes('only available in the desktop app')
+  ) {
+    return {
+      title: 'Desktop app required',
+      code: 'DESKTOP_REQUIRED',
+      userMessage:
+        'This action needs the desktop app. Open Lumen on your computer and try there; the browser preview cannot access native recording or backup files.',
+      summary: 'The current browser surface does not support this desktop action.',
+    };
+  }
+  if (/unknown (?:ipc )?command|command.{0,80}not found/i.test(raw)) {
+    return {
+      title: 'Action unavailable in this version',
+      code: 'COMMAND_UNAVAILABLE',
+      userMessage:
+        'This version of Lumen does not provide the requested action. Close and reopen the app. If it continues, install a matching, current desktop build.',
+      summary: 'The desktop command was unavailable.',
+    };
+  }
+  if (
+    /backup changed (?:after preview|during restore)|backup file changed while|backup integrity check failed|backup (?:manifest|file) is incomplete/i.test(
+      raw
+    )
+  ) {
+    return {
+      title: 'Backup needs a fresh preview',
+      code: 'BACKUP_INTEGRITY',
+      userMessage:
+        'The backup changed or failed its integrity check. Let the complete backup finish syncing, then preview it again before restoring.',
+      summary: 'A backup safety check refused the restore.',
+    };
+  }
+  if (
+    /selected folder is unavailable|folder (?:is )?disconnected|required backup file is missing|could not open (?:the selected folder|a backup file)|could not (?:read|write) a backup file/i.test(
+      raw
+    )
+  ) {
+    return {
+      title: 'Backup location unavailable',
+      code: C_FILE,
+      userMessage:
+        'Lumen could not access the selected folder or backup file. Reconnect the drive, make the files available locally, or select an existing folder, then retry.',
+      summary: 'The selected backup location or required file was unavailable.',
+    };
+  }
+
+  if (/\bINVALID_AI_RESPONSE\b/.test(raw)) {
+    return {
+      title: 'AI response could not be read',
+      code: 'INVALID_AI_RESPONSE',
+      userMessage:
+        'The AI response did not match the expected format. Retry the request. If it continues, check the selected provider and model in Settings or copy the issue details.',
+      summary: 'The AI response failed the expected response format check.',
+    };
+  }
+
+  const captionVendor = (
+    [
+      ['soniox', 'Soniox'],
+      ['speechmatics', 'Speechmatics'],
+      ['elevenlabs', 'ElevenLabs'],
+    ] as const
+  ).find(([key]) => lower.includes(key))?.[1];
+  if (
+    lower.includes('live_captions_not_configured') ||
+    (captionVendor &&
+      /(?:no|missing|not configured|not set|configure|add).{0,100}api[ _-]?key|api[ _-]?key.{0,100}(?:missing|not configured|not set|required)/i.test(
+        raw
+      ))
+  ) {
+    return {
+      title: 'Live captions need setup',
+      userMessage: `Add ${captionVendor ? `a ${captionVendor}` : 'a transcription provider'} API key in Settings → Transcription before your next recording. Audio recording works without live captions.`,
+      code: 'CAPTIONS_NOT_CONFIGURED',
+      summary:
+        'Live captions could not start because a transcription provider key is not configured.',
     };
   }
 
@@ -316,10 +497,7 @@ export function describeUnknownError(reason: unknown): UserFacingError {
       userMessage:
         'Cloud AI could not return a usable result. Your recording and existing recap are safe; try again.',
       code: C_NETWORK,
-      copyReportText: buildCopyBlock(
-        C_NETWORK,
-        'Cloud AI failed upstream. The recording and existing recap were preserved.'
-      ),
+      summary: 'Cloud AI failed upstream. The recording and existing recap were preserved.',
     };
   }
 
@@ -332,10 +510,7 @@ export function describeUnknownError(reason: unknown): UserFacingError {
       title: 'Could not sign in',
       userMessage: 'Email or password is incorrect. Try again or use the password reset option.',
       code: C_SIGNIN_CREDENTIALS,
-      copyReportText: buildCopyBlock(
-        C_SIGNIN_CREDENTIALS,
-        'Email/password sign-in was rejected (invalid credentials).'
-      ),
+      summary: 'Email/password sign-in was rejected (invalid credentials).',
     };
   }
 
@@ -359,10 +534,8 @@ export function describeUnknownError(reason: unknown): UserFacingError {
       title: 'Cloud sign-in did not complete',
       userMessage: userMessageForCloudSignInFailure(lower),
       code: C_SIGNIN_CLOUD,
-      copyReportText: buildCopyBlock(
-        C_SIGNIN_CLOUD,
-        'Cloud sign-in failed locally (browser or loopback). Use Help → Diagnostics → Copy diagnostic report for technical detail.'
-      ),
+      summary:
+        'Cloud sign-in failed locally (browser or loopback). Use Help → Diagnostics → Copy diagnostic report for technical detail.',
     };
   }
 
@@ -372,10 +545,7 @@ export function describeUnknownError(reason: unknown): UserFacingError {
       userMessage:
         'This computer is running Lumen and stays on the device list while you use the app here.',
       code: C_DEVICE_SETTINGS,
-      copyReportText: buildCopyBlock(
-        C_DEVICE_SETTINGS,
-        'User tried to soft-remove the install device row from Settings.'
-      ),
+      summary: 'User tried to soft-remove the install device row from Settings.',
     };
   }
 
@@ -385,10 +555,152 @@ export function describeUnknownError(reason: unknown): UserFacingError {
       userMessage:
         'That device is no longer on your list. Close and reopen Settings if it still appears.',
       code: C_DEVICE_SETTINGS,
-      copyReportText: buildCopyBlock(
-        C_DEVICE_SETTINGS,
-        'remove_device returned not found (stale list or user_id mismatch).'
-      ),
+      summary: 'remove_device returned not found (stale list or user_id mismatch).',
+    };
+  }
+
+  if (
+    /(?:microphone|screen|system audio|audio capture).{0,100}(?:permission|denied|not authorized)|(?:permission|not allowed).{0,100}(?:microphone|screen|system audio)/i.test(
+      raw
+    ) ||
+    (lower.includes('notallowederror') &&
+      (command === 'start_recording' || command === 'start_transcription'))
+  ) {
+    return {
+      title: 'Recording permission needed',
+      userMessage:
+        'Lumen could not access an audio source. Check microphone and screen/system-audio recording permissions in system settings, then try again. Restart Lumen if the system asks you to.',
+      code: 'CAPTURE_PERMISSION',
+      summary: 'The system denied access to an audio capture source.',
+    };
+  }
+  if (lower.includes('notallowederror') || lower.includes('securityerror')) {
+    return {
+      title: 'System permission needed',
+      code: 'PERMISSION_REQUIRED',
+      userMessage:
+        'The system blocked this action. Check the app’s permissions for this operation in system or browser settings, then retry.',
+      summary: 'The system refused permission for the action.',
+    };
+  }
+  if (
+    /(?:no|missing|unavailable|not found|disconnected).{0,50}(?:input device|audio device|microphone)|(?:input device|audio device|microphone).{0,50}(?:unavailable|not found|disconnected)|failed.{0,50}(?:input stream|audio input|microphone)/i.test(
+      raw
+    ) ||
+    (lower.includes('notreadableerror') && command === 'start_recording')
+  ) {
+    return {
+      title: 'Audio device unavailable',
+      userMessage:
+        'Lumen could not open the audio input. Connect or select an available microphone in Settings → Audio, close apps that may be using it exclusively, then try again.',
+      code: 'AUDIO_DEVICE',
+      summary: 'The audio input could not be opened.',
+    };
+  }
+  if (/\benospc\b|no space left|disk (?:is )?full/i.test(raw)) {
+    return {
+      title: 'Not enough disk space',
+      code: 'STORAGE_FULL',
+      userMessage:
+        'The disk is full. Free space on the recording or export drive, then retry. Avoid deleting recordings you have not backed up.',
+      summary: 'The storage device reported insufficient space.',
+    };
+  }
+  if (/sqlite_busy|sqlite_locked|database is locked|database is busy/i.test(raw)) {
+    return {
+      title: 'Local library is busy',
+      code: 'DATABASE_BUSY',
+      userMessage:
+        'Another operation is using the local library. Wait for it to finish, then retry. If it continues, close and reopen Lumen.',
+      summary: 'The local database reported a lock or busy condition.',
+    };
+  }
+  if (
+    /invalid_api_key|invalid api key|incorrect api key|authentication_error|http\s+(?:status\s+)?401\b|unauthorized/i.test(
+      raw
+    )
+  ) {
+    return {
+      title: 'Service authentication failed',
+      code: 'PROVIDER_AUTH',
+      userMessage:
+        'The service rejected authentication. Check the selected provider and API key in Settings. If you use a signed-in account, sign in again before retrying.',
+      summary: 'The service rejected the supplied authentication.',
+    };
+  }
+  if (
+    /insufficient_quota|rate_limit|rate limit|too many requests|http\s+(?:status\s+)?429\b/i.test(
+      raw
+    )
+  ) {
+    return {
+      title: 'Service usage limit reached',
+      code: 'PROVIDER_LIMIT',
+      userMessage:
+        'The service reported a rate or usage limit. Wait before retrying, and check the selected provider’s usage or billing limits if it continues.',
+      summary: 'The service reported a rate or usage limit.',
+    };
+  }
+  if (/http\s+(?:status\s+)?403\b|forbidden|permission_denied/i.test(raw)) {
+    return {
+      title: 'Service access denied',
+      code: 'SERVICE_ACCESS',
+      userMessage:
+        'The service denied this action. Check that your account, API key and selected model or feature have the required access in Settings.',
+      summary: 'The service denied access to the requested operation.',
+    };
+  }
+  if (/http\s+(?:status\s+)?(?:400|404|422)\b|model_not_found|unsupported model/i.test(raw)) {
+    return {
+      title: 'Service request rejected',
+      code: 'SERVICE_REQUEST',
+      userMessage:
+        'The service could not accept this request. Check the provider, model and service URL in Settings, then retry with a supported configuration.',
+      summary: 'The service rejected the request or could not find the requested resource.',
+    };
+  }
+  if (/http\s+(?:status\s+)?5\d{2}\b/i.test(raw)) {
+    return {
+      title: 'Service temporarily unavailable',
+      code: C_NETWORK,
+      userMessage:
+        'The service returned a server error. Wait a moment and retry. If it continues, check the provider’s service status or your self-hosted server.',
+      summary: 'A service returned a server error.',
+    };
+  }
+  if (
+    /(?:window|webview).{0,80}(?:not found|failed|already exists|unavailable)|(?:failed|unable).{0,40}(?:window|webview)/i.test(
+      raw
+    )
+  ) {
+    return {
+      title: 'Window could not open',
+      code: 'WINDOW_ERROR',
+      userMessage:
+        'Lumen could not open or update this window. Retry from the main window. If it continues, close and reopen Lumen.',
+      summary: 'A desktop window operation failed.',
+    };
+  }
+  if (
+    /invalid configuration|configuration (?:is )?missing|missing api[ _-]?key|api[ _-]?key.{0,60}(?:not configured|not set|required)|no .{0,40}api[ _-]?key/i.test(
+      raw
+    )
+  ) {
+    return {
+      title: 'Settings need attention',
+      code: 'CONFIGURATION',
+      userMessage:
+        'A required setting is missing or invalid. Open Settings, check the selected provider and its connection or API key, then retry.',
+      summary: 'A required configuration value was missing or invalid.',
+    };
+  }
+  if (/\benoent\b|no such file|file not found|directory not found/i.test(raw)) {
+    return {
+      title: 'File or folder unavailable',
+      code: C_FILE,
+      userMessage:
+        'A required file or folder could not be found. Reconnect the drive or choose an existing location, then retry.',
+      summary: 'A file or folder needed for the action was unavailable.',
     };
   }
 
@@ -399,10 +711,8 @@ export function describeUnknownError(reason: unknown): UserFacingError {
       userMessage:
         'Something in your library still depends on data we tried to remove. Try again in a moment. If this keeps happening, restart the app and retry.',
       code: C_DATA_CONSTRAINT,
-      copyReportText: buildCopyBlock(
-        C_DATA_CONSTRAINT,
-        'Data dependency prevented completing the action. Try again after restarting the app.'
-      ),
+      summary:
+        'Data dependency prevented completing the action. Try again after restarting the app.',
     };
   }
 
@@ -417,28 +727,28 @@ export function describeUnknownError(reason: unknown): UserFacingError {
       userMessage:
         'There was a problem updating your local library. Try again. If it continues, restart the app.',
       code: C_DATABASE,
-      copyReportText: buildCopyBlock(
-        C_DATABASE,
-        'A database constraint prevented completing the action.'
-      ),
+      summary: 'A database constraint prevented completing the action.',
     };
   }
 
   if (
     lower.includes('permission denied') ||
     lower.includes('access denied') ||
-    lower.includes('eacces')
+    lower.includes('eacces') ||
+    lower.includes('eperm') ||
+    lower.includes('notreadableerror')
   ) {
     return {
       title: 'File access problem',
       userMessage:
         'The app could not read or write a file it needs. Check that your disk is available and that other apps are not locking the same folder.',
       code: C_FILE,
-      copyReportText: buildCopyBlock(C_FILE, 'File access was denied when completing the action.'),
+      summary: 'File access was denied when completing the action.',
     };
   }
 
   if (
+    /\boffline\b/.test(lower) ||
     lower.includes('network') ||
     lower.includes('fetch') ||
     lower.includes('connection refused') ||
@@ -449,7 +759,7 @@ export function describeUnknownError(reason: unknown): UserFacingError {
       title: 'Connection problem',
       userMessage: 'A network request failed. Check your connection and try again.',
       code: C_NETWORK,
-      copyReportText: buildCopyBlock(C_NETWORK, 'A network request failed.'),
+      summary: 'A network request failed.',
     };
   }
 
@@ -464,31 +774,71 @@ export function describeUnknownError(reason: unknown): UserFacingError {
       userMessage:
         'There was a problem reading or updating your local library. Try again. If it continues, restart the app.',
       code: C_DATABASE,
-      copyReportText: buildCopyBlock(C_DATABASE, 'Local library update failed.'),
+      summary: 'Local library update failed.',
     };
   }
 
   return {
     title: 'Something went wrong',
     userMessage:
-      'An unexpected problem occurred. Try again. If it keeps happening, use Copy details below when reporting the issue.',
+      'Lumen could not complete this action. The cause was not identified. Try again once; if it continues, copy the issue details from this error or Help → Diagnostics.',
     code: C_UNKNOWN,
-    copyReportText: buildCopyBlock(C_UNKNOWN, 'Unexpected error while completing the action.'),
+    summary: 'The action failed; no recognized cause was available.',
   };
 }
 
-function buildCopyBlock(code: string, summaryLine: string): string {
-  const ref =
+const createdReports = new WeakSet<object>();
+
+function createReport(
+  classified: Classification,
+  raw: string,
+  context?: ErrorContext
+): UserFacingError {
+  const reference =
     typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
       ? crypto.randomUUID()
-      : `${Date.now()}`;
+      : `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
   const time = new Date().toISOString();
-  return [
-    'Lumen — issue report (safe to share)',
-    `Time: ${time}`,
-    `Reference: ${ref}`,
-    `Code: ${code}`,
-    '',
-    summaryLine,
-  ].join('\n');
+  const action = safeAction(context);
+  const diagnostic = safeTechnicalSignature(raw);
+  const report = Object.freeze({
+    title: classified.title,
+    userMessage: classified.userMessage,
+    code: classified.code,
+    reference,
+    time,
+    ...action,
+    diagnostic,
+    copyReportText: [
+      'Lumen — issue report (safe to share)',
+      `Time: ${time}`,
+      `Reference: ${reference}`,
+      `Code: ${classified.code}`,
+      `Action: ${action.action}`,
+      ...(action.command ? [`Command: ${action.command}`] : []),
+      `Diagnostic: ${diagnostic}`,
+      '',
+      classified.summary,
+      `Guidance: ${classified.userMessage}`,
+    ].join('\n'),
+  });
+  createdReports.add(report);
+  return report;
+}
+
+/** Safe, bounded report. Arbitrary error bodies are inspected, never copied. */
+export function describeUnknownError(reason: unknown, context?: ErrorContext): UserFacingError {
+  if (reason && typeof reason === 'object' && createdReports.has(reason))
+    return reason as UserFacingError;
+  const raw = errorEvidence(reason);
+  return createReport(classifyUnknownError(raw, safeAction(context).command), raw, context);
+}
+
+export function describeQuotaBlockedError(
+  reason: unknown,
+  context?: ErrorContext
+): UserFacingError | null {
+  const raw = errorEvidence(reason);
+  const classified = classifyQuotaBlockedError(raw);
+  return classified ? createReport(classified, raw, context) : null;
 }

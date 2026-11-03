@@ -1,5 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 import { useCallback, useState } from 'react';
+import { actionErrorMessage } from '../lib/actionErrorMessage.js';
 
 import { refreshSyncStatus } from '../hooks/useSyncStatus.js';
 import { type SyncConflictRow, conflictGroupKey } from '../lib/syncConflictTypes.js';
@@ -20,9 +21,15 @@ export function useSyncConflictResolution(onResolved?: () => void | Promise<void
         });
         await invoke('trigger_cloud_sync_now').catch(() => {});
         refreshSyncStatus();
-        await onResolved?.();
+        try {
+          await onResolved?.();
+        } catch (error) {
+          setError(
+            `Conflict resolved, but the updated list could not be loaded. ${actionErrorMessage(error, 'list_unresolved_sync_conflicts')}`
+          );
+        }
       } catch (e) {
-        setError(e instanceof Error ? e.message : String(e));
+        setError(actionErrorMessage(e, 'resolve_meeting_conflict'));
       } finally {
         setResolvingId(null);
       }
@@ -64,7 +71,7 @@ export function useSyncConflictResolution(onResolved?: () => void | Promise<void
         setBulkBusy(null);
       }
       if (failed > 0) {
-        const msg = lastErr instanceof Error ? lastErr.message : String(lastErr);
+        const msg = actionErrorMessage(lastErr, 'resolve_meeting_conflict');
         setError(`${failed} of ${rows.length} couldn’t be resolved: ${msg}`);
       }
     },

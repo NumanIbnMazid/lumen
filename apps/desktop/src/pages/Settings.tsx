@@ -1,10 +1,8 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { open } from '@tauri-apps/plugin-dialog';
-import { error as logToFile } from '@tauri-apps/plugin-log';
 import {
   Component,
-  type ErrorInfo,
   type ReactNode,
   memo,
   useCallback,
@@ -23,6 +21,7 @@ import {
 import { CalendarSubscription } from '../components/CalendarSubscription.js';
 import { CloudSyncSettingsPanel } from '../components/CloudSyncSettingsPanel.js';
 import { DevicesSettingsPanel } from '../components/DevicesSettingsPanel.js';
+import { ErrorNotice } from '../components/ErrorNotice.js';
 import { HelpDiagnosticsPanel } from '../components/HelpDiagnosticsPanel.js';
 import { HelpGuide } from '../components/HelpGuide.js';
 import { ManagedConfigPanel } from '../components/ManagedConfigPanel.js';
@@ -38,13 +37,13 @@ import { PageHeader } from '../components/ui/index.js';
 import { useCloudEntitlements } from '../hooks/useCloudEntitlements.js';
 import { type Settings, normalizeSettingsInbound, useSettings } from '../hooks/useSettings.js';
 import type { ThemeKey } from '../hooks/useTheme.js';
-import { recordClientError } from '../lib/clientErrorBuffer.js';
 import {
   clampTransparency,
   isAccentKey,
   isGlassLevel,
   resolvedThemeKey,
 } from '../lib/documentTheme.js';
+import { presentAppError, reportAppError } from '../lib/globalErrorHandlers.js';
 import {
   type SettingsTabId,
   focusCloudSyncSection,
@@ -54,55 +53,34 @@ import {
   TRANSCRIPTION_LANGUAGE_AUTO_HINT,
   TRANSCRIPTION_LANGUAGE_OPTIONS,
 } from '../lib/transcriptionLanguageOptions.js';
-import { redactSensitive } from '../lib/userFacingError.js';
+import { type UserFacingError, describeUnknownError } from '../lib/userFacingError.js';
 
-type SettingsErrorBoundaryState = { error: Error | null };
+type SettingsErrorBoundaryState = { error: UserFacingError | null };
 
-class SettingsErrorBoundary extends Component<{ children: ReactNode }, SettingsErrorBoundaryState> {
+export class SettingsErrorBoundary extends Component<
+  { children: ReactNode },
+  SettingsErrorBoundaryState
+> {
   override state: SettingsErrorBoundaryState = { error: null };
 
-  static getDerivedStateFromError(error: Error): SettingsErrorBoundaryState {
-    return { error };
+  static getDerivedStateFromError(error: unknown): SettingsErrorBoundaryState {
+    return { error: describeUnknownError(error, { command: 'render_settings' }) };
   }
 
-  override componentDidCatch(error: Error, info: ErrorInfo) {
-    console.error('[lumen] Settings page error:', error, info.componentStack);
-    const msg = redactSensitive(
-      `Settings page error: ${error.message}\n${info.componentStack ?? ''}`
-    );
-    recordClientError(msg);
-    void logToFile(msg).catch(() => {});
+  override componentDidCatch() {
+    reportAppError(this.state.error);
   }
 
   override render() {
     if (this.state.error) {
       return (
         <div className="flex min-h-[50vh] flex-col gap-4 px-8 py-10">
-          <p className="text-base font-medium" style={{ color: 'var(--lumen-status-live-text)' }}>
-            Settings couldn't load
-          </p>
-          <pre
-            className="max-h-48 overflow-auto whitespace-pre-wrap break-words rounded-xl p-4 text-xs"
-            style={{
-              backgroundColor: 'var(--lumen-status-live-bg)',
-              color: 'var(--lumen-status-live-text)',
-              border: '1px solid var(--lumen-status-live-border)',
-            }}
-          >
-            {this.state.error.message}
-          </pre>
-          <button
-            type="button"
-            className="lumen-interactive-hover self-start rounded-lg px-4 py-2 text-sm"
-            style={{
-              color: 'var(--lumen-text-primary)',
-              backgroundColor: 'var(--lumen-hover-surface)',
-              border: '1px solid var(--lumen-glass-border)',
-            }}
-            onClick={() => this.setState({ error: null })}
-          >
-            Try again
-          </button>
+          <ErrorNotice
+            key={this.state.error.reference}
+            error={this.state.error}
+            title="Settings couldn't load"
+            onRetry={() => this.setState({ error: null })}
+          />
         </div>
       );
     }
@@ -249,7 +227,7 @@ export function SettingsPage() {
       lastQueuedFormRef.current = normalized;
       setForm(normalized);
     } catch (e) {
-      console.error('[lumen] normalize settings failed:', e);
+      reportAppError(e, { command: 'get_settings' });
       void invoke<Settings>('get_settings')
         .then((raw) => {
           const normalized = normalizeSettingsInbound({
@@ -264,7 +242,7 @@ export function SettingsPage() {
           lastQueuedFormRef.current = normalized;
           setForm(normalized);
         })
-        .catch((err) => console.error('[lumen] settings reload after normalize failed:', err));
+        .catch((err) => presentAppError(err, { command: 'get_settings' }));
     }
   }, [settings, form, pendingSettings]);
 
@@ -285,10 +263,7 @@ export function SettingsPage() {
         set('recordingsDirectory', selected);
       }
     } catch (e) {
-      console.error('[lumen] recordings folder picker failed:', e);
-      const msg = redactSensitive(e instanceof Error ? e.message : String(e));
-      recordClientError(`Recordings folder picker: ${msg}`);
-      void logToFile(`Recordings folder picker failed: ${msg}`).catch(() => {});
+      presentAppError(e, { command: 'choose_recordings_folder' });
     }
   }, [set]);
 

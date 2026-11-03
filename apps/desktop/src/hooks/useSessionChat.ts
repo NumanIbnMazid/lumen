@@ -1,7 +1,8 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { describeQuotaBlockedError, redactSensitive } from '../lib/userFacingError.js';
+import { reportAppError } from '../lib/globalErrorHandlers.js';
+import { errorEvidence } from '../lib/safeErrorMetadata.js';
 
 export interface ChatMessage {
   id: string;
@@ -33,14 +34,14 @@ interface ChatResponsePayload {
  */
 const CHAT_RESPONSE_TIMEOUT_MS = 90_000;
 
-export function assistantErrorMessage(reason: unknown): string {
-  const quota = describeQuotaBlockedError(reason);
-  if (quota) return quota.userMessage;
-
-  const raw = reason instanceof Error ? reason.message : String(reason ?? '');
-  // Native personal transports only attach this marker to sanitized setup errors.
-  if (raw.startsWith('PERSONAL_AI: ')) return redactSensitive(raw.slice('PERSONAL_AI: '.length));
+export function assistantErrorMessage(reason: unknown, command = 'send_chat_message'): string {
+  const raw = errorEvidence(reason);
   const lower = raw.toLowerCase();
+  if (lower.includes('cancel')) {
+    return 'The answer was cancelled before it finished. Retry when you are ready.';
+  }
+  const report = reportAppError(reason, { command });
+  if (report.code === 'PLAN_LIMIT' || raw.startsWith('PERSONAL_AI: ')) return report.userMessage;
   if (lower.includes('401') || lower.includes('unauthorized') || lower.includes('not signed in')) {
     return 'Sign in to Lumen, refresh your plan in Settings → Storage & backup, then retry.';
   }
@@ -55,9 +56,7 @@ export function assistantErrorMessage(reason: unknown): string {
   if (lower.includes('timeout') || lower.includes('timed out')) {
     return 'The Assistant did not respond in time. Retry the same question.';
   }
-  if (lower.includes('cancel')) {
-    return 'The answer was cancelled before it finished. Retry when you are ready.';
-  }
+
   if (
     lower.includes('invalid response') ||
     lower.includes('malformed') ||
@@ -115,7 +114,7 @@ export function useSessionChat(meetingId: string | undefined): UseSessionChatRet
       setMessages(rows);
     } catch (reason) {
       setMessages([]);
-      setHistoryError(assistantErrorMessage(reason));
+      setHistoryError(assistantErrorMessage(reason, 'list_chat_messages'));
     } finally {
       setHistoryLoading(false);
     }
@@ -143,12 +142,12 @@ export function useSessionChat(meetingId: string | undefined): UseSessionChatRet
       const { meetingId: respMid, messageId, content, error, outcome } = event.payload;
       if (respMid !== meetingId) return;
       clearResponseTimeout();
+      const safeError = error ? assistantErrorMessage(error) : null;
 
       setMessages((prev) => {
         // Remove the optimistic pending placeholder if present.
         const without = prev.filter((m) => !m.pending);
         if (error) {
-          const safeError = assistantErrorMessage(error);
           // Mark the last user message's error inline.
           return without
             .map((m) =>
@@ -241,7 +240,6 @@ export function useSessionChat(meetingId: string | undefined): UseSessionChatRet
           );
         }, CHAT_RESPONSE_TIMEOUT_MS);
       } catch (err) {
-        console.warn('Assistant request failed', err);
         clearResponseTimeout();
         setSending(false);
         const safeError = assistantErrorMessage(err);

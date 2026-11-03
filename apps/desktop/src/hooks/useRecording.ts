@@ -1,7 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { type UnlistenFn, listen } from '@tauri-apps/api/event';
 import { useSyncExternalStore } from 'react';
-import { presentAppError } from '../lib/globalErrorHandlers.js';
+import { presentAppError, reportAppError } from '../lib/globalErrorHandlers.js';
 import { invokeWithFeedback } from '../lib/invokeWithFeedback.js';
 import {
   MANAGED_SIGNIN_REQUIRED_MESSAGE,
@@ -238,11 +238,11 @@ function armStopWatchdog(): void {
     stopWatchdogTimer = null;
     if (currentState.status !== 'stopping') return; // the event already handled it
     void invoke<boolean>('is_recording_active')
-      .catch(() => false)
+      .catch(() => null)
       .then((stillActive) => {
         if (currentState.status !== 'stopping') return;
         clearStoppingInFlight();
-        if (stillActive) {
+        if (stillActive !== false) {
           // stop didn't take — return to a usable recording state so Stop can retry.
           setState((s) => (s.status === 'stopping' ? { ...s, status: 'recording' } : s));
           return;
@@ -277,6 +277,11 @@ function quotaWarningMessage(reason: unknown, fallback?: string): string {
   // sentence Settings → Transcription already shows for this precondition
   // (`ManagedConfigPanel.tsx`), so Record never has to invent a second wording.
   if (reason === 'not_signed_in') return MANAGED_SIGNIN_REQUIRED_MESSAGE;
+  if (reason === 'no_live_transcription_key') {
+    return describeUnknownError(fallback ?? 'LIVE_CAPTIONS_NOT_CONFIGURED', {
+      command: 'start_transcription',
+    }).userMessage;
+  }
   if (typeof reason === 'string' && reason.length > 0) {
     return userMessageForQuotaReason(reason);
   }
@@ -299,6 +304,9 @@ function quotaWarningMessage(reason: unknown, fallback?: string): string {
  * message ("another recording is still active") with a false one about billing.
  */
 function backendMessageForUser(message: string): string {
+  if (message.startsWith('LIVE_CAPTIONS_NOT_CONFIGURED')) {
+    return describeUnknownError(message, { command: 'start_transcription' }).userMessage;
+  }
   return describeQuotaBlockedError(message)?.userMessage ?? message;
 }
 
@@ -336,6 +344,7 @@ function setLiveCaptionsBlocked(payload: {
 function setLiveCaptionsKickoffState(payload: {
   meetingId?: string;
   status?: string;
+  reason?: string;
   message?: string;
 }): void {
   const s = currentState;
@@ -357,25 +366,16 @@ function setLiveCaptionsKickoffState(payload: {
     // envelope. Route it through the same humaniser the banner uses so a JSON
     // blob can never reach the surface.
     liveCaptionsWarning: backendMessageForUser(message),
-    // This event never carries a typed `reason` (unlike `live-captions-blocked`
-    // above) — null it rather than leave a stale one from a prior refusal. This
-    // is the one same-tick transient `shouldOfferCloudSyncRoute`'s doc comment
-    // describes: `run_kickoff_with_retry`'s `Err` arm emits this immediately
-    // before the typed `live-captions-blocked` event corrects it.
-    liveCaptionsBlockedReason: null,
+    // Retain setup state only when the backend supplies the known reason.
+    liveCaptionsBlockedReason:
+      payload.reason === 'no_live_transcription_key' ? payload.reason : null,
     liveCaptionsWarningDismissed: false,
   }));
 }
 
-function humanizeError(err: unknown): string {
-  const quota = describeQuotaBlockedError(err);
-  if (quota) return quota.userMessage;
-  return describeUnknownError(err).userMessage;
-}
-
 async function startLiveCaptions(
   meetingId: string
-): Promise<{ quotaWarning?: string; error?: string }> {
+): Promise<{ warning?: string; reason?: string | null }> {
   try {
     await invoke<void>('start_transcription', {
       meeting_id: meetingId,
@@ -385,9 +385,13 @@ async function startLiveCaptions(
     return {};
   } catch (e) {
     const quota = describeQuotaBlockedError(e);
-    if (quota) return { quotaWarning: quota.userMessage };
-    presentAppError(e);
-    return { error: describeUnknownError(e).userMessage };
+    if (quota) return { warning: quota.userMessage, reason: null };
+    const described = describeUnknownError(e, { command: 'start_transcription' });
+    if (described.code === 'CAPTIONS_NOT_CONFIGURED') {
+      return { warning: described.userMessage, reason: 'no_live_transcription_key' };
+    }
+    presentAppError(described);
+    return { warning: described.userMessage, reason: null };
   }
 }
 
@@ -475,7 +479,12 @@ function startGlobalListeners(): void {
   });
 
   void listen<string>('transcription-error', ({ payload }) => {
-    setState((s) => ({ ...s, error: `Transcription error: ${payload}` }));
+    const report = reportAppError(payload, { command: 'start_transcription' });
+    setState((s) => ({
+      ...s,
+      liveCaptionsWarning: report.userMessage,
+      liveCaptionsWarningDismissed: false,
+    }));
   }).then((fn) => {
     if (generation !== listenersGeneration) {
       fn();
@@ -590,9 +599,10 @@ function startGlobalListeners(): void {
   void listen<{ meetingId: string; message: string }>(
     'recording-finalize-failed',
     ({ payload }) => {
+      const report = reportAppError(payload.message, { command: 'finalize_recording' });
       setState((s) => ({
         ...s,
-        error: `Could not finalize recording: ${payload.message}`,
+        error: `Could not save the recording. ${report.userMessage}`,
       }));
     }
   ).then((fn) => {
@@ -786,27 +796,22 @@ const start = async (): Promise<void> => {
     });
     const liveCaptions = await startLiveCaptions(meeting_id);
     if (!pulse.ok) {
-      await invokeWithFeedback<void>('stop_recording');
-      setState((s) => ({
-        ...s,
-        status: 'idle',
-        meetingId: null,
-        error: 'Could not open the recording window. Please try again.',
-      }));
+      const rollback = await invokeWithFeedback<void>('stop_recording');
+      const message = 'Could not open the recording window.';
+      if (!rollback.ok) {
+        await recoverFailedStop(message, 'recording');
+      } else {
+        setState((s) => ({ ...s, status: 'idle', meetingId: null, error: message }));
+      }
       return;
     }
-    if (liveCaptions.quotaWarning) {
-      // The BYOK/self-hosted synchronous kick-off path (`startLiveCaptions`'s
-      // `describeQuotaBlockedError` branch) never yields `not_signed_in` — it
-      // is plan reasons only — so this is never the sign-in precondition.
+    if (liveCaptions.warning) {
       setState((s) => ({
         ...s,
-        liveCaptionsWarning: liveCaptions.quotaWarning ?? null,
-        liveCaptionsBlockedReason: null,
+        liveCaptionsWarning: liveCaptions.warning ?? null,
+        liveCaptionsBlockedReason: liveCaptions.reason ?? null,
+        liveCaptionsWarningDismissed: false,
       }));
-    }
-    if (liveCaptions.error) {
-      setState((s) => ({ ...s, error: liveCaptions.error ?? null }));
     }
   } catch (e) {
     const msg = String(e);
@@ -821,19 +826,52 @@ const start = async (): Promise<void> => {
       }
       return;
     }
+    const described = describeUnknownError(e, { command: 'start_recording' });
+    presentAppError(described);
     if (recordingStarted) {
-      await invokeWithFeedback<void>('stop_recording');
+      const rollback = await invokeWithFeedback<void>('stop_recording');
+      if (!rollback.ok) {
+        await recoverFailedStop(described.userMessage, 'recording');
+        return;
+      }
     }
-    presentAppError(e);
-    setState((s) => ({ ...s, status: 'idle', error: humanizeError(e) }));
+    setState((s) => ({ ...s, status: 'idle', meetingId: null, error: described.userMessage }));
   } finally {
     startingInFlight = false;
   }
 };
 
+async function recoverFailedStop(
+  message: string,
+  previousStatus: RecordingState['status']
+): Promise<void> {
+  clearStopWatchdog();
+  const meetingId = currentState.meetingId;
+  const active = await invoke<boolean>('is_recording_active').catch(() => null);
+  if (
+    currentState.meetingId !== meetingId ||
+    currentState.status === 'stopped' ||
+    currentState.status === 'idle'
+  )
+    return;
+  clearStoppingInFlight();
+  // Keep the controls visible until native capture is confirmed stopped.
+  if (active === false) {
+    closeRecordingChrome();
+    setState((s) => ({ ...s, status: 'idle', meetingId: null, audioLevel: 0, error: message }));
+    return;
+  }
+  setState((s) => ({
+    ...s,
+    status: previousStatus === 'paused' ? 'paused' : 'recording',
+    error: `${message} ${active ? 'Audio is still recording.' : 'Lumen could not confirm whether capture stopped.'} Press Stop again.`,
+  }));
+}
+
 const stop = async (): Promise<void> => {
   if (stoppingInFlight) return;
   stoppingInFlight = true;
+  const previousStatus = currentState.status;
   setState((s) => ({ ...s, status: 'stopping', audioLevel: 0, error: null }));
   try {
     // `stop_recording` returns as soon as capture is detached; stream joins,
@@ -843,25 +881,16 @@ const stop = async (): Promise<void> => {
       'stop_recording'
     );
     if (!sr.ok) {
-      clearStoppingInFlight();
-      closeRecordingChrome();
-      setState((s) => ({
-        ...s,
-        status: 'idle',
-        audioLevel: 0,
-        error: 'Could not stop recording. Please try again.',
-      }));
+      await recoverFailedStop('Could not stop recording. Please try again.', previousStatus);
       return;
     }
     // `recording-stopped` event owns stopped→idle transition and chrome teardown.
     // Arm a watchdog in case that event is dropped, so we never stick in "Stopping…".
     armStopWatchdog();
   } catch (e) {
-    clearStopWatchdog();
-    clearStoppingInFlight();
-    closeRecordingChrome();
-    presentAppError(e);
-    setState((s) => ({ ...s, status: 'idle', error: humanizeError(e) }));
+    const described = describeUnknownError(e, { command: 'stop_recording' });
+    presentAppError(described);
+    await recoverFailedStop(described.userMessage, previousStatus);
   }
 };
 

@@ -4,8 +4,8 @@ import { Link } from 'react-router-dom';
 import { AiConnectionSummary } from '../components/AiConnectionSummary.js';
 import { useCloudEntitlements } from '../hooks/useCloudEntitlements.js';
 import { useSettings } from '../hooks/useSettings.js';
+import { actionErrorMessage } from '../lib/actionErrorMessage.js';
 import { selectedAi } from '../lib/personalAiModels.js';
-import { redactSensitive } from '../lib/userFacingError.js';
 
 type Turn = { role: 'user' | 'assistant'; content: string };
 type Meeting = { id: string; title: string | null };
@@ -65,10 +65,12 @@ export function PersonalChat() {
         pageSize: 100,
       });
       if (mounted.current) setMeetings(page.items);
-    } catch {
+    } catch (error) {
       if (mounted.current) {
         setMeetingLoadFailed(true);
-        setError('Could not load recordings. No meeting context has been selected.');
+        setError(
+          `Could not load recordings. Your current context selection is unchanged. ${actionErrorMessage(error, 'search_meetings_page')}`
+        );
       }
     } finally {
       if (mounted.current) setMeetingLoading(false);
@@ -105,12 +107,7 @@ export function PersonalChat() {
         setError(
           active.current === null
             ? 'Response stopped. Your question is ready to edit or retry.'
-            : redactSensitive(
-                (error instanceof Error ? error.message : String(error)).replace(
-                  /^PERSONAL_AI:\s*/,
-                  ''
-                )
-              )
+            : actionErrorMessage(error, 'send_personal_chat')
         );
       }
     } finally {
@@ -128,8 +125,10 @@ export function PersonalChat() {
     setStopping(true);
     try {
       await invoke('cancel_personal_chat', { requestId });
-    } catch {
-      setError('Could not confirm provider cancellation. The reply will still be discarded.');
+    } catch (error) {
+      setError(
+        `Could not confirm provider cancellation. The reply will still be discarded. ${actionErrorMessage(error, 'cancel_personal_chat')}`
+      );
     }
   };
   if (loading || !settings) return <p className="p-8">Loading AI chat…</p>;

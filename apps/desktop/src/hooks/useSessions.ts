@@ -1,8 +1,10 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { reportAppError } from '../lib/globalErrorHandlers.js';
 import type { RecordingPhase } from '../lib/recordingPresentation.js';
 import type { SessionSortMode } from '../lib/sessionSort.js';
+import type { UserFacingError } from '../lib/userFacingError.js';
 import { useRecordingStable } from './useRecording.js';
 
 export interface SessionRow {
@@ -42,6 +44,7 @@ interface UseSessionsReturn {
   page: number;
   pageSize: number;
   loading: boolean;
+  loadError: UserFacingError | null;
   activeMeetingId: string | null;
   reload: () => Promise<void>;
 }
@@ -76,6 +79,7 @@ export function useSessions(filter: SessionsFilter = {}): UseSessionsReturn {
   const [resolvedPage, setResolvedPage] = useState(1);
   const [resolvedPageSize, setResolvedPageSize] = useState(20);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<UserFacingError | null>(null);
   const requestEpochRef = useRef(0);
   const { meetingId: activeMeetingId, status } = useRecordingStable();
   const previousRecordingStatusRef = useRef(status);
@@ -111,14 +115,17 @@ export function useSessions(filter: SessionsFilter = {}): UseSessionsReturn {
         pageSize,
       });
       if (requestEpoch !== requestEpochRef.current) return;
+      setLoadError(null);
       setSessions(response?.items ?? []);
       setTotalCount(Math.max(0, response?.total ?? 0));
       setUnfilteredTotalCount(Math.max(0, response?.unfilteredTotal ?? 0));
       setAvailableLanguages(response?.availableLanguages ?? []);
       setResolvedPage(Math.max(1, response?.page ?? page));
       setResolvedPageSize(Math.max(1, response?.pageSize ?? pageSize));
-    } catch {
-      // ignore
+    } catch (error) {
+      if (requestEpoch === requestEpochRef.current) {
+        setLoadError(reportAppError(error, { command: 'search_meetings_page' }));
+      }
     } finally {
       if (requestEpoch === requestEpochRef.current) setLoading(false);
     }
@@ -174,6 +181,7 @@ export function useSessions(filter: SessionsFilter = {}): UseSessionsReturn {
     page: resolvedPage,
     pageSize: resolvedPageSize,
     loading,
+    loadError,
     activeMeetingId,
     reload,
   };
@@ -188,6 +196,7 @@ export function useSession(id: string | undefined, options?: UseSessionOptions) 
   const seed = options?.seed;
   const [session, setSession] = useState<SessionRow | null>(null);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<UserFacingError | null>(null);
 
   const epoch = useRef(0);
   const { meetingId: activeId, status: captureStatus } = useRecordingStable();
@@ -201,9 +210,13 @@ export function useSession(id: string | undefined, options?: UseSessionOptions) 
     if (!id) return;
     try {
       const row = await invoke<SessionRow | null>('get_meeting', { id });
-      if (request === epoch.current) setSession(row);
-    } catch {
-      // Keep the last visible metadata when a background refresh fails.
+      if (request === epoch.current) {
+        setSession(row);
+        setLoadError(null);
+      }
+    } catch (error) {
+      if (request === epoch.current)
+        setLoadError(reportAppError(error, { command: 'get_meeting' }));
     } finally {
       if (request === epoch.current) setLoading(false);
     }
@@ -215,6 +228,7 @@ export function useSession(id: string | undefined, options?: UseSessionOptions) 
     setSession(seed?.id === id ? (seed ?? null) : null);
     setLoading(seed?.id !== id);
     setTerminal(null);
+    setLoadError(null);
     if (!id) {
       setLoading(false);
       return () => {
@@ -319,6 +333,7 @@ export function useSession(id: string | undefined, options?: UseSessionOptions) 
   return {
     session: currentSession,
     loading,
+    loadError,
     reload: load,
     recordingPhase,
     finalizationError: recordingPhase === 'failed' ? (scopedTerminal?.error ?? null) : null,
@@ -328,20 +343,23 @@ export function useSession(id: string | undefined, options?: UseSessionOptions) 
 interface UseTrashedSessionsReturn {
   sessions: SessionRow[];
   loading: boolean;
+  loadError: UserFacingError | null;
   reload: () => Promise<void>;
 }
 
 export function useTrashedSessions(): UseTrashedSessionsReturn {
   const [sessions, setSessions] = useState<SessionRow[]>([]);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<UserFacingError | null>(null);
 
   const reload = useCallback(async () => {
     setLoading(true);
     try {
       const rows = await invoke<SessionRow[]>('list_trashed_meetings');
       setSessions(rows);
-    } catch {
-      setSessions([]);
+      setLoadError(null);
+    } catch (error) {
+      setLoadError(reportAppError(error, { command: 'list_trashed_meetings' }));
     } finally {
       setLoading(false);
     }
@@ -351,7 +369,7 @@ export function useTrashedSessions(): UseTrashedSessionsReturn {
     void reload();
   }, [reload]);
 
-  return { sessions, loading, reload };
+  return { sessions, loading, loadError, reload };
 }
 
 // Pure formatters live in `lib/sessionFormat`; re-exported here so the pages that

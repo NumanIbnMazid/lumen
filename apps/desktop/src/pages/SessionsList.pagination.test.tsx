@@ -3,6 +3,7 @@ import { act } from 'react';
 import { type Root, createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { SessionsFilter } from '../hooks/useSessions.js';
+import { describeUnknownError } from '../lib/userFacingError.js';
 import { SessionsList } from './SessionsList.js';
 
 (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -120,4 +121,32 @@ describe('SessionsList server pagination', () => {
     });
     expect(Array.from(renameInput?.value ?? '')).toHaveLength(160);
   });
+});
+
+it('shows a retryable load failure instead of the empty-recordings state', async () => {
+  const reload = vi.fn();
+  useSessionsMock.mockReturnValue({
+    sessions: [],
+    totalCount: 0,
+    unfilteredTotalCount: 0,
+    availableLanguages: [],
+    page: 1,
+    pageSize: 7,
+    loading: false,
+    activeMeetingId: null,
+    reload,
+    loadError: describeUnknownError(new Error('database unavailable'), {
+      command: 'search_meetings_page',
+    }),
+  });
+  await act(async () => root?.render(<SessionsList />));
+  expect(container?.textContent).toContain('Could not load recordings');
+  expect(container?.textContent).not.toContain('No recordings yet');
+  expect(container?.textContent).toContain('Recording count unavailable');
+  expect(container?.textContent).not.toContain('0 meetings');
+  const retry = [...(container?.querySelectorAll('button') ?? [])].find(
+    (button) => button.textContent === 'Retry loading recordings'
+  );
+  act(() => retry?.click());
+  expect(reload).toHaveBeenCalledOnce();
 });

@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
+import { ErrorNotice } from '../components/ErrorNotice.js';
 import { HomeLiveCaptions } from '../components/HomeLiveCaptions.js';
 import { TodaysMeetings } from '../components/TodaysMeetings.js';
 import { formatRecordingClock } from '../lib/sessionFormat.js';
@@ -238,6 +239,8 @@ export function RecentSessions({ onNavigate }: { onNavigate: () => void }) {
     sessions: recent,
     totalCount,
     loading,
+    loadError,
+    reload,
   } = useSessions({
     page: 1,
     pageSize: 5,
@@ -261,6 +264,16 @@ export function RecentSessions({ onNavigate }: { onNavigate: () => void }) {
         ) : null
       }
     >
+      {loadError && (
+        <ErrorNotice
+          key={loadError.reference}
+          error={loadError}
+          title="Could not load recent recordings"
+          onRetry={() => void reload()}
+          retryLabel="Retry loading recordings"
+          busy={loading}
+        />
+      )}
       {loading ? (
         <GlassCard>
           <div className="animate-pulse px-5 py-8">
@@ -270,7 +283,7 @@ export function RecentSessions({ onNavigate }: { onNavigate: () => void }) {
             />
           </div>
         </GlassCard>
-      ) : recent.length === 0 ? (
+      ) : recent.length === 0 && loadError ? null : recent.length === 0 ? (
         <GlassCard>
           <p className="px-5 py-8 text-center text-sm" style={{ color: 'var(--lumen-text-muted)' }}>
             Your recordings will appear here.

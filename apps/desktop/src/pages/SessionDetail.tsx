@@ -8,6 +8,7 @@ import {
   ConversationAnalyticsPanel,
   conversationInsightSpeakerName,
 } from '../components/ConversationAnalyticsPanel.js';
+import { ErrorNotice } from '../components/ErrorNotice.js';
 import { ExportMenu } from '../components/ExportMenu.js';
 import { LanguageChip } from '../components/LanguageChip.js';
 import { LiveCaptionsQuotaBanner } from '../components/LiveCaptionsQuotaBanner.js';
@@ -27,6 +28,7 @@ import { useSpeakers } from '../hooks/useSpeakers.js';
 import { useStickySpeakerNumbering } from '../hooks/useStickySpeakerNumbering.js';
 import { useSyncStatus } from '../hooks/useSyncStatus.js';
 import { useTranscript, useTranscriptFinals } from '../hooks/useTranscript.js';
+import { actionErrorMessage } from '../lib/actionErrorMessage.js';
 import { deriveConversationAnalytics } from '../lib/conversationAnalyticsAdapter.js';
 import { displayDeviceLabel, formatDevicePlatform } from '../lib/deviceDisplay.js';
 import { exportClipForRange, exportFullAudio } from '../lib/exportClip.js';
@@ -174,7 +176,7 @@ export function SessionDetail() {
     const s = st?.session;
     return s?.id === id ? s : undefined;
   }, [location.state, id]);
-  const { session, loading, reload, recordingPhase, finalizationError } = useSession(
+  const { session, loading, loadError, reload, recordingPhase, finalizationError } = useSession(
     id,
     sessionSeed ? { seed: sessionSeed } : undefined
   );
@@ -381,6 +383,20 @@ export function SessionDetail() {
     );
   }
 
+  if (!session && loadError) {
+    return (
+      <div className="mx-auto w-full max-w-xl p-8">
+        <ErrorNotice
+          key={loadError.reference}
+          error={loadError}
+          title="Could not load recording"
+          onRetry={() => void reload()}
+          retryLabel="Retry loading recording"
+        />
+      </div>
+    );
+  }
+
   if (!session) {
     return (
       <div className="flex h-full flex-col items-center justify-center gap-4">
@@ -402,6 +418,15 @@ export function SessionDetail() {
   return (
     <div className="flex h-full min-h-0 flex-col overflow-hidden px-8 pt-5 pb-5">
       <div className="fade-up shrink-0 space-y-3">
+        {loadError && (
+          <ErrorNotice
+            key={loadError.reference}
+            error={loadError}
+            title="Could not refresh recording"
+            onRetry={() => void reload()}
+            retryLabel="Retry loading recording"
+          />
+        )}
         {inTrash ? (
           <div
             className="glass mr-[min(13rem,40vw)] flex flex-wrap items-center justify-between gap-3 rounded-xl border px-4 py-3"
@@ -1111,7 +1136,10 @@ function PlaybackTab({
         setPlaybackOsPath(null);
         setLoading(false);
         setDecryptProgress(null);
-        setPlaybackUnavailable(failure);
+        setPlaybackUnavailable({
+          ...failure,
+          message: safePlaybackFailureMessage(failure.code, failure.message),
+        });
         return;
       }
       if (result.path) {
@@ -1184,7 +1212,7 @@ function PlaybackTab({
       setDecryptProgress(null);
       setPlaybackUnavailable({
         code: payload.code ?? 'unknown',
-        message: payload.message ?? 'Audio playback is not available for this recording.',
+        message: safePlaybackFailureMessage(payload.code, payload.message),
         ...(payload.deviceLabel != null ? { deviceLabel: payload.deviceLabel } : {}),
         ...(payload.devicePlatform != null ? { devicePlatform: payload.devicePlatform } : {}),
       });
@@ -1244,10 +1272,7 @@ function PlaybackTab({
         setLoading(false);
         setPlaybackUnavailable({
           code: 'media_load_failed',
-          message:
-            err instanceof Error
-              ? err.message
-              : 'Could not load audio for playback on this device.',
+          message: actionErrorMessage(err, 'get_meeting_playback_path'),
         });
       });
 
@@ -1305,10 +1330,7 @@ function PlaybackTab({
         setLoading(false);
         setPlaybackUnavailable({
           code: 'invoke_failed',
-          message:
-            typeof err === 'string'
-              ? err
-              : ((err as Error)?.message ?? 'Could not load this recording for playback.'),
+          message: actionErrorMessage(err, 'get_meeting_playback_path'),
         });
       });
     return () => {
@@ -1354,10 +1376,7 @@ function PlaybackTab({
         setLoading(false);
         setPlaybackUnavailable({
           code: 'invoke_failed',
-          message:
-            typeof err === 'string'
-              ? err
-              : ((err as Error)?.message ?? 'Could not load this recording for playback.'),
+          message: actionErrorMessage(err, 'get_meeting_playback_path'),
         });
       });
   }, [meetingId, isLive, applyPlaybackPathResult]);
@@ -1440,7 +1459,10 @@ function PlaybackTab({
       void playHtmlAudio(audio).then((result) => {
         setIsPlaying(result.ok);
         if (!result.ok) {
-          setPlaybackUnavailable({ code: 'play_failed', message: result.message });
+          setPlaybackUnavailable({
+            code: 'play_failed',
+            message: actionErrorMessage(result.message, 'get_meeting_playback_path'),
+          });
         }
       });
       initialSeekAppliedRef.current = seekToken;
@@ -1462,7 +1484,10 @@ function PlaybackTab({
       void playHtmlAudio(audio).then((result) => {
         setIsPlaying(result.ok);
         if (!result.ok) {
-          setPlaybackUnavailable({ code: 'play_failed', message: result.message });
+          setPlaybackUnavailable({
+            code: 'play_failed',
+            message: actionErrorMessage(result.message, 'get_meeting_playback_path'),
+          });
         }
       });
     } else {
@@ -1477,7 +1502,10 @@ function PlaybackTab({
       void playHtmlAudio(audio).then((result) => {
         setIsPlaying(result.ok);
         if (!result.ok) {
-          setPlaybackUnavailable({ code: 'play_failed', message: result.message });
+          setPlaybackUnavailable({
+            code: 'play_failed',
+            message: actionErrorMessage(result.message, 'get_meeting_playback_path'),
+          });
         } else {
           setPlaybackUnavailable(null);
         }
@@ -1509,10 +1537,7 @@ function PlaybackTab({
         setLoading(false);
         setPlaybackUnavailable({
           code: 'media_load_failed',
-          message:
-            err instanceof Error
-              ? err.message
-              : 'Could not load audio for playback on this device.',
+          message: actionErrorMessage(err, 'get_meeting_playback_path'),
         });
       });
     return true;
@@ -1852,15 +1877,8 @@ function PlaybackTab({
                 src={audioSrc}
                 onPlay={() => setIsPlaying(true)}
                 onPause={() => setIsPlaying(false)}
-                onError={(ev) => {
-                  const src = audioSrc;
+                onError={() => {
                   const el = audioRef.current;
-                  console.error('[lumen] audio element error', {
-                    src,
-                    code: el?.error?.code,
-                    message: el ? mediaElementErrorMessage(el) : '(no element)',
-                    nativeEvent: ev,
-                  });
                   setIsPlaying(false);
                   if (!playbackErrorRetryRef.current) {
                     retryLoadPlaybackAfterError();
@@ -1869,9 +1887,10 @@ function PlaybackTab({
                   if (tryBlobPlaybackFallback()) return;
                   setPlaybackUnavailable({
                     code: 'media_decode_failed',
-                    message: el
-                      ? mediaElementErrorMessage(el)
-                      : 'Could not load audio for playback on this device.',
+                    message: actionErrorMessage(
+                      el ? mediaElementErrorMessage(el) : 'Audio playback failed.',
+                      'get_meeting_playback_path'
+                    ),
                   });
                 }}
                 onEnded={() => setIsPlaying(false)}
@@ -1982,6 +2001,13 @@ function PlaybackTab({
  * (missing file path, decrypt error, …). `code` selects tailored panels
  * (e.g. cross-device audio per brief 0014 §E).
  */
+function safePlaybackFailureMessage(code: string, reason: unknown): string {
+  if (code === 'audio_on_other_device') return 'Audio is on another device.';
+  if (code === 'audio_file_lost')
+    return 'The original audio file could not be found on this device. Reconnect the drive or restore a backup that includes audio.';
+  return actionErrorMessage(reason, 'get_meeting_playback_path');
+}
+
 function PlaybackUnavailable({
   code,
   message,

@@ -23,6 +23,8 @@ vi.mock('@tauri-apps/api/core', () => ({
   }),
 }));
 
+vi.mock('@tauri-apps/plugin-log', () => ({ error: vi.fn(async () => {}) }));
+
 import { LibraryAskPanel } from './LibraryAskPanel.js';
 
 const ANSWER = {
@@ -138,9 +140,7 @@ describe('LibraryAskPanel', () => {
     nextAnswer = null;
     render();
     await askQuestion('launch?');
-    expect(document.querySelector('[role="alert"]')?.textContent).toContain(
-      'unavailable in this environment'
-    );
+    expect(document.querySelector('[role="alert"]')?.textContent).toContain('Ask library');
     // The panel is still alive and retryable.
     expect(document.querySelector('input')).not.toBeNull();
   });
@@ -149,9 +149,24 @@ describe('LibraryAskPanel', () => {
     nextError = 'AI Assistant network error: offline';
     render();
     await askQuestion('launch?');
-    expect(document.querySelector('[role="alert"]')?.textContent).toContain('offline');
+    expect(document.querySelector('[role="alert"]')?.textContent).toContain(
+      'Check your connection'
+    );
+    expect(document.body.textContent).not.toContain('AI Assistant network error: offline');
     nextError = null;
     await askQuestion('launch?');
     expect(document.body.textContent).toContain('Grounded in 1 snippet');
   });
+});
+
+it('keeps private provider failure content out of the inline report while preserving the question for retry', async () => {
+  nextError = 'network unavailable SYNTHETIC_PRIVATE_ASK_CONTENT';
+  render();
+  await askQuestion('Synthetic question');
+  expect(document.querySelector('input')?.value).toBe('Synthetic question');
+  expect(document.querySelector('[role="alert"]')?.textContent).toContain('Ask library');
+  expect(document.querySelector('[role="alert"]')?.textContent).not.toContain(
+    'SYNTHETIC_PRIVATE_ASK_CONTENT'
+  );
+  expect(document.querySelector('[role="alert"] pre')?.textContent).toContain('Reference:');
 });
