@@ -1,6 +1,9 @@
 import { invoke } from '@tauri-apps/api/core';
 import { open } from '@tauri-apps/plugin-dialog';
 import { useEffect, useState } from 'react';
+import { reportAppError } from '../lib/globalErrorHandlers.js';
+import type { UserFacingError } from '../lib/userFacingError.js';
+import { ErrorNotice } from './ErrorNotice.js';
 
 export interface PersonalBackupConfig {
   destination: string;
@@ -41,7 +44,9 @@ export function PersonalBackupSettings({ onRestored }: { onRestored?: (id: strin
   const [status, setStatus] = useState<PersonalBackupStatus | null>(null);
   const [draft, setDraft] = useState<PersonalBackupConfig | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<UserFacingError | null>(null);
+  const [statusError, setStatusError] = useState<UserFacingError | null>(null);
+  const [backupError, setBackupError] = useState<UserFacingError | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [preview, setPreview] = useState<RestorePreview | null>(null);
   const [restorePath, setRestorePath] = useState('');
@@ -50,18 +55,19 @@ export function PersonalBackupSettings({ onRestored }: { onRestored?: (id: strin
 
   useEffect(() => {
     let active = true;
-    if (reload > 0) setError(null);
+    if (reload > 0) setStatusError(null);
     const refresh = async (initial: boolean) => {
       try {
         const next = await invoke<PersonalBackupStatus>('get_personal_backup_status');
         if (!active) return;
         setStatus(next);
+        setStatusError(null);
         if (initial) {
           setDraft(next.config);
           setError(null);
         }
       } catch (e) {
-        if (active && initial) setError(String(e));
+        if (active) setStatusError(reportAppError(e, { command: 'get_personal_backup_status' }));
       }
     };
     void refresh(true);
@@ -72,14 +78,22 @@ export function PersonalBackupSettings({ onRestored }: { onRestored?: (id: strin
     };
   }, [reload]);
 
-  async function run(label: string, action: () => Promise<void>) {
+  useEffect(() => {
+    setBackupError(
+      status?.lastError
+        ? reportAppError(status.lastError, { command: 'run_personal_backup' })
+        : null
+    );
+  }, [status?.lastError]);
+
+  async function run(label: string, command: string, action: () => Promise<void>) {
     setBusy(label);
     setError(null);
     setNotice(null);
     try {
       await action();
     } catch (e) {
-      setError(String(e));
+      setError(reportAppError(e, { command }));
     } finally {
       setBusy(null);
     }
@@ -112,21 +126,23 @@ export function PersonalBackupSettings({ onRestored }: { onRestored?: (id: strin
         excluded. Your database stays on this device.
       </p>
       {error && (
-        <div role="alert" className="space-y-2 text-sm" style={{ color: 'var(--lumen-error)' }}>
-          <p>{error}</p>
-          {!status && (
-            <button
-              type="button"
-              className={buttonClass}
-              style={buttonStyle}
-              onClick={() => setReload((n) => n + 1)}
-            >
-              Retry loading backup settings
-            </button>
-          )}
-        </div>
+        <ErrorNotice
+          key={error.reference}
+          error={error}
+          onRetry={!status ? () => setReload((n) => n + 1) : undefined}
+          retryLabel="Retry loading backup settings"
+        />
       )}
-      {!status && !error && <output>Loading personal backup settings…</output>}
+      {statusError && (
+        <ErrorNotice
+          key={statusError.reference}
+          error={statusError}
+          title="Could not load backup settings"
+          onRetry={() => setReload((n) => n + 1)}
+          retryLabel="Retry loading backup settings"
+        />
+      )}
+      {!status && !error && !statusError && <output>Loading personal backup settings…</output>}
       {draft && status && (
         <>
           <div className="space-y-2">
@@ -147,7 +163,7 @@ export function PersonalBackupSettings({ onRestored }: { onRestored?: (id: strin
                 style={buttonStyle}
                 disabled={disabled}
                 onClick={() =>
-                  void run('Choosing folder', async () => {
+                  void run('Choosing folder', 'choose_backup_folder', async () => {
                     const path = await open({
                       directory: true,
                       multiple: false,
@@ -219,7 +235,7 @@ export function PersonalBackupSettings({ onRestored }: { onRestored?: (id: strin
                 (draft.automatic && (!draft.destination || !draft.readableContentAcknowledged))
               }
               onClick={() =>
-                void run('Saving settings', async () => {
+                void run('Saving settings', 'set_personal_backup_config', async () => {
                   const next = await invoke<PersonalBackupStatus>('set_personal_backup_config', {
                     config: draft,
                   });
@@ -237,7 +253,7 @@ export function PersonalBackupSettings({ onRestored }: { onRestored?: (id: strin
               style={buttonStyle}
               disabled={disabled || status.running || !savedConsent || unsaved}
               onClick={() =>
-                void run('Saving recordings', async () => {
+                void run('Saving recordings', 'run_personal_backup', async () => {
                   setStatus(await invoke<PersonalBackupStatus>('run_personal_backup'));
                 })
               }
@@ -250,7 +266,7 @@ export function PersonalBackupSettings({ onRestored }: { onRestored?: (id: strin
               style={buttonStyle}
               disabled={disabled || !status.config.destination}
               onClick={() =>
-                void run('Opening folder', async () => {
+                void run('Opening folder', 'open_personal_backup_folder', async () => {
                   await invoke('open_personal_backup_folder');
                 })
               }
@@ -274,11 +290,7 @@ export function PersonalBackupSettings({ onRestored }: { onRestored?: (id: strin
               <p>Last local save: {new Date(status.lastSavedAt).toLocaleString()}</p>
             )}
             {status.failedCount > 0 && <p>{status.failedCount} recordings need a retry.</p>}
-            {status.lastError && (
-              <p role="alert" style={{ color: 'var(--lumen-error)' }}>
-                {status.lastError}
-              </p>
-            )}
+            {backupError && <ErrorNotice key={backupError.reference} error={backupError} />}
             <p>Your storage app handles upload. Lumen cannot verify cloud delivery.</p>
             {notice && <output>{notice}</output>}
           </div>
@@ -298,7 +310,7 @@ export function PersonalBackupSettings({ onRestored }: { onRestored?: (id: strin
           style={buttonStyle}
           disabled={disabled}
           onClick={() =>
-            void run('Checking backup', async () => {
+            void run('Checking backup', 'preview_personal_backup', async () => {
               const path = await open({
                 directory: true,
                 multiple: false,
@@ -350,7 +362,7 @@ export function PersonalBackupSettings({ onRestored }: { onRestored?: (id: strin
               style={buttonStyle}
               disabled={disabled || !confirmed}
               onClick={() =>
-                void run('Restoring recording', async () => {
+                void run('Restoring recording', 'restore_personal_backup', async () => {
                   const id = await invoke<string>('restore_personal_backup', {
                     path: restorePath,
                     token: preview.token,

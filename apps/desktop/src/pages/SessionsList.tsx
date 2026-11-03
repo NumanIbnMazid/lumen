@@ -2,6 +2,7 @@ import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'rea
 import DatePicker from 'react-datepicker';
 import { createPortal } from 'react-dom';
 import { useNavigate } from 'react-router-dom';
+import { ErrorNotice } from '../components/ErrorNotice.js';
 import { LanguageChip } from '../components/LanguageChip.js';
 import { LibraryAskPanel } from '../components/LibraryAskPanel.js';
 import { ParticipantAvatars } from '../components/ParticipantAvatars.js';
@@ -96,6 +97,7 @@ export function SessionsList() {
     unfilteredTotalCount,
     availableLanguages: availableLanguageCodes,
     loading,
+    loadError,
     activeMeetingId,
     reload,
   } = useSessions(filters);
@@ -205,8 +207,8 @@ export function SessionsList() {
   // or a filter empties the tail. `loading` guards against acting on a count
   // from the previous query.
   useEffect(() => {
-    if (!loading && page > totalPages) setPage(totalPages);
-  }, [loading, page, totalPages]);
+    if (!loading && !loadError && page > totalPages) setPage(totalPages);
+  }, [loading, loadError, page, totalPages]);
 
   useEffect(() => {
     const t = setTimeout(() => setQuery(searchInput.trim()), 220);
@@ -236,12 +238,18 @@ export function SessionsList() {
         <PageHeader
           title="Meetings"
           subtitle={
-            <>
-              <span className="lumen-tabular-nums">
-                {languageFilter ? `${totalCount} of ${unfilteredTotalCount}` : totalCount}
-              </span>{' '}
-              {totalCount === 1 && !languageFilter ? 'meeting' : 'meetings'}
-            </>
+            loadError ? (
+              'Recording count unavailable'
+            ) : loading ? (
+              'Loading recordings…'
+            ) : (
+              <>
+                <span className="lumen-tabular-nums">
+                  {languageFilter ? `${totalCount} of ${unfilteredTotalCount}` : totalCount}
+                </span>{' '}
+                {totalCount === 1 && !languageFilter ? 'meeting' : 'meetings'}
+              </>
+            )
           }
         />
 
@@ -475,10 +483,20 @@ export function SessionsList() {
           </div>
         </div>
 
+        {loadError && (
+          <ErrorNotice
+            key={loadError.reference}
+            error={loadError}
+            title="Could not load recordings"
+            onRetry={() => void reload()}
+            retryLabel="Retry loading recordings"
+            busy={loading}
+          />
+        )}
         {/* List */}
         {loading ? (
           <SessionsSkeleton />
-        ) : sessions.length === 0 ? (
+        ) : sessions.length === 0 && loadError ? null : sessions.length === 0 ? (
           // A search/date filter that matches nothing is NOT first-run: show a
           // distinct "no results" state with a way out, so an existing library
           // never masquerades as an empty one (competitor teardown gap).

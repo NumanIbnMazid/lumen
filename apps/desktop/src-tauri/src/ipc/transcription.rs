@@ -81,6 +81,35 @@ pub(crate) fn set_live_caption_block(meeting_id: &str, reason: Option<String>, m
     }
 }
 
+/// A stable setup refusal for the provider the personal workspace actually selected.
+/// Never attach settings values or credentials to this diagnostic.
+fn live_caption_setup_error(backend: &str) -> String {
+    let provider = if vendor_matches(backend, "soniox") {
+        "soniox"
+    } else if vendor_matches(backend, "elevenlabs") {
+        "elevenlabs"
+    } else {
+        "speechmatics"
+    };
+    format!("LIVE_CAPTIONS_NOT_CONFIGURED:{provider}")
+}
+
+fn report_live_caption_setup_required<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    meeting_id: &str,
+    backend: &str,
+) -> String {
+    let error = live_caption_setup_error(backend);
+    let reason = "no_live_transcription_key";
+    set_live_caption_block(meeting_id, Some(reason.to_string()), error.clone());
+    let _ = app.emit(
+        "live-captions-blocked",
+        serde_json::json!({ "meetingId": meeting_id, "reason": reason, "message": error }),
+    );
+    log::info!("[recording] audio-only recording: {error}");
+    error
+}
+
 /// Forget the refusal. Called when a kick-off succeeds and when a new capture
 /// starts, so a previous session's reason can never colour the current one.
 pub(crate) fn clear_live_caption_block() {
@@ -699,23 +728,12 @@ fn run_kickoff_with_retry(
                     }
                 }
                 Ok(None) => {
-                    // BYO path with no API key configured — an expected no-op,
-                    // surfaced to the frontend by `start_transcription` instead.
-                    log::info!(
-                        "[recording] live-STT kickoff for meeting {meeting_id} did not start: no live transcription key configured"
+                    let settings = load_settings_from_disk();
+                    report_live_caption_setup_required(
+                        &app,
+                        &meeting_id,
+                        &settings.live_transcription_backend,
                     );
-                    if announced.get() {
-                        emit_kickoff_state(
-                            &app,
-                            &meeting_id,
-                            "not_configured",
-                            Some("no_live_transcription_key"),
-                            Some(attempt),
-                            None,
-                            waited_ms,
-                            "Live captions are not configured.",
-                        );
-                    }
                 }
                 Err(e) => {
                     if announced.get() {
@@ -1085,20 +1103,16 @@ pub fn start_transcription(
         );
         return Ok(());
     }
-    match kick_off_speechmatics(app, meeting_id, &transcription, &audio, &db)? {
-        Some(()) => Ok(()),
-        None => Err({
-            let batch_hi = load_settings_from_disk()
-                .transcription_backend
-                .trim()
-                .to_ascii_lowercase();
-            if batch_hi == "assemblyai" {
-                "Speechmatics API key not configured — live captions always use Speechmatics. Offline transcript after recording uses AssemblyAI as configured.".to_string()
-            } else {
-                "Speechmatics API key not configured. Add it in Settings → Speechmatics."
-                    .to_string()
-            }
-        }),
+    match kick_off_speechmatics(app.clone(), meeting_id.clone(), &transcription, &audio, &db)? {
+        Some(()) => {
+            clear_live_caption_block();
+            Ok(())
+        }
+        None => Err(report_live_caption_setup_required(
+            &app,
+            &meeting_id,
+            &load_settings_from_disk().live_transcription_backend,
+        )),
     }
 }
 
@@ -1298,6 +1312,43 @@ mod tests {
         assert!(!vendor_matches("soniox", "elevenlabs"));
         assert!(!vendor_matches("eleven", "elevenlabs"));
         assert!(!vendor_matches("", "elevenlabs"));
+    }
+
+    #[test]
+    fn missing_live_key_reports_the_selected_provider_without_settings_content() {
+        for (backend, expected) in [
+            ("soniox", "soniox"),
+            ("  ELEVENLABS ", "elevenlabs"),
+            ("Speechmatics", "speechmatics"),
+            ("unexpected-private-value", "speechmatics"),
+        ] {
+            assert_eq!(
+                super::live_caption_setup_error(backend),
+                format!("LIVE_CAPTIONS_NOT_CONFIGURED:{expected}")
+            );
+        }
+    }
+
+    #[test]
+    fn missing_live_key_persists_and_emits_caption_setup_even_without_retry() {
+        use tauri::Listener;
+        let app = tauri::test::mock_app();
+        let received = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let event_capture = received.clone();
+        app.listen("live-captions-blocked", move |event| {
+            *event_capture.lock().unwrap() = Some(event.payload().to_string());
+        });
+        let error =
+            super::report_live_caption_setup_required(app.handle(), "synthetic-setup", "soniox");
+        let block = super::LIVE_CAPTION_BLOCK.lock().unwrap().clone().unwrap();
+        assert_eq!(block.meeting_id, "synthetic-setup");
+        assert_eq!(block.reason.as_deref(), Some("no_live_transcription_key"));
+        assert_eq!(block.message, error);
+        let payload: serde_json::Value =
+            serde_json::from_str(received.lock().unwrap().as_deref().unwrap()).unwrap();
+        assert_eq!(payload["reason"], "no_live_transcription_key");
+        assert_eq!(payload["message"], "LIVE_CAPTIONS_NOT_CONFIGURED:soniox");
+        super::clear_live_caption_block();
     }
 
     #[test]

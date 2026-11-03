@@ -1,5 +1,6 @@
 import { PageHeader } from '../components/ui/index.js';
 import { useSettings } from '../hooks/useSettings.js';
+import { presentAppError } from '../lib/globalErrorHandlers.js';
 
 /**
  * Automations surface (LUM-0034 phase C scaffold → phase F). The "set it and it
@@ -182,7 +183,9 @@ export function AutomationsPage() {
       saving={saving}
       onToggleAutoTranscribe={(next) => {
         if (!settings) return;
-        void save({ ...settings, postMeetingBatchEnabled: next }).catch(console.error);
+        void save({ ...settings, postMeetingBatchEnabled: next }).catch((error) =>
+          presentAppError(error, { command: 'save_settings' })
+        );
       }}
     />
   );

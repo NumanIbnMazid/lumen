@@ -1,33 +1,33 @@
 import { info as logInfo, error as logToFile } from '@tauri-apps/plugin-log';
 
 import { recordClientError } from './clientErrorBuffer.js';
-import { type UserFacingError, describeUnknownError, redactSensitive } from './userFacingError.js';
+import type { ErrorContext, UserFacingError } from './userFacingError.js';
 
 let installed = false;
 let overlayRoot: HTMLDivElement | null = null;
 let escapeHandler: ((e: KeyboardEvent) => void) | null = null;
 
-function escapeHtml(s: string): string {
-  return s
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
-}
+let returnFocus: HTMLElement | null = null;
 
 function closeErrorOverlay(): void {
-  if (!overlayRoot?.isConnected) return;
+  if (!overlayRoot?.isConnected || overlayRoot.style.display === 'none') return;
   overlayRoot.style.display = 'none';
+  overlayRoot.setAttribute('aria-hidden', 'true');
   const expanded = overlayRoot.querySelector('#lumen-ge-expanded') as HTMLElement | null;
   const chevron = overlayRoot.querySelector('#lumen-ge-chevron') as HTMLElement | null;
   const expandBtn = overlayRoot.querySelector('#lumen-ge-expand-row') as HTMLElement | null;
-  if (expanded) expanded.style.display = 'none';
+  if (expanded) {
+    expanded.style.display = 'none';
+    expanded.setAttribute('hidden', '');
+  }
   if (chevron) chevron.style.transform = 'rotate(0deg)';
   if (expandBtn) expandBtn.setAttribute('aria-expanded', 'false');
   if (escapeHandler) {
     document.removeEventListener('keydown', escapeHandler);
     escapeHandler = null;
   }
+  if (returnFocus?.isConnected) returnFocus.focus();
+  returnFocus = null;
 }
 
 function ensureErrorOverlay(): HTMLDivElement {
@@ -55,12 +55,14 @@ function ensureErrorOverlay(): HTMLDivElement {
       role="alertdialog"
       aria-modal="true"
       aria-labelledby="lumen-ge-title"
-      style="width:100%;max-width:min(440px,calc(100vw - 32px));border-radius:14px;padding:20px 20px 16px;font-family:system-ui,-apple-system,sans-serif;background:var(--lumen-glass-fill-strong, #1c1c26);color:var(--lumen-text-primary, rgba(255, 255, 255, 0.92));box-shadow:var(--lumen-glass-shadow-strong, 0 16px 48px -12px rgba(0, 0, 0, 0.6));border:1px solid var(--lumen-glass-border-strong, rgba(255, 255, 255, 0.16));backdrop-filter:blur(var(--lumen-glass-blur, 24px));-webkit-backdrop-filter:blur(var(--lumen-glass-blur, 24px))"
+      aria-describedby="lumen-ge-action lumen-ge-body lumen-ge-reference"
+      style="width:100%;max-height:calc(100vh - 40px);overflow:auto;box-sizing:border-box;max-width:min(440px,calc(100vw - 32px));border-radius:14px;padding:20px 20px 16px;font-family:system-ui,-apple-system,sans-serif;background:var(--lumen-glass-fill-strong, #1c1c26);color:var(--lumen-text-primary, rgba(255, 255, 255, 0.92));box-shadow:var(--lumen-glass-shadow-strong, 0 16px 48px -12px rgba(0, 0, 0, 0.6));border:1px solid var(--lumen-glass-border-strong, rgba(255, 255, 255, 0.16));backdrop-filter:blur(var(--lumen-glass-blur, 24px));-webkit-backdrop-filter:blur(var(--lumen-glass-blur, 24px))"
       tabindex="-1"
     >
       <h2 id="lumen-ge-title" style="margin:0 0 10px;font-size:17px;font-weight:600;color:var(--lumen-error, #fb7185);line-height:1.3;">
         Title
       </h2>
+      <p id="lumen-ge-action" style="margin:0 0 6px;font-size:12px;font-weight:600;color:var(--lumen-text-primary, rgba(255,255,255,0.92));"></p>
       <p id="lumen-ge-body" style="margin:0;font-size:14px;line-height:1.5;color:var(--lumen-text-secondary, rgba(255, 255, 255, 0.7));">
         Message
       </p>
@@ -78,12 +80,15 @@ function ensureErrorOverlay(): HTMLDivElement {
       </button>
       <pre
         id="lumen-ge-expanded"
+        tabindex="0"
         hidden
-        style="display:none;margin:10px 0 0;padding:12px;border-radius:10px;background:var(--lumen-input-fill, rgba(255, 255, 255, 0.06));border:1px solid var(--lumen-input-border, rgba(255, 255, 255, 0.14));font-size:11px;line-height:1.45;color:var(--lumen-text-secondary, rgba(255, 255, 255, 0.7));white-space:pre-wrap;word-break:break-word;max-height:min(280px,42vh);overflow:auto;font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;"
+        style="display:none;margin:10px 0 0;padding:12px;border-radius:10px;background:var(--lumen-input-fill, rgba(255, 255, 255, 0.06));border:1px solid var(--lumen-input-border, rgba(255, 255, 255, 0.14));font-size:11px;line-height:1.45;color:var(--lumen-text-secondary, rgba(255, 255, 255, 0.7));user-select:text;white-space:pre-wrap;word-break:break-word;max-height:min(280px,42vh);overflow:auto;font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;"
       ></pre>
       <p style="margin:12px 0 0;font-size:11px;line-height:1.45;color:var(--lumen-text-muted, rgba(255, 255, 255, 0.65));">
-        A short entry was saved to the local log. Expand <strong>Details</strong> to preview what “Copy details” will include.
+        Expand <strong>Details</strong> to preview the safe issue report. Raw error text and request contents are omitted.
       </p>
+      <p id="lumen-ge-reference" style="margin:8px 0 0;font-size:11px;overflow-wrap:anywhere;color:var(--lumen-text-muted, rgba(255,255,255,0.65));"></p>
+      <p id="lumen-ge-copy-status" role="status" aria-live="polite" style="margin:8px 0 0;font-size:12px;color:var(--lumen-text-secondary, rgba(255,255,255,0.7));"></p>
       <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:16px;justify-content:flex-end;">
         <button type="button" id="lumen-ge-copy" style="cursor:pointer;border-radius:10px;border:1px solid var(--lumen-glass-border-strong, rgba(255, 255, 255, 0.16));background:var(--lumen-hover-surface, rgba(255, 255, 255, 0.08));color:var(--lumen-text-primary, rgba(255, 255, 255, 0.92));padding:8px 14px;font-size:13px;">
           Copy details
@@ -123,10 +128,22 @@ function ensureErrorOverlay(): HTMLDivElement {
 
   overlay.addEventListener('click', () => closeErrorOverlay());
 
-  copyBtn?.addEventListener('click', (e) => {
+  copyBtn?.addEventListener('click', async (e) => {
     e.stopPropagation();
     const payload = overlay.dataset.copyPayload ?? '';
-    void navigator.clipboard.writeText(payload).catch(() => {});
+    const status = overlay.querySelector('#lumen-ge-copy-status') as HTMLElement;
+    try {
+      await navigator.clipboard.writeText(payload);
+      if (overlay.dataset.copyPayload === payload) status.textContent = 'Issue details copied.';
+    } catch {
+      if (overlay.dataset.copyPayload !== payload) return;
+      status.textContent = 'Copy failed. Select the report in Details and copy it manually.';
+      expandedEl.style.display = 'block';
+      expandedEl.removeAttribute('hidden');
+      expandBtn.setAttribute('aria-expanded', 'true');
+      chevron.style.transform = 'rotate(90deg)';
+      expandedEl.focus();
+    }
   });
 
   closeBtn?.addEventListener('click', (e) => {
@@ -141,6 +158,7 @@ function ensureErrorOverlay(): HTMLDivElement {
 
 function openErrorOverlay(): void {
   const el = ensureErrorOverlay();
+  returnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
   el.style.display = 'flex';
   el.setAttribute('aria-hidden', 'false');
 
@@ -148,18 +166,38 @@ function openErrorOverlay(): void {
     if (e.key === 'Escape') {
       e.preventDefault();
       closeErrorOverlay();
+    } else if (e.key === 'Tab') {
+      const controls = [...el.querySelectorAll<HTMLElement>('button, [tabindex="0"]')].filter(
+        (node) => !node.closest('[hidden]')
+      );
+      const first = controls[0];
+      const last = controls.at(-1);
+      const active = document.activeElement;
+      if (e.shiftKey && (active === first || !controls.some((node) => node === active))) {
+        e.preventDefault();
+        last?.focus();
+      } else if (!e.shiftKey && (active === last || !controls.some((node) => node === active))) {
+        e.preventDefault();
+        first?.focus();
+      }
     }
   };
   document.addEventListener('keydown', escapeHandler);
 }
 
 /**
- * Shows a centered modal with user-safe wording, expandable details (same text as copy bundle),
- * and Copy details for bug reports.
+ * Creates and logs one safe report for inline error surfaces without opening a modal.
  */
-export function presentAppError(reason: unknown): UserFacingError {
+export function reportAppError(reason: unknown, context?: ErrorContext): UserFacingError {
+  const described = recordClientError(reason, context);
+  void logToFile(described.copyReportText).catch(() => {});
+  return described;
+}
+
+/** Show the same report in an accessible modal with copyable details. */
+export function presentAppError(reason: unknown, context?: ErrorContext): UserFacingError {
   closeErrorOverlay();
-  const described = describeUnknownError(reason);
+  const described = reportAppError(reason, context);
   const dlg = ensureErrorOverlay();
 
   const expandedEl = dlg.querySelector('#lumen-ge-expanded') as HTMLElement;
@@ -174,18 +212,21 @@ export function presentAppError(reason: unknown): UserFacingError {
 
   const titleEl = dlg.querySelector('#lumen-ge-title');
   const bodyEl = dlg.querySelector('#lumen-ge-body');
-  if (titleEl) titleEl.innerHTML = escapeHtml(described.title);
+  if (titleEl) titleEl.textContent = described.title;
   if (bodyEl) bodyEl.textContent = described.userMessage;
   dlg.dataset.copyPayload = described.copyReportText;
-
-  const digest = `[${described.code}] ${described.userMessage}`;
-  recordClientError(digest);
-  void logToFile(digest).catch(() => {});
+  (dlg.querySelector('#lumen-ge-action') as HTMLElement).textContent =
+    `Action: ${described.action}`;
+  (dlg.querySelector('#lumen-ge-reference') as HTMLElement).textContent =
+    `Code: ${described.code} · Reference: ${described.reference}`;
+  (dlg.querySelector('#lumen-ge-copy-status') as HTMLElement).textContent = '';
 
   openErrorOverlay();
 
   const panel = dlg.querySelector('#lumen-ge-panel') as HTMLElement | null;
-  queueMicrotask(() => panel?.focus());
+  queueMicrotask(() => {
+    if (dlg.isConnected && dlg.style.display === 'flex') panel?.focus();
+  });
 
   return described;
 }
@@ -199,21 +240,11 @@ export function installGlobalErrorHandlers(): void {
   installed = true;
 
   window.addEventListener('error', (event) => {
-    const err = event.error;
-    const fallback =
-      typeof event.message === 'string' && event.message ? event.message : 'Script error';
-    const msg = err instanceof Error ? `${err.name}: ${err.message}` : fallback;
-    // Redact home-directory paths before this raw message reaches the client-error
-    // buffer + log file — both feed the shareable diagnostic bundle, and unlike the
-    // presentAppError path this one never went through describeUnknownError's
-    // redaction. A raw `failed to read /Users/alice/x.wav` would otherwise leak.
-    const digest = `Uncaught: ${redactSensitive(msg)}`;
-    recordClientError(digest);
-    void logToFile(digest).catch(() => {});
+    reportAppError(event.error ?? event.message, { command: 'uncaught_error' });
   });
 
   window.addEventListener('unhandledrejection', (event) => {
-    presentAppError(event.reason);
+    presentAppError(event.reason, { command: 'unhandled_promise' });
     event.preventDefault();
   });
 

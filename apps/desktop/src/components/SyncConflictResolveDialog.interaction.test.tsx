@@ -25,7 +25,7 @@ vi.mock('@tauri-apps/api/core', () => ({
       cmd === 'resolve_meeting_conflict' &&
       (args as { conflict_id?: number } | undefined)?.conflict_id === failConflictId
     ) {
-      return Promise.reject(new Error('boom: row locked'));
+      return Promise.reject(new Error('SQLITE_BUSY synthetic-private-row'));
     }
     return Promise.resolve(undefined);
   }),
@@ -165,7 +165,9 @@ describe('SyncConflictResolveDialog dispatch', () => {
     ).toEqual([1, 2, 3]);
     const alert = document.querySelector('[role="alert"]');
     expect(alert?.textContent).toContain('1 of 3');
-    expect(alert?.textContent).toContain('boom: row locked');
+    expect(alert?.textContent).toContain('Resolve sync conflict');
+    expect(alert?.textContent).toContain('Another operation is using the local library');
+    expect(alert?.textContent).not.toContain('synthetic-private-row');
     // Sync still triggered so the resolved rows are not left stale.
     expect(invokeCalls.filter((call) => call.cmd === 'trigger_cloud_sync_now')).toHaveLength(1);
   });

@@ -13,12 +13,17 @@ interface Term {
 
 let stored: Term[] = [];
 let rejectNextSave = false;
+let rejectReadAfterSave = false;
+let readFails = false;
 const calls: Array<{ command: string; args: unknown }> = [];
 
 vi.mock('@tauri-apps/api/core', () => ({
   invoke: vi.fn(async (command: string, args: Record<string, unknown>) => {
     calls.push({ command, args });
-    if (command === 'get_custom_vocabulary') return stored;
+    if (command === 'get_custom_vocabulary') {
+      if (readFails) throw new Error('SYNTHETIC_PRIVATE_READ_FAILURE');
+      return stored;
+    }
     if (command === 'save_custom_vocabulary') {
       if (rejectNextSave) throw new Error('disk full');
       const submitted = (args.terms as Term[]) ?? [];
@@ -32,6 +37,7 @@ vi.mock('@tauri-apps/api/core', () => ({
         kept.push({ term, sounds_like: entry.sounds_like ?? [] });
       }
       stored = kept;
+      if (rejectReadAfterSave) readFails = true;
       return { stored: kept.length, rejected: submitted.length - kept.length };
     }
     return null;
@@ -44,6 +50,8 @@ let root: Root;
 beforeEach(() => {
   stored = [];
   rejectNextSave = false;
+  rejectReadAfterSave = false;
+  readFails = false;
   calls.length = 0;
   container = document.createElement('div');
   document.body.appendChild(container);
@@ -138,7 +146,7 @@ describe('custom vocabulary library', () => {
 
     const input = container.querySelector<HTMLInputElement>('input[aria-label="Vocabulary term"]');
     expect(input?.value).toBe('Northwind');
-    expect(container.textContent).toContain('existing terms are unchanged');
+    expect(container.textContent).toContain('Your draft is still available');
   });
 
   it('removes a term', async () => {
@@ -162,4 +170,31 @@ describe('custom vocabulary library', () => {
     expect(text).toContain('sent to your transcription provider');
     expect(text).toContain('cannot correct words already transcribed');
   });
+});
+
+it('reports saved-but-refresh-failed honestly and retries only the read before further edits', async () => {
+  await render();
+  rejectReadAfterSave = true;
+  typeInto('Vocabulary term', 'Synthetic saved term');
+  clickButton('Add term');
+  await flush();
+  expect(stored).toEqual([{ term: 'Synthetic saved term', sounds_like: [] }]);
+  expect(container.textContent).toContain(
+    'Saved 1 terms, but the updated list could not be loaded'
+  );
+  expect(container.textContent).not.toContain('unchanged');
+  expect(container.textContent).not.toContain('SYNTHETIC_PRIVATE_READ_FAILURE');
+  expect(container.querySelector<HTMLInputElement>('[aria-label="Vocabulary term"]')?.value).toBe(
+    ''
+  );
+  typeInto('Vocabulary term', 'Another synthetic term');
+  expect(
+    [...container.querySelectorAll('button')].find((button) => button.textContent === 'Add term')
+      ?.disabled
+  ).toBe(true);
+  readFails = false;
+  clickButton('Refresh vocabulary');
+  await flush();
+  expect(container.textContent).toContain('Synthetic saved term');
+  expect(calls.filter((call) => call.command === 'save_custom_vocabulary')).toHaveLength(1);
 });

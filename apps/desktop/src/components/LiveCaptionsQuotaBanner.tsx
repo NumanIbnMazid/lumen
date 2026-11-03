@@ -19,6 +19,7 @@ export function LiveCaptionsQuotaBanner({
   onGoToCloudSync?: () => void;
 }) {
   const offerCloudSyncRoute = onGoToCloudSync != null && shouldOfferCloudSyncRoute(reason, message);
+  const needsSetup = reason === 'no_live_transcription_key';
   return (
     <output
       className={`block ${compact ? 'rounded-lg px-3 py-2 text-xs' : 'rounded-xl px-4 py-3 text-sm'}`}
@@ -28,7 +29,9 @@ export function LiveCaptionsQuotaBanner({
         color: 'var(--lumen-status-warn-text)',
       }}
     >
-      <p className={compact ? 'font-semibold' : 'text-sm font-semibold'}>Live captions paused</p>
+      <p className={compact ? 'font-semibold' : 'text-sm font-semibold'}>
+        {needsSetup ? 'Live captions off' : 'Live captions paused'}
+      </p>
       <p
         className={compact ? 'mt-1 text-[11px] leading-relaxed' : 'mt-1 text-xs leading-relaxed'}
         style={{ color: 'var(--lumen-text-secondary)' }}

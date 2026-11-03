@@ -11,6 +11,9 @@ import { invoke } from '@tauri-apps/api/core';
 import { save } from '@tauri-apps/plugin-dialog';
 import { useCallback, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { reportAppError } from '../lib/globalErrorHandlers.js';
+import type { UserFacingError } from '../lib/userFacingError.js';
+import { ErrorNotice } from './ErrorNotice.js';
 
 interface Props {
   meetingId: string;
@@ -107,7 +110,7 @@ interface DropdownPos {
 export function ExportMenu({ meetingId, sessionTitle }: Props) {
   const [open, setOpen] = useState(false);
   const [exporting, setExporting] = useState(false);
-  const [lastError, setLastError] = useState<string | null>(null);
+  const [lastError, setLastError] = useState<UserFacingError | null>(null);
   const [dropdownPos, setDropdownPos] = useState<DropdownPos | null>(null);
   const buttonRef = useRef<HTMLButtonElement>(null);
 
@@ -127,20 +130,19 @@ export function ExportMenu({ meetingId, sessionTitle }: Props) {
       const slug = safeTitleSlug(sessionTitle);
       const defaultName = `${slug}-${item.format === 'assistant' ? 'assistant-handoff' : item.group}.${item.extension}`;
 
-      const outputPath = await save({
-        defaultPath: defaultName,
-        filters: [{ name: item.filterName, extensions: [item.extension] }],
-      });
-
-      if (!outputPath) return; // user cancelled
-
+      let command = 'choose_export_location';
       setExporting(true);
       try {
-        const command = item.group === 'transcript' ? 'export_transcript' : 'export_summary';
+        const outputPath = await save({
+          defaultPath: defaultName,
+          filters: [{ name: item.filterName, extensions: [item.extension] }],
+        });
+        if (!outputPath) return;
+        command = item.group === 'transcript' ? 'export_transcript' : 'export_summary';
         await invoke(command, { meetingId, format: item.format, outputPath });
       } catch (err) {
+        setLastError(reportAppError(err, { command }));
         setOpen(true);
-        setLastError(String(err));
       } finally {
         setExporting(false);
       }
@@ -206,14 +208,8 @@ export function ExportMenu({ meetingId, sessionTitle }: Props) {
               }}
             >
               {lastError && (
-                <div
-                  className="mx-2 mb-1.5 rounded-xl px-3 py-2 text-xs"
-                  style={{
-                    backgroundColor: 'var(--lumen-status-warn-bg)',
-                    color: 'var(--lumen-status-warn-text)',
-                  }}
-                >
-                  {lastError}
+                <div className="mx-2 mb-1.5">
+                  <ErrorNotice key={lastError.reference} error={lastError} />
                 </div>
               )}
 

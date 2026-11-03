@@ -1,5 +1,6 @@
 import { useCallback, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
+import { ErrorNotice } from '../components/ErrorNotice.js';
 import { PageHeader } from '../components/ui/index.js';
 import {
   type SessionRow,
@@ -11,7 +12,7 @@ import { invokeWithFeedback } from '../lib/invokeWithFeedback.js';
 import { fallbackMeetingTitle } from '../lib/meetingTitle.js';
 
 export function TrashList() {
-  const { sessions, loading, reload } = useTrashedSessions();
+  const { sessions, loading, loadError, reload } = useTrashedSessions();
   const navigate = useNavigate();
   const [emptying, setEmptying] = useState(false);
   const [emptyTrashConfirmOpen, setEmptyTrashConfirmOpen] = useState(false);
@@ -91,11 +92,21 @@ export function TrashList() {
           </div>
         )}
 
+        {loadError && (
+          <ErrorNotice
+            key={loadError.reference}
+            error={loadError}
+            title="Could not load Trash"
+            onRetry={() => void reload()}
+            retryLabel="Retry loading Trash"
+            busy={loading}
+          />
+        )}
         {loading ? (
           <div className="flex justify-center py-16">
             <span className="lumen-spinner h-8 w-8 border-2" />
           </div>
-        ) : sessions.length === 0 ? (
+        ) : sessions.length === 0 && loadError ? null : sessions.length === 0 ? (
           <div
             className="glass rounded-2xl px-6 py-12 text-center text-sm"
             style={{ color: 'var(--lumen-text-muted)' }}

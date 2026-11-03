@@ -1,6 +1,8 @@
 import { invoke } from '@tauri-apps/api/core';
 import { useCallback, useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
+import { actionErrorMessage } from '../lib/actionErrorMessage.js';
+import { describeUnknownError } from '../lib/userFacingError.js';
 
 import { usePolling } from '../hooks/usePolling.js';
 import { useSupabaseAuth } from '../hooks/useSupabaseAuth.js';
@@ -12,7 +14,6 @@ import {
 } from '../hooks/useSyncStatus.js';
 import type { DiagnosticInfo, SyncStatusSummary } from '../lib/diagnosticsTypes.js';
 import { TRANSCRIPT_BACKUP_SETTINGS_LINK } from '../lib/settingsNavigation.js';
-import { describeUnknownError } from '../lib/userFacingError.js';
 import { TimeoutError, withTimeout } from '../lib/withTimeout.js';
 import { CloudSyncConflictsSection } from './CloudSyncConflictsSection.js';
 import { PlanUsagePanel } from './PlanUsagePanel.js';
@@ -121,7 +122,7 @@ export function CloudSyncSettingsPanel() {
           'Sync is taking longer than expected — it will keep running in the background.'
         );
       } else {
-        setErr(describeUnknownError(e).userMessage);
+        setErr(actionErrorMessage(e, 'trigger_cloud_sync_now'));
       }
     } finally {
       setSyncBusy(false);
@@ -149,7 +150,7 @@ export function CloudSyncSettingsPanel() {
       if (e instanceof TimeoutError) {
         setErr('Pausing cloud sync is taking longer than expected. Please try again.');
       } else {
-        setErr(describeUnknownError(e).userMessage);
+        setErr(actionErrorMessage(e, 'set_sync_pause_state'));
       }
     } finally {
       setPauseBusy(false);
@@ -166,7 +167,7 @@ export function CloudSyncSettingsPanel() {
       if (e instanceof TimeoutError) {
         setErr('Sign out is taking longer than expected. Please try again.');
       } else {
-        setErr(describeUnknownError(e).userMessage);
+        setErr(actionErrorMessage(e, 'supabase_sign_out'));
       }
     } finally {
       setAuthBusy(false);
@@ -316,7 +317,10 @@ export function CloudSyncSettingsPanel() {
           >
             <strong className="font-medium">Last sync error</strong>
             <p className="mt-1 break-words font-mono text-[11px] leading-snug">
-              {summary.recentPushError}
+              {
+                describeUnknownError(summary.recentPushError, { command: 'trigger_cloud_sync_now' })
+                  .userMessage
+              }
             </p>
             {summary.recentPushError.toLowerCase().includes('edit conflict') ||
             (summary.conflictCount ?? 0) > 0 ? (
@@ -484,7 +488,11 @@ export function CloudSyncSettingsPanel() {
                 color: 'var(--lumen-status-warn-text)',
               }}
             >
-              {techDetails.cloudSync.lastTursoPingDiagnostic}
+              {
+                describeUnknownError(techDetails.cloudSync.lastTursoPingDiagnostic, {
+                  command: 'trigger_cloud_sync_now',
+                }).userMessage
+              }
             </p>
           ) : null}
         </div>

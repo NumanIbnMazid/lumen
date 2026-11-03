@@ -32,8 +32,14 @@ describe('invokeWithFeedback', () => {
   it('returns ok false and surfaces error when invoke throws', async () => {
     const err = new Error('ipc failed');
     invokeMock.mockRejectedValue(err);
-    const r = await invokeWithFeedback('other');
+    const args = { transcript: 'Synthetic private meeting', apiKey: 'synthetic-secret' };
+    const r = await invokeWithFeedback('start_recording', args);
     expect(r).toEqual({ ok: false });
-    expect(presentAppErrorMock).toHaveBeenCalledWith(err);
+    expect(presentAppErrorMock).toHaveBeenCalledWith(err, { command: 'start_recording' });
+    expect(invokeMock).toHaveBeenCalledWith('start_recording', args);
+    expect(JSON.stringify(presentAppErrorMock.mock.calls)).not.toContain(
+      'Synthetic private meeting'
+    );
+    expect(JSON.stringify(presentAppErrorMock.mock.calls)).not.toContain('synthetic-secret');
   });
 });
