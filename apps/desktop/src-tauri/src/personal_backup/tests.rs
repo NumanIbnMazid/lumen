@@ -205,7 +205,7 @@ fn portable_roundtrip_restores_new_ids_without_biometrics_accounts_or_sync() {
     assert_ne!(id, second);
     assert_eq!(db.list_meetings().unwrap().len(), 2);
     assert_eq!(sync_rows(&db), baseline);
-    assert!(db.personal_backup_candidates().unwrap().is_empty());
+    assert!(db.personal_backup_batch(None, 25).unwrap().is_empty());
     db.with_test_conn(|conn| {
         for table in [
             "voice_profile",
@@ -390,23 +390,27 @@ fn changed_preview_requires_another_confirmation() {
     assert!(db.list_meetings().unwrap().is_empty());
 }
 #[test]
-fn failed_export_never_publishes_a_manifest_or_removes_an_older_revision() {
+fn failed_optional_audio_publishes_text_and_preserves_older_revision() {
     let scratch = Scratch::new();
     let destination = scratch.dir("destination");
     let older = bundle(&destination);
     let source = scratch.0.join("synthetic.enc");
     fs::write(&source, b"synthetic").unwrap();
-    assert!(write_bundle(
+    let partial = write_bundle(
         &destination,
         "synthetic-original-id",
         &fixture(),
         Some(&source),
         true,
-        &RejectAudio
+        &RejectAudio,
     )
-    .is_err());
+    .unwrap();
     assert!(verify_bundle(&older).is_ok());
-    assert_eq!(fs::read_dir(older.parent().unwrap()).unwrap().count(), 1);
+    let restored = verify_bundle(&partial).unwrap();
+    assert_eq!(restored.preview.audio_status, "unavailable");
+    assert_eq!(restored.data, fixture());
+    assert!(!partial.join("audio.wav").exists());
+    assert_eq!(fs::read_dir(older.parent().unwrap()).unwrap().count(), 2);
 }
 #[test]
 fn automatic_backup_is_opt_in_durable_and_tracks_edits_without_duplicate_revisions() {
@@ -419,15 +423,17 @@ fn automatic_backup_is_opt_in_durable_and_tracks_edits_without_duplicate_revisio
     seed(&db, &id);
     service.run(&db, false, None, &RejectAudio).unwrap();
     assert_eq!(fs::read_dir(&destination).unwrap().count(), 0);
-    let config = BackupConfig {
+    let config = BackupDestination {
         destination: destination.to_string_lossy().into(),
         automatic: true,
         readable_content_acknowledged: false,
         include_audio: false,
+        enabled: true,
+        ..BackupDestination::default()
     };
-    assert!(service.save_config(config.clone()).is_err());
+    assert!(service.save_local_config(config.clone()).is_err());
     service
-        .save_config(BackupConfig {
+        .save_local_config(BackupDestination {
             readable_content_acknowledged: true,
             ..config
         })
@@ -455,9 +461,9 @@ fn automatic_backup_is_opt_in_durable_and_tracks_edits_without_duplicate_revisio
     );
     let current = reopened.status().unwrap();
     reopened
-        .save_config(BackupConfig {
+        .save_local_config(BackupDestination {
             automatic: false,
-            ..current.config
+            ..current.config.local
         })
         .unwrap();
     db.with_test_conn(|conn| {
@@ -476,11 +482,13 @@ fn failed_destination_is_reported_and_retry_recovers() {
     let service = new_service(scratch.dir("app"));
     let destination = scratch.dir("destination");
     service
-        .save_config(BackupConfig {
+        .save_local_config(BackupDestination {
             destination: destination.to_string_lossy().into(),
             automatic: true,
             readable_content_acknowledged: true,
             include_audio: false,
+            enabled: true,
+            ..BackupDestination::default()
         })
         .unwrap();
     let db = DbHandle::open_in_memory().unwrap();
@@ -502,7 +510,7 @@ fn active_recordings_are_not_automatic_backup_candidates() {
         conn.execute("UPDATE meeting SET status='recording' WHERE id=?1", [id])
             .unwrap();
     });
-    assert!(db.personal_backup_candidates().unwrap().is_empty());
+    assert!(db.personal_backup_batch(None, 25).unwrap().is_empty());
 }
 #[test]
 fn dates_keep_expected_year_and_month() {
@@ -516,16 +524,18 @@ fn automatic_retry_batches_do_not_starve_later_recordings() {
     let service = new_service(scratch.dir("app"));
     let destination = scratch.dir("destination");
     service
-        .save_config(BackupConfig {
+        .save_local_config(BackupDestination {
             destination: destination.to_string_lossy().into(),
             automatic: true,
             readable_content_acknowledged: true,
             include_audio: false,
+            enabled: true,
+            ..BackupDestination::default()
         })
         .unwrap();
     let db = DbHandle::open_in_memory().unwrap();
     for index in 0..11 {
-        let id = uuid::Uuid::new_v4().to_string();
+        let id = uuid::Uuid::from_u128(index as u128 + 1).to_string();
         seed(&db, &id);
         db.with_test_conn(|conn| {
             conn.execute(
@@ -554,11 +564,13 @@ fn manual_backup_saves_the_full_library_and_reports_missing_recordings() {
     let service = new_service(scratch.dir("app"));
     let destination = scratch.dir("destination");
     service
-        .save_config(BackupConfig {
+        .save_local_config(BackupDestination {
             destination: destination.to_string_lossy().into(),
             automatic: false,
             readable_content_acknowledged: true,
             include_audio: false,
+            enabled: true,
+            ..BackupDestination::default()
         })
         .unwrap();
     let db = DbHandle::open_in_memory().unwrap();
@@ -590,21 +602,23 @@ fn automatic_backup_can_be_disabled_with_a_disconnected_destination() {
     let service = new_service(root.clone());
     let destination = scratch.dir("destination");
     service
-        .save_config(BackupConfig {
+        .save_local_config(BackupDestination {
             destination: destination.to_string_lossy().into(),
             automatic: true,
             readable_content_acknowledged: true,
             include_audio: false,
+            enabled: true,
+            ..BackupDestination::default()
         })
         .unwrap();
     fs::remove_dir(destination).unwrap();
     service
-        .save_config(BackupConfig {
+        .save_local_config(BackupDestination {
             automatic: false,
-            ..service.status().unwrap().config
+            ..service.status().unwrap().config.local
         })
         .unwrap();
-    assert!(!new_service(root).status().unwrap().config.automatic);
+    assert!(!new_service(root).status().unwrap().config.local.automatic);
 }
 
 #[test]
@@ -644,11 +658,13 @@ fn backup_destination_cannot_overlap_local_data_or_recordings() {
     fs::create_dir(&nested).unwrap();
     for destination in [&root, &recordings, &nested, &scratch.0] {
         assert!(service
-            .save_config(BackupConfig {
+            .save_local_config(BackupDestination {
                 destination: destination.to_string_lossy().into(),
                 automatic: true,
                 readable_content_acknowledged: true,
-                include_audio: false
+                include_audio: false,
+                enabled: true,
+                ..BackupDestination::default()
             })
             .is_err());
     }
@@ -692,11 +708,13 @@ fn missing_or_corrupt_saved_revision_is_rebuilt_without_overwriting_it() {
     let service = new_service(scratch.dir("app"));
     let destination = scratch.dir("destination");
     service
-        .save_config(BackupConfig {
+        .save_local_config(BackupDestination {
             destination: destination.to_string_lossy().into(),
             automatic: true,
             readable_content_acknowledged: true,
             include_audio: false,
+            enabled: true,
+            ..BackupDestination::default()
         })
         .unwrap();
     let db = DbHandle::open_in_memory().unwrap();
@@ -814,4 +832,860 @@ fn unspoken_roster_rows_do_not_shift_portable_speaker_numbers() {
     assert!(data.transcript_text().contains("Speaker 1:"));
     assert!(!data.transcript_text().contains("synthetic-raw-label"));
     assert!(!data.transcript_text().contains("Unheard synthetic profile"));
+}
+
+fn enabled_destination(path: &Path) -> BackupDestination {
+    BackupDestination {
+        destination: path.to_string_lossy().into(),
+        enabled: true,
+        automatic: true,
+        readable_content_acknowledged: true,
+        ..Default::default()
+    }
+}
+#[test]
+fn defaults_and_legacy_migration_never_enable_cloud_or_expand_consent() {
+    let defaults = BackupConfig::default();
+    for config in [&defaults.local, &defaults.cloud] {
+        assert!(
+            !config.enabled
+                && !config.automatic
+                && !config.include_audio
+                && !config.readable_content_acknowledged
+        );
+        assert_eq!(config.max_bytes, Some(5 * 1024 * 1024 * 1024));
+    }
+    for consent in [false, true] {
+        let bytes=serde_json::to_vec(&serde_json::json!({"config":{"destination":"synthetic-folder","automatic":true,"includeAudio":false,"readableContentAcknowledged":consent},"jobs":{},"lastError":null})).unwrap();
+        let state = decode_state(&bytes).unwrap();
+        assert_eq!(state.config.local.enabled, consent);
+        assert!(state.config.local.automatic);
+        assert!(!state.config.local.include_audio);
+        assert_eq!(state.config.local.max_bytes, None);
+        assert!(
+            state.config.local.include_transcript
+                && state.config.local.include_summary
+                && state.config.local.include_notes
+        );
+        assert!(!state.config.cloud.enabled);
+    }
+}
+#[test]
+fn content_selection_projects_json_speakers_and_every_sidecar() {
+    let scratch = Scratch::new();
+    let destination = scratch.dir("destination");
+    let data = fixture();
+    for mask in 1..8 {
+        let selection = ContentSelection {
+            transcript: mask & 1 != 0,
+            summary: mask & 2 != 0,
+            notes: mask & 4 != 0,
+            audio: false,
+        };
+        let result = write_selected_bundle(
+            &destination,
+            "synthetic-id",
+            &data,
+            None,
+            selection,
+            &RejectAudio,
+            None,
+        )
+        .unwrap();
+        let bundle = verify_bundle(&result.path).unwrap();
+        assert_eq!(bundle.data, selection.project(&data));
+        let json = fs::read_to_string(result.path.join("recording.json")).unwrap();
+        if !selection.transcript {
+            assert!(!json.contains("A synthetic decision") && !json.contains("Synthetic speaker"));
+            assert!(
+                !result.path.join("transcript.md").exists()
+                    && !result.path.join("transcript.srt").exists()
+            );
+        }
+        if !selection.summary {
+            assert!(
+                !json.contains("Choose the test option") && !json.contains("Synthetic summary")
+            );
+            assert!(!result.path.join("summary.md").exists());
+        }
+        if !selection.notes {
+            assert!(!json.contains("Synthetic note"));
+            assert!(!result.path.join("notes.md").exists());
+        }
+        let db = DbHandle::open_in_memory().unwrap();
+        let id = restore_bundle(
+            &result.path,
+            &bundle.preview.token,
+            &db,
+            &scratch.0.join("local"),
+            &RejectAudio,
+        )
+        .unwrap();
+        assert_eq!(
+            db.personal_backup_snapshot(&id).unwrap().recording,
+            selection.project(&data)
+        );
+    }
+}
+#[test]
+fn schema_one_bundles_remain_restorable() {
+    let scratch = Scratch::new();
+    let path = bundle(&scratch.dir("destination"));
+    let mut manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(path.join("manifest.json")).unwrap()).unwrap();
+    manifest["schema"] = serde_json::json!(1);
+    for key in ["selection", "sourceKey", "exportedAt"] {
+        manifest.as_object_mut().unwrap().remove(key);
+    }
+    fs::write(
+        path.join("manifest.json"),
+        serde_json::to_vec(&manifest).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(verify_bundle(&path).unwrap().data, fixture());
+}
+#[test]
+fn manifest_selection_cannot_hide_excluded_json_content() {
+    let scratch = Scratch::new();
+    let path = bundle(&scratch.dir("destination"));
+    let mut manifest: Manifest =
+        serde_json::from_slice(&fs::read(path.join("manifest.json")).unwrap()).unwrap();
+    manifest.selection.as_mut().unwrap().notes = false;
+    manifest.files.remove("notes.md");
+    fs::remove_file(path.join("notes.md")).unwrap();
+    fs::write(
+        path.join("manifest.json"),
+        serde_json::to_vec(&manifest).unwrap(),
+    )
+    .unwrap();
+    assert!(verify_bundle(&path).is_err());
+}
+#[test]
+fn repeated_missing_audio_reuses_partial_text_until_audio_recovers() {
+    let scratch = Scratch::new();
+    let destination = scratch.dir("destination");
+    let source = scratch.0.join("missing.enc");
+    let selection = ContentSelection {
+        transcript: true,
+        summary: false,
+        notes: true,
+        audio: true,
+    };
+    let first = write_selected_bundle(
+        &destination,
+        "synthetic-id",
+        &fixture(),
+        Some(&source),
+        selection,
+        &RejectAudio,
+        None,
+    )
+    .unwrap();
+    assert!(first.partial);
+    let second = write_selected_bundle(
+        &destination,
+        "synthetic-id",
+        &fixture(),
+        Some(&source),
+        selection,
+        &RejectAudio,
+        Some(&first.path),
+    )
+    .unwrap();
+    assert_eq!(second.path, first.path);
+    assert_eq!(
+        fs::read_dir(first.path.parent().unwrap()).unwrap().count(),
+        1
+    );
+    let original = scratch.0.join("synthetic.wav");
+    wav(&original);
+    let codec = TestAudio([2; 32]);
+    let encrypted = codec.encrypt(&original).unwrap();
+    let third = write_selected_bundle(
+        &destination,
+        "synthetic-id",
+        &fixture(),
+        Some(&encrypted),
+        selection,
+        &codec,
+        Some(&first.path),
+    )
+    .unwrap();
+    assert!(!third.partial);
+    assert_ne!(third.path, first.path);
+    assert_eq!(
+        verify_bundle(&third.path).unwrap().preview.audio_status,
+        "included"
+    );
+    assert!(verify_bundle(&first.path).is_ok());
+}
+#[test]
+fn readable_paths_are_safe_bounded_and_distinct() {
+    let scratch = Scratch::new();
+    let destination = scratch.dir("destination");
+    let mut data = fixture();
+    data.title = "../CON\\bad:*?<>|\u{202e} name ".repeat(10);
+    data.title.truncate(500);
+    let a = write_bundle(
+        &destination,
+        "synthetic-one",
+        &data,
+        None,
+        false,
+        &RejectAudio,
+    )
+    .unwrap();
+    let b = write_bundle(
+        &destination,
+        "synthetic-two",
+        &data,
+        None,
+        false,
+        &RejectAudio,
+    )
+    .unwrap();
+    assert_ne!(a.parent(), b.parent());
+    let name = a.parent().unwrap().file_name().unwrap().to_str().unwrap();
+    assert!(name.starts_with("2027-01-01"));
+    assert!(name.len() < 260);
+    assert!(!name
+        .chars()
+        .any(|c| matches!(c, ':' | '*' | '?' | '<' | '>' | '|' | '\\' | '\u{202e}')));
+    assert!(a.starts_with(&destination));
+    assert_eq!(verify_bundle(&a).unwrap().data, data);
+}
+#[test]
+fn capacity_limits_pause_before_publication_and_retry_after_raise() {
+    let scratch = Scratch::new();
+    let destination = scratch.dir("destination");
+    let service = new_service(scratch.dir("app"));
+    let mut config = enabled_destination(&destination);
+    config.max_bytes = Some(1);
+    service.save_local_config(config).unwrap();
+    let db = DbHandle::open_in_memory().unwrap();
+    seed(&db, &uuid::Uuid::new_v4().to_string());
+    assert!(service.run(&db, true, None, &RejectAudio).is_err());
+    assert_eq!(
+        service.status().unwrap().destinations[0]
+            .pause_reason
+            .as_deref(),
+        Some("limit")
+    );
+    assert_eq!(fs::read_dir(&destination).unwrap().count(), 0);
+    let mut config = service.status().unwrap().config;
+    config.local.max_bytes = Some(1024 * 1024);
+    service.save_config(config).unwrap();
+    service.run(&db, true, None, &RejectAudio).unwrap();
+    assert_eq!(service.status().unwrap().saved_count, 1);
+    let usage = storage::Usage {
+        bytes: 100,
+        complete: true,
+        error: None,
+    };
+    assert_eq!(
+        storage::capacity(&usage, Some(storage::FREE_HEADROOM), None, 1),
+        Err("free-space")
+    );
+    assert_eq!(storage::capacity(&usage, None, None, 1), Err("measurement"));
+    assert_eq!(
+        storage::capacity(
+            &storage::Usage {
+                complete: false,
+                ..usage
+            },
+            Some(u64::MAX),
+            None,
+            1
+        ),
+        Err("measurement")
+    );
+}
+#[test]
+fn destinations_fail_independently_and_partial_status_remains_retryable() {
+    let scratch = Scratch::new();
+    let local = scratch.dir("local");
+    let cloud = scratch.dir("cloud");
+    let service = new_service(scratch.dir("app"));
+    let mut cloud_config = enabled_destination(&cloud);
+    cloud_config.include_audio = true;
+    service
+        .save_config(BackupConfig {
+            local: enabled_destination(&local),
+            cloud: cloud_config,
+        })
+        .unwrap();
+    fs::remove_dir(&local).unwrap();
+    let db = DbHandle::open_in_memory().unwrap();
+    seed(&db, &uuid::Uuid::new_v4().to_string());
+    service.run(&db, true, None, &RejectAudio).unwrap();
+    let status = service.status().unwrap();
+    assert!(status.destinations[0].paused);
+    assert_eq!(status.destinations[1].saved_count, 1);
+    assert_eq!(status.destinations[1].partial_count, 1);
+    let path = status.destinations[1].last_saved_path.clone();
+    service.run(&db, true, None, &RejectAudio).unwrap();
+    assert_eq!(
+        service.status().unwrap().destinations[1].last_saved_path,
+        path
+    );
+}
+#[test]
+fn batches_bound_scanned_unchanged_records_and_make_fair_progress() {
+    let scratch = Scratch::new();
+    let service = new_service(scratch.dir("app"));
+    service
+        .save_local_config(enabled_destination(&scratch.dir("destination")))
+        .unwrap();
+    let db = DbHandle::open_in_memory().unwrap();
+    for index in 1..=40 {
+        seed(&db, &uuid::Uuid::from_u128(index).to_string());
+    }
+    service.run(&db, true, None, &RejectAudio).unwrap();
+    assert_eq!(service.status().unwrap().saved_count, 25);
+    service.run(&db, false, None, &RejectAudio).unwrap();
+    assert_eq!(service.status().unwrap().saved_count, 35);
+    service.run(&db, false, None, &RejectAudio).unwrap();
+    assert_eq!(service.status().unwrap().saved_count, 40);
+    // Five unchanged rows were scanned after wrap, rather than scanning the entire library.
+    assert_eq!(
+        service.state.lock().unwrap().destinations["local"].cursor,
+        Some(uuid::Uuid::from_u128(5).to_string())
+    );
+}
+#[test]
+fn operations_serialize_with_config_and_another_service_instance() {
+    let scratch = Scratch::new();
+    let root = scratch.dir("app");
+    let a = new_service(root.clone());
+    let b = new_service(root);
+    let guard = a.begin().unwrap();
+    assert!(a.save_config(BackupConfig::default()).is_err());
+    assert!(b.begin().is_err());
+    drop(guard);
+    assert!(b.begin().is_ok());
+}
+#[cfg(unix)]
+#[test]
+fn accounting_never_follows_links_and_marks_partial_measurements() {
+    let scratch = Scratch::new();
+    let owned = scratch.dir("owned");
+    let other = scratch.dir("other");
+    fs::write(other.join("sentinel"), vec![1; 100]).unwrap();
+    std::os::unix::fs::symlink(&other, owned.join("link")).unwrap();
+    let usage = storage::measure(&owned);
+    assert!(!usage.complete);
+    assert_eq!(usage.bytes, 0);
+    assert_eq!(fs::read(other.join("sentinel")).unwrap().len(), 100);
+}
+#[test]
+fn cleanup_preview_is_read_only_and_excludes_newest_unknown_and_changed_files() {
+    let scratch = Scratch::new();
+    let destination = scratch.dir("destination");
+    let old = bundle(&destination);
+    std::thread::sleep(Duration::from_millis(3));
+    let new = bundle(&destination);
+    let preview = storage::preview_cleanup("local", &destination).unwrap();
+    assert!(preview.complete);
+    assert!(!preview.deletion_available);
+    assert_eq!(preview.revisions.len(), 1);
+    assert_eq!(preview.revisions[0].path, old.to_string_lossy());
+    assert!(old.exists() && new.exists());
+    fs::write(old.join("unowned.txt"), b"synthetic sentinel").unwrap();
+    let preview = storage::preview_cleanup("local", &destination).unwrap();
+    assert!(!preview.complete && preview.revisions.is_empty());
+    assert!(old.join("unowned.txt").exists());
+}
+
+#[test]
+fn missing_optional_audio_retains_selected_text_regression() {
+    let scratch = Scratch::new();
+    let destination = scratch.dir("destination");
+    let path = write_bundle(
+        &destination,
+        "synthetic-id",
+        &fixture(),
+        Some(&scratch.0.join("missing.enc")),
+        true,
+        &RejectAudio,
+    )
+    .expect("missing optional audio must preserve a usable text backup");
+    assert_eq!(verify_bundle(&path).unwrap().data, fixture());
+    assert_eq!(
+        verify_bundle(&path).unwrap().preview.audio_status,
+        "unavailable"
+    );
+}
+#[test]
+fn recap_only_keeps_capture_warning_without_transcript_or_speaker_content() {
+    let scratch = Scratch::new();
+    let mut data = fixture();
+    data.completion_state = Some("incomplete".into());
+    let selection = ContentSelection {
+        transcript: false,
+        summary: true,
+        notes: false,
+        audio: false,
+    };
+    let result = write_selected_bundle(
+        &scratch.dir("destination"),
+        "synthetic-id",
+        &data,
+        None,
+        selection,
+        &RejectAudio,
+        None,
+    )
+    .unwrap();
+    let bundle = verify_bundle(&result.path).unwrap();
+    assert_eq!(
+        bundle.preview.completion_state.as_deref(),
+        Some("incomplete")
+    );
+    assert!(fs::read_to_string(result.path.join("summary.md"))
+        .unwrap()
+        .contains("Capture incomplete"));
+    assert!(bundle.data.segments.is_empty() && bundle.data.speakers.is_empty());
+}
+#[test]
+fn multibyte_titles_fit_filesystem_component_limits() {
+    let scratch = Scratch::new();
+    let mut data = fixture();
+    data.title = "😀".repeat(100);
+    let result = write_bundle(
+        &scratch.dir("destination"),
+        "synthetic-id",
+        &data,
+        None,
+        false,
+        &RejectAudio,
+    )
+    .unwrap();
+    assert!(
+        result
+            .parent()
+            .unwrap()
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .len()
+            <= 255
+    );
+    assert_eq!(verify_bundle(&result).unwrap().data.title, data.title);
+}
+#[test]
+fn corrupted_persisted_consent_blocks_cached_enabled_backup_until_explicit_save() {
+    let scratch = Scratch::new();
+    let root = scratch.dir("app");
+    let destination = scratch.dir("destination");
+    let service = new_service(root.clone());
+    service
+        .save_local_config(enabled_destination(&destination))
+        .unwrap();
+    let db = DbHandle::open_in_memory().unwrap();
+    seed(&db, &uuid::Uuid::new_v4().to_string());
+    fs::write(
+        root.join("personal-backup.json"),
+        b"corrupt synthetic state",
+    )
+    .unwrap();
+    assert!(service.run(&db, true, None, &RejectAudio).is_err());
+    assert_eq!(fs::read_dir(&destination).unwrap().count(), 0);
+    service
+        .save_local_config(enabled_destination(&destination))
+        .unwrap();
+    service.run(&db, true, None, &RejectAudio).unwrap();
+    assert_eq!(service.status().unwrap().saved_count, 1);
+}
+#[test]
+fn cleanup_preserves_last_audio_when_newest_revision_is_partial_or_text_only() {
+    let scratch = Scratch::new();
+    let destination = scratch.dir("destination");
+    let original = scratch.0.join("synthetic.wav");
+    wav(&original);
+    let codec = TestAudio([4; 32]);
+    let encrypted = codec.encrypt(&original).unwrap();
+    let full = write_bundle(
+        &destination,
+        "synthetic-id",
+        &fixture(),
+        Some(&encrypted),
+        true,
+        &codec,
+    )
+    .unwrap();
+    std::thread::sleep(Duration::from_millis(3));
+    let partial = write_bundle(
+        &destination,
+        "synthetic-id",
+        &fixture(),
+        None,
+        true,
+        &RejectAudio,
+    )
+    .unwrap();
+    let preview = storage::preview_cleanup("local", &destination).unwrap();
+    assert!(!preview
+        .revisions
+        .iter()
+        .any(|item| Path::new(&item.path) == full));
+    assert!(full.exists() && partial.exists());
+    let mut manifest: Manifest =
+        serde_json::from_slice(&fs::read(full.join("manifest.json")).unwrap()).unwrap();
+    for entry in manifest.files.values_mut() {
+        entry.bytes = u64::MAX;
+    }
+    fs::write(
+        full.join("manifest.json"),
+        serde_json::to_vec(&manifest).unwrap(),
+    )
+    .unwrap();
+    let preview = storage::preview_cleanup("local", &destination).unwrap();
+    assert!(!preview.complete && preview.revisions.is_empty());
+}
+
+fn cleanup_fixture(scratch: &Scratch) -> (PersonalBackup, DbHandle, PathBuf, PathBuf) {
+    let service = new_service(scratch.dir("app"));
+    let destination = scratch.dir("destination");
+    service
+        .save_local_config(enabled_destination(&destination))
+        .unwrap();
+    let db = DbHandle::open_in_memory().unwrap();
+    let id = uuid::Uuid::new_v4().to_string();
+    seed(&db, &id);
+    service.run(&db, true, None, &RejectAudio).unwrap();
+    let old = PathBuf::from(service.status().unwrap().last_saved_path.unwrap());
+    std::thread::sleep(Duration::from_millis(3));
+    db.with_test_conn(|conn| {
+        conn.execute(
+            "UPDATE meeting SET title='Synthetic revised title' WHERE id=?1",
+            [id],
+        )
+        .unwrap()
+    });
+    service.run(&db, true, None, &RejectAudio).unwrap();
+    let new = PathBuf::from(service.status().unwrap().last_saved_path.unwrap());
+    (service, db, old, new)
+}
+fn cleanup_preview(service: &PersonalBackup) -> storage::CleanupPreview {
+    let _operation = service.begin().unwrap();
+    let status = service.status().unwrap();
+    let config = &status.config.local;
+    cleanup::preview(service, "local", Path::new(&config.destination), config).unwrap()
+}
+#[cfg(unix)]
+#[test]
+fn cleanup_requires_explicit_selection_confirmation_and_keeps_original_library_and_latest() {
+    let scratch = Scratch::new();
+    let (service, db, old, new) = cleanup_fixture(&scratch);
+    let preview = cleanup_preview(&service);
+    assert!(preview.deletion_available);
+    assert_eq!(preview.revisions.len(), 1);
+    let token = preview.token.unwrap();
+    let selected = vec![preview.revisions[0].token.clone()];
+    assert!(cleanup::execute(&service, "local", &token, &selected, false, false).is_err());
+    assert!(old.exists());
+    let result = cleanup::execute(&service, "local", &token, &selected, true, false).unwrap();
+    assert_eq!(result.removed_count, 1);
+    assert_eq!(result.remaining_count, 0);
+    assert_eq!(result.freed_bytes, preview.revisions[0].bytes);
+    assert!(!old.exists());
+    assert!(verify_bundle(&new).is_ok());
+    assert_eq!(db.list_meetings().unwrap().len(), 1);
+    assert!(!service.state.lock().unwrap().destinations["local"]
+        .owned_revisions
+        .contains_key(old.to_str().unwrap()));
+    assert!(cleanup::execute(&service, "local", &token, &selected, true, false).is_err());
+}
+#[cfg(unix)]
+#[test]
+fn cleanup_refuses_changed_extra_files_and_stale_configuration_without_deletion() {
+    let scratch = Scratch::new();
+    let (service, _, old, new) = cleanup_fixture(&scratch);
+    let preview = cleanup_preview(&service);
+    let token = preview.token.unwrap();
+    let selected = vec![preview.revisions[0].token.clone()];
+    fs::write(old.join("unowned.txt"), b"synthetic user file").unwrap();
+    assert!(cleanup::execute(&service, "local", &token, &selected, true, false).is_err());
+    assert!(old.join("unowned.txt").exists() && new.exists());
+    fs::remove_file(old.join("unowned.txt")).unwrap();
+    let preview = cleanup_preview(&service);
+    let mut config = service.status().unwrap().config;
+    config.local.max_bytes = Some(6 * 1024 * 1024 * 1024);
+    service.save_config(config).unwrap();
+    assert!(cleanup::execute(
+        &service,
+        "local",
+        &preview.token.unwrap(),
+        &[preview.revisions[0].token.clone()],
+        true,
+        false
+    )
+    .is_err());
+    assert!(old.exists() && new.exists());
+}
+#[test]
+fn cleanup_never_adopts_copied_or_unregistered_backups() {
+    let scratch = Scratch::new();
+    let (service, _, old, _) = cleanup_fixture(&scratch);
+    service
+        .state
+        .lock()
+        .unwrap()
+        .destinations
+        .get_mut("local")
+        .unwrap()
+        .owned_revisions
+        .clear();
+    {
+        let state = service.state.lock().unwrap();
+        service.persist(&state).unwrap();
+    }
+    let preview = cleanup_preview(&service);
+    assert!(!preview.deletion_available && preview.token.is_none() && preview.revisions.is_empty());
+    assert!(old.exists());
+}
+#[cfg(unix)]
+#[test]
+fn cleanup_never_unlinks_hardlinked_or_symlinked_user_files() {
+    let scratch = Scratch::new();
+    let (service, _, old, new) = cleanup_fixture(&scratch);
+    let notes = old.join("notes.md");
+    let outside = scratch.0.join("user-notes");
+    fs::hard_link(&notes, &outside).unwrap();
+    let preview = cleanup_preview(&service);
+    assert!(!preview.deletion_available);
+    assert!(old.exists() && new.exists() && outside.exists());
+    fs::remove_file(&outside).unwrap();
+    let preview = cleanup_preview(&service);
+    assert!(preview.deletion_available);
+    let token = preview.token.unwrap();
+    let selected = vec![preview.revisions[0].token.clone()];
+    fs::rename(&notes, &outside).unwrap();
+    std::os::unix::fs::symlink(&outside, &notes).unwrap();
+    assert!(cleanup::execute(&service, "local", &token, &selected, true, false).is_err());
+    assert!(outside.exists() && old.exists());
+}
+#[cfg(unix)]
+#[test]
+fn cleanup_cloud_requires_separate_propagation_acknowledgment() {
+    let scratch = Scratch::new();
+    let (service, _, old, _) = cleanup_fixture(&scratch);
+    let mut state = service.state.lock().unwrap();
+    state.config.cloud = state.config.local.clone();
+    state.config.local = BackupDestination::default();
+    let data = state.destinations.remove("local").unwrap();
+    state.destinations.insert("cloud".into(), data);
+    service.persist(&state).unwrap();
+    drop(state);
+    let preview = {
+        let _operation = service.begin().unwrap();
+        let status = service.status().unwrap();
+        cleanup::preview(
+            &service,
+            "cloud",
+            Path::new(&status.config.cloud.destination),
+            &status.config.cloud,
+        )
+        .unwrap()
+    };
+    let token = preview.token.unwrap();
+    let selected = vec![preview.revisions[0].token.clone()];
+    assert!(cleanup::execute(&service, "cloud", &token, &selected, true, false).is_err());
+    assert!(old.exists());
+    let result = cleanup::execute(&service, "cloud", &token, &selected, true, true).unwrap();
+    assert_eq!(result.removed_count, 1);
+    assert!(!old.exists());
+}
+#[test]
+fn removed_persisted_consent_does_not_use_cached_configuration() {
+    let scratch = Scratch::new();
+    let root = scratch.dir("app");
+    let destination = scratch.dir("destination");
+    let service = new_service(root.clone());
+    service
+        .save_local_config(enabled_destination(&destination))
+        .unwrap();
+    fs::remove_file(root.join("personal-backup.json")).unwrap();
+    assert!(service
+        .run(
+            &DbHandle::open_in_memory().unwrap(),
+            true,
+            None,
+            &RejectAudio
+        )
+        .is_err());
+    assert_eq!(fs::read_dir(&destination).unwrap().count(), 0);
+}
+
+#[test]
+fn unregistered_newer_copy_cannot_authorize_deleting_last_owned_copy() {
+    let scratch = Scratch::new();
+    let (service, _, old, new) = cleanup_fixture(&scratch);
+    {
+        let mut state = service.state.lock().unwrap();
+        state
+            .destinations
+            .get_mut("local")
+            .unwrap()
+            .owned_revisions
+            .remove(new.to_str().unwrap());
+        service.persist(&state).unwrap();
+    }
+    let preview = cleanup_preview(&service);
+    assert!(preview.revisions.is_empty() && !preview.deletion_available);
+    assert!(old.exists() && new.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn cleanup_held_directory_cannot_follow_replaced_ancestor() {
+    use std::os::unix::fs::symlink;
+    let scratch = Scratch::new();
+    let (_, _, old, new) = cleanup_fixture(&scratch);
+    let old_token = read_manifest(&old).unwrap().0;
+    let new_token = read_manifest(&new).unwrap().0;
+    let parent = old.parent().unwrap().to_path_buf();
+    let detached = parent.with_extension("detached");
+    let outside = scratch.dir("outside");
+    let trap = outside.join(old.file_name().unwrap());
+    fs::create_dir(&trap).unwrap();
+    fs::write(trap.join("recording.json"), b"synthetic user file").unwrap();
+    let result = cleanup::unix::remove_revision_with_hook(
+        &old,
+        &hash(&old_token),
+        &new,
+        &hash(&new_token),
+        || {
+            fs::rename(&parent, &detached).unwrap();
+            symlink(&outside, &parent).unwrap();
+        },
+    )
+    .unwrap();
+    assert!(result.0);
+    assert_eq!(
+        fs::read(trap.join("recording.json")).unwrap(),
+        b"synthetic user file"
+    );
+    assert!(verify_bundle(&new).is_ok());
+    fs::remove_file(parent).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn cleanup_lost_cover_preserves_untouched_quarantine() {
+    let scratch = Scratch::new();
+    let (_, _, old, new) = cleanup_fixture(&scratch);
+    let old_token = hash(&read_manifest(&old).unwrap().0);
+    let new_token = hash(&read_manifest(&new).unwrap().0);
+    let result =
+        cleanup::unix::remove_revision_with_hook(&old, &old_token, &new, &new_token, || {
+            fs::remove_file(new.join("manifest.json")).unwrap();
+        });
+    assert!(result.is_err());
+    let retained = fs::read_dir(old.parent().unwrap())
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| {
+            p.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("Cleanup pending")
+        })
+        .unwrap();
+    assert_eq!(verify_bundle(&retained).unwrap().preview.token, old_token);
+}
+
+#[cfg(unix)]
+#[test]
+fn cleanup_fifo_substitution_is_rejected_without_waiting_for_writer() {
+    use std::os::unix::ffi::OsStrExt;
+    let scratch = Scratch::new();
+    let (_, _, old, new) = cleanup_fixture(&scratch);
+    let old_token = hash(&read_manifest(&old).unwrap().0);
+    let new_token = hash(&read_manifest(&new).unwrap().0);
+    let started = std::time::Instant::now();
+    let result =
+        cleanup::unix::remove_revision_with_hook(&old, &old_token, &new, &new_token, || {
+            let file = old.join("recording.json");
+            fs::remove_file(&file).unwrap();
+            let name = std::ffi::CString::new(file.as_os_str().as_bytes()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        });
+    assert!(result.is_err());
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert!(verify_bundle(&new).is_ok());
+}
+
+#[test]
+fn cleanup_preview_matches_platform_execution_support() {
+    let scratch = Scratch::new();
+    let (service, _, old, new) = cleanup_fixture(&scratch);
+    let preview = cleanup_preview(&service);
+    assert_eq!(preview.revisions.len(), 1);
+    assert_eq!(preview.deletion_available, cfg!(unix));
+    assert_eq!(preview.token.is_some(), cfg!(unix));
+    #[cfg(not(unix))]
+    assert!(cleanup::execute(
+        &service,
+        "local",
+        "unavailable",
+        &[preview.revisions[0].token.clone()],
+        true,
+        false
+    )
+    .is_err());
+    assert!(old.exists() && new.exists());
+}
+
+#[test]
+fn unchanged_legacy_backup_gets_readable_revision_without_renaming_old_copy() {
+    for manual in [false, true] {
+        let scratch = Scratch::new();
+        let root = scratch.dir("app");
+        let destination = scratch.dir("destination");
+        let db = DbHandle::open_in_memory().unwrap();
+        let id = uuid::Uuid::new_v4().to_string();
+        seed(&db, &id);
+        let data = db.personal_backup_snapshot(&id).unwrap().recording;
+        let written = write_bundle(&destination, &id, &data, None, false, &RejectAudio).unwrap();
+        let old = destination
+            .join("Lumen")
+            .join("Recordings")
+            .join("legacy-hashed-copy");
+        fs::rename(&written, &old).unwrap();
+        let mut manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(old.join("manifest.json")).unwrap()).unwrap();
+        manifest["schema"] = serde_json::json!(1);
+        for key in ["selection", "sourceKey", "exportedAt"] {
+            manifest.as_object_mut().unwrap().remove(key);
+        }
+        fs::write(
+            old.join("manifest.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        let old_bytes = fs::read(old.join("manifest.json")).unwrap();
+        let mut fingerprint = serde_json::to_vec(&data).unwrap();
+        fingerprint.push(0);
+        fs::write(root.join("personal-backup.json"), serde_json::to_vec(&serde_json::json!({
+            "config": {"destination":destination,"automatic":true,"includeAudio":false,"readableContentAcknowledged":true},
+            "jobs": {id.clone(): {"fingerprint":hash(&fingerprint),"savedAt":1,"path":old,"error":null}},
+            "lastError":null
+        })).unwrap()).unwrap();
+        let service = new_service(root);
+        service.run(&db, manual, None, &RejectAudio).unwrap();
+        let next = PathBuf::from(service.status().unwrap().last_saved_path.unwrap());
+        assert_ne!(next, old);
+        assert_eq!(read_manifest(&next).unwrap().1.schema, MANIFEST_SCHEMA);
+        assert!(next
+            .parent()
+            .unwrap()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .contains("Synthetic"));
+        assert_eq!(fs::read(old.join("manifest.json")).unwrap(), old_bytes);
+        assert!(verify_bundle(&old).is_ok());
+    }
 }

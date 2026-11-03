@@ -35,7 +35,7 @@ macOS and Windows have native audio capture implementations. Linux installer tar
 | Batch re-transcription | Your Speechmatics API key |
 | Summaries and meeting chat | Your AssemblyAI Gateway, OpenAI or Anthropic API key; installed Claude Code; eligible ChatGPT plan through explicit sign-in |
 | Other assistants, including Codex | Export a transcript for a user-controlled session; installed-app access is separate from ChatGPT plan sign-in |
-| Personal backup | Optional portable exports to your selected local or storage-client folder |
+| Personal backup | Separate opt-in local and cloud-client folders, content selection, readable revisions and storage limits |
 | Managed accounts and multi-device sync | Separate optional self-hosted/managed deployment |
 
 A vendor supporting a feature does not mean every vendor feature is implemented here. AssemblyAI and Muse live relay support belongs to the managed service. A chat subscription is not an API key, and speech APIs have separate billing. Lumen never extracts another application's login tokens.
@@ -46,7 +46,7 @@ First-run setup lets you configure captions or continue with recording only. Use
 
 SQLite is the local library. Audio recordings are encrypted with a device-local key; database text and saved vendor keys are protected by local file permissions, **not whole-library encryption**. Use operating-system disk encryption for device protection. Keys and account credentials are excluded from personal backups and synchronized preferences.
 
-Personal backup is separate from managed sync. A Google Drive for desktop, OneDrive, Dropbox or mounted folder can transport Lumen's portable exports. Lumen confirms a local write; your storage client confirms remote upload. Do not put the working database or application data directory in a synced folder. Read the [data and recovery guide](apps/website-docs/data-and-backup.md) before enabling exports.
+Personal backup is separate from managed sync. Choose transcripts, recaps, notes and optional audio independently for each destination. New destinations and audio start off; new destinations have a 5 GiB limit and display local disk usage. A Google Drive for desktop, OneDrive, Dropbox or mounted folder can transport Lumen's portable exports. Lumen confirms a local write; your storage client confirms remote upload. Do not put the working database or application data directory in a synced folder. Read the [data and recovery guide](apps/website-docs/data-and-backup.md) before enabling exports.
 
 Speaker names in a recording and reusable acoustic signatures are different. Portable recording backups preserve display labels; reusable voice profiles remain local under the existing consent policy. Restored recordings are independent copies, not simultaneous multi-device editing.
 
