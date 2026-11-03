@@ -1,14 +1,15 @@
 # LUM-0349: Make native credential storage durable before adding OAuth
 
-**Status:** In Progress
+**Status:** Done
 **Issue:** #566
+**Landed:** df370ab6f16332f9bb9594b2472906436b254e4e
 **Created:** 2026-11-03
 **Updated:** 2026-11-04
 **Owner:** Numan Ibn Mazid
 **Track:** cloud-platform
 **Priority:** P1
 **Type:** bug
-**Related:** LUM-0348 / #565
+**Related:** LUM-0348 / #565; LUM-0346 / #562
 
 ## Problem
 The default secure_token_storage feature enables keyring 3.6.3 without a platform backend. Root Cargo.lock records only log and zeroize dependencies for keyring. Upstream documents that absent backend features select the mock store. A successful write therefore does not prove durable OS credential storage. The mock is entry-local: a fresh entry can lose the key before a process restart. Voiceprint load/create and explicit restore can remove the fallback file after reported keyring success. The demonstrated risk concerns encrypted voiceprint sync and escrow continuity; loss of ordinary recordings, transcripts or plaintext local embeddings is not established. No real library was tested. Existing managed authentication also writes a refresh-token file. New OAuth must not inherit a false keychain-only guarantee.
@@ -47,3 +48,5 @@ BUDGET: Part of the current four-hour user run ending 2026-11-03T22:19:44Z; stop
 ASSUMPTIONS: Existing fix/merge authorization applies. Work in a separate checkout, preserve owner processes/library; credential material remains untouched by tests.
 
 2026-11-04 verification: 58 focused synthetic credential/key/auth/caller tests passed, including fail-before partial-key and interrupted-cleanup regressions, concurrent first mint and cross-process namespace locking. Feature-off production check, formatter and normal Clippy pass; 30 pre-existing test warnings remain. Independent source security/correctness review approved after two findings were fixed. No live OS credential-store access was performed. Cargo audit still reports eight vulnerabilities in unchanged h2/rustls/webpki versions; no package versions were introduced by the native-backend feature edges. This is recorded dependency debt, not a passing audit.
+
+2026-11-04 delivery: PR #580 merged after all 13 hosted CI checks passed. Full local verification passed with 3,257 TypeScript and 2,511 Rust tests; 84 TypeScript and 79 Rust tests were skipped under existing configuration. The ticket, issue and both Project statuses are Done. Existing dependency advisories are tracked in LUM-0346 / #562. Native OS-store runtime validation remains unperformed; no private credentials were touched.

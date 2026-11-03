@@ -10,7 +10,6 @@ This board is a compact status index. Detailed scope, acceptance criteria, and v
 
 | Ticket | Status | Priority | Outcome |
 | --- | --- | --- | --- |
-| [LUM-0349](./tickets/cloud-platform/LUM-0349-durable-native-credential-storage.md) | In Progress | P1 | Configure durable native credential backends and safe migration before relying on keychain success; #566. |
 
 ## Done
 
@@ -18,6 +17,7 @@ Claude sign-in preservation, 2026-11-04.
 
 | Ticket | Status | Priority | Outcome |
 | --- | --- | --- | --- |
+| [LUM-0349](./tickets/cloud-platform/LUM-0349-durable-native-credential-storage.md) | Done | P1 | Durable native credential backends and safe migration merged in PR #580, commit df370ab6; 13 CI checks and full local verification passed. Dependency audit follow-up #562. |
 | [LUM-0353](./tickets/desktop-quality/LUM-0353-claude-sign-in-diagnostics.md) | Done | P1 | Preserve official CLI sign-in for recaps/chat and add safe auth guidance; PR #577, commit ea5272c0, 13 CI checks green, local 3,257 TS and 2,495 Rust tests passed. App updated; user recap retry pending. |
 
 ## Done
@@ -625,6 +625,7 @@ this queue true at once.
 
 | Ticket | Title | Track | Priority | Issue |
 | --- | --- | --- | --- | --- |
+| [LUM-0356](./tickets/operations/LUM-0356-refresh-vulnerable-native-network-dependencies.md) | Native dependency audit follow-up consolidated into LUM-0346 / #562 | operations | P1 | #583 |
 | [LUM-0310](./tickets/desktop-quality/LUM-0310-a-new-speaker-shows-as-someone-new-at-once.md) | A new speaker shows as someone new as soon as their first line arrives (deferred 2026-10-09: superseded by the speaker floor the owner chose on 2026-10-06, LUM-0318, which waits for a new speaker's number on purpose; PR #472 landed part of the work) | desktop-quality | P1 | #471 |
 | [LUM-0309](./tickets/desktop-quality/LUM-0309-speaker-names-appear-within-seconds-of-speech.md) | A speaker's name appears within a few seconds of their words (deferred 2026-10-09: ElevenLabs lines finish after 0.8 s, PR #470; the remaining managed Soniox options were measured and rejected; reconsider with a vendor finalization control that keeps speaker accuracy) | desktop-quality | P1 | #468 |
 | [LUM-0325](./tickets/desktop-quality/LUM-0325-a-stronger-voice-model-keeps-one-person-together.md) | A stronger voice model keeps one person together (deferred 2026-10-08: wespeaker ResNet152 measured in five threshold settings; it lifts the meeting that splits most and whole meetings on average, but every setting leaves 42-49 of 72 replay runs worse and one of the app's own recordings loses 3 points; the owner keeps the current model; reconsider with a new voice model or a different rule for judging a model change) | desktop-quality | P1 | #518 |
