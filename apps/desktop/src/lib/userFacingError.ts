@@ -1,3 +1,4 @@
+import { classifyChatgptPlanError } from './chatgptPlanError.js';
 import {
   type ErrorContext,
   errorEvidence,
@@ -239,6 +240,8 @@ function userMessageForCloudSignInFailure(lower: string): string {
  * exposing implementation details.
  */
 function classifyPersonalAIError(lower: string): Classification | null {
+  const planError = classifyChatgptPlanError(lower);
+  if (planError) return planError;
   const provider = (['AssemblyAI', 'OpenAI', 'Anthropic'] as const).find((name) =>
     lower.includes(`add your ${name.toLowerCase()} api key`)
   );

@@ -40,6 +40,7 @@ enum Provider {
     OpenAi,
     Anthropic,
     ClaudeCode,
+    ChatgptPlan,
 }
 
 impl Provider {
@@ -49,6 +50,7 @@ impl Provider {
             "openai" => Ok(Self::OpenAi),
             "anthropic" => Ok(Self::Anthropic),
             "claude-code" => Ok(Self::ClaudeCode),
+            "chatgpt-plan" => Ok(Self::ChatgptPlan),
             _ => {
                 Err("Choose a supported personal AI provider in Settings → AI & summaries.".into())
             }
@@ -61,6 +63,7 @@ impl Provider {
             Self::OpenAi => "OpenAI",
             Self::Anthropic => "Anthropic",
             Self::ClaudeCode => "Claude Code",
+            Self::ChatgptPlan => "ChatGPT plan",
         }
     }
 }
@@ -75,6 +78,7 @@ fn model(settings: &Settings, purpose: Purpose) -> &str {
         Ok(Provider::OpenAi) => settings.openai_model.trim(),
         Ok(Provider::Anthropic) => settings.anthropic_model.trim(),
         Ok(Provider::ClaudeCode) => settings.claude_code_model.trim(),
+        Ok(Provider::ChatgptPlan) => settings.chatgpt_plan_model.trim(),
         _ => match purpose {
             Purpose::Summary => settings.assembly_ai_llm_gateway_model.trim(),
             Purpose::Chat => settings.chat_model.trim(),
@@ -94,6 +98,7 @@ pub(crate) fn summary_identity(settings: &Settings) -> (String, Option<String>) 
         Ok(Provider::OpenAi) => "openai",
         Ok(Provider::Anthropic) => "anthropic",
         Ok(Provider::ClaudeCode) => "claude_code",
+        Ok(Provider::ChatgptPlan) => "chatgpt_plan",
         Err(_) => "unknown",
     };
     let model = model(settings, Purpose::Summary);
@@ -105,7 +110,7 @@ fn key(settings: &Settings, provider: Provider) -> Result<&str, String> {
         Provider::AssemblyAi => settings.assembly_ai_api_key.as_deref(),
         Provider::OpenAi => settings.openai_api_key.as_deref(),
         Provider::Anthropic => settings.anthropic_api_key.as_deref(),
-        Provider::ClaudeCode => None,
+        Provider::ClaudeCode | Provider::ChatgptPlan => None,
     };
     key.map(str::trim)
         .filter(|key| !key.is_empty())
@@ -130,7 +135,9 @@ pub(crate) fn validate_configuration(settings: &Settings, purpose: Purpose) -> R
             );
         }
     } else {
-        key(settings, provider)?;
+        if provider != Provider::ChatgptPlan {
+            key(settings, provider)?;
+        }
         let model = model(settings, purpose);
         if !crate::ai_models::valid_model_id(model) {
             return Err(format!(
@@ -147,7 +154,11 @@ pub(crate) fn validate_configuration(settings: &Settings, purpose: Purpose) -> R
         return Err("Enter a valid Claude Code model ID.".into());
     }
     crate::ai_models::validate_effort(
-        settings.personal_ai_provider.trim(),
+        if provider == Provider::ChatgptPlan {
+            "openai"
+        } else {
+            settings.personal_ai_provider.trim()
+        },
         selected,
         effort(settings),
     )?;
@@ -163,6 +174,7 @@ pub(crate) fn effort(settings: &Settings) -> &str {
         "openai" => settings.openai_effort.trim(),
         "anthropic" => settings.anthropic_effort.trim(),
         "claude-code" => settings.claude_code_effort.trim(),
+        "chatgpt-plan" => settings.chatgpt_plan_effort.trim(),
         _ => "",
     }
 }
@@ -225,6 +237,16 @@ pub(crate) fn complete(
         return Err(POST_PROCESSING_ABORTED_MSG.into());
     }
     let provider = Provider::parse(&settings.personal_ai_provider)?;
+    if provider == Provider::ChatgptPlan {
+        return crate::chatgpt_plan::complete(
+            messages,
+            model(settings, purpose),
+            effort(settings),
+            settings.expected_chatgpt_account_id.as_deref(),
+            Duration::from_secs(300),
+            should_abort,
+        );
+    }
     if provider == Provider::ClaudeCode {
         return crate::assistant_cli::complete(
             settings,
@@ -351,7 +373,9 @@ fn api_request(
                 }),
             )
         }
-        Provider::ClaudeCode => return Err("Claude Code does not use an API request.".into()),
+        Provider::ClaudeCode | Provider::ChatgptPlan => {
+            return Err("This connection uses its own authentication transport.".into())
+        }
     };
     let mut body = body;
     if provider == Provider::Anthropic && !matches!(effort(settings), "" | "default") {
@@ -583,6 +607,27 @@ fn parse_model_page(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chatgpt_plan_configuration_is_separate_from_api_keys() {
+        let mut settings = Settings {
+            personal_ai_provider: "chatgpt-plan".into(),
+            chatgpt_plan_model: "gpt-6-astra".into(),
+            chatgpt_plan_effort: "max".into(),
+            ..Settings::default()
+        };
+        assert!(validate_configuration(&settings, Purpose::Chat).is_ok());
+        assert_eq!(
+            summary_identity(&settings),
+            ("chatgpt_plan".into(), Some("gpt-6-astra".into()))
+        );
+        assert!(api_request(&settings, &[], Purpose::Chat, Provider::ChatgptPlan).is_err());
+        settings.chatgpt_plan_effort = "ultra".into();
+        assert!(validate_configuration(&settings, Purpose::Chat).is_err());
+        settings.chatgpt_plan_effort = "default".into();
+        settings.chatgpt_plan_model.clear();
+        assert!(validate_configuration(&settings, Purpose::Summary).is_err());
+    }
 
     #[test]
     fn old_serialized_openai_settings_preserve_low_but_explicit_default_omits_it() {

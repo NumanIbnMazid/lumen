@@ -1,9 +1,9 @@
 # LUM-0350: Connect ChatGPT plan models through official personal OAuth
 
-**Status:** Todo
+**Status:** In Progress
 **Issue:** #567
 **Created:** 2026-11-03
-**Updated:** 2026-11-03
+**Updated:** 2026-11-04
 **Owner:** Numan Ibn Mazid
 **Track:** desktop-quality
 **Priority:** P1
@@ -44,3 +44,16 @@ Deliver after secure storage and protocol review. Do not enable a partial OAuth 
 - [Registration and authorization](https://developers.openai.com/siwc/token-sharing-open-source/sign-in)
 - [Models and inference](https://developers.openai.com/siwc/token-sharing-open-source/models-and-inference)
 - [Preview limitations](https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations)
+
+2026-11-04: User explicitly reiterated other connections including ChatGPT. Refreshed official OpenAI sign-in, sessions, models and preview documentation using OpenAI Docs. Selected parallel native account/OAuth and response/catalog units with disjoint files, parent-owned UI/routing integration, followed by independent correctness/security review. Credential backend prerequisite #566 is being implemented separately; this provider cannot ship before it.
+
+### Refined implementation brief
+GOAL: Offer ChatGPT plan usage for direct chat and recaps through explicit app-owned sign-in and account models.
+CONTEXT: Existing shared personal transport covers both operations. Official OSS dynamic OAuth and public Responses are separate from API-key Chat Completions.
+SCOPE: Account lifecycle, protected native credentials, plan model catalog, completed Responses transport, honest connection/effort controls and setup docs. No extraction of another app tokens, agent tools, audio entitlement, paid inference or automated user login.
+ACCEPTANCE: Criteria above; unsupported protected-store platforms clearly unavailable; no incomplete provider UI enabled.
+VERIFICATION: Synthetic protocol/security/transport/UI tests, independent review, full gates and green CI. Real sign-in remains user controlled and actual inference is not implied by mocks.
+BUDGET: Original four-hour ceiling ends 2026-11-03T22:19:44Z; wind-down21:31Z, reserve delivery/review.
+ASSUMPTIONS: Implement the requested official plan connection, without changing current provider selection or sending existing meeting data.
+
+2026-11-04 verification: App-owned OAuth and account-bound catalog/Responses routing implemented with protected storage, explicit plan permission and stale-account rejection. Independent correctness/security reviews approved after refresh-interruption and account-race fixes. All46 synthetic native ChatGPT tests pass, including fragmented browser callbacks and cancellation socket closure. Production default and feature-off checks pass. Browser design QA covered setup, model/effort choices, errors, direct chat and Help in Daybreak and Midnight with synthetic data only. Dependency audit retains eight inherited advisories tracked in LUM-0346 / #562. No real sign-in, catalog fetch or inference was performed; full integration gates remain pending.

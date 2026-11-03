@@ -10,6 +10,7 @@ This board is a compact status index. Detailed scope, acceptance criteria, and v
 
 | Ticket | Status | Priority | Outcome |
 | --- | --- | --- | --- |
+| [LUM-0350](./tickets/desktop-quality/LUM-0350-chatgpt-plan-connection.md) | In Progress | P1 | Implement official app-owned ChatGPT plan OAuth, catalog and streaming after credential security prerequisites; #567. |
 
 ## Done
 
@@ -57,7 +58,6 @@ Personal AI model choice and setup, 2026-11-03.
 
 | Ticket | Status | Priority | Outcome |
 | --- | --- | --- | --- |
-| [LUM-0350](./tickets/desktop-quality/LUM-0350-chatgpt-plan-connection.md) | Todo | P1 | Implement official app-owned ChatGPT plan OAuth, catalog and streaming after credential security prerequisites; #567. |
 
 ## In Review — Review and integration of open PRs — 2026-09-26
 

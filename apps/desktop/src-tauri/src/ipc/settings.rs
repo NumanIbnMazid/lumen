@@ -211,6 +211,13 @@ pub struct Settings {
     #[serde(default)]
     pub openai_effort: String,
     #[serde(default)]
+    pub chatgpt_plan_model: String,
+    #[serde(default)]
+    pub chatgpt_plan_effort: String,
+    /// Bound by the chat IPC to the account shown when the user sends. Never persisted.
+    #[serde(skip)]
+    pub expected_chatgpt_account_id: Option<String>,
+    #[serde(default)]
     pub anthropic_api_key: Option<String>,
     #[serde(default)]
     pub anthropic_model: String,
@@ -1006,6 +1013,9 @@ impl Default for Settings {
             openai_api_key: None,
             openai_model: String::new(),
             openai_effort: String::new(),
+            chatgpt_plan_model: String::new(),
+            chatgpt_plan_effort: String::new(),
+            expected_chatgpt_account_id: None,
             anthropic_api_key: None,
             anthropic_model: String::new(),
             anthropic_effort: String::new(),
@@ -1383,6 +1393,8 @@ pub fn save_settings_inner(
         normalize_live_transcription_backend(&settings.live_transcription_backend);
     settings.personal_ai_provider = settings.personal_ai_provider.trim().to_ascii_lowercase();
     settings.openai_model = settings.openai_model.trim().to_string();
+    settings.chatgpt_plan_model = settings.chatgpt_plan_model.trim().to_string();
+    settings.chatgpt_plan_effort = settings.chatgpt_plan_effort.trim().to_string();
     settings.anthropic_model = settings.anthropic_model.trim().to_string();
     settings.anthropic_workspace_id = settings.anthropic_workspace_id.trim().to_string();
     settings.claude_code_path = settings.claude_code_path.trim().to_string();
@@ -1786,6 +1798,8 @@ mod synced_settings_payload_tests {
             "claudeCodeModel",
             "claudeCodeEffort",
             "openaiEffort",
+            "chatgptPlanModel",
+            "chatgptPlanEffort",
             "anthropicEffort",
         ];
         let synced = serde_json::to_value(SyncedSettingsPayload::from_settings(&settings)).unwrap();

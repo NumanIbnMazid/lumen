@@ -49,6 +49,31 @@ const MOCK_SETTINGS = {
 // on reload (no real persistence) — that's fine for QA.
 let currentSettings: Record<string, unknown> = { ...MOCK_SETTINGS };
 
+// Synthetic account states only; guarded by installDevBrowserMock's DEV/no-Tauri boundary.
+let planPreviewPending = false;
+let planPreviewConnected = false;
+function planPreviewStatus() {
+  const scenario = new URLSearchParams(window.location.search).get('planPreview');
+  const connected = planPreviewConnected || scenario === 'connected' || scenario === 'permission';
+  return {
+    available: scenario !== 'unavailable',
+    activeAccountId: connected ? 'preview-account' : null,
+    accounts: connected
+      ? [
+          {
+            id: 'preview-account',
+            label: 'Synthetic ChatGPT account',
+            signedIn: true,
+            planEnabled: scenario !== 'permission',
+          },
+        ]
+      : [],
+    pending: planPreviewPending || scenario === 'pending',
+    error: scenario === 'error' ? 'CHATGPT_PLAN_AUTH: Synthetic expired session' : null,
+    notice: null,
+  };
+}
+
 let personalBackupStatus = {
   config: {
     destination: '',
@@ -699,6 +724,26 @@ function mockInvoke(cmd: string, args?: unknown): Promise<unknown> {
   }
   if (cmd === 'get_settings' || cmd === 'get_settings_boot') {
     return Promise.resolve(currentSettings);
+  }
+  if (cmd === 'get_chatgpt_plan_status') return Promise.resolve(planPreviewStatus());
+  if (cmd === 'start_chatgpt_plan_sign_in') {
+    planPreviewPending = true;
+    return Promise.resolve(planPreviewStatus());
+  }
+  if (cmd === 'cancel_chatgpt_plan_sign_in' || cmd === 'disconnect_chatgpt_plan_account') {
+    planPreviewPending = false;
+    planPreviewConnected = false;
+    return Promise.resolve(planPreviewStatus());
+  }
+  if (cmd === 'select_chatgpt_plan_account') return Promise.resolve(planPreviewStatus());
+  if (cmd === 'list_chatgpt_plan_models') {
+    if (!planPreviewStatus().accounts[0]?.planEnabled)
+      return Promise.reject(new Error('CHATGPT_PLAN_AUTH: Synthetic disconnected account'));
+    return Promise.resolve(
+      suggestedModels
+        .filter((model) => model.provider === 'openai')
+        .map((model) => ({ ...model, provider: 'chatgpt-plan' }))
+    );
   }
   if (cmd === 'save_settings') {
     // The real command persists + returns the saved settings; mirror that so the UI

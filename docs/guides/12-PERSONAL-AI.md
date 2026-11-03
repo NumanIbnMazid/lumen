@@ -1,7 +1,8 @@
 # Personal AI connections, models and reasoning
 
 In Settings → AI & summaries → Personal AI, choose your connection before its
-model. API keys use the provider’s separate API billing. Installed Claude Code
+model. Choose **ChatGPT plan · own sign-in** for eligible ChatGPT plan usage, or
+**OpenAI · API key** for separately billed API access. Installed Claude Code
 uses its own sign-in and plan; authenticate in the official CLI yourself.
 Lumen never reads another application's login tokens.
 
@@ -34,10 +35,51 @@ shows requested values, not a claim of measured effective execution. Lumen
 preserves its no-tools, no-session-persistence and safe/restricted controls.
 Organization-managed policies still apply and may process the text.
 
-Codex app-server does not yet have a verified tool-free profile in Lumen.
-ChatGPT plan-usage OAuth is a separate preview integration requiring its own
-registration, secure token lifecycle and review. Neither is exposed as a working
-connection. Export a transcript for a user-controlled handoff if needed.
+## Connect ChatGPT
+
+1. Choose **ChatGPT plan · own sign-in**, then **Continue with ChatGPT**.
+2. Complete sign-in and review plan-usage permission in your own browser. No
+   meeting text is sent during sign-in. **Cancel sign-in** stops a pending attempt.
+3. Back in Lumen, select **Refresh account models**. Choose a model returned for
+   this account, then Provider default or one of its supported effort choices.
+4. Open **AI chat** for a general question, choose a recording explicitly for
+   meeting context, or generate a recap from a finished recording.
+
+This uses OpenAI's open-source Sign in with ChatGPT preview, not a copied Codex
+session. Your ChatGPT plan, app limits and credits apply. Signing in without
+plan-usage permission is shown separately from a complete connection. Model
+availability and quota can change; Lumen checks the account catalog before a
+request and never silently substitutes another model or API key. A saved model
+selection alone does not establish access. Max is not Codex Ultra.
+
+Use **Add another account** to create another connection. Select it in
+**ChatGPT account**, then refresh its models. Account changes invalidate the
+previous catalog and stop in-flight responses; a stale chat request is refused
+before text is sent to a different account. A conversation is cleared when its
+account changes. **Sign out** removes local tokens and attempts remote
+revocation. A notice explains when remote revocation or cleanup could not be
+confirmed. The app registration remains available for reconnecting.
+
+Tokens stay in the native protected credential store, separate from API-key
+settings, synced preferences and backups. macOS and Windows are supported by
+that store. On a device without a supported protected store, the UI clearly
+marks ChatGPT plan sign-in unavailable; it does not fall back to plaintext tokens.
+Unlock your system credential store if access is denied. If a token refresh is
+interrupted, reconnect rather than reusing a possibly rotated token.
+
+The preview has no audio or transcription entitlement. It uses streaming
+Responses with storage disabled and only accepts a completed response. Stopping
+closes the local connection and discards partial text; it cannot guarantee the
+server stopped work or consumed no quota. The preview does not accept an output
+token cap, so local time and size bounds are not a spending limit.
+
+Codex app-server is still not offered as an installed connection: Lumen does
+not yet have a verified tool-free profile for it. Export a transcript for a
+user-controlled handoff if needed.
+
+Verification covers synthetic native protocol and UI fixtures. Actual account
+eligibility, system credential prompts, sign-in and plan inference require a
+user-controlled check; automated tests do not establish access for an account.
 
 Sources:
 
@@ -66,3 +108,13 @@ finish before accepting another standalone request. Stopping a recording chat
 also prevents any subsequent evidence-audit or repair request. Claude subprocesses are
 cancelled through their existing owned-process cleanup. No real credentials or
 inference were used to verify this feature.
+
+## A recap completed with an omission notice
+
+A warning that a point was left out is different from a failed AI connection.
+Lumen requires each factual point to have a valid timestamp reference within
+that recording. It asks the model for one repair; if a point still has a missing
+or invalid reference, it omits that point and keeps the usable recap. This does
+not prove that the omitted statement was false. The transcript and audio are
+unchanged. Review the relevant transcript or generate another version if the
+missing section matters; a new generation uses your provider quota.
