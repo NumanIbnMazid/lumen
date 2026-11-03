@@ -1,6 +1,6 @@
 # LUM-0353: Detect missing Claude Code sign-in before summary requests
 
-**Status:** In Progress
+**Status:** Done
 **Issue:** #576
 **Created:** 2026-11-04
 **Updated:** 2026-11-04
@@ -9,6 +9,7 @@
 **Priority:** P1
 **Type:** bug
 **Related:** LUM-0352
+**Landed:** ea5272c0e63918c9cf7701f4c24ba435715f7728 (PR #577)
 
 ## Problem
 Summary generation gets past compatibility checks but fails with a generic sign-in/usage message. The signed-in official CLI loses access to its login when Lumen strips the standard USER environment variable. Controlled auth-status checks reproduce loggedIn false with the old environment and true when only USER is restored. Lumen also needs a specific preflight error when sign-in is genuinely missing.
@@ -52,3 +53,5 @@ ASSUMPTIONS: Existing fix/merge and safe restart authorization persists. Prior c
 2026-11-04: User confirmed CLI sign-in. Further isolation corrected the initial diagnosis: interactive-shell auth works, while the adapter loses it by removing USER. Restoring only USER succeeds; LOGNAME and SHELL do not. Existing provider and ChatGPT connection support is being independently audited following the user request; no unsupported subscription access will be claimed.
 
 2026-11-04 verification: Two focused native regressions failed before the repair; all 12 adapter tests pass afterward. Frontend focused tests passed, including four new safe error cases; an independent reviewer reran 79 error tests successfully. Independent correctness and security review approved. Synthetic browser Settings, Help and error reports were inspected in daybreak and midnight. Full pnpm verify passed with 3,257 TypeScript and 2,495 Rust tests; existing skips remain 84 and 79. An initial full run failed an unchanged 3.6-second watchdog fixture startup race; the isolated test and subsequent full run passed, and the failure is retained in local evidence. No actual recap, paid inference or private-library QA was performed.
+
+2026-11-04 delivery: PR #577 merged after all 13 CI checks passed. Personal app bundle built and code-signature verified; installed executable SHA-256 e4220d74bb47dd86d88278158929a505a8df254cbc7c862b03c8244878b81471. Before the previously authorized update, the running instance had no writable audio/media handles or child work. The main checkout fast-forwarded to the reviewed merge and the development app restarted; the new process executable inode matches its newly built file. Actual private recap success remains pending the user retry and is not claimed. ChatGPT plan work is tracked separately in #566/#567.
