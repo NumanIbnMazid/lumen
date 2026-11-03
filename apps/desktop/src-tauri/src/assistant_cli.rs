@@ -27,7 +27,6 @@ const REQUIRED_FLAGS: &[&str] = &[
     "--tools",
     "--disallowedTools",
     "--strict-mcp-config",
-    "--max-turns",
     "--permission-mode",
     "--system-prompt",
 ];
@@ -111,6 +110,8 @@ fn resolve_executable(configured: &str) -> Result<PathBuf, String> {
 }
 
 fn check_flags(help: &[u8]) -> Result<(), String> {
+    // The documented --max-turns option is hidden from help in Claude Code
+    // 2.1.296. Keep the runtime cap mandatory without requiring help visibility.
     let help = std::str::from_utf8(help).map_err(|_| unsupported_version())?;
     if REQUIRED_FLAGS.iter().any(|flag| {
         !help
@@ -394,6 +395,46 @@ fn parse_result(bytes: &[u8]) -> Result<Completion, String> {
 mod tests {
     use super::*;
 
+    const INSTALLED_HELP: &str = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../fixtures/claude-code-2.1.296-help-options.txt"
+    ));
+
+    #[test]
+    fn compatible_help_can_omit_a_documented_runtime_option() {
+        assert!(!INSTALLED_HELP.contains("--max-turns"));
+        check_flags(INSTALLED_HELP.as_bytes()).unwrap();
+        let settings = Settings {
+            claude_code_model: "claude-opus-5-5".into(),
+            claude_code_effort: "high".into(),
+            ..Default::default()
+        };
+        check_selection_flags(INSTALLED_HELP.as_bytes(), &settings).unwrap();
+        assert!(inference_args(&settings)
+            .windows(2)
+            .any(|pair| pair == [OsString::from("--max-turns"), OsString::from("1")]));
+    }
+
+    #[test]
+    fn missing_privacy_controls_still_reject_installed_help() {
+        for flag in [
+            "--no-session-persistence",
+            "--safe-mode",
+            "--restricted",
+            "--tools",
+            "--disallowedTools",
+            "--strict-mcp-config",
+            "--permission-mode",
+        ] {
+            let help = INSTALLED_HELP.replace(flag, "--unavailable");
+            assert_eq!(
+                check_flags(help.as_bytes()),
+                Err(unsupported_version()),
+                "{flag}"
+            );
+        }
+    }
+
     #[test]
     fn explicit_model_and_effort_require_supported_flags_and_never_enter_prompt_args() {
         let settings = Settings {
@@ -432,9 +473,6 @@ mod tests {
         assert!(!args
             .iter()
             .any(|arg| arg.contains("bypass") || arg.contains("skip-permissions")));
-        let all = REQUIRED_FLAGS.join(" ");
-        assert!(check_flags(all.as_bytes()).is_ok());
-        assert!(check_flags(all.replace("--restricted", "").as_bytes()).is_err());
     }
 
     #[test]
@@ -532,15 +570,19 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let dir = WorkingDirectory::new().unwrap();
         let binary = dir.0.join("synthetic-cli");
+        let arguments = dir.0.join("synthetic-cli.args");
+        let input = dir.0.join("synthetic-cli.stdin");
         let script = format!(
-            "#!/bin/sh\nif [ \"$1\" = --help ]; then printf '%s' '{}'; else cat >/dev/null; printf '%s' '{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"synthetic answer\"}}'; fi\n",
-            REQUIRED_FLAGS.join(" ")
+            "#!/bin/sh\nif [ \"$1\" = --help ]; then printf '%s' '{}'; else printf '%s\\n' \"$@\" >\"$0.args\"; cat >\"$0.stdin\"; printf '%s' '{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"synthetic answer\"}}'; fi\n",
+            INSTALLED_HELP
         );
         std::fs::write(&binary, &script).unwrap();
         std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
         let settings = Settings {
             claude_code_enabled: true,
             claude_code_path: binary.to_string_lossy().into(),
+            claude_code_model: "claude-opus-5-5".into(),
+            claude_code_effort: "high".into(),
             ..Settings::default()
         };
         let answer = complete(
@@ -551,6 +593,25 @@ mod tests {
         )
         .unwrap();
         assert_eq!(answer.content, "synthetic answer");
+        let captured = std::fs::read_to_string(&arguments).unwrap();
+        let args: Vec<_> = captured.lines().collect();
+        for pair in [
+            ["--max-turns", "1"],
+            ["--model", "claude-opus-5-5"],
+            ["--effort", "high"],
+            ["--tools", ""],
+            ["--permission-mode", "dontAsk"],
+        ] {
+            assert!(args.windows(2).any(|args| args == pair), "{pair:?}");
+        }
+        assert!(!captured.contains("synthetic prompt"));
+        let request: Value = serde_json::from_slice(&std::fs::read(&input).unwrap()).unwrap();
+        assert_eq!(
+            request,
+            json!({"messages": [{"role": "user", "content": "synthetic prompt"}]})
+        );
+        std::fs::remove_file(&arguments).unwrap();
+        std::fs::remove_file(&input).unwrap();
         std::fs::write(&binary, script.replace("--restricted", "--unsupported")).unwrap();
         assert_eq!(
             complete(
@@ -563,6 +624,8 @@ mod tests {
             .unwrap(),
             unsupported_version()
         );
+        assert!(!arguments.exists());
+        assert!(!input.exists());
     }
 
     #[test]

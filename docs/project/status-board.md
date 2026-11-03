@@ -6,6 +6,12 @@ This board is a compact status index. Detailed scope, acceptance criteria, and v
 
 **Rule:** Update the ticket, GitHub issue, Project fields, and this board together whenever status changes.
 
+## In Progress
+
+| Ticket | Status | Priority | Outcome |
+| --- | --- | --- | --- |
+| [LUM-0352](./tickets/desktop-quality/LUM-0352-installed-claude-recap-compatibility.md) | In Progress | P1 | Repair installed Claude recap preflight without weakening privacy controls; #573. |
+
 ## Done
 
 Recording and actionable desktop errors, 2026-11-03.
