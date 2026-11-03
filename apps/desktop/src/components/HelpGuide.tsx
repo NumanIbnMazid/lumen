@@ -20,6 +20,12 @@ const guides = [
     action: 'Open AI & summaries',
   },
   {
+    title: 'Connect a ChatGPT plan',
+    text: 'Choose ChatGPT plan · own sign-in, then Continue with ChatGPT. Complete sign-in in your browser and review plan-usage permission. Back in Lumen, Refresh account models and choose a model and supported effort. Your plan and app usage limits apply; this is separate from an OpenAI API key. Use Add another account or Sign out to manage connections. Protected credential storage is required. Lumen does not read your ChatGPT conversations.',
+    tab: 'recap',
+    action: 'Connect ChatGPT',
+  },
+  {
     title: 'Take a transcript to another assistant',
     text: 'Open a finished recording and export its transcript, then attach it in the assistant you already use. Review the file before sharing it. This handoff is controlled by you; Lumen does not read another app’s login tokens.',
     tab: 'recap',
@@ -80,6 +86,11 @@ export function HelpGuide() {
           Captions off does not mean recording failed. Without a transcription key, audio keeps
           recording; configure your provider before the next recording. If Stop fails, keep the
           recording controls open and retry. Lumen only hides them after confirming capture ended.
+        </p>
+        <p className="text-sm leading-relaxed" style={{ color: 'var(--lumen-text-secondary)' }}>
+          A recap notice saying a point was left out means the recap completed with an omission.
+          That point still lacked a valid timestamp reference after a repair attempt. Review the
+          transcript or generate another version if needed; another generation uses provider quota.
         </p>
       </article>
       <p className="text-sm leading-relaxed" style={{ color: 'var(--lumen-text-secondary)' }}>

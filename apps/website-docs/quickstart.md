@@ -43,6 +43,20 @@ suggestions and manually entered IDs are not proof of account access. API Max is
 not Codex Ultra. Higher effort can use more quota and time. Use Settings → Help
 for offline setup, privacy and backup guidance.
 
+## Use your ChatGPT plan
+
+In Settings → AI & summaries → Personal AI, choose **ChatGPT plan** and
+**Continue with ChatGPT**. Complete sign-in yourself in the system browser, then
+refresh account models. Choose a model returned by that account and a supported
+reasoning effort. A saved model name alone does not establish access.
+
+This connection uses the official ChatGPT plan preview and its app usage limits;
+an OpenAI API key is a separate connection with separate billing. Lumen does not
+read your ChatGPT history or reuse another application's login tokens. It sends
+your prompt and only the recording context you select. Sign-out or account changes
+stop pending work. Protected credential storage is required; unsupported systems
+show an explanation instead of storing login tokens in plain settings.
+
 ## Use installed Claude Code for recaps
 
 Install the official Claude Code CLI. Check its sign-in from Terminal:

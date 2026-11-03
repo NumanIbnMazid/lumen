@@ -71,6 +71,7 @@ pub(crate) async fn send_personal_chat(
     content: String,
     history: Vec<Turn>,
     meeting_id: Option<String>,
+    expected_chatgpt_account_id: Option<String>,
     db: State<'_, Arc<DbHandle>>,
 ) -> Result<String, String> {
     if crate::cloud::api_client::cloud_platform_configured()
@@ -81,7 +82,15 @@ pub(crate) async fn send_personal_chat(
     uuid::Uuid::parse_str(&request_id)
         .map_err(|_| "Invalid chat request identifier.".to_string())?;
     validate_input(&content, &history)?;
-    let settings = crate::ipc::settings::load_settings_from_disk();
+    let mut settings = crate::ipc::settings::load_settings_from_disk();
+    if settings.personal_ai_provider == "chatgpt-plan" {
+        let account = expected_chatgpt_account_id
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| {
+                "CHATGPT_PLAN_ACCOUNT: Refresh the ChatGPT connection before sending.".to_string()
+            })?;
+        settings.expected_chatgpt_account_id = Some(account);
+    }
     crate::text_provider::validate_configuration(&settings, crate::text_provider::Purpose::Chat)?;
     let cancelled = Arc::new(AtomicBool::new(false));
     {

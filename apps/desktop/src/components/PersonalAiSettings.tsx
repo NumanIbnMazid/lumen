@@ -1,4 +1,5 @@
 import type { PersonalAiProvider, Settings } from '../hooks/useSettings.js';
+import { ChatgptPlanSettings } from './ChatgptPlanSettings.js';
 import { PersonalAiModelPicker } from './PersonalAiModelPicker.js';
 
 type Props = {
@@ -9,6 +10,7 @@ type Props = {
 const providers: Array<{ id: PersonalAiProvider; label: string }> = [
   { id: 'assemblyai', label: 'AssemblyAI LLM Gateway · API key' },
   { id: 'openai', label: 'OpenAI · API key' },
+  { id: 'chatgpt-plan', label: 'ChatGPT plan · own sign-in' },
   { id: 'anthropic', label: 'Anthropic · API key' },
   { id: 'claude-code', label: 'Installed Claude Code · own sign-in' },
 ];
@@ -18,6 +20,7 @@ export function PersonalAiSettings({ settings, onChange }: Props) {
   const provider = settings.personalAiProvider ?? 'assemblyai';
   const supported = providers.some((item) => item.id === provider);
   const isCli = provider === 'claude-code';
+  const isPlan = provider === 'chatgpt-plan';
   const fieldClass = 'glass-input w-full rounded-lg px-3 py-2 text-sm';
   const field = (
     id: string,
@@ -195,10 +198,11 @@ export function PersonalAiSettings({ settings, onChange }: Props) {
           </output>
         </>
       )}
-      {supported && provider !== 'assemblyai' && (
+      {isPlan && <ChatgptPlanSettings settings={settings} onChange={onChange} />}
+      {supported && provider !== 'assemblyai' && !isPlan && (
         <PersonalAiModelPicker settings={settings} onChange={onChange} />
       )}
-      {supported && !isCli && (
+      {supported && !isCli && !isPlan && (
         <p className="text-xs" style={{ color: 'var(--lumen-text-secondary)' }}>
           API requests are billed by the selected provider. A chat subscription is not an API key.
           Keys are stored in Lumen settings on this device and excluded from synced preferences and
