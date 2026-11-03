@@ -43,6 +43,20 @@ suggestions and manually entered IDs are not proof of account access. API Max is
 not Codex Ultra. Higher effort can use more quota and time. Use Settings → Help
 for offline setup, privacy and backup guidance.
 
+## Use installed Claude Code for recaps
+
+Install the official Claude Code CLI and sign in there yourself. In Settings →
+AI & summaries → Personal AI, choose **Installed Claude Code · own sign-in**.
+Set **Claude Code executable** if Lumen cannot find it, then enable the consent
+option for sending meeting text. Choose a model and effort level available to
+your Claude account. Selecting a model does not grant access to it.
+
+Once a recording has a transcript, generate or retry its recap. Lumen uses your
+Claude sign-in; an Anthropic API key is a separate connection. Keep Claude Code
+up to date: Lumen checks for required privacy controls before sending text and
+refuses incompatible versions. See the [official CLI reference](https://code.claude.com/docs/en/cli-reference)
+for supported options.
+
 ## Understand errors
 
 Recording without a transcription key is supported. **Captions off** explains
