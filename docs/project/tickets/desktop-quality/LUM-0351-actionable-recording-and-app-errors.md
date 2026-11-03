@@ -1,7 +1,8 @@
 # LUM-0351: Recording stays usable and app errors explain the failed action
 
-**Status:** In Progress
+**Status:** Done
 **Issue:** #570
+**Landed:** 9c18c0e50c843c973cbeffdcc8f510f23ea825bc (PR #571)
 **Created:** 2026-11-03
 **Updated:** 2026-11-03
 **Owner:** Numan Ibn Mazid
@@ -34,7 +35,7 @@ No private-library mutation or reproduction using private recordings, credential
 4. Independently review correctness/security, run focused tests, full verification and synthetic browser QA, then integrate through green-CI PRs.
 
 ## Verification
-Focused native caption-contract and Vitest recording/error tests, privacy adversarial fixtures, desktop typecheck, pnpm verify, tickets:issues, tickets:check, rules:check and privacy:check. Browser design QA uses only synthetic data. Native tests must respect the existing whole-process isolation boundary.
+PR #571 merged after all 13 hosted checks passed. Full local pnpm verify passed: 3,253 TypeScript tests passed (84 skipped), 2,490 Rust tests passed (79 skipped), plus lint, typecheck, formatting, Clippy and version checks. tickets:issues, tickets:check, rules:check and privacy:check passed. Independent correctness and security reviews accepted the changes. Synthetic browser QA covered recording-only startup, shared errors in light/dark themes, keyboard focus, clipboard failure, small-window scrolling and library recovery. Native interactive recording and paid vendor calls were not performed. The updated personal desktop bundle was built, locally signed, verified and opened with owner approval; process identity and binary hash confirmed the fixed build, with Start recording available and no startup error dialog.
 
 ## Rollout and assumptions
 The user explicitly requested the repair and app-wide clarity. Existing recording and managed authentication remain intact. Ordinary recording without captions is a supported workflow. A code fix is not proof that the already-running development process has loaded it; installation/restart must be verified separately without interrupting the owner.
@@ -50,3 +51,5 @@ ASSUMPTIONS: Use a separate checkout to keep the owner's active app stable. The 
 
 ## Work record
 2026-11-03: Selected repository debugger procedure for cause isolation, scoped implementation delegation for the shared error layer, and independent correctness/security review. Existing run-state commands provide canonical evidence. Browser/computer-use skills will be read before any UI action. The plumb-check skill is not invoked because its trigger is an explicit migrated-command request. Read-only diagnostic filtering retained only the relevant failure mechanism; no private data is copied into this ticket.
+
+2026-11-03 delivery: Missing transcription credentials now produce a nonfatal, provider-specific captions notice. Failed recording recovery retains usable Stop controls. Shared reports contain safe action context and a stable reference; audited consumers retain retry and partial-success behavior. The initial isolated dependency setup and one stale unsafe-copy test expectation were corrected before the full suite passed. The owner-approved app restart loaded the packaged build; no test recording was made in the normal library. Existing credential-storage and real-account follow-ups remain tracked separately.
