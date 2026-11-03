@@ -56,7 +56,7 @@ ort = { version = "=2.0.0-rc.10" }
 dotenvy = "0.15"
 
 # OS keychain for Supabase refresh token when `secure_token_storage` feature is enabled
-keyring = { version = "3", optional = true }
+keyring = { version = "3.6.3", optional = true, default-features = false }
 
 # SQLite — bundled so no system libsqlite3 dependency required
 rusqlite = { version = "0.32", features = ["bundled", "functions"] }
@@ -87,6 +87,7 @@ tiny_http = "0.12"
 
 # ScreenCaptureKit bindings for macOS system-audio loopback (macOS 12.3+).
 [target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "3.6.3", optional = true, default-features = false, features = ["apple-native"] }
 screencapturekit = "0.3"
 # CoreML execution provider (Apple Neural Engine / GPU) for the on-device ONNX
 # models — opt-in via `LUMEN_ONNX_EP=coreml` (LUM-0093). macOS-only; the prebuilt
@@ -95,12 +96,13 @@ ort = { version = "=2.0.0-rc.10", features = ["coreml"] }
 
 # Windows: WASAPI loopback capture (system audio without extra software).
 [target.'cfg(target_os = "windows")'.dependencies]
+keyring = { version = "3.6.3", optional = true, default-features = false, features = ["windows-native"] }
 wasapi = "0.25"
 
 [features]
 default = ["secure_token_storage"]
 custom-protocol = ["tauri/custom-protocol"]
-# Persist Supabase refresh token in the OS keychain (macOS/Windows/Linux secret service).
+# Native protected storage on macOS/Windows. Other targets explicitly report unavailable.
 secure_token_storage = ["dep:keyring"]
 
 [dev-dependencies]

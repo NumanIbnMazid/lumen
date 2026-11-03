@@ -6,6 +6,12 @@ This board is a compact status index. Detailed scope, acceptance criteria, and v
 
 **Rule:** Update the ticket, GitHub issue, Project fields, and this board together whenever status changes.
 
+## In Progress
+
+| Ticket | Status | Priority | Outcome |
+| --- | --- | --- | --- |
+| [LUM-0349](./tickets/cloud-platform/LUM-0349-durable-native-credential-storage.md) | In Progress | P1 | Configure durable native credential backends and safe migration before relying on keychain success; #566. |
+
 ## Done
 
 Claude sign-in preservation, 2026-11-04.
@@ -51,7 +57,6 @@ Personal AI model choice and setup, 2026-11-03.
 
 | Ticket | Status | Priority | Outcome |
 | --- | --- | --- | --- |
-| [LUM-0349](./tickets/cloud-platform/LUM-0349-durable-native-credential-storage.md) | Todo | P1 | Configure durable native credential backends and safe migration before relying on keychain success; #566. |
 | [LUM-0350](./tickets/desktop-quality/LUM-0350-chatgpt-plan-connection.md) | Todo | P1 | Implement official app-owned ChatGPT plan OAuth, catalog and streaming after credential security prerequisites; #567. |
 
 ## In Review — Review and integration of open PRs — 2026-09-26

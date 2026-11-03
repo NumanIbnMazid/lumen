@@ -10,6 +10,7 @@ mod audio;
 mod batch_transcript_persist;
 mod calendar;
 mod cloud;
+mod credential_store;
 mod cross_meeting_chat;
 mod cross_meeting_search;
 mod crypto;

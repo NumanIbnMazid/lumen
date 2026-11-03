@@ -424,25 +424,58 @@ fn write_file_refresh_payload(
     path: &Path,
     payload: &PersistedRefreshPayload,
 ) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("create app data dir: {e}"))?;
-    }
-    let json =
-        serde_json::to_string(payload).map_err(|e| format!("serialize refresh payload: {e}"))?;
-    std::fs::write(path, &json).map_err(|e| format!("write refresh token file: {e}"))?;
-    // Audit F11 fallback: best-effort chmod 0600 on Unix so the file is not world-readable
-    // when it ends up in a synced folder. No-op on Windows; ACLs there are inherited from
-    // the user profile directory.
-    #[cfg(unix)]
+    use std::io::Write;
+    let parent = path
+        .parent()
+        .ok_or_else(|| "invalid refresh token file location".to_string())?;
+    std::fs::create_dir_all(parent).map_err(|_| "could not create sign-in storage".to_string())?;
+    if !std::fs::symlink_metadata(parent)
+        .map_err(|_| "could not inspect sign-in storage".to_string())?
+        .is_dir()
     {
-        use std::os::unix::fs::PermissionsExt;
-        if let Ok(meta) = std::fs::metadata(path) {
-            let mut perms = meta.permissions();
-            perms.set_mode(0o600);
-            let _ = std::fs::set_permissions(path, perms);
-        }
+        return Err("invalid sign-in storage directory".into());
     }
-    Ok(())
+    let json = zeroize::Zeroizing::new(
+        serde_json::to_vec(payload).map_err(|_| "could not encode refresh payload".to_string())?,
+    );
+    let temporary = parent.join(format!(".refresh-{}.tmp", uuid::Uuid::new_v4()));
+    let result = (|| -> Result<(), String> {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options
+            .open(&temporary)
+            .map_err(|_| "could not create private sign-in file".to_string())?;
+        file.write_all(&json)
+            .and_then(|_| file.sync_all())
+            .map_err(|_| "could not save sign-in file".to_string())?;
+        std::fs::rename(&temporary, path)
+            .map_err(|_| "could not publish sign-in file".to_string())?;
+        #[cfg(unix)]
+        std::fs::File::open(parent)
+            .and_then(|file| file.sync_all())
+            .map_err(|_| "could not sync sign-in storage".to_string())?;
+        Ok(())
+    })();
+    let _ = std::fs::remove_file(temporary);
+    result
+}
+
+// A stale protected entry must not silently shadow a newer fallback token.
+#[cfg(any(test, feature = "secure_token_storage"))]
+fn choose_refresh_payload(
+    protected: PersistedRefreshPayload,
+    fallback: Option<PersistedRefreshPayload>,
+) -> Option<PersistedRefreshPayload> {
+    if fallback.is_some_and(|file| file.refresh_token != protected.refresh_token) {
+        log::warn!("supabase auth: saved sign-in records conflict; sign in again");
+        return None;
+    }
+    Some(protected)
 }
 
 /// Reads the persisted refresh payload from the canonical location. With
@@ -467,7 +500,11 @@ fn read_persisted_refresh_payload() -> Option<PersistedRefreshPayload> {
     #[cfg(feature = "secure_token_storage")]
     {
         match read_keychain_refresh_payload() {
-            Ok(Some(p)) => return Some(p),
+            Ok(Some(p)) => {
+                let fallback =
+                    refresh_token_path().and_then(|path| read_file_refresh_payload(&path));
+                return choose_refresh_payload(p, fallback);
+            }
             Ok(None) => {
                 // No keychain entry yet (fresh install, or upgrade from a pre-keychain
                 // build) — fall through to the file path below.
@@ -500,7 +537,7 @@ fn write_persisted_refresh_payload(payload: &PersistedRefreshPayload) -> Result<
     // — for example, dev rebuilds on macOS can flip the signing identity and revoke
     // ACL on the existing Keychain entry, which used to leave the user permanently
     // signed out across restarts. The fallback file keeps sign-in working in that
-    // case; the next successful keychain write removes it again.
+    // case. This legacy managed-auth policy intentionally keeps the file backup.
     let path =
         refresh_token_path().ok_or_else(|| "could not resolve app data directory".to_string())?;
 
@@ -519,8 +556,7 @@ fn write_persisted_refresh_payload(payload: &PersistedRefreshPayload) -> Result<
             }
             Err(e) => {
                 log::warn!(
-                    "supabase auth: keychain write failed ({e}); persisting refresh token to file at {} so sign-in survives app restart",
-                    path.display()
+                    "supabase auth: protected store write failed ({e}); using the existing restricted-file fallback policy"
                 );
                 // Fall through to file write below.
             }
@@ -531,25 +567,31 @@ fn write_persisted_refresh_payload(payload: &PersistedRefreshPayload) -> Result<
 }
 
 #[cfg(not(test))]
-fn delete_persisted_refresh_payload() {
-    // The debug account is process-local; sign-out only clears the in-memory
-    // bearer below. It must never erase a real account's shared keychain entry.
+fn delete_persisted_refresh_payload() -> Result<(), String> {
     #[cfg(debug_assertions)]
     if debug_replay_requested() {
-        return;
+        return Ok(());
     }
-
-    // Delete from both surfaces so the user is fully signed out regardless of which
-    // path is currently authoritative. A signed-out user who left a stale keychain
-    // entry behind would otherwise be silently re-signed-in on next restart.
-    #[cfg(feature = "secure_token_storage")]
+    let path =
+        refresh_token_path().ok_or_else(|| "could not resolve app data directory".to_string())?;
+    #[cfg(all(
+        feature = "secure_token_storage",
+        any(target_os = "macos", target_os = "windows")
+    ))]
     {
-        if let Err(e) = delete_keychain_refresh_payload() {
-            log::warn!("supabase auth: keychain delete failed: {e}");
-        }
+        delete_refresh_with_store(
+            &crate::credential_store::NativeStore,
+            KEYCHAIN_SERVICE,
+            KEYCHAIN_USER,
+            &path,
+        )
     }
-    if let Some(path) = refresh_token_path() {
-        let _ = std::fs::remove_file(path);
+    #[cfg(not(all(
+        feature = "secure_token_storage",
+        any(target_os = "macos", target_os = "windows")
+    )))]
+    {
+        delete_refresh_file(&path)
     }
 }
 
@@ -580,53 +622,67 @@ fn write_persisted_refresh_payload(payload: &PersistedRefreshPayload) -> Result<
 }
 
 #[cfg(test)]
-fn delete_persisted_refresh_payload() {
+fn delete_persisted_refresh_payload() -> Result<(), String> {
     assert!(
         !TEST_FORBID_PERSISTED_DELETE.get(),
         "test session reset must not access persisted credentials"
     );
     #[cfg(debug_assertions)]
     if debug_replay_requested() {
-        return;
+        return Ok(());
     }
     *crate::sync_util::safe_lock(&TEST_REFRESH_TOKEN) = None;
+    Ok(())
 }
 
 #[cfg(all(feature = "secure_token_storage", not(test)))]
 fn read_keychain_refresh_payload() -> Result<Option<PersistedRefreshPayload>, String> {
-    use keyring::Entry;
-    let entry =
-        Entry::new(KEYCHAIN_SERVICE, KEYCHAIN_USER).map_err(|e| format!("keyring entry: {e}"))?;
-    match entry.get_password() {
-        Ok(json) => serde_json::from_str::<PersistedRefreshPayload>(&json)
-            .map(Some)
-            .map_err(|e| format!("parse keychain payload: {e}")),
-        Err(keyring::Error::NoEntry) => Ok(None),
-        Err(e) => Err(format!("keyring get_password: {e}")),
-    }
+    use crate::credential_store::{CredentialStore, NativeStore};
+    NativeStore
+        .get(KEYCHAIN_SERVICE, KEYCHAIN_USER)
+        .map_err(|e| e.to_string())?
+        .map(|json| {
+            serde_json::from_str(&json).map_err(|_| "invalid stored refresh payload".to_string())
+        })
+        .transpose()
 }
 
 #[cfg(all(feature = "secure_token_storage", not(test)))]
 fn write_keychain_refresh_payload(payload: &PersistedRefreshPayload) -> Result<(), String> {
-    use keyring::Entry;
-    let entry =
-        Entry::new(KEYCHAIN_SERVICE, KEYCHAIN_USER).map_err(|e| format!("keyring entry: {e}"))?;
-    let json =
-        serde_json::to_string(payload).map_err(|e| format!("serialize refresh payload: {e}"))?;
-    entry
-        .set_password(&json)
-        .map_err(|e| format!("keyring set_password: {e}"))
+    let json = zeroize::Zeroizing::new(
+        serde_json::to_string(payload)
+            .map_err(|_| "could not encode refresh payload".to_string())?,
+    );
+    crate::credential_store::set_verified(
+        &crate::credential_store::NativeStore,
+        KEYCHAIN_SERVICE,
+        KEYCHAIN_USER,
+        &json,
+    )
+    .map_err(|e| e.to_string())
 }
 
-#[cfg(all(feature = "secure_token_storage", not(test)))]
-fn delete_keychain_refresh_payload() -> Result<(), String> {
-    use keyring::Entry;
-    let entry =
-        Entry::new(KEYCHAIN_SERVICE, KEYCHAIN_USER).map_err(|e| format!("keyring entry: {e}"))?;
-    match entry.delete_credential() {
+#[cfg(any(
+    test,
+    all(
+        feature = "secure_token_storage",
+        any(target_os = "macos", target_os = "windows")
+    )
+))]
+fn delete_refresh_with_store(
+    store: &impl crate::credential_store::CredentialStore,
+    service: &str,
+    user: &str,
+    path: &Path,
+) -> Result<(), String> {
+    crate::credential_store::delete_verified(store, service, user).map_err(|e| e.to_string())?;
+    delete_refresh_file(path)
+}
+fn delete_refresh_file(path: &Path) -> Result<(), String> {
+    match std::fs::remove_file(path) {
         Ok(()) => Ok(()),
-        Err(keyring::Error::NoEntry) => Ok(()),
-        Err(e) => Err(format!("keyring delete_credential: {e}")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err("could not remove saved sign-in; retry sign-out".into()),
     }
 }
 
@@ -1075,10 +1131,10 @@ async fn refresh_with_token(refresh_token: &str) -> Result<SupabaseSession, Stri
 
 /// Clears memory and on-disk refresh token.
 pub fn sign_out() -> Result<(), String> {
-    delete_persisted_refresh_payload();
+    let result = delete_persisted_refresh_payload();
     // Audit F6: poison-resilient assign.
     replace_session(None);
-    Ok(())
+    result
 }
 
 /// User-facing copy when a session exists but the access token cannot be renewed.
@@ -1483,6 +1539,41 @@ mod test_session_reset_tests {
     use super::*;
 
     #[test]
+    fn conflicting_refresh_records_do_not_restore_a_stale_token() {
+        let payload = |value: &str| PersistedRefreshPayload {
+            refresh_token: value.into(),
+        };
+        assert!(
+            choose_refresh_payload(payload("synthetic-old"), Some(payload("synthetic-new")))
+                .is_none()
+        );
+        assert_eq!(
+            choose_refresh_payload(payload("synthetic-same"), Some(payload("synthetic-same")))
+                .unwrap()
+                .refresh_token,
+            "synthetic-same"
+        );
+    }
+
+    #[test]
+    fn failed_protected_logout_does_not_claim_deletion_or_remove_recovery_file() {
+        use crate::credential_store::{testing::Store, CredentialError};
+        let dir = std::env::temp_dir().join(format!("lumen-logout-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("synthetic-refresh.json");
+        std::fs::write(&path, b"synthetic-refresh").unwrap();
+        let store = Store {
+            delete_error: Some(CredentialError::Locked),
+            ..Store::default()
+        };
+        assert!(delete_refresh_with_store(&store, "synthetic", "account", &path).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"synthetic-refresh");
+        delete_refresh_with_store(&Store::default(), "synthetic", "account", &path).unwrap();
+        assert!(!path.exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn canonical_test_persistence_round_trips_without_os_storage() {
         let _env = crate::sync_util::test_env_lock();
         let _session = test_session_guard();
@@ -1496,7 +1587,7 @@ mod test_session_reset_tests {
             read_persisted_refresh_payload().unwrap().refresh_token,
             "synthetic-persisted-token"
         );
-        delete_persisted_refresh_payload();
+        delete_persisted_refresh_payload().unwrap();
         assert!(read_persisted_refresh_payload().is_none());
     }
 
@@ -1723,6 +1814,21 @@ mod refresh_payload_persistence_tests {
         let read = read_file_refresh_payload(&path).expect("read");
         assert_eq!(read.refresh_token, payload.refresh_token);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn failed_file_publication_preserves_existing_destination_and_removes_staging() {
+        let root = tmp_path("publish-failure");
+        let path = root.join("destination");
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(path.join("sentinel"), b"synthetic").unwrap();
+        let payload = PersistedRefreshPayload {
+            refresh_token: "synthetic-refresh".into(),
+        };
+        assert!(write_file_refresh_payload(&path, &payload).is_err());
+        assert_eq!(std::fs::read(path.join("sentinel")).unwrap(), b"synthetic");
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
