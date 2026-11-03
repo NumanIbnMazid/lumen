@@ -1,6 +1,7 @@
 # LUM-0350: Connect ChatGPT plan models through official personal OAuth
 
-**Status:** In Progress
+**Status:** Done
+**Landed:** 35226d32ef07656d7a9325aed2928460d09b87e1
 **Issue:** #567
 **Created:** 2026-11-03
 **Updated:** 2026-11-04
@@ -57,3 +58,5 @@ BUDGET: Original four-hour ceiling ends 2026-11-03T22:19:44Z; wind-down21:31Z, r
 ASSUMPTIONS: Implement the requested official plan connection, without changing current provider selection or sending existing meeting data.
 
 2026-11-04 verification: App-owned OAuth and account-bound catalog/Responses routing implemented with protected storage, explicit plan permission and stale-account rejection. Independent correctness/security reviews approved after refresh-interruption and account-race fixes. All46 synthetic native ChatGPT tests pass, including fragmented browser callbacks and cancellation socket closure. Production default and feature-off checks pass. Browser design QA covered setup, model/effort choices, errors, direct chat and Help in Daybreak and Midnight with synthetic data only. Dependency audit retains eight inherited advisories tracked in LUM-0346 / #562. No real sign-in, catalog fetch or inference was performed; full integration gates remain pending.
+
+2026-11-04 delivery: PR #585 merged after all 13 hosted CI checks passed. Final product-head pnpm verify passed with 3,286 TypeScript and 2,557 Rust tests, with 84 TypeScript and 79 Rust tests skipped. Ticket/rules/privacy checks passed. The connection, catalog and Responses client have synthetic security/protocol coverage; real sign-in, account model access and inference remain user-controlled and were not exercised.
