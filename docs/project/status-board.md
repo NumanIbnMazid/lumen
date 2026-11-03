@@ -6,11 +6,13 @@ This board is a compact status index. Detailed scope, acceptance criteria, and v
 
 **Rule:** Update the ticket, GitHub issue, Project fields, and this board together whenever status changes.
 
-## In Progress
+## Done
+
+Claude sign-in preservation, 2026-11-04.
 
 | Ticket | Status | Priority | Outcome |
 | --- | --- | --- | --- |
-| [LUM-0353](./tickets/desktop-quality/LUM-0353-claude-sign-in-diagnostics.md) | In Progress | P1 | Diagnose the current summary failure and explain missing Claude Code sign-in before sending meeting text. |
+| [LUM-0353](./tickets/desktop-quality/LUM-0353-claude-sign-in-diagnostics.md) | Done | P1 | Preserve official CLI sign-in for recaps/chat and add safe auth guidance; PR #577, commit ea5272c0, 13 CI checks green, local 3,257 TS and 2,495 Rust tests passed. App updated; user recap retry pending. |
 
 ## Done
 
