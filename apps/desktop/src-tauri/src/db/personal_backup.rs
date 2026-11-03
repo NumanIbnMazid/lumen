@@ -22,9 +22,22 @@ fn rows<T>(
 }
 
 impl DbHandle {
-    pub(crate) fn personal_backup_candidates(&self) -> Result<Vec<String>, DbError> {
+    pub(crate) fn personal_backup_batch(
+        &self,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<String>, DbError> {
         let conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
-        rows(&conn, "SELECT m.id FROM meeting m WHERE m.deleted_at IS NULL AND m.status IN ('done','interrupted','failed') AND (?1 = '' OR m.user_id IS NULL OR m.user_id = '' OR m.user_id = ?1) AND NOT EXISTS (SELECT 1 FROM recording r WHERE r.meeting_id=m.id AND r.status IN ('recording','finalizing')) AND NOT EXISTS (SELECT 1 FROM app_meta a WHERE a.key = 'personal_backup_restored:' || m.id) ORDER BY m.created_at, m.id", &super::meeting_list_scope_user_id(), |r| r.get(0))
+        let actor = super::meeting_list_scope_user_id();
+        let query = "SELECT m.id FROM meeting m WHERE m.deleted_at IS NULL AND m.status IN ('done','interrupted','failed') AND (?1='' OR m.user_id IS NULL OR m.user_id='' OR m.user_id=?1) AND NOT EXISTS (SELECT 1 FROM recording r WHERE r.meeting_id=m.id AND r.status IN ('recording','finalizing')) AND NOT EXISTS (SELECT 1 FROM app_meta a WHERE a.key='personal_backup_restored:' || m.id) ORDER BY CASE WHEN m.id > ?2 THEN 0 ELSE 1 END, m.id LIMIT ?3";
+        let mut statement = conn.prepare(query)?;
+        let result = statement
+            .query_map(
+                params![actor, cursor.unwrap_or(""), limit.min(25) as i64],
+                |row| row.get(0),
+            )?
+            .collect::<Result<Vec<String>, _>>()?;
+        Ok(result)
     }
 
     pub(crate) fn personal_backup_snapshot(&self, id: &str) -> Result<BackupSnapshot, DbError> {

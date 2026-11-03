@@ -74,14 +74,32 @@ function planPreviewStatus() {
   };
 }
 
+const emptyBackupDestination = () => ({
+  destination: '',
+  enabled: false,
+  automatic: false,
+  includeAudio: false,
+  includeTranscript: true,
+  includeSummary: true,
+  includeNotes: true,
+  readableContentAcknowledged: false,
+  maxBytes: (5 * 1024 ** 3) as number | null,
+});
 let personalBackupStatus = {
-  config: {
-    destination: '',
-    automatic: false,
-    includeAudio: false,
-    readableContentAcknowledged: false,
-  },
+  config: { local: emptyBackupDestination(), cloud: emptyBackupDestination() },
   running: false,
+  destinations: (['local', 'cloud'] as const).map((id) => ({
+    id,
+    savedCount: 0,
+    failedCount: 0,
+    partialCount: 0,
+    paused: false,
+    pauseReason: null,
+    notice: null,
+    lastSavedAt: null,
+    lastSavedPath: null,
+    lastError: null,
+  })),
   savedCount: 0,
   failedCount: 0,
   lastSavedAt: null as number | null,
@@ -711,12 +729,36 @@ function mockInvoke(cmd: string, args?: unknown): Promise<unknown> {
   if (cmd === 'is_recording_active') return Promise.resolve(sim != null);
   if (cmd === 'get_active_meeting_id') return Promise.resolve(sim != null ? LIVE_MEETING_ID : null);
 
+  if (cmd === 'get_personal_backup_storage')
+    return Promise.resolve({
+      appData: { bytes: 4096, complete: true, error: null },
+      recordings: { bytes: 0, complete: true, error: null },
+      destinations: (['local', 'cloud'] as const).map((id) => ({
+        id,
+        usage: { bytes: 0, complete: true, error: null },
+        freeBytes: null,
+        maxBytes: personalBackupStatus.config[id].maxBytes,
+      })),
+    });
+  if (cmd === 'preview_personal_backup_cleanup')
+    return Promise.resolve({
+      destinationId: (args as { destinationId: string }).destinationId,
+      revisions: [],
+      complete: true,
+      notice: 'Synthetic preview only.',
+      deletionAvailable: false,
+      token: null,
+    });
   if (cmd === 'get_personal_backup_status') return Promise.resolve(personalBackupStatus);
   if (cmd === 'set_personal_backup_config') {
     const config = (args as { config: typeof personalBackupStatus.config }).config;
     personalBackupStatus = { ...personalBackupStatus, config: { ...config } };
     return Promise.resolve(personalBackupStatus);
   }
+  if (cmd === 'cleanup_personal_backups')
+    return Promise.reject(
+      new Error('Browser preview cannot delete backup files. Use the desktop app.')
+    );
   if (cmd === 'run_personal_backup') {
     return Promise.reject(
       new Error('Browser preview cannot write backup files. Use the desktop app.')

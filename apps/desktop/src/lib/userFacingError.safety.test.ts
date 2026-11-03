@@ -2,6 +2,20 @@ import { describe, expect, it, vi } from 'vitest';
 import { describeUnknownError, parseQuotaBlockedReason } from './userFacingError.js';
 
 describe('actionable safe reports', () => {
+  it.each([
+    'The backup changed after preview. Preview cleanup again.',
+    'Could not remove /private/synthetic-meeting/audio.wav; token=secret-value',
+  ])('gives cleanup recovery without claiming nothing was deleted: %s', (reason) => {
+    const result = describeUnknownError(reason, { command: 'cleanup_personal_backups' });
+    expect(result.code).toBe('BACKUP_CLEANUP');
+    expect(result.action).toBe('Remove older backup copies');
+    expect(result.userMessage).toContain('Cleanup pending');
+    expect(result.userMessage).toContain('may already have been removed');
+    expect(result.userMessage).not.toContain('restoring');
+    expect(JSON.stringify(result)).not.toContain('synthetic-meeting');
+    expect(JSON.stringify(result)).not.toContain('secret-value');
+  });
+
   it('identifies optional captions setup without calling it a recording failure', () => {
     const result = describeUnknownError(
       { error: { message: 'LIVE_CAPTIONS_NOT_CONFIGURED:soniox' } },

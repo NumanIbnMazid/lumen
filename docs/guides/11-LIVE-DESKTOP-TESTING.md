@@ -2011,10 +2011,23 @@ command for that lane.
   not evidence of model access, quota or recap success. Installed CLI policy hooks
   may still process input; do not describe this as a complete filesystem or
   organization-policy sandbox.
-- Settings → Storage & backup: check loading, folder selection, readable-export
-  consent, audio choice, automatic off/on, local save, error/retry and restore
-  preview/confirmation. Changing destination resets consent and automation.
-  Never use the normal application data root or a real cloud folder for tests.
+- Settings → Storage & backup → Personal backup: check independent Local backup
+  and Cloud-client folder controls. New destinations, automation and audio start off;
+  text starts selected and the new-destination cap is 5 GiB. Folder changes reset
+  consent/automation. Save is required before running. Verify each content choice,
+  explicit readable-export consent, audio space warning, disabled/no-selection state,
+  invalid limit, save, local success, partial audio, paused cap/full disk and retry.
+  A cloud-client local write must never say the remote upload is verified.
+- Refresh Storage usage; verify complete/incomplete/unavailable measurements and the
+  overlap warning. Review older copies must preserve content not covered by newer
+  revisions and must not imply original recordings were removed. With synthetic
+  owned revisions, check unselected defaults, expired/incomplete review, explicit
+  irreversible confirmation, separate cloud-deletion acknowledgment, Cancel review,
+  safe complete/partial results and preview invalidation. Partial or failed cleanup
+  must direct users to Open folder and inspect Cleanup pending folders; a new review
+  cannot recover those leftovers. Verify Windows review-only behavior separately.
+  Use synthetic files only. Check restore preview and confirmation for both schema 1 and schema 2.
+  Never use the normal app data root or a real cloud folder for tests.
 - Export → Assistant handoff — ChatGPT / Codex / Claude: the native save dialog
   produces a reviewable file. Export alone must not invoke an assistant or send
   the meeting to a provider.

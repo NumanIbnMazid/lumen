@@ -446,6 +446,15 @@ function classifyUnknownError(raw: string, command?: string): Classification {
       summary: 'The desktop command was unavailable.',
     };
   }
+  if (command === 'cleanup_personal_backups') {
+    return {
+      title: 'Check the backup folder before retrying cleanup',
+      code: 'BACKUP_CLEANUP',
+      userMessage:
+        'Open the selected backup folder and inspect any Cleanup pending folders for retained copies. Some selected copies may already have been removed. Reconnect the drive if needed, then review older copies again before another cleanup.',
+      summary: 'Backup cleanup could not confirm that all selected copies were removed.',
+    };
+  }
   if (
     /backup changed (?:after preview|during restore)|backup file changed while|backup integrity check failed|backup (?:manifest|file) is incomplete/i.test(
       raw
