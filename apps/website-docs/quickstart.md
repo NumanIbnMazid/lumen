@@ -45,17 +45,35 @@ for offline setup, privacy and backup guidance.
 
 ## Use installed Claude Code for recaps
 
-Install the official Claude Code CLI and sign in there yourself. In Settings →
-AI & summaries → Personal AI, choose **Installed Claude Code · own sign-in**.
-Set **Claude Code executable** if Lumen cannot find it, then enable the consent
-option for sending meeting text. Choose a model and effort level available to
-your Claude account. Selecting a model does not grant access to it.
+Install the official Claude Code CLI. Check its sign-in from Terminal:
+
+```sh
+claude auth status
+```
+
+If it reports that you are signed out, run `claude auth login` and complete the
+sign-in yourself. Signing in to the Claude Desktop chat app does not sign in
+the Claude Code CLI. If you selected a specific executable in Lumen, use that
+same executable for these commands.
+
+In Settings → AI & summaries → Personal AI, choose **Installed Claude Code ·
+own sign-in**. Set **Claude Code executable** if Lumen cannot find it, then
+enable the consent option for sending meeting text. Choose a model and effort
+level available to your Claude account. Selecting a model does not grant
+access to it.
+
+Before sending meeting text, Lumen checks CLI sign-in and required privacy
+controls. A signed-out CLI receives a sign-in instruction. If Lumen cannot read
+a consistent sign-in status, run `claude auth status`, update the official CLI if
+the check fails, and retry. Timeouts and failures to start have their own error
+guidance; an unsuccessful check does not establish that you are signed out.
+Keep raw status output private because it can include account details.
 
 Once a recording has a transcript, generate or retry its recap. Lumen uses your
-Claude sign-in; an Anthropic API key is a separate connection. Keep Claude Code
-up to date: Lumen checks for required privacy controls before sending text and
-refuses incompatible versions. See the [official CLI reference](https://code.claude.com/docs/en/cli-reference)
-for supported options.
+CLI sign-in; an Anthropic API key is a separate connection. A successful status
+check does not prove model access, available quota or recap success. See the
+[official CLI reference](https://code.claude.com/docs/en/cli-reference) for the
+login, status and update commands.
 
 ## Understand errors
 
