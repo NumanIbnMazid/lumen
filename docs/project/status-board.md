@@ -457,7 +457,7 @@ this queue true at once.
 
 | Ticket | Title | Track | Priority | Issue |
 | --- | --- | --- | --- | --- |
-| [LUM-0356](./tickets/operations/LUM-0356-refresh-vulnerable-native-network-dependencies.md) | Todo | P1 | Resolve eight inherited native-network dependency advisories and triage maintenance warnings; #583. |
+| [LUM-0356](./tickets/operations/LUM-0356-refresh-vulnerable-native-network-dependencies.md) | Refresh vulnerable native network dependencies | operations | P1 | #583 |
 | [LUM-0342](./tickets/desktop-quality/LUM-0342-a-live-session-that-fails-on-sending-reports-the-vendors-reason-and-keeps-its-words-at-stop.md) | A live session that fails on sending reports the vendor's reason and keeps its words at Stop (opened 2026-10-14 from LUM-0336's reviews: when the send side fails first, a refusal the vendor sent is not what the reconnect loop sees, and a Stop during a stalled send loses the last words, as on main) | desktop-quality | P2 | #553 |
 | [LUM-0340](./tickets/desktop-quality/LUM-0340-a-look-alike-is-not-shown-under-a-quiet-speakers-name-while-recording.md) | A look-alike is not shown under a quiet speaker's name while recording (opened 2026-10-14 from LUM-0330: the two rules that kept a look-alike off a quiet speaker's earlier lines were measured and taken out, and the bench cannot name speakers yet) | desktop-quality | P2 | #548 |
 | [LUM-0341](./tickets/desktop-quality/LUM-0341-a-person-who-spoke-once-early-is-the-same-speaker-when-they-come-back-while-recording.md) | A person who spoke once early is the same speaker when they come back while recording (opened 2026-10-14 from LUM-0330: the seventh review's fix for a speaker heard on one unit before the window was measured and taken out) | desktop-quality | P2 | #551 |
