@@ -168,3 +168,44 @@ describe('actionable safe reports', () => {
     expect(getter).not.toHaveBeenCalled();
   });
 });
+
+describe('Claude Code authentication preflight reports', () => {
+  it.each([
+    ['Claude Code is not signed in.', 'AI_CLI_SIGN_IN', 'claude auth login'],
+    ['Could not verify Claude Code sign-in.', 'AI_CLI_STATUS', 'claude auth status'],
+  ])('keeps %s distinct from a generic request failure', (message, code, command) => {
+    const report = describeUnknownError(
+      { cause: new Error(`PERSONAL_AI: Claude Code could not complete the request. ${message}`) },
+      { command: 'generate_summary' }
+    );
+    expect(report.code).toBe(code);
+    expect(report.userMessage).toContain(command);
+    expect(report.action).toBe('Generate recap');
+    expect(report.copyReportText).toContain(`Code: ${code}`);
+    expect(report.copyReportText).toContain(command);
+  });
+
+  it('distinguishes Claude Desktop sign-in and never copies account output', () => {
+    const report = describeUnknownError(
+      'Claude Code is not signed in. SYNTHETIC_PRIVATE_ACCOUNT account@example.invalid authMethod=synthetic-private-method'
+    );
+    expect(report.code).toBe('AI_CLI_SIGN_IN');
+    expect(report.userMessage).toContain('Claude Desktop');
+    expect(report.userMessage).toContain('claude auth login');
+    expect(JSON.stringify(report)).not.toContain('SYNTHETIC_PRIVATE_ACCOUNT');
+    expect(JSON.stringify(report)).not.toContain('account@example.invalid');
+    expect(JSON.stringify(report)).not.toContain('synthetic-private-method');
+  });
+
+  it('does not call an unverifiable status signed out or advise a new login', () => {
+    const report = describeUnknownError({
+      message: 'Could not verify Claude Code sign-in. SYNTHETIC_PRIVATE_STATUS_BODY',
+    });
+    expect(report.code).toBe('AI_CLI_STATUS');
+    expect(report.userMessage).toContain('claude auth status');
+    expect(report.userMessage).toContain('update');
+    expect(report.userMessage).not.toContain('claude auth login');
+    expect(report.userMessage).not.toContain('not signed in');
+    expect(report.copyReportText).not.toContain('SYNTHETIC_PRIVATE_STATUS_BODY');
+  });
+});

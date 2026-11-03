@@ -268,6 +268,24 @@ function classifyPersonalAIError(lower: string): Classification | null {
       summary: 'The user has not enabled meeting-text sharing with Claude Code.',
     };
   }
+  if (lower.includes('could not verify claude code sign-in')) {
+    return {
+      title: 'Could not check Claude Code sign-in',
+      code: 'AI_CLI_STATUS',
+      userMessage:
+        'Run claude auth status in Terminal using the executable selected in Settings → AI & summaries → Personal AI. If the check fails, update the official Claude Code CLI and retry. Lumen has not confirmed whether you are signed in.',
+      summary: 'The Claude Code sign-in status check could not be completed or read.',
+    };
+  }
+  if (lower.includes('claude code is not signed in')) {
+    return {
+      title: 'Sign in to Claude Code',
+      code: 'AI_CLI_SIGN_IN',
+      userMessage:
+        'Run claude auth login in Terminal using the executable selected in Settings → AI & summaries → Personal AI, complete sign-in, then retry in Lumen. Signing in to Claude Desktop does not sign in the Claude Code CLI.',
+      summary: 'The selected Claude Code CLI reported that it is not signed in.',
+    };
+  }
   if (
     lower.includes('claude code was not found') ||
     lower.includes('set the claude code executable') ||

@@ -1998,8 +1998,19 @@ command for that lane.
   selection while calls route through the managed service.
 - Settings → AI & summaries: select each API provider and Claude Code; verify
   only relevant fields, masked keys, explicit CLI sharing consent and actionable
-  missing configuration. Installed CLI policy hooks may still process input;
-  do not describe this as a complete filesystem or organization-policy sandbox.
+  missing configuration. The Claude Code setup copy names `claude auth status`
+  and `claude auth login` and distinguishes the CLI from Claude Desktop sign-in.
+  Before meeting text is sent, sign-in and privacy controls are checked.
+  With synthetic CLI fixtures, verify signed-out status yields `AI_CLI_SIGN_IN`
+  with the login command, while malformed or inconsistent status responses yield
+  `AI_CLI_STATUS` with the status command and update guidance. Transport failures
+  such as timeouts, output limits or failure to start retain their specific errors. Both must stop before inference;
+  neither error may expose raw CLI output or account details. For a real status
+  check, use the executable selected in Lumen and record only the sign-in result,
+  never raw output. The owner completes any login. A successful status check is
+  not evidence of model access, quota or recap success. Installed CLI policy hooks
+  may still process input; do not describe this as a complete filesystem or
+  organization-policy sandbox.
 - Settings → Storage & backup: check loading, folder selection, readable-export
   consent, audio choice, automatic off/on, local save, error/retry and restore
   preview/confirmation. Changing destination resets consent and automation.

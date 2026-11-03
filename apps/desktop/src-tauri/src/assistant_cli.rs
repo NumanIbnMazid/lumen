@@ -18,6 +18,8 @@ use crate::text_provider::{Completion, MAX_INPUT_BYTES};
 
 const OUTPUT_LIMIT: usize = 2 * 1024 * 1024;
 const HELP_LIMIT: usize = 256 * 1024;
+const SIGN_IN_REQUIRED: &str = "Claude Code is not signed in. Run claude auth login in Terminal, complete sign-in, then retry. Signing into Claude Desktop is separate.";
+const SIGN_IN_CHECK_FAILED: &str = "Could not verify Claude Code sign-in. Run claude auth status in Terminal and update the official CLI if needed, then retry.";
 const REQUIRED_FLAGS: &[&str] = &[
     "--print",
     "--output-format",
@@ -53,9 +55,26 @@ pub(crate) fn complete(
         Duration::from_secs(10),
         HELP_LIMIT,
         should_abort,
-    )?;
+    )?
+    .require_success()?;
     check_flags(&help.stdout)?;
     check_selection_flags(&help.stdout, settings)?;
+    let auth = run_child(
+        &executable,
+        &[
+            "--safe-mode".into(),
+            "--restricted".into(),
+            "auth".into(),
+            "status".into(),
+            "--json".into(),
+        ],
+        &[],
+        &working.0,
+        Duration::from_secs(10),
+        HELP_LIMIT,
+        should_abort,
+    )?;
+    check_auth_status(&auth.stdout, auth.status.code())?;
     let prompt = serde_json::to_vec(&json!({"messages": messages.iter()
         .map(|(role, content)| json!({"role": role, "content": content})).collect::<Vec<_>>()}))
     .map_err(|_| "Could not prepare the Claude Code request.".to_string())?;
@@ -70,8 +89,19 @@ pub(crate) fn complete(
         timeout,
         OUTPUT_LIMIT,
         should_abort,
-    )?;
+    )?
+    .require_success()?;
     parse_result(&result.stdout)
+}
+
+fn check_auth_status(stdout: &[u8], exit_code: Option<i32>) -> Result<(), String> {
+    let status: Value =
+        serde_json::from_slice(stdout).map_err(|_| SIGN_IN_CHECK_FAILED.to_string())?;
+    match (exit_code, status["loggedIn"].as_bool()) {
+        (Some(0), Some(true)) => Ok(()),
+        (Some(1), Some(false)) => Err(SIGN_IN_REQUIRED.into()),
+        _ => Err(SIGN_IN_CHECK_FAILED.into()),
+    }
 }
 
 fn resolve_executable(configured: &str) -> Result<PathBuf, String> {
@@ -211,6 +241,17 @@ impl Drop for OwnedChild {
 
 struct Captured {
     stdout: Vec<u8>,
+    status: ExitStatus,
+}
+
+impl Captured {
+    fn require_success(self) -> Result<Self, String> {
+        if self.status.success() {
+            Ok(self)
+        } else {
+            Err("Claude Code could not complete the request. Check its sign-in, usage limit and installation in the official CLI.".into())
+        }
+    }
 }
 
 enum PipeEvent {
@@ -274,6 +315,8 @@ fn run_child(
     // inherit API endpoints, credentials, plugins, hooks or arbitrary CLI flags.
     for name in [
         "HOME",
+        // Claude Code uses the OS user to locate its own macOS Keychain login.
+        "USER",
         "USERPROFILE",
         "PATH",
         "SYSTEMROOT",
@@ -363,11 +406,8 @@ fn run_child(
                 .map_err(|_| "Could not check Claude Code completion.".to_string())?;
         }
         if let Some(status) = status {
-            if !status.success() {
-                return Err("Claude Code could not complete the request. Check its sign-in, usage limit and installation in the official CLI.".into());
-            }
             if ended == 2 && input_finished {
-                return Ok(Captured { stdout });
+                return Ok(Captured { stdout, status });
             }
         }
     }
@@ -399,6 +439,34 @@ mod tests {
         env!("CARGO_MANIFEST_DIR"),
         "/../fixtures/claude-code-2.1.296-help-options.txt"
     ));
+
+    #[test]
+    fn authentication_status_requires_consistent_boolean_and_exit_code() {
+        assert!(
+            check_auth_status(br#"{"loggedIn":true,"authMethod":"claude.ai"}"#, Some(0)).is_ok()
+        );
+        assert!(check_auth_status(br#"{"loggedIn":true,"authMethod":"api_key"}"#, Some(0)).is_ok());
+        assert_eq!(
+            check_auth_status(
+                br#"{"loggedIn":false,"email":"synthetic@example.test"}"#,
+                Some(1)
+            ),
+            Err(SIGN_IN_REQUIRED.into())
+        );
+        for (output, code) in [
+            (br#"{"loggedIn":true}"#.as_slice(), Some(1)),
+            (br#"{"loggedIn":false}"#.as_slice(), Some(0)),
+            (br#"{"loggedIn":"true"}"#.as_slice(), Some(0)),
+            (br#"{"loggedIn":true}"#.as_slice(), None),
+            (b"{}".as_slice(), Some(0)),
+            (b"private account detail".as_slice(), Some(1)),
+        ] {
+            assert_eq!(
+                check_auth_status(output, code),
+                Err(SIGN_IN_CHECK_FAILED.into())
+            );
+        }
+    }
 
     #[test]
     fn compatible_help_can_omit_a_documented_runtime_option() {
@@ -503,6 +571,7 @@ mod tests {
             limit,
             abort,
         )
+        .and_then(Captured::require_success)
     }
 
     #[cfg(unix)]
@@ -566,6 +635,57 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn cli_can_discover_the_os_user_for_its_own_sign_in() {
+        if let Ok(user) = std::env::var("USER") {
+            let result = shell_test(
+                "printf '%s' \"$USER\"",
+                b"",
+                Duration::from_secs(2),
+                1024,
+                &mut || false,
+            )
+            .unwrap();
+            assert!(
+                result.stdout == user.as_bytes(),
+                "CLI lost the OS user identity"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn signed_out_cli_is_identified_before_sending_meeting_text() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = WorkingDirectory::new().unwrap();
+        let binary = dir.0.join("synthetic-cli");
+        let script = format!(
+            "#!/bin/sh\nif [ \"$1\" = --help ]; then printf '%s' '{}'; elif [ \"$1\" = --safe-mode ] && [ \"$2\" = --restricted ] && [ \"$3\" = auth ] && [ \"$4\" = status ] && [ \"$5\" = --json ]; then cat >\"$0.auth-input\"; printf '%s' '{{\"loggedIn\":false,\"authMethod\":\"none\"}}'; exit 1; else cat >\"$0.inference-input\"; exit 1; fi\n",
+            INSTALLED_HELP
+        );
+        std::fs::write(&binary, script).unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let settings = Settings {
+            claude_code_enabled: true,
+            claude_code_path: binary.to_string_lossy().into(),
+            ..Settings::default()
+        };
+        let error = complete(
+            &settings,
+            &[("user", "synthetic private meeting text")],
+            Duration::from_secs(2),
+            &mut || false,
+        )
+        .err()
+        .unwrap();
+        assert!(error.starts_with("Claude Code is not signed in."));
+        assert!(std::fs::read(dir.0.join("synthetic-cli.auth-input"))
+            .unwrap()
+            .is_empty());
+        assert!(!dir.0.join("synthetic-cli.inference-input").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn complete_preflights_before_sending_text_to_the_selected_executable() {
         use std::os::unix::fs::PermissionsExt;
         let dir = WorkingDirectory::new().unwrap();
@@ -573,7 +693,7 @@ mod tests {
         let arguments = dir.0.join("synthetic-cli.args");
         let input = dir.0.join("synthetic-cli.stdin");
         let script = format!(
-            "#!/bin/sh\nif [ \"$1\" = --help ]; then printf '%s' '{}'; else printf '%s\\n' \"$@\" >\"$0.args\"; cat >\"$0.stdin\"; printf '%s' '{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"synthetic answer\"}}'; fi\n",
+            "#!/bin/sh\nif [ \"$1\" = --help ]; then printf '%s' '{}'; elif [ \"$1\" = --safe-mode ] && [ \"$2\" = --restricted ] && [ \"$3\" = auth ] && [ \"$4\" = status ] && [ \"$5\" = --json ]; then cat >\"$0.auth-input\"; printf '%s' '{{\"loggedIn\":true}}'; else printf '%s\\n' \"$@\" >\"$0.args\"; cat >\"$0.stdin\"; printf '%s' '{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"synthetic answer\"}}'; fi\n",
             INSTALLED_HELP
         );
         std::fs::write(&binary, &script).unwrap();
@@ -593,6 +713,9 @@ mod tests {
         )
         .unwrap();
         assert_eq!(answer.content, "synthetic answer");
+        assert!(std::fs::read(dir.0.join("synthetic-cli.auth-input"))
+            .unwrap()
+            .is_empty());
         let captured = std::fs::read_to_string(&arguments).unwrap();
         let args: Vec<_> = captured.lines().collect();
         for pair in [
