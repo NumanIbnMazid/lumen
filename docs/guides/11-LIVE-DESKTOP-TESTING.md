@@ -2427,3 +2427,66 @@ owner action: never enter credentials, extract another app's tokens, accept new
 permissions, or send meeting content as a QA shortcut. Preserve the personal
 native isolation boundary above. Sign-out cannot claim successful server
 revocation when the network failed; local cleanup failures must be visible.
+
+### Towline connection and reviewed action transfer (LUM-0357)
+
+Use a disposable Lumen data root and synthetic meeting. A production Towline token is entered only by the owner. For protocol tests, use an isolated Towline account/API and synthetic credential store; never point a fixture at a real account.
+
+1. In Towline, open Account → Connect Lumen. Read the token permission explanation, create a named token and save it once in Lumen → Automations → Towline. Check HTTPS server/app origins before connecting. The first connection verifies account/scope and native credential write/readback. A locked or unsupported store must remain disconnected or unavailable.
+2. Open a synthetic meeting's Recap, choose Send to Towline, select specific actions and review each outgoing title, optional notes and date. Only reviewed fields and an opaque source reference leave Lumen. Send to personal Inbox; no inferred assignee/date or transcript attachment.
+3. Verify one task appears on two open Towline clients. Retry the same transfer after an interrupted response; task count stays one. Change reviewed payload under the same source identity and verify conflict rather than silent overwrite.
+4. Complete the task in Towline; refresh its receipt in Lumen and verify Completed with a checked time. Offline/expired token must say Unavailable; deleted task must say Missing and never silently reappear.
+5. Use Open in Lumen from the task. Warm and cold navigation must open the exact synthetic meeting; optional timestamp opens its transcript at that point. Invalid/expanded URI refuses navigation. Missing/local-only source must not open a different meeting.
+6. Close and reopen the isolated app; verify the protected connection and durable receipt survive. Disconnect removes only the connector credential, keeps history, and reports native deletion failure honestly. Switching Lumen account or Towline destination must never retarget a pending transfer.
+7. Repeat keyboard navigation and main states in daybreak and one dark theme. Name native vs browser lanes separately. Linux currently has no protected connector backend; do not call it connected or claim native coverage without a supported store.
+
+In Automations → Towline, the server defaults to `https://towline.nim23.com`.
+Leave **Towline app origin (optional)** empty when the web app uses the same
+origin. **Connect Towline** clears the password after success. A failed setup
+can show **Unavailable** and **Disconnect Towline** so a partially created native
+entry can be removed explicitly. **Check connection** verifies the existing
+entry; it does not silently replace it. Linux has no protected backend yet.
+
+In Recap, **Send to Towline** snapshots the currently edited Actions section,
+even before the editor's save debounce completes. Every **Include action** box
+starts unchecked. Review **Task title**, **Notes (optional)** and **Due date
+(optional)**, then choose **Send selected to Inbox**. **Close review** returns
+focus to the trigger. Editing the recap while a review is open does not change
+that review's payload; close and reopen it to read the latest actions.
+
+**Transfer history** shows the original server/account, saved fields, status and
+last checked time. **Retry saved transfer** reuses those saved fields; it never
+submits current draft edits. **Refresh status** appears only for a linked task.
+Old destinations stay visible, but require reconnecting the original account
+before retry/refresh. **Open in Towline** opens that receipt's saved HTTPS app
+origin. Check offline/error/loading/disabled and keyboard focus states in both
+daybreak and midnight. React tests with a mocked bridge prove UI behavior only,
+not native keychain persistence or actual HTTPS delivery.
+
+Source links use the official Tauri deep-link/single-instance plugins. Never register a test app over the owner's installed protocol handler or launch the owner's app with synthetic/private fixtures; use the runbook's isolated app identity and explicit target path. Native OS coverage is per platform.
+
+For end-user setup and the guest/cloud ownership boundary, see
+[Towline integration](towline-integration.md). The implementation does not adopt
+a signed-out connection or its receipts when first sign-in assigns meetings to
+a cloud owner. Test owner isolation without relaxing it to recover old history.
+Before account deletion, disconnect the connector or revoke its token in Towline;
+account deletion does not imply connector-secret cleanup.
+
+Exercise destination replacement after the UI's preflight but before native
+send, retry and refresh. The required expected origin/account must be checked
+under the existing owner lock before creating an outbox row, selecting a saved
+receipt or issuing HTTP. Include the same action key at two destinations; the
+old receipt must never select the new destination's row.
+
+Exercise actual single-meeting permanent deletion and batch Empty Trash, whose
+shared deletion transaction temporarily disables foreign-key cascades. Verify
+all local transfer payloads for deleted meetings are removed, including old
+owners/destinations, while unrelated meetings and remote Towline tasks remain.
+Soft Trash must retain restorable history.
+
+Validation checkpoint: the final local canonical gate, focused tests, both-theme
+browser checks and disposable macOS credential probe are recorded in
+`reports/agent-runs/20261104-towline-integration/final-verification-summary.md`.
+Installed cold/warm `lumen` protocol launches, installed credential identity and
+Windows runtime remain unverified. Do not replace those lanes with a mocked
+bridge or overwrite the owner's protocol registration.

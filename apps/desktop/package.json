@@ -21,6 +21,7 @@
     "@lumen/core": "workspace:*",
     "@lumen/shared-contracts": "workspace:*",
     "@tauri-apps/api": "^2.1.1",
+    "@tauri-apps/plugin-deep-link": "2.4.7",
     "@tauri-apps/plugin-dialog": "^2",
     "@tauri-apps/plugin-fs": "^2",
     "@tauri-apps/plugin-log": "^2",

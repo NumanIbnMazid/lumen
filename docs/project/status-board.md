@@ -10,6 +10,7 @@ This board is a compact status index. Detailed scope, acceptance criteria, and v
 
 | Ticket | Status | Priority | Outcome |
 | --- | --- | --- | --- |
+| [LUM-0357](./tickets/desktop-quality/LUM-0357-towline-integration.md) | In Progress | P1 | Reviewed Towline connector: base5144b63e verification passed; latest-main integration and installed acceptance remain. #582 |
 
 ## Done
 

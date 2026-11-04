@@ -20,6 +20,7 @@ mod materialised_view;
 mod organisation;
 mod personal_backup;
 mod recording_finalization;
+mod towline;
 pub(crate) mod transcript_backup_backfill;
 pub use organisation::{FolderRow, TagRow};
 mod summary_custom_template;
@@ -2381,6 +2382,7 @@ impl DbHandle {
         );
 
         conn.execute_batch(SCHEMA)?;
+        towline::init(&conn)?;
 
         // Drop tables that were removed from the schema. `sync_cursor` was a
         // single-cursor predecessor to `sync_pull_cursor`. Existing DBs get
@@ -2483,6 +2485,7 @@ impl DbHandle {
         conn.execute_batch(RUNTIME_PRAGMAS)?;
         register_runtime_sql_functions(&conn)?;
         conn.execute_batch(SCHEMA)?;
+        towline::init(&conn)?;
         conn.execute_batch(&format!("PRAGMA user_version = {LUMEN_SCHEMA_VERSION};"))?;
         conn.execute_batch(RUNTIME_INDEXES)?;
         let handle = Self {
@@ -6976,6 +6979,11 @@ impl DbHandle {
             params![meeting_id],
         )?;
         Self::sync_purge_meeting_scope(conn, meeting_id)?;
+        // This purge disables FK cascades; selected action text must leave with its meeting.
+        conn.execute(
+            "DELETE FROM towline_transfer WHERE meeting_id = ?1",
+            params![meeting_id],
+        )?;
         conn.execute(
             "DELETE FROM summary_action_item WHERE summary_id IN (SELECT id FROM summary WHERE meeting_id = ?1)",
             params![meeting_id],

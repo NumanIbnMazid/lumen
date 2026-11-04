@@ -50,6 +50,7 @@ mod sync;
 mod sync_util;
 mod text_provider;
 mod theme_surface;
+mod towline;
 mod transcript_reliability;
 mod transcription;
 mod vocabulary;
@@ -280,6 +281,13 @@ fn main() {
     ));
 
     tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.show();
+                let _ = window.set_focus();
+            }
+        }))
+        .plugin(tauri_plugin_deep_link::init())
         .plugin(
             tauri_plugin_log::Builder::new()
                 .targets([
@@ -686,6 +694,13 @@ fn main() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            ipc::towline::towline_connection,
+            ipc::towline::towline_connect,
+            ipc::towline::towline_disconnect,
+            ipc::towline::towline_transfers,
+            ipc::towline::towline_send_action,
+            ipc::towline::towline_retry_transfer,
+            ipc::towline::towline_refresh_transfer,
             get_diagnostic_info,
             open_external_url,
             reveal_log_folder,
