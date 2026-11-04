@@ -1,0 +1,11 @@
+{
+  "$schema": "https://schema.tauri.app/config/2/capability",
+  "identifier": "source-links",
+  "description": "Read navigation-only Lumen source links in the main window",
+  "windows": [
+    "main"
+  ],
+  "permissions": [
+    "deep-link:allow-get-current"
+  ]
+}

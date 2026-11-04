@@ -18,6 +18,7 @@ function emit(event: string, payload: unknown): void {
 }
 let currentSummary = summary('old', 'Previous outcome. [00:10]', 100);
 let loadFailure = false;
+let liveMarkdown = '';
 
 function summary(id: string, content: string, createdAt: number) {
   return {
@@ -50,6 +51,15 @@ function summary(id: string, content: string, createdAt: number) {
 
 vi.mock('@tauri-apps/api/core', () => ({
   invoke: vi.fn((command: string) => {
+    if (command === 'towline_connection')
+      return Promise.resolve({
+        origin: 'https://tasks.example',
+        appOrigin: 'https://tasks.example',
+        accountId: 'synthetic-account',
+        accountName: 'Test account',
+        available: true,
+      });
+    if (command === 'towline_transfers') return Promise.resolve([]);
     if (command === 'get_summary') {
       return loadFailure
         ? Promise.reject(new Error('network offline'))
@@ -110,9 +120,12 @@ vi.mock('./SummaryMarkdownEditor.js', async () => {
   const React = await import('react');
   return {
     SummaryMarkdownEditor: React.forwardRef(
-      ({ markdown }: { markdown: string }, _ref: React.ForwardedRef<unknown>) => (
-        <pre>{markdown}</pre>
-      )
+      ({ initialMarkdown }: { initialMarkdown: string }, ref: React.ForwardedRef<unknown>) => {
+        React.useImperativeHandle(ref, () => ({
+          getMarkdown: () => liveMarkdown || initialMarkdown,
+        }));
+        return <pre>{initialMarkdown}</pre>;
+      }
     ),
   };
 });
@@ -133,6 +146,7 @@ beforeEach(() => {
   handlers.clear();
   currentSummary = summary('old', 'Previous outcome. [00:10]', 100);
   loadFailure = false;
+  liveMarkdown = '';
   const stored = new Map<string, string>();
   vi.stubGlobal('localStorage', {
     getItem: (key: string) => stored.get(key) ?? null,
@@ -243,4 +257,26 @@ describe('SessionRecapTab regeneration review', () => {
     await act(async () => keep?.click());
     expect(container.textContent).not.toContain('Compare generated and previous content');
   });
+});
+
+it('reviews unsaved live editor actions through the real recap host', async () => {
+  vi.stubGlobal('requestIdleCallback', (callback: () => void) => {
+    callback();
+    return 1;
+  });
+  await act(async () =>
+    root.render(<SessionRecapTab meetingId="m1" isLive={false} onReloadSession={vi.fn()} />)
+  );
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  });
+  liveMarkdown = '# Synthetic recap\n\n## Actions\n- Unsaved current action';
+  const send = [...container.querySelectorAll('button')].find(
+    (button) => button.textContent === 'Send to Towline'
+  );
+  await act(async () => send?.click());
+  expect(container.querySelector<HTMLInputElement>('[aria-label="Task title 1"]')?.value).toBe(
+    'Unsaved current action'
+  );
+  expect(currentSummary.actionItems).toEqual([]);
 });

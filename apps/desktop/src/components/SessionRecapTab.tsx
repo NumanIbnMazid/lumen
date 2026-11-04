@@ -26,7 +26,7 @@ import {
   writePipelineState,
 } from '../lib/meetingSummaryPipelineStorage.js';
 import { createSingleFlight } from '../lib/singleFlight.js';
-import { buildDocumentMarkdown } from '../lib/summaryMarkdown.js';
+import { buildDocumentMarkdown, parseSummaryMarkdown } from '../lib/summaryMarkdown.js';
 import {
   isTemplateValid,
   normalizeRecapTemplateId,
@@ -43,6 +43,7 @@ import {
   type SummaryPayload,
 } from './SummaryMarkdownEditor.js';
 import { SummaryTemplateManagerModal } from './SummaryTemplateManagerModal.js';
+import { TowlineActionTransfer } from './TowlineActionTransfer.js';
 
 /**
  * LocalStorage key for the recap timestamp-pill visibility preference.
@@ -1606,6 +1607,14 @@ function SessionRecapTabInner({
               {versions.length > 1 ? `${versions.length} saved versions` : 'Version saved'}
             </span>
           </div>
+          <TowlineActionTransfer
+            key={meetingId}
+            meetingId={meetingId}
+            readActions={() => {
+              if (!editorMdRef.current) throw new Error('Recap editor is not ready.');
+              return parseSummaryMarkdown(editorMdRef.current.getMarkdown()).actionItems;
+            }}
+          />
           <div className="min-w-0">
             {!editorReady && recapMarkdownDoc ? (
               <div
