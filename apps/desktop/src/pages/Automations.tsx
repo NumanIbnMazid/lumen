@@ -1,3 +1,5 @@
+import type { ReactNode } from 'react';
+import { TowlineConnection } from '../components/TowlineConnection.js';
 import { PageHeader } from '../components/ui/index.js';
 import { useSettings } from '../hooks/useSettings.js';
 import { presentAppError } from '../lib/globalErrorHandlers.js';
@@ -97,10 +99,12 @@ export function AutomationsView({
   autoTranscribeEnabled,
   onToggleAutoTranscribe,
   saving,
+  integration,
 }: {
   autoTranscribeEnabled: boolean;
   onToggleAutoTranscribe: (next: boolean) => void;
   saving: boolean;
+  integration?: ReactNode;
 }) {
   return (
     <div className="mx-auto flex min-h-full w-full max-w-3xl flex-col px-6 py-8">
@@ -165,6 +169,7 @@ export function AutomationsView({
           title="Integrations"
           subtitle="Send recaps and highlights to the tools you already use."
         />
+        {integration}
         <ComingSoonCard
           title="Export & webhook destinations"
           description="Auto-deliver recaps to your calendar, docs, or CRM after each meeting."
@@ -181,6 +186,7 @@ export function AutomationsPage() {
     <AutomationsView
       autoTranscribeEnabled={autoTranscribeEnabled}
       saving={saving}
+      integration={<TowlineConnection />}
       onToggleAutoTranscribe={(next) => {
         if (!settings) return;
         void save({ ...settings, postMeetingBatchEnabled: next }).catch((error) =>

@@ -11,6 +11,9 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 tauri = { version = "2", features = ["protocol-asset"] }
 tauri-plugin-notification = "2"
+# Navigation-only source links, pinned to the existing Tauri/MSRV boundary.
+tauri-plugin-deep-link = "=2.4.10"
+tauri-plugin-single-instance = { version = "=2.3.7", features = ["deep-link"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

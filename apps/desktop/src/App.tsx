@@ -3,6 +3,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { BrowserRouter, Route, Routes } from 'react-router-dom';
 import { AppBootShell } from './components/AppBootShell.js';
 import { FirstRunWizard } from './components/FirstRunWizard.js';
+import { LumenSourceLinks } from './components/LumenSourceLinks.js';
 import { TranscriptOverlay } from './components/TranscriptOverlay.js';
 import { useSettings } from './hooks/useSettings.js';
 import { AccountProfilePage } from './pages/AccountProfilePage.js';
@@ -39,6 +40,7 @@ function GatedAppBody() {
   }
   return (
     <BrowserRouter>
+      <LumenSourceLinks />
       <Routes>
         <Route path="/" element={<Main />}>
           <Route index element={<Home />} />

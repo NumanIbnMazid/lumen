@@ -85,5 +85,14 @@
         ]
       }
     }
+  },
+  "plugins": {
+    "deep-link": {
+      "desktop": {
+        "schemes": [
+          "lumen"
+        ]
+      }
+    }
   }
 }
