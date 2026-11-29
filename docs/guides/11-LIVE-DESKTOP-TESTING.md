@@ -1238,8 +1238,9 @@ The primary sidebar surfaces are:
   with its own confirmation. **How Lumen identifies voices** is open while the
   library is empty and a one-line toggle once it has voices (LUM-0302);
 - **Automations** — post-meeting automation settings;
-- **Settings** — General, Cloud & sync, Devices, Transcription, Recap,
-  Appearance, Storage, Help, and About.
+- **Settings** — General, Storage & backup, Transcription, AI & summaries,
+  About, and Help. Configured managed deployments also show Devices and the
+  Cloud library sync panel.
 
 On **Live**, configure **Microphone**, **Spoken language**, optional **Recap
 defaults**, **Capture system audio**, and the meeting-mute privacy option before
@@ -1993,9 +1994,15 @@ command for that lane.
   provider and verify its own optional password field; recording-only setup
   must finish without a trial claim or account. Returning users keep settings.
 - Personal installs: the sidebar shows Personal workspace and opens Storage & backup.
-  General has no account-plan upsell. A configured managed account retains its
-  account controls; even a speech BYOK entitlement must not expose personal AI
-  selection while calls route through the managed service.
+  General has no account-plan upsell. The Devices tab and Cloud library sync panel
+  are hidden. An old Devices link opens Storage & backup. A configured managed or
+  sync-only deployment retains its device and sync controls. A speech BYOK
+  entitlement must not expose personal AI selection while calls route through the
+  managed service.
+- Settings keyboard check: Tab enters the selected Settings tab. Left and Right
+  switch sections and move focus, wrapping at the ends. Home and End select
+  the first and last sections. Confirm the visible panel is labelled by the
+  selected tab and hidden panels stay out of the tab order.
 - Settings → AI & summaries: select each API provider and Claude Code; verify
   only relevant fields, masked keys, explicit CLI sharing consent and actionable
   missing configuration. The Claude Code setup copy names `claude auth status`
@@ -2018,6 +2025,9 @@ command for that lane.
   explicit readable-export consent, audio space warning, disabled/no-selection state,
   invalid limit, save, local success, partial audio, paused cap/full disk and retry.
   A cloud-client local write must never say the remote upload is verified.
+- In Settings → Storage & backup → Recordings on this device, check that
+  the recording folder saves automatically. Use a disposable path. Existing
+  recordings should still open from their original locations.
 - Refresh Storage usage; verify complete/incomplete/unavailable measurements and the
   overlap warning. Review older copies must preserve content not covered by newer
   revisions and must not imply original recordings were removed. With synthetic

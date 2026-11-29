@@ -48,6 +48,12 @@ Personal AI model choice and setup, 2026-11-03.
 | --- | --- | --- | --- |
 | [LUM-0345](./tickets/desktop-quality/LUM-0345-open-source-personal-workspace.md) | Done | P1 | Personal providers, portable backup and open-source setup merged in PR #561 with all hosted checks green. Integrated verification passed 3,153 TypeScript and 2,479 native tests. JS advisories 25→0; native 26→8. Release follow-ups remain #562/#563; #560. |
 
+## In Progress — Personal Settings — 2026-11-29
+
+| Ticket | Status | Priority | Outcome |
+| --- | --- | --- | --- |
+| [LUM-0358](./tickets/desktop-quality/LUM-0358-focus-personal-settings-and-keyboard-navigation.md) | In Progress | P1 | Keep managed device and account controls out of personal Settings and support keyboard tab navigation; #590. |
+
 ## Todo — Open-source release follow-ups — 2026-11-03
 
 | Ticket | Status | Priority | Outcome |
