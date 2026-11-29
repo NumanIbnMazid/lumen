@@ -425,16 +425,14 @@ or client bundles.
 
 End users should not paste API keys. Release builds embed cloud config at **build time**.
 
-### 7.1 GitHub Actions (release workflow)
+### 7.1 Separate managed builds
 
-In your GitHub repo, configure:
+The repository's release workflow builds the personal edition. It excludes
+managed service configuration and packages only the desktop app. Keep the
+managed API and administration dashboard in your own deployment.
 
-| Type | Name | Example |
-|------|------|---------|
-| Variable | `LUMEN_API_URL` | `https://api.lumen.app` |
-| Secret | `LUMEN_ENTITLEMENT_PUBLIC_KEY` | Full SPKI PEM (public half of signing pair) |
-
-The release workflow (`.github/workflows/release.yml`) passes these into `pnpm tauri build` along with `LUMEN_MANAGED_RELEASE=1`.
+Build managed installers separately from the same source. Provide the managed
+configuration in your deployment's build environment.
 
 ### 7.2 Local release-style build
 
@@ -448,7 +446,7 @@ cd apps/desktop && pnpm tauri build
 Effects:
 
 - Rust reads compile-time `LUMEN_API_URL` / public key (`option_env!`).
-- React hides BYOK fields when `VITE_LUMEN_MANAGED_RELEASE=true`.
+- Vite sets the frontend's managed flag from `LUMEN_MANAGED_RELEASE`.
 
 ### 7.3 Content Security Policy
 

@@ -48,12 +48,17 @@ Personal AI model choice and setup, 2026-11-03.
 | --- | --- | --- | --- |
 | [LUM-0345](./tickets/desktop-quality/LUM-0345-open-source-personal-workspace.md) | Done | P1 | Personal providers, portable backup and open-source setup merged in PR #561 with all hosted checks green. Integrated verification passed 3,153 TypeScript and 2,479 native tests. JS advisories 25→0; native 26→8. Release follow-ups remain #562/#563; #560. |
 
+## In Progress — Personal installer and publication checks — 2026-11-29
+
+| Ticket | Status | Priority | Outcome |
+| --- | --- | --- | --- |
+| [LUM-0347](./tickets/operations/LUM-0347-verify-open-source-publication-and-installers.md) | In Progress | P1 | Verify personal installer builds across six targets and review GitHub exposure, signing, app behavior, storage and speaker attribution; #563. |
+
 ## Todo — Open-source release follow-ups — 2026-11-03
 
 | Ticket | Status | Priority | Outcome |
 | --- | --- | --- | --- |
 | [LUM-0346](./tickets/cloud-platform/LUM-0346-resolve-legacy-native-transport-advisories.md) | Todo | P1 | Resolve remaining legacy native transport advisories and assess framework warnings; #562. |
-| [LUM-0347](./tickets/operations/LUM-0347-verify-open-source-publication-and-installers.md) | Todo | P1 | Verify hosting privacy, security reporting, notices, signed installers and real-account recovery before publication; #563. |
 
 ## Todo — Personal subscription and credential follow-ups — 2026-11-03
 
