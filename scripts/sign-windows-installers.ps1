@@ -14,7 +14,7 @@
   Optional:
     WINDOWS_CODESIGN_TIMESTAMP_URL (default http://timestamp.digicert.com)
 
-  Local signing (same env vars) after `pnpm build:installer`:
+  Local signing (same env vars) after `pnpm desktop:personal build`:
     $env:WINDOWS_CODESIGN_PFX_BASE64 = [Convert]::ToBase64String([IO.File]::ReadAllBytes('cert.pfx'))
     $env:WINDOWS_CODESIGN_PASSWORD = '...'
     pwsh -File scripts/sign-windows-installers.ps1 -BundleRoot apps/desktop/src-tauri/target/aarch64-pc-windows-msvc/release/bundle
@@ -41,17 +41,19 @@ $tsUrl = if ($env:WINDOWS_CODESIGN_TIMESTAMP_URL) {
   'http://timestamp.digicert.com'
 }
 
-$signtool = Get-Command signtool.exe -ErrorAction SilentlyContinue
-if (-not $signtool) {
+$signtool = Get-Command signtool.exe -CommandType Application -ErrorAction SilentlyContinue
+$signtoolPath = if ($signtool) {
+  $signtool.Path
+} else {
   $kits = "${env:ProgramFiles(x86)}\Windows Kits\10\bin"
   if (Test-Path $kits) {
-    $signtool = Get-ChildItem -Path $kits -Recurse -Filter signtool.exe -ErrorAction SilentlyContinue |
+    Get-ChildItem -Path $kits -Recurse -Filter signtool.exe -File -ErrorAction SilentlyContinue |
       Where-Object { $_.FullName -match '\\x64\\signtool\.exe$' } |
       Sort-Object FullName -Descending |
-      Select-Object -First 1
+      Select-Object -First 1 -ExpandProperty FullName
   }
 }
-if (-not $signtool) {
+if (-not $signtoolPath) {
   Write-Error '[sign] signtool.exe not found. Install Windows SDK (Signing Tools for Windows).'
 }
 
@@ -77,11 +79,15 @@ try {
 
   foreach ($f in $files) {
     Write-Host "[sign] $($f.FullName)"
-    & $signtool.Source `
+    & $signtoolPath `
       sign /fd SHA256 /td SHA256 /tr $tsUrl /f $pfxPath /p $env:WINDOWS_CODESIGN_PASSWORD `
       $f.FullName
     if ($LASTEXITCODE -ne 0) {
       Write-Error "signtool failed for $($f.FullName) (exit $LASTEXITCODE)"
+    }
+    & $signtoolPath verify /pa $f.FullName
+    if ($LASTEXITCODE -ne 0) {
+      Write-Error "signtool could not verify $($f.FullName) (exit $LASTEXITCODE)"
     }
   }
   Write-Host '[sign] done.'

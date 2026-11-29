@@ -77,7 +77,9 @@ Managed deployment is documented separately in the [operator guide](docs/guides/
 
 ## Releases
 
-The release workflow builds personal installers and creates a draft release for review. Signing depends on the maintainer's configured certificates. Treat unsigned artifacts as test builds and follow normal operating-system trust controls.
+The release workflow builds the personal edition for macOS (Apple Silicon and Intel), Windows (x64 and ARM64), and Linux (x64 and ARM64). A manual Actions run uploads installers as build artifacts. A version tag also creates a draft release for maintainer review. Treat builds without verified signing and notarization as test builds and follow normal operating-system trust controls.
+
+For a notarized macOS draft, maintainers can configure `APPLE_CERTIFICATE`, `APPLE_CERTIFICATE_PASSWORD`, `APPLE_ID`, `APPLE_PASSWORD` (an app-specific password), and `APPLE_TEAM_ID` in Actions. Tauri infers the signing identity from the certificate. [Tauri signing and notarization guide](https://v2.tauri.app/distribute/sign/macos/)
 
 The native audit still reports eight findings through the optional managed-sync dependency chain, plus framework warnings. See [the tracked native security work](https://github.com/NumanIbnMazid/lumen/issues/562). Personal builds disable managed-service configuration; this distinction does not make the native audit clean.
 
