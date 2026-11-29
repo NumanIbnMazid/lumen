@@ -54,6 +54,12 @@ Personal AI model choice and setup, 2026-11-03.
 | --- | --- | --- | --- |
 | [LUM-0347](./tickets/operations/LUM-0347-verify-open-source-publication-and-installers.md) | In Progress | P1 | Verify personal installer builds across six targets and review GitHub exposure, signing, app behavior, storage and speaker attribution; #563. |
 
+## In Progress — Personal Settings — 2026-11-29
+
+| Ticket | Status | Priority | Outcome |
+| --- | --- | --- | --- |
+| [LUM-0358](./tickets/desktop-quality/LUM-0358-focus-personal-settings-and-keyboard-navigation.md) | In Progress | P1 | Keep managed device and account controls out of personal Settings and support keyboard tab navigation; #590. |
+
 ## Todo — Open-source release follow-ups — 2026-11-03
 
 | Ticket | Status | Priority | Outcome |

@@ -36,6 +36,7 @@ import { VocabularyLibrary } from '../components/VocabularyLibrary.js';
 import { PageHeader } from '../components/ui/index.js';
 import { useCloudEntitlements } from '../hooks/useCloudEntitlements.js';
 import { type Settings, normalizeSettingsInbound, useSettings } from '../hooks/useSettings.js';
+import { useSupabaseAuth } from '../hooks/useSupabaseAuth.js';
 import type { ThemeKey } from '../hooks/useTheme.js';
 import {
   clampTransparency,
@@ -97,6 +98,7 @@ const SETTINGS_TABS: { id: SettingsTabId; label: string; hint: string }[] = [
   { id: 'about', label: 'About', hint: 'Version & links' },
   { id: 'help', label: 'Help', hint: 'Getting started, AI, storage & diagnostics' },
 ];
+const PERSONAL_SETTINGS_TABS = SETTINGS_TABS.filter((tab) => tab.id !== 'devices');
 
 /**
  * Memoised tab strip — re-renders only when `activeTab` changes.
@@ -112,26 +114,59 @@ const SETTINGS_TABS: { id: SettingsTabId; label: string; hint: string }[] = [
  */
 const SettingsTabStrip = memo(function SettingsTabStrip({
   activeTab,
+  idPrefix,
+  showManagedSettings,
   onSelect,
 }: {
   activeTab: SettingsTabId;
+  idPrefix: string;
+  showManagedSettings: boolean;
   onSelect: (tab: SettingsTabId) => void;
 }) {
+  const tabs = showManagedSettings ? SETTINGS_TABS : PERSONAL_SETTINGS_TABS;
   return (
     <nav
       className="flex flex-wrap gap-1 border-b pb-0"
       style={{ borderColor: 'var(--lumen-glass-border, rgba(255,255,255,0.08))' }}
       aria-label="Settings sections"
+      role="tablist"
     >
-      {SETTINGS_TABS.map((tab) => (
+      {tabs.map((tab, index) => (
         <button
           key={tab.id}
+          id={`${idPrefix}-tab-${tab.id}`}
           type="button"
           role="tab"
+          tabIndex={activeTab === tab.id ? 0 : -1}
+          aria-controls={`${idPrefix}-panel-${tab.id}`}
           aria-selected={activeTab === tab.id}
           data-active={activeTab === tab.id ? 'true' : 'false'}
-          title={tab.hint}
+          title={tab.id === 'cloudSync' && !showManagedSettings ? 'Personal backup' : tab.hint}
           onClick={() => onSelect(tab.id)}
+          onKeyDown={(event) => {
+            let nextIndex: number;
+            switch (event.key) {
+              case 'ArrowRight':
+                nextIndex = (index + 1) % tabs.length;
+                break;
+              case 'ArrowLeft':
+                nextIndex = (index + tabs.length - 1) % tabs.length;
+                break;
+              case 'Home':
+                nextIndex = 0;
+                break;
+              case 'End':
+                nextIndex = tabs.length - 1;
+                break;
+              default:
+                return;
+            }
+            event.preventDefault();
+            const nextTab = tabs[nextIndex]?.id;
+            if (!nextTab) return;
+            event.currentTarget.ownerDocument.getElementById(`${idPrefix}-tab-${nextTab}`)?.focus();
+            onSelect(nextTab);
+          }}
           className="lumen-tab-underline"
         >
           {tab.label}
@@ -147,11 +182,12 @@ export function SettingsPage() {
   const { settings, saving, save, queueSave, flushQueuedSave, autosavePending, pendingSettings } =
     useSettings();
   const { status: cloudStatus } = useCloudEntitlements();
+  const auth = useSupabaseAuth();
   const cloudConfigured = Boolean(cloudStatus.apiBase);
   const managedRelease =
     import.meta.env.VITE_LUMEN_MANAGED_RELEASE === 'true' ||
     import.meta.env.VITE_LUMEN_MANAGED_RELEASE === '1';
-  // Managed is the default model. In a managed/cloud context the own-key
+  // In a managed/cloud context the own-key
   // surfaces appear ONLY when the user's entitlement grants bring-your-own-key
   // (a per-user permission set from the dashboard) — never because a key happens
   // to be present. A non-managed dev/self-host build with no cloud still shows
@@ -159,9 +195,13 @@ export function SettingsPage() {
   const personalAiAvailable = !cloudConfigured && !managedRelease && !cloudStatus.managedMode;
   const byokPermitted = Boolean(cloudStatus.entitlement?.byokEnabled);
   const hideByokKeys = (cloudConfigured || managedRelease) && !byokPermitted;
+  const showManagedSettings =
+    managedRelease || cloudConfigured || cloudStatus.managedMode || !!auth?.supabaseUrlConfigured;
   const [form, setForm] = useState<Settings | null>(null);
-  const activeTab =
+  const tabIdPrefix = useId();
+  const requestedTab =
     settingsTabFromLocation(location.search, location.hash, location.state) ?? 'general';
+  const activeTab = requestedTab === 'devices' && !showManagedSettings ? 'cloudSync' : requestedTab;
   const selectTab = useCallback(
     (tab: SettingsTabId) => {
       navigate(`/settings?tab=${tab}`, { replace: true });
@@ -322,9 +362,32 @@ export function SettingsPage() {
             </p>
           </div>
 
-          <SettingsTabStrip activeTab={activeTab} onSelect={selectTab} />
+          <SettingsTabStrip
+            activeTab={activeTab}
+            idPrefix={tabIdPrefix}
+            showManagedSettings={showManagedSettings}
+            onSelect={selectTab}
+          />
 
-          <div className="mt-6 space-y-8">
+          {(showManagedSettings ? SETTINGS_TABS : PERSONAL_SETTINGS_TABS)
+            .filter((tab) => tab.id !== activeTab)
+            .map((tab) => (
+              <div
+                key={tab.id}
+                id={`${tabIdPrefix}-panel-${tab.id}`}
+                role="tabpanel"
+                aria-labelledby={`${tabIdPrefix}-tab-${tab.id}`}
+                hidden
+              />
+            ))}
+          <div
+            id={`${tabIdPrefix}-panel-${activeTab}`}
+            role="tabpanel"
+            aria-labelledby={`${tabIdPrefix}-tab-${activeTab}`}
+            // biome-ignore lint/a11y/noNoninteractiveTabindex: the active tab panel starts with readable content before its controls.
+            tabIndex={0}
+            className="mt-6 space-y-8"
+          >
             {activeTab === 'general' ? (
               <>
                 <Section
@@ -370,9 +433,25 @@ export function SettingsPage() {
 
                 <PlanUsagePanel />
 
+                {/* LUM-0259. Deliberately in General rather than beside the
+                    vocabulary under Transcription, which is where this first
+                    landed: a calendar is not a transcription setting, and a
+                    feature filed where nobody looks for it is the failure this
+                    branch has spent its life removing. */}
                 <Section
-                  title="Storage"
-                  description="Encrypted session audio is stored on disk under this folder (one subfolder per session)."
+                  title="Calendar"
+                  description="Show today's meetings, and use who was invited to help name speakers."
+                >
+                  <CalendarSubscription />
+                </Section>
+              </>
+            ) : null}
+
+            {activeTab === 'cloudSync' ? (
+              <>
+                <Section
+                  title="Recordings on this device"
+                  description="Choose where Lumen saves new encrypted recordings. Changes here save automatically."
                 >
                   <Field
                     label="Recordings folder"
@@ -414,24 +493,8 @@ export function SettingsPage() {
                     recordings; files already saved stay in their previous location.
                   </p>
                 </Section>
-                {/* LUM-0259. Deliberately in General rather than beside the
-                    vocabulary under Transcription, which is where this first
-                    landed: a calendar is not a transcription setting, and a
-                    feature filed where nobody looks for it is the failure this
-                    branch has spent its life removing. */}
-                <Section
-                  title="Calendar"
-                  description="Show today's meetings, and use who was invited to help name speakers."
-                >
-                  <CalendarSubscription />
-                </Section>
-              </>
-            ) : null}
-
-            {activeTab === 'cloudSync' ? (
-              <>
                 <PersonalBackupSettings />
-                <CloudSyncSettingsPanel />
+                {showManagedSettings ? <CloudSyncSettingsPanel /> : null}
               </>
             ) : null}
 
@@ -446,7 +509,7 @@ export function SettingsPage() {
                   description={
                     hideByokKeys
                       ? 'Spoken language for live captions and batch refinement. Vendor keys and regions are managed by your plan.'
-                      : 'Speechmatics powers live captions and offline batch transcription after recording stops.'
+                      : 'Choose a provider for live captions. Speechmatics also supports batch transcription.'
                   }
                 >
                   <Field
