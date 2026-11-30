@@ -70,6 +70,12 @@ pub const CODE_TRANSCRIPTION_UNAVAILABLE: &str = "transcription_unavailable";
 pub const CODE_NO_SPEECH_DETECTED: &str = "no_speech_detected";
 pub const CODE_RECORDING_MISSING: &str = "recording_missing";
 pub const CODE_UNKNOWN: &str = "unknown";
+pub const CODE_BATCH_KEY_MISSING: &str = "batch_key_missing";
+pub const CODE_BATCH_NOT_RUN: &str = "batch_not_run";
+pub const BATCH_NOT_RUN_ERR: &str =
+    "No transcript was saved and automatic batch transcription is off.";
+pub const MISSING_BATCH_KEY_ERR: &str =
+    "Add your Speechmatics API key in Settings → Transcription to transcribe saved audio.";
 
 /// The exact string `post_meeting` returns when a pass ends with nothing to
 /// summarise. Matched literally so a reword cannot silently reclassify a
@@ -113,7 +119,11 @@ pub fn classify(error: &str, live_block_reason_now: Option<&str>, now_ms: i64) -
         return CaptureFailure::new(CODE_RECORDING_MISSING, None, now_ms);
     }
 
-    if trimmed == NO_USABLE_LINES_ERR {
+    if trimmed == MISSING_BATCH_KEY_ERR {
+        return CaptureFailure::new(CODE_BATCH_KEY_MISSING, None, now_ms);
+    }
+
+    if trimmed == NO_USABLE_LINES_ERR || trimmed == BATCH_NOT_RUN_ERR {
         // Nothing reached the transcript. If the plan blocks live captions right
         // now, that is why — it is the same gate `kick_off_*` hit at start.
         if let Some(reason) = live_block_reason_now
@@ -121,6 +131,9 @@ pub fn classify(error: &str, live_block_reason_now: Option<&str>, now_ms: i64) -
             .filter(|r| !r.is_empty())
         {
             return CaptureFailure::new(CODE_PLAN_BLOCKED, Some(reason.to_string()), now_ms);
+        }
+        if trimmed == BATCH_NOT_RUN_ERR {
+            return CaptureFailure::new(CODE_BATCH_NOT_RUN, None, now_ms);
         }
         // Plan is fine and batch still returned nothing: the recording carried no
         // recognisable speech. Saying that is honest; saying "unexpected" is not.
@@ -130,7 +143,6 @@ pub fn classify(error: &str, live_block_reason_now: Option<&str>, now_ms: i64) -
     if lower.contains("http 5")
         || lower.contains("batch proxy")
         || lower.contains("_unconfigured")
-        || lower.contains("llm_upstream_failed")
         || lower.contains("sign in")
         || lower.contains("network")
         || lower.contains("timed out")
@@ -289,10 +301,9 @@ mod tests {
     fn vendor_and_transport_failures_are_not_the_users_fault_and_say_so() {
         for err in [
             "batch proxy http 500",
-            "Recap HTTP 502",
+            "Speechmatics HTTP 502",
             "speechmatics_unconfigured",
             "assemblyai_unconfigured",
-            "llm_upstream_failed",
             "request timed out",
         ] {
             assert_eq!(
@@ -301,6 +312,26 @@ mod tests {
                 "{err}"
             );
         }
+    }
+
+    #[test]
+    fn skipped_batch_does_not_diagnose_silence() {
+        assert_eq!(
+            classify(BATCH_NOT_RUN_ERR, None, 0).code,
+            CODE_BATCH_NOT_RUN
+        );
+        assert_eq!(
+            classify(BATCH_NOT_RUN_ERR, Some("minutes_exhausted"), 0).code,
+            CODE_PLAN_BLOCKED
+        );
+    }
+
+    #[test]
+    fn a_missing_batch_key_offers_setup() {
+        assert_eq!(
+            classify(MISSING_BATCH_KEY_ERR, None, 0).code,
+            CODE_BATCH_KEY_MISSING
+        );
     }
 
     #[test]

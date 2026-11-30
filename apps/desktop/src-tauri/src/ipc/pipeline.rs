@@ -12,8 +12,7 @@ use tauri::Emitter;
 use crate::{
     db::{DbHandle, RangeOwnerRestriction, SpeakerRow, SummaryRow, SummaryVersionRow},
     ipc::settings::{load_settings_from_disk, merge_settings_from_db},
-    meeting_abort::POST_PROCESSING_ABORTED_MSG,
-    post_meeting::capture_failure,
+    post_meeting::PostMeetingError,
 };
 
 static SUMMARY_IN_FLIGHT: LazyLock<Mutex<HashSet<String>>> =
@@ -1677,33 +1676,9 @@ pub fn generate_summary(
         };
 
         let enc = match db_c.get_meeting_recording_path(&meeting_id) {
-            Ok(Some(p)) => playback_encrypted_path_from_db(&p, Some(&meeting_id)),
-            Ok(None) => {
-                let message = "No encrypted recording file for this session — batch transcription and recap need the recording on disk.";
-                let failure = capture_failure::record_post_meeting_error(&meeting_id, message);
-                let _ = app_c.emit(
-                    "summary-error",
-                    serde_json::json!({
-                        "meetingId": meeting_id,
-                        "message": message,
-                        "code": failure.code,
-                        "reason": failure.reason,
-                    }),
-                );
-                return;
-            }
+            Ok(path) => path.map(|p| playback_encrypted_path_from_db(&p, Some(&meeting_id))),
             Err(e) => {
-                let message = e.to_string();
-                let failure = capture_failure::record_post_meeting_error(&meeting_id, &message);
-                let _ = app_c.emit(
-                    "summary-error",
-                    serde_json::json!({
-                        "meetingId": meeting_id,
-                        "message": message,
-                        "code": failure.code,
-                        "reason": failure.reason,
-                    }),
-                );
+                PostMeetingError::Recap(e.to_string()).emit(&app_c, &meeting_id);
                 return;
             }
         };
@@ -1741,7 +1716,7 @@ pub fn generate_summary(
         }
         if let Err(e) = crate::post_meeting::run_post_meeting(
             &meeting_id,
-            &enc,
+            enc.as_deref(),
             &resolved_template,
             recap_lang.as_str(),
             detail_for_ui,
@@ -1751,27 +1726,7 @@ pub fn generate_summary(
             &db_c,
             &app_c,
         ) {
-            if e == POST_PROCESSING_ABORTED_MSG {
-                let _ = app_c.emit(
-                    "post-processing-cancelled",
-                    serde_json::json!({ "meetingId": meeting_id }),
-                );
-                return;
-            }
-            eprintln!("[lumen] summary error: {e}");
-            // LUM-0152: classify and persist before telling the UI, so the same
-            // explanation survives a restart instead of degrading to
-            // "An unexpected problem occurred."
-            let failure = capture_failure::record_post_meeting_error(&meeting_id, &e);
-            let _ = app_c.emit(
-                "summary-error",
-                serde_json::json!({
-                    "meetingId": meeting_id,
-                    "message": e,
-                    "code": failure.code,
-                    "reason": failure.reason,
-                }),
-            );
+            e.emit(&app_c, &meeting_id);
         }
     });
 
@@ -1860,7 +1815,7 @@ pub fn run_meeting_followup(
 
         if let Err(e) = crate::post_meeting::run_post_meeting(
             &mid,
-            &path_buf,
+            Some(&path_buf),
             &resolved_template,
             recap_lang,
             detail_for_ui,
@@ -1870,35 +1825,7 @@ pub fn run_meeting_followup(
             &db_c,
             &app_c,
         ) {
-            if e == POST_PROCESSING_ABORTED_MSG {
-                let _ = app_c.emit(
-                    "post-processing-cancelled",
-                    serde_json::json!({ "meetingId": mid }),
-                );
-                return;
-            }
-            // LUM-0152: persist the known post-processing classification
-            // instead of replacing it with a generic fallback. The backend knew the
-            // cause — it logged it twice — and then threw it away. Classify it
-            // once, persist it, and put it on the event.
-            let failure = capture_failure::record_post_meeting_error(&mid, &e);
-            if failure.code == capture_failure::CODE_PLAN_BLOCKED {
-                log::warn!(
-                    "[lumen] meeting follow-up skipped (plan): {}",
-                    failure.reason.as_deref().unwrap_or("plan_limit")
-                );
-            } else {
-                log::warn!("[lumen] meeting follow-up error ({}): {e}", failure.code);
-            }
-            let _ = app_c.emit(
-                "summary-error",
-                serde_json::json!({
-                    "meetingId": mid,
-                    "message": e,
-                    "code": failure.code,
-                    "reason": failure.reason,
-                }),
-            );
+            e.emit(&app_c, &mid);
         }
     });
 
