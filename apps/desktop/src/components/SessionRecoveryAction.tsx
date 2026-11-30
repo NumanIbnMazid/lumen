@@ -91,7 +91,7 @@ export function SessionRecoveryAction({
           // Recap tab only said "An unexpected problem occurred", so the user was
           // redirected to a dead end. The reason travels on the event now, so say
           // it here.
-          setFailure(recoveryFailureMessage(payload?.code, payload?.reason));
+          setFailure(recoveryFailureMessage(payload?.code, payload?.reason, payload?.message));
           void refresh();
         }
       ),
