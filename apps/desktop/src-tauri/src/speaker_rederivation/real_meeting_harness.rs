@@ -71,11 +71,14 @@ fn rederive_one_saved_meeting() {
     // only way to compare them on the owner's *own* recording is to run each on
     // a copy and diff the result — no fixture can stand in for a real room.
     let grid = std::env::var("LUMEN_REDERIVE_SOURCE").as_deref() == Ok("grid");
-    let source: &dyn super::SpeakerReplaySource = if grid {
-        &EngineReplay
-    } else {
-        &RowAnchoredReplay
+    let expected_speaker_count = std::env::var("LUMEN_REDERIVE_SPEAKER_COUNT")
+        .ok()
+        .map(|value| value.parse::<usize>().expect("numeric speaker count"));
+    assert!(expected_speaker_count.is_none_or(|count| (1..=64).contains(&count)));
+    let row = RowAnchoredReplay {
+        expected_speaker_count,
     };
+    let source: &dyn super::SpeakerReplaySource = if grid { &EngineReplay } else { &row };
     println!(
         "[harness] replay source: {}",
         if grid {

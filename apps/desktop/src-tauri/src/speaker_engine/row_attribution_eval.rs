@@ -398,6 +398,7 @@ fn row_anchored_attribution_replay() {
     // somebody eventually tunes in the field.
     let d = Opts::default();
     let opts = Opts {
+        expected_speaker_count: None,
         found_z: env_f32("LUMEN_ROW_FOUND_Z", d.found_z),
         found_raw_floor: env_f32("LUMEN_ROW_FOUND_RAW", d.found_raw_floor),
         found_group_raw_floor: match std::env::var("LUMEN_ROW_FOUND_GROUP_RAW").as_deref() {

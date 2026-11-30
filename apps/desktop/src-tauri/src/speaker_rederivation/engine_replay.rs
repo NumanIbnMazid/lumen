@@ -240,6 +240,8 @@ impl SpeakerReplaySource for EngineReplay {
             .filter_map(|(stored_id, buffer_id)| {
                 let row = by_buffer_id.get(buffer_id.as_str())?;
                 Some(ReplayedRow {
+                    require_admitted_owner: false,
+                    clear_automatic_owner: false,
                     rejected_profile_ids: Vec::new(),
                     refused_cluster_ids: Vec::new(),
                     segment_id: stored_id,
