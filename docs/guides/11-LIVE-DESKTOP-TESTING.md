@@ -1247,6 +1247,25 @@ defaults**, **Capture system audio**, and the meeting-mute privacy option before
 starting. Microphone and spoken language lock during recording; system audio
 can be toggled during a live session.
 
+#### Automatic desktop updates
+
+1. On a disposable OS account, install an updater-enabled release and create a
+   synthetic recording. Record the app version shown in Settings > About.
+2. Launch the app with a newer signed stable release available. For a private
+   GitHub release, use an account that already has GitHub CLI signed in with
+   read access to the repository. In Settings > About, check that Automatic
+   updates shows the download and then the version ready to install.
+3. Keep a fixture recording active and confirm the app stays open. Stop the
+   recording, let it finish saving, and quit normally. Reopen the same app,
+   check its version and play the original recording from the library.
+4. With the current version installed, select Check for updates and confirm
+   the current-release message. In a disposable build pointed at a test feed,
+   serve a package with an invalid signature. Confirm that the update fails
+   and the version stays the same after quitting and reopening.
+
+Repeat the installation step for each supported OS, architecture, and
+installer format. Record any OS permission prompt and the installed version.
+
 #### Transcript backup setup and reinstall
 
 When pending sync reports **Unlock transcript backup**, the header cloud control

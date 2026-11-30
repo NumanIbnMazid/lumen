@@ -1,3 +1,4 @@
+import { invoke } from '@tauri-apps/api/core';
 import { useCallback, useEffect, useState } from 'react';
 
 import { APP_NAME, REPOSITORY_URL } from '../lib/brand.js';
@@ -5,6 +6,66 @@ import type { DiagnosticInfo } from '../lib/diagnosticsTypes.js';
 import { invokeWithFeedback } from '../lib/invokeWithFeedback.js';
 
 const LICENSE_URL = `${REPOSITORY_URL}/blob/main/LICENSE`;
+
+type UpdateStatus =
+  | { kind: 'disabled' | 'checking' | 'current' }
+  | { kind: 'downloading' | 'ready' | 'error'; detail: string };
+
+function UpdateControls() {
+  const [status, setStatus] = useState<UpdateStatus | null>(null);
+  useEffect(() => {
+    let closed = false;
+    let timer: ReturnType<typeof setTimeout>;
+    async function refresh() {
+      try {
+        const next = await invoke<UpdateStatus>('get_app_update_status');
+        if (closed) return;
+        setStatus(next);
+        if (next && next.kind !== 'ready' && next.kind !== 'disabled') {
+          timer = setTimeout(refresh, 3000);
+        }
+      } catch {
+        if (!closed) setStatus(null);
+      }
+    }
+    void refresh();
+    return () => {
+      closed = true;
+      clearTimeout(timer);
+    };
+  }, []);
+
+  if (!status || status.kind === 'disabled') return null;
+  const messages = {
+    checking: 'Checking for updates…',
+    current: 'You have the latest release.',
+    downloading: 'Downloading a signed update…',
+    ready: 'The update will install when you quit Lumen after your meeting.',
+    error: status.kind === 'error' ? status.detail : '',
+  };
+  return (
+    <section className="glass space-y-2 rounded-2xl p-5">
+      <h3 className="text-sm font-semibold">Automatic updates</h3>
+      <output className="block text-sm" style={{ color: 'var(--lumen-text-secondary)' }}>
+        {status.kind === 'ready' && `Version ${status.detail} is ready. `}
+        {messages[status.kind]}
+      </output>
+      {(status.kind === 'current' || status.kind === 'error') && (
+        <button
+          type="button"
+          className="lumen-interactive-hover rounded-xl border px-3 py-2 text-sm"
+          style={{ borderColor: 'var(--lumen-glass-border)' }}
+          onClick={() => {
+            setStatus({ kind: 'checking' });
+            void invokeWithFeedback('check_for_app_update');
+          }}
+        >
+          Check for updates
+        </button>
+      )}
+    </section>
+  );
+}
 
 export function AboutPanel() {
   const [info, setInfo] = useState<DiagnosticInfo | null>(null);
@@ -85,6 +146,7 @@ export function AboutPanel() {
         </p>
       )}
 
+      <UpdateControls />
       <section className="flex flex-wrap gap-3">
         <button
           type="button"
