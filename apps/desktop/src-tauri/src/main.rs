@@ -4,6 +4,7 @@
 mod ai_latency;
 mod ai_models;
 mod app_menu;
+mod app_updates;
 mod assemblyai_gateway_recap;
 mod assistant_cli;
 mod audio;
@@ -289,6 +290,8 @@ fn main() {
                     }),
                 ])
                 .level(log::LevelFilter::Info)
+                // Private GitHub asset URLs can contain short-lived access parameters.
+                .level_for("tauri_plugin_updater", log::LevelFilter::Off)
                 .max_file_size(5 * 1024 * 1024)
                 .rotation_strategy(RotationStrategy::KeepSome(7))
                 .timezone_strategy(TimezoneStrategy::UseLocal)
@@ -342,6 +345,7 @@ fn main() {
                     "[lumen] background replay: activation policy Accessory, main window parked without focus"
                 );
             }
+            app_updates::setup(app)?;
             let db = match DbHandle::open() {
                 Ok(d) => d,
                 Err(e) => {
@@ -612,19 +616,19 @@ fn main() {
                 let already_flushing = Arc::new(std::sync::atomic::AtomicBool::new(false));
                 main_win.on_window_event(move |event| {
                     if let WindowEvent::CloseRequested { api, .. } = event {
+                        api.prevent_close();
                         if already_flushing
                             .swap(true, std::sync::atomic::Ordering::SeqCst)
                         {
                             return;
                         }
-                        api.prevent_close();
                         // Hide immediately so quit feels instant; upload continues off-thread.
                         if let Some(w) = app_handle_for_exit.get_webview_window("main") {
                             let _ = w.hide();
                         }
                         let db_for_flush = db_flush.clone();
                         let app_exit = app_handle_for_exit.clone();
-                        std::thread::Builder::new()
+                        let worker = std::thread::Builder::new()
                             .name("lumen-shutdown-flush".into())
                             .spawn(move || {
                                 let rt = tokio::runtime::Builder::new_current_thread()
@@ -635,9 +639,13 @@ fn main() {
                                     db_for_flush,
                                     std::time::Duration::from_secs(3),
                                 ));
+                                app_updates::install_on_quit(&app_exit);
                                 app_exit.exit(0);
-                            })
-                            .ok();
+                            });
+                        if worker.is_err() {
+                            log::warn!("Could not start the shutdown worker");
+                            app_handle_for_exit.exit(0);
+                        }
                     }
                 });
             }
@@ -687,6 +695,8 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             get_diagnostic_info,
+            app_updates::get_app_update_status,
+            app_updates::check_for_app_update,
             open_external_url,
             reveal_log_folder,
             peek_sync_queue,

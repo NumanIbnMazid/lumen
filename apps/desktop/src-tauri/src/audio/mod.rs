@@ -420,16 +420,15 @@ impl RecordingHandle {
     /// goes false immediately. Stream joins + WAV finalize run on a worker
     /// thread via [`Self::finish_capture`].
     pub fn stop_capture_begin(&self) -> Result<PendingCaptureStop, AudioError> {
-        let active = {
-            let mut guard = crate::sync_util::safe_lock(&self.inner);
-            guard.take().ok_or(AudioError::NotRecording)?
-        };
-
+        let mut guard = crate::sync_util::safe_lock(&self.inner);
+        let active = guard.take().ok_or(AudioError::NotRecording)?;
         let duration_ms = active.started_at.elapsed().as_millis() as u64;
 
         let live_transcript = Arc::clone(&active.live_transcript);
         *crate::sync_util::safe_lock(&self.post_stop_live) =
             Some((active.meeting_id.clone(), Arc::clone(&live_transcript)));
+        // Announce finalization before other threads can observe idle capture.
+        drop(guard);
 
         Ok(PendingCaptureStop {
             active,
@@ -495,6 +494,10 @@ impl RecordingHandle {
 
     pub fn is_active(&self) -> bool {
         self.inner.lock().unwrap().is_some()
+    }
+
+    pub fn recording_or_finalizing(&self) -> bool {
+        self.is_active() || self.post_stop_live.lock().unwrap().is_some()
     }
 
     pub fn is_paused(&self) -> bool {
