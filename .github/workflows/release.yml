@@ -27,13 +27,13 @@ jobs:
         include:
           - os: macos-15
             target: aarch64-apple-darwin
-            bundles: dmg
+            bundles: app,dmg
             upload_glob: apps/desktop/src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg
             artifact_name: lumen-aarch64-apple-darwin
 
           - os: macos-15-intel
             target: x86_64-apple-darwin
-            bundles: dmg
+            bundles: app,dmg
             upload_glob: apps/desktop/src-tauri/target/x86_64-apple-darwin/release/bundle/dmg/*.dmg
             artifact_name: lumen-x86_64-apple-darwin
 
@@ -221,6 +221,8 @@ jobs:
       - name: Build Tauri app
         shell: bash
         env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ github.event_name == 'push' && secrets.TAURI_SIGNING_PRIVATE_KEY || '' }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ github.event_name == 'push' && secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD || '' }}
           APPLE_CERTIFICATE: ${{ runner.os == 'macOS' && github.event_name == 'push' && secrets.APPLE_CERTIFICATE || '' }}
           APPLE_CERTIFICATE_PASSWORD: ${{ runner.os == 'macOS' && github.event_name == 'push' && secrets.APPLE_CERTIFICATE_PASSWORD || '' }}
           APPLE_ID: ${{ runner.os == 'macOS' && github.event_name == 'push' && secrets.APPLE_ID || '' }}
@@ -239,7 +241,12 @@ jobs:
               export APPLE_SIGNING_IDENTITY=-
             fi
           fi
-          pnpm desktop:personal build --target "${{ matrix.target }}" --bundles "${{ matrix.bundles }}"
+          config=()
+          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/tags/v* ]]; then
+            : "${TAURI_SIGNING_PRIVATE_KEY:?Configure the release updater signing key}"
+            config=(--config src-tauri/tauri.updater.conf.json)
+          fi
+          pnpm desktop:personal build --target "${{ matrix.target }}" --bundles "${{ matrix.bundles }}" "${config[@]}"
 
       # Authenticode-sign Windows installers so Smart App Control / SmartScreen trust them
       # without Defender exclusions. Configure repo secrets WINDOWS_CODESIGN_PFX_BASE64 + PASSWORD.
@@ -269,10 +276,34 @@ jobs:
           done <<< "$INSTALLER_PATTERNS"
 
       - name: Upload installer
+        if: github.event_name == 'workflow_dispatch' || github.ref_type != 'tag'
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact_name }}
           path: ${{ matrix.upload_glob }}
+          if-no-files-found: error
+
+      - name: Sign final update payloads
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          node scripts/release-updates.mjs stage "$TARGET" "apps/desktop/src-tauri/target/$TARGET/release/bundle" dist "${GITHUB_REF_NAME#v}"
+          for payload in "$PWD"/dist/*; do
+            [[ "$payload" == *.dmg ]] && continue
+            pnpm --filter @lumen/desktop exec tauri signer sign "$payload" >/dev/null
+          done
+
+      - name: Upload signed release files
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: dist/*
           if-no-files-found: error
 
   # ------------------------------------------------------------------
@@ -286,10 +317,17 @@ jobs:
       contents: write
 
     steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Download all artifacts
         uses: actions/download-artifact@v4
         with:
           path: dist/
+          merge-multiple: true
+
+      - name: Verify signatures and generate update manifest
+        run: node scripts/release-updates.mjs manifest dist "${GITHUB_REF_NAME#v}" "$GITHUB_REPOSITORY"
 
       - name: Protect published releases from reruns
         env:
@@ -341,4 +379,4 @@ jobs:
             When `WINDOWS_CODESIGN_PFX_BASE64` and `WINDOWS_CODESIGN_PASSWORD` secrets are configured, installers are Authenticode-signed. Otherwise treat as test builds.
 
             **Settings → About** shows version **${{ github.ref_name }}**.
-          files: dist/**/*
+          files: dist/*
