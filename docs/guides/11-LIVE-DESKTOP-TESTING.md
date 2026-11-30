@@ -1535,7 +1535,9 @@ of any saved meeting that has rows, both the Transcript and Audio Playback panes
 carry one muted strip: it says who said each line was decided while the meeting
 was recorded, and offers **Work out the speakers again**. That action replays
 the meeting's own saved audio through the engine in the current binary and
-rewrites `speaker_id` and `turn_key` for that meeting only.
+rewrites `speaker_id` and `turn_key` for that meeting only. If you know how many
+people spoke, enter that number in **Number of speakers** before starting. Leave
+it empty for automatic detection. The setting applies only to this run.
 
 This strip replaced an earlier statement that said Lumen never listens to the
 recording again. That sentence was true until this action existed; if you see it
