@@ -7,12 +7,17 @@ import { invokeWithFeedback } from '../lib/invokeWithFeedback.js';
 
 const LICENSE_URL = `${REPOSITORY_URL}/blob/main/LICENSE`;
 
-type UpdateStatus =
+type UpdateStatus = {
+  includePrereleases: boolean | null;
+  revision: number;
+} & (
   | { kind: 'disabled' | 'checking' | 'current' }
-  | { kind: 'downloading' | 'ready' | 'error'; detail: string };
+  | { kind: 'downloading' | 'ready' | 'error'; detail: string }
+);
 
 function UpdateControls() {
   const [status, setStatus] = useState<UpdateStatus | null>(null);
+  const [saving, setSaving] = useState(false);
   useEffect(() => {
     let closed = false;
     let timer: ReturnType<typeof setTimeout>;
@@ -20,8 +25,10 @@ function UpdateControls() {
       try {
         const next = await invoke<UpdateStatus>('get_app_update_status');
         if (closed) return;
-        setStatus(next);
-        if (next && next.kind !== 'ready' && next.kind !== 'disabled') {
+        setStatus((previous) =>
+          previous && next && previous.revision > next.revision ? previous : next
+        );
+        if (next && next.kind !== 'disabled') {
           timer = setTimeout(refresh, 3000);
         }
       } catch {
@@ -46,6 +53,36 @@ function UpdateControls() {
   return (
     <section className="glass space-y-2 rounded-2xl p-5">
       <h3 className="text-sm font-semibold">Automatic updates</h3>
+      {typeof status.includePrereleases === 'boolean' && (
+        <label className="flex items-start gap-2 text-sm">
+          <input
+            type="checkbox"
+            className="mt-1"
+            checked={status.includePrereleases}
+            disabled={saving}
+            onChange={async (event) => {
+              const include = event.currentTarget.checked;
+              setSaving(true);
+              try {
+                const result = await invokeWithFeedback<UpdateStatus>(
+                  'set_app_update_prereleases',
+                  { include }
+                );
+                if (result.ok) setStatus(result.data);
+              } finally {
+                setSaving(false);
+              }
+            }}
+          />
+          <span>
+            Include prereleases
+            <span className="block text-xs" style={{ color: 'var(--lumen-text-secondary)' }}>
+              Also download published test versions from GitHub. Changing this checks for updates
+              now.
+            </span>
+          </span>
+        </label>
+      )}
       <output className="block text-sm" style={{ color: 'var(--lumen-text-secondary)' }}>
         {status.kind === 'ready' && `Version ${status.detail} is ready. `}
         {messages[status.kind]}
@@ -56,7 +93,7 @@ function UpdateControls() {
           className="lumen-interactive-hover rounded-xl border px-3 py-2 text-sm"
           style={{ borderColor: 'var(--lumen-glass-border)' }}
           onClick={() => {
-            setStatus({ kind: 'checking' });
+            setStatus({ ...status, kind: 'checking' });
             void invokeWithFeedback('check_for_app_update');
           }}
         >

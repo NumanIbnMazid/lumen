@@ -4,25 +4,23 @@ use std::{
     fs::File,
     io::{Read, Seek, Write},
     path::PathBuf,
-    process::Stdio,
     sync::Mutex,
     time::Duration,
 };
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use sha2::{Digest, Sha256};
-use tauri::{AppHandle, Manager, Url};
+use tauri::{AppHandle, Manager};
 use tauri_plugin_updater::{Update, UpdaterExt};
 use tokio::sync::Notify;
 
+mod github;
+
 const PUBLIC_FEED: &str =
     "https://github.com/NumanIbnMazid/lumen/releases/latest/download/latest.json";
-const REPO: &str = "repos/NumanIbnMazid/lumen";
 const CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 const CHECK_TIMEOUT: Duration = Duration::from_secs(20);
-const GH_ACCESS: &str =
-    "Private updates need GitHub CLI signed in with read access to the Lumen repository.";
-const MISSING_ASSET: &str = "The latest release has no signed update for this installation.";
+const FEED_ERROR: &str = "Could not check the release feed. Try again later.";
 
 #[derive(Clone, Serialize)]
 #[serde(tag = "kind", content = "detail", rename_all = "camelCase")]
@@ -67,10 +65,62 @@ impl VerifiedDownload {
     }
 }
 
+struct Session {
+    status: Status,
+    pending: Option<Pending>,
+    include_prereleases: Option<bool>,
+    revision: u64,
+    installing: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Snapshot {
+    #[serde(flatten)]
+    status: Status,
+    include_prereleases: Option<bool>,
+    revision: u64,
+}
+
+impl Session {
+    fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            status: self.status.clone(),
+            include_prereleases: self.include_prereleases,
+            revision: self.revision,
+        }
+    }
+
+    fn change_channel(&mut self, include: bool) {
+        self.include_prereleases = Some(include);
+        self.revision += 1;
+        self.pending = None;
+        self.status = Status::Checking;
+    }
+
+    fn finish(&mut self, revision: u64, result: Result<Option<Pending>, &'static str>) {
+        if revision != self.revision {
+            return;
+        }
+        self.status = match result {
+            Ok(Some(pending)) => {
+                let version = pending.update.version.clone();
+                self.pending = Some(pending);
+                Status::Ready(version)
+            }
+            Ok(None) => Status::Current,
+            Err(error) => Status::Error(error),
+        };
+    }
+}
+
 struct Updates {
-    status: Mutex<Status>,
-    pending: Mutex<Option<Pending>>,
+    session: Mutex<Session>,
     check: Notify,
+}
+
+fn channel_file() -> PathBuf {
+    crate::runtime_paths::lumen_data_dir().join("include-prerelease-updates")
 }
 
 pub fn setup(app: &mut tauri::App) -> tauri::Result<()> {
@@ -81,19 +131,28 @@ pub fn setup(app: &mut tauri::App) -> tauri::Result<()> {
             .is_some_and(|s| !s.is_empty())
         && tauri::utils::platform::bundle_type().is_some();
     app.manage(Updates {
-        status: Mutex::new(if enabled {
-            Status::Checking
-        } else {
-            Status::Disabled
+        session: Mutex::new(Session {
+            status: if enabled {
+                Status::Checking
+            } else {
+                Status::Disabled
+            },
+            include_prereleases: config
+                .and_then(|v| v["endpoints"].as_array())
+                .filter(|entries| entries.len() == 1 && entries[0].as_str() == Some(PUBLIC_FEED))
+                .map(|_| channel_file().is_file()),
+            pending: None,
+            revision: 0,
+            installing: false,
         }),
-        pending: Mutex::default(),
         check: Notify::new(),
     });
     if enabled {
         app.handle().plugin(
             tauri_plugin_updater::Builder::new()
                 .default_version_comparator(|current, release| {
-                    release.version.pre.is_empty() && release.version > current
+                    release.version.pre.is_empty()
+                        && release.version.cmp_precedence(&current).is_gt()
                 })
                 .build(),
         )?;
@@ -101,20 +160,23 @@ pub fn setup(app: &mut tauri::App) -> tauri::Result<()> {
         tauri::async_runtime::spawn(async move {
             let state = handle.state::<Updates>();
             loop {
-                *state.status.lock().unwrap() = Status::Checking;
-                let status = match download(&handle).await {
-                    Ok(Some(pending)) => {
-                        let version = pending.update.version.clone();
-                        *state.pending.lock().unwrap() = Some(pending);
-                        *state.status.lock().unwrap() = Status::Ready(version);
-                        break;
-                    }
-                    Ok(None) => Status::Current,
-                    Err(message) => Status::Error(message),
+                let (revision, channel) = {
+                    let mut session = state.session.lock().unwrap();
+                    session.status = Status::Checking;
+                    (session.revision, session.include_prereleases)
                 };
-                *state.status.lock().unwrap() = status;
+                let result = tokio::select! {
+                    biased;
+                    _ = state.check.notified() => continue,
+                    result = download(&handle, revision, channel) => result,
+                };
+                let ready = {
+                    let mut session = state.session.lock().unwrap();
+                    session.finish(revision, result);
+                    session.pending.is_some()
+                };
                 tokio::select! {
-                    _ = tokio::time::sleep(CHECK_INTERVAL) => (),
+                    _ = tokio::time::sleep(CHECK_INTERVAL), if !ready => (),
                     _ = state.check.notified() => (),
                 }
             }
@@ -124,40 +186,69 @@ pub fn setup(app: &mut tauri::App) -> tauri::Result<()> {
 }
 
 #[tauri::command]
-pub fn get_app_update_status(app: AppHandle) -> Status {
-    app.state::<Updates>().status.lock().unwrap().clone()
+pub fn get_app_update_status(app: AppHandle) -> Snapshot {
+    app.state::<Updates>().session.lock().unwrap().snapshot()
+}
+
+#[tauri::command]
+pub fn set_app_update_prereleases(app: AppHandle, include: bool) -> Result<Snapshot, &'static str> {
+    let state = app.state::<Updates>();
+    let mut session = state.session.lock().unwrap();
+    if session.installing {
+        return Err("The update is already installing.");
+    }
+    if matches!(session.status, Status::Disabled) || session.include_prereleases.is_none() {
+        return Err("This installation uses a different update feed.");
+    }
+    if session.include_prereleases != Some(include) {
+        let path = channel_file();
+        let saved = if include {
+            let dir = path.parent().unwrap();
+            std::fs::create_dir_all(dir)
+                .and_then(|()| tempfile::NamedTempFile::new_in(dir))
+                .and_then(|file| file.persist(&path).map(drop).map_err(|err| err.error))
+        } else {
+            std::fs::remove_file(path).or_else(|err| {
+                if err.kind() == std::io::ErrorKind::NotFound {
+                    Ok(())
+                } else {
+                    Err(err)
+                }
+            })
+        };
+        saved.map_err(|_| "Could not save the update preference on this device.")?;
+        session.change_channel(include);
+        state.check.notify_one();
+    }
+    Ok(session.snapshot())
 }
 
 #[tauri::command]
 pub fn check_for_app_update(app: AppHandle) {
     let state = app.state::<Updates>();
-    let mut status = state.status.lock().unwrap();
-    if matches!(*status, Status::Current | Status::Error(_)) {
-        *status = Status::Checking;
+    let mut session = state.session.lock().unwrap();
+    if matches!(session.status, Status::Current | Status::Error(_)) {
+        session.status = Status::Checking;
         state.check.notify_one();
     }
 }
 
-async fn download(app: &AppHandle) -> Result<Option<Pending>, &'static str> {
-    let updater = app
-        .updater_builder()
-        .configure_client(|client| client.https_only(true))
-        .timeout(CHECK_TIMEOUT)
-        .build()
-        .map_err(|_| "This installation has an invalid update configuration.")?;
-    let private_fallback = app
-        .config()
-        .plugins
-        .0
-        .get("updater")
-        .and_then(|v| v["endpoints"].as_array())
-        .is_some_and(|entries| entries.len() == 1 && entries[0].as_str() == Some(PUBLIC_FEED));
-    let update = match updater.check().await {
-        Ok(update) => update,
-        Err(tauri_plugin_updater::Error::ReleaseNotFound) if private_fallback => {
-            private_update(app).await?
-        }
-        Err(_) => return Err("Could not check the release feed. Try again later."),
+async fn download(
+    app: &AppHandle,
+    revision: u64,
+    channel: Option<bool>,
+) -> Result<Option<Pending>, &'static str> {
+    let update = if let Some(include_prereleases) = channel {
+        github::check(app, include_prereleases).await?
+    } else {
+        app.updater_builder()
+            .configure_client(|client| client.https_only(true))
+            .timeout(CHECK_TIMEOUT)
+            .build()
+            .map_err(|_| "This installation has an invalid update configuration.")?
+            .check()
+            .await
+            .map_err(|_| FEED_ERROR)?
     };
     let Some(mut update) = update else {
         return Ok(None);
@@ -165,7 +256,14 @@ async fn download(app: &AppHandle) -> Result<Option<Pending>, &'static str> {
     if update.download_url.scheme() != "https" {
         return Err("The update requires a secure download link.");
     }
-    *app.state::<Updates>().status.lock().unwrap() = Status::Downloading(update.version.clone());
+    {
+        let state = app.state::<Updates>();
+        let mut session = state.session.lock().unwrap();
+        if session.revision != revision {
+            return Ok(None);
+        }
+        session.status = Status::Downloading(update.version.clone());
+    }
     update.timeout = Some(Duration::from_secs(600));
     let verified = update
         .download(|_, _| {}, || {})
@@ -184,8 +282,13 @@ pub fn install_on_quit(app: &AppHandle) {
         return;
     }
     let state = app.state::<Updates>();
-    let Some(pending) = state.pending.lock().unwrap().take() else {
-        return;
+    let pending = {
+        let mut session = state.session.lock().unwrap();
+        let Some(pending) = session.pending.take() else {
+            return;
+        };
+        session.installing = true;
+        pending
     };
     let Ok(bytes) = pending.verified.read() else {
         log::warn!("Discarded an unreadable or changed staged update");
@@ -196,140 +299,29 @@ pub fn install_on_quit(app: &AppHandle) {
     }
 }
 
-#[derive(Deserialize)]
-struct Release {
-    tag_name: String,
-    draft: bool,
-    prerelease: bool,
-    assets: Vec<Asset>,
-}
-
-#[derive(Deserialize)]
-struct Asset {
-    id: u64,
-    name: String,
-    browser_download_url: String,
-}
-
-fn github_cli() -> Option<PathBuf> {
-    // Finder apps often lack Homebrew's PATH. Only use installed locations;
-    // the current working directory must never supply a credentialed executable.
-    #[cfg(windows)]
-    let paths = std::env::var_os("ProgramFiles")
-        .into_iter()
-        .map(|root| PathBuf::from(root).join("GitHub CLI").join("gh.exe"));
-    #[cfg(not(windows))]
-    let paths = [
-        "/opt/homebrew/bin/gh",
-        "/usr/local/bin/gh",
-        "/usr/bin/gh",
-        "/snap/bin/gh",
-    ]
-    .into_iter()
-    .map(PathBuf::from);
-    paths
-        .into_iter()
-        .find(|path| path.is_absolute() && path.is_file())
-}
-
-async fn github(args: &[&str]) -> Result<zeroize::Zeroizing<Vec<u8>>, &'static str> {
-    let mut cmd = tokio::process::Command::new(github_cli().ok_or(GH_ACCESS)?);
-    cmd.args(["api", "--hostname", "github.com"])
-        .args(args)
-        .env("GH_PROMPT_DISABLED", "1")
-        .env_remove("GH_DEBUG")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
-    #[cfg(windows)]
-    cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
-    let child = cmd.spawn().map_err(|_| GH_ACCESS)?;
-    let output = tokio::time::timeout(CHECK_TIMEOUT, child.wait_with_output())
-        .await
-        .map_err(|_| GH_ACCESS)?
-        .map_err(|_| GH_ACCESS)?;
-    if !output.status.success() {
-        return Err(GH_ACCESS);
-    }
-    Ok(zeroize::Zeroizing::new(output.stdout))
-}
-
-fn asset_redirect(headers: &[u8]) -> Option<Url> {
-    std::str::from_utf8(headers).ok()?.lines().find_map(|line| {
-        let (key, value) = line.trim_start_matches("< ").split_once(':')?;
-        if !key.eq_ignore_ascii_case("location") {
-            return None;
-        }
-        let url = Url::parse(value.trim()).ok()?;
-        (url.scheme() == "https"
-            && url.host_str() == Some("release-assets.githubusercontent.com")
-            && url.username().is_empty()
-            && url.password().is_none()
-            && url.port().is_none())
-        .then_some(url)
-    })
-}
-
-async fn asset_url(asset: &Asset) -> Result<Url, &'static str> {
-    // gh follows redirects. The HEAD response headers contain GitHub's temporary
-    // download location. No CLI credentials are requested or sent to the CDN.
-    let path = format!("{REPO}/releases/assets/{}", asset.id);
-    let headers = github(&[
-        "--verbose",
-        "-X",
-        "HEAD",
-        "-H",
-        "Accept: application/octet-stream",
-        &path,
-    ])
-    .await?;
-    asset_redirect(&headers).ok_or("GitHub did not provide a secure release download link.")
-}
-
-async fn private_update(app: &AppHandle) -> Result<Option<Update>, &'static str> {
-    let json = github(&[&format!("{REPO}/releases/latest")]).await?;
-    let release: Release = serde_json::from_slice(&json).map_err(|_| GH_ACCESS)?;
-    let version = semver::Version::parse(release.tag_name.trim_start_matches('v'))
-        .map_err(|_| MISSING_ASSET)?;
-    if release.draft
-        || release.prerelease
-        || !version.pre.is_empty()
-        || version <= app.package_info().version
-    {
-        return Ok(None);
-    }
-    let manifest = release
-        .assets
-        .iter()
-        .find(|a| a.name == "latest.json")
-        .ok_or(MISSING_ASSET)?;
-    let updater = app
-        .updater_builder()
-        .endpoints(vec![asset_url(manifest).await?])
-        .map_err(|_| MISSING_ASSET)?
-        .configure_client(|client| client.https_only(true))
-        .timeout(CHECK_TIMEOUT)
-        .build()
-        .map_err(|_| MISSING_ASSET)?;
-    let Some(mut update) = updater.check().await.map_err(|_| MISSING_ASSET)? else {
-        return Ok(None);
-    };
-    if update.version != version.to_string() {
-        return Err(MISSING_ASSET);
-    }
-    let payload = release
-        .assets
-        .iter()
-        .find(|a| a.browser_download_url == update.download_url.as_str())
-        .ok_or(MISSING_ASSET)?;
-    update.download_url = asset_url(payload).await?;
-    Ok(Some(update))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn channel_changes_invalidate_in_flight_results_even_after_toggling_back() {
+        let mut state = Session {
+            status: Status::Ready("1.0.3".into()),
+            pending: None,
+            include_prereleases: Some(true),
+            revision: 0,
+            installing: false,
+        };
+        state.change_channel(false);
+        assert!(matches!(state.status, Status::Checking));
+        state.change_channel(true);
+        state.finish(0, Ok(None));
+        assert!(matches!(state.status, Status::Checking));
+        state.finish(1, Err(FEED_ERROR));
+        assert!(matches!(state.status, Status::Checking));
+        state.finish(2, Ok(None));
+        assert!(matches!(state.status, Status::Current));
+    }
 
     #[test]
     fn only_the_original_verified_bytes_can_be_installed() {
@@ -345,26 +337,5 @@ mod tests {
             changed.read().unwrap_err().kind(),
             std::io::ErrorKind::InvalidData
         );
-    }
-
-    #[test]
-    fn private_asset_redirect_selects_only_the_github_https_header() {
-        let valid = "https://release-assets.githubusercontent.com/a?ticket=ephemeral";
-        assert_eq!(
-            asset_redirect(format!("HTTP/2 302\r\n< Location: {valid}\r\n").as_bytes())
-                .unwrap()
-                .as_str(),
-            valid
-        );
-        for invalid in [
-            "location: http://release-assets.githubusercontent.com/a",
-            "location: https://release-assets.githubusercontent.com.evil.example/a",
-            "location: https://release-assets.githubusercontent.com@evil.example/a",
-            "location: https://token@release-assets.githubusercontent.com/a",
-            "location: https://release-assets.githubusercontent.com:123/a",
-            "X-Location: https://release-assets.githubusercontent.com/a",
-        ] {
-            assert!(asset_redirect(invalid.as_bytes()).is_none());
-        }
     }
 }
