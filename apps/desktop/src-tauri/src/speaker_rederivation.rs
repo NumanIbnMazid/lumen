@@ -497,7 +497,7 @@ pub fn plan_rederivation(
         .chain(
             existing_speakers
                 .iter()
-                .filter(|speaker| is_reader_named(speaker))
+                .filter(is_reader_named)
                 .map(|speaker| speaker.id.as_str()),
         )
         .chain(
@@ -895,7 +895,7 @@ pub fn run_rederivation(
         .get_speakers(meeting_id)
         .map_err(|error| RederiveError::new("replay_failed", error.to_string()))?
         .into_iter()
-        .filter(|speaker| is_reader_named(speaker))
+        .filter(is_reader_named)
         .map(|speaker| speaker.id)
         .collect();
 
