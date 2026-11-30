@@ -10,6 +10,7 @@ This board is a compact status index. Detailed scope, acceptance criteria, and v
 
 | Ticket | Status | Priority | Outcome |
 | --- | --- | --- | --- |
+| [LUM-0359](./tickets/desktop-quality/LUM-0359-signed-updates-and-transcript-recovery.md) | In Progress | P1 | Deliver signed updates and repair live Bengali text and recap recovery. #593. |
 
 ## Done
 
