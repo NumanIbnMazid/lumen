@@ -238,6 +238,28 @@ describe('LUM-0224 — working out a saved meeting’s speakers again', () => {
     expect(action()).not.toBeNull();
   });
 
+  it('passes the known speaker count only for the selected meeting', async () => {
+    await mount();
+    const input = container.querySelector<HTMLInputElement>('input[type="number"]');
+    expect(input?.placeholder).toBe('Auto');
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(input, '2');
+      input?.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => action()?.click());
+    expect(state.calls).toContainEqual({
+      command: 'rederive_speakers',
+      args: { meetingId: 'm1', meeting_id: 'm1', expectedSpeakerCount: 2 },
+    });
+    await mount('m2');
+    expect(container.querySelector<HTMLInputElement>('input[type="number"]')?.value).toBe('');
+    await act(async () => action()?.click());
+    expect(state.calls).toContainEqual({
+      command: 'rederive_speakers',
+      args: { meetingId: 'm2', meeting_id: 'm2' },
+    });
+  });
+
   it('shows that it is working, and offers a way to stop', async () => {
     await mount();
     await act(async () => {
