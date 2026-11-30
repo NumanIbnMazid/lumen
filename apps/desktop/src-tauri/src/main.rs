@@ -697,6 +697,7 @@ fn main() {
             get_diagnostic_info,
             app_updates::get_app_update_status,
             app_updates::check_for_app_update,
+            app_updates::set_app_update_prereleases,
             open_external_url,
             reveal_log_folder,
             peek_sync_queue,

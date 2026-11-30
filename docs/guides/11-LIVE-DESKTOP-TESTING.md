@@ -1262,6 +1262,13 @@ can be toggled during a live session.
    the current-release message. In a disposable build pointed at a test feed,
    serve a package with an invalid signature. Confirm that the update fails
    and the version stays the same after quitting and reopening.
+5. When a newer signed GitHub prerelease with a numeric tag is available
+   on the official feed, leave Include prereleases off
+   and verify the stable release stays selected. Turn it on in Settings >
+   About. Confirm the newer prerelease downloads. Turn the option off again
+   while the update is ready. Quit, reopen, and confirm the version and
+   preference stayed on the stable channel. Enable the option again and
+   check that the downloaded prerelease installs on a normal quit.
 
 Repeat the installation step for each supported OS, architecture, and
 installer format. Record any OS permission prompt and the installed version.
