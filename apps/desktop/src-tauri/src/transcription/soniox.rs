@@ -1,4 +1,4 @@
-//! Live streaming transcription — **Soniox** real-time WebSocket (`stt-rt-v5`).
+//! Live streaming transcription — **Soniox** real-time WebSocket (`stt-rt-v6`).
 //!
 //! Second live STT backend behind the dashboard/settings `transcription_backend`
 //! switch (LUM-0061 A2). Mirrors the Speechmatics streamer's integration
@@ -66,7 +66,7 @@ type WsSink = SplitSink<WebSocketStream<MaybeTlsStream<TcpStream>>, Message>;
 type WsSource = SplitStream<WebSocketStream<MaybeTlsStream<TcpStream>>>;
 
 const SONIOX_WS_URL: &str = "wss://stt-rt.soniox.com/transcribe-websocket";
-const SONIOX_MODEL: &str = "stt-rt-v5";
+const SONIOX_MODEL: &str = "stt-rt-v6";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const UPLINK_WRITE_TIMEOUT: Duration = Duration::from_secs(3);
 /// The endpoint-detection sentinel Soniox emits to close a segment.
@@ -5163,6 +5163,7 @@ mod tests {
     #[test]
     fn meeting_config_preserves_context_for_diarization() {
         let config = soniox_meeting_config(None);
+        assert_eq!(config["model"], "stt-rt-v6");
         assert_eq!(config["enable_endpoint_detection"], false);
         assert!(config.get("endpoint_latency_adjustment_level").is_none());
         assert!(config.get("endpoint_sensitivity").is_none());

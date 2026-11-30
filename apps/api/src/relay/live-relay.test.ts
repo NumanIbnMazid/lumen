@@ -485,6 +485,7 @@ describe('Soniox relay final-run flushing', () => {
   });
 
   it('sends endpoint tuning only when endpoint detection is enabled', () => {
+    expect(sonioxMeetingConfig().model).toBe('stt-rt-v6');
     expect(sonioxMeetingConfig().enable_endpoint_detection).toBe(true);
 
     const enabled = sonioxMeetingConfig({
