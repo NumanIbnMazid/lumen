@@ -497,8 +497,7 @@ pub fn plan_rederivation(
         .chain(
             existing_speakers
                 .iter()
-                .filter(is_reader_named)
-                .map(|speaker| speaker.id.as_str()),
+                .filter_map(|speaker| is_reader_named(speaker).then_some(speaker.id.as_str())),
         )
         .chain(
             stored
