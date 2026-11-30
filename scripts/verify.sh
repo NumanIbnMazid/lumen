@@ -3,7 +3,7 @@ set -euo pipefail
 
 echo "==> [0/6] Agent-run contract checks..."
 node --test scripts/agents/agent-harness.test.mjs
-node --test scripts/desktop-personal.test.mjs scripts/personal-vite.test.mjs
+node --test scripts/desktop-personal.test.mjs scripts/personal-vite.test.mjs scripts/release-updates.test.mjs
 
 echo "==> [1/6] Biome lint + format check..."
 pnpm biome check .
