@@ -26,6 +26,20 @@ describe('transcriptSentenceTextClass', () => {
 });
 
 describe('patchTailTextContent', () => {
+  it('keeps Bangla vowel signs and conjuncts in one text node as a hypothesis changes', () => {
+    const el = document.createElement('span');
+    document.body.appendChild(el);
+    try {
+      for (const hypothesis of ['ব', 'বি', 'বিদ', 'বিদ্', 'বিদ্য', 'বিদ্যা', 'বৃষ্টি']) {
+        patchTailTextContent(el, hypothesis);
+        expect(el.childNodes).toHaveLength(1);
+        expect(el.firstChild?.textContent).toBe(hypothesis);
+      }
+    } finally {
+      el.remove();
+    }
+  });
+
   it('appends suffix when partial text grows', () => {
     const el = document.createElement('span');
     document.body.appendChild(el);
