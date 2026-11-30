@@ -76,6 +76,14 @@ pub fn is_manual_reason(reason: Option<&str>) -> bool {
     reason.is_some_and(|value| value.starts_with(MANUAL_REASON_PREFIX))
 }
 
+fn is_reader_named(speaker: &SpeakerRow) -> bool {
+    speaker.match_source.eq_ignore_ascii_case("manual")
+        && speaker
+            .name
+            .as_ref()
+            .is_some_and(|name| !name.trim().is_empty())
+}
+
 /// One stored row as the replay saw it.
 ///
 /// `turn_group` and `cluster_id` are replay-local identities. Neither is ever
@@ -96,6 +104,9 @@ pub struct ReplayedRow {
     /// which is not the same as "nobody" — such a row keeps its stored speaker
     /// unless explicit negative evidence rejects that profile.
     pub cluster_id: Option<String>,
+    /// Drop an old automatic owner that has no place in the supported roster.
+    pub require_admitted_owner: bool,
+    pub clear_automatic_owner: bool,
     /// Who the replay engine RECOGNISED this cluster as, if anyone (LUM-0245).
     ///
     /// Without this the replay's whole recognition result was discarded at this
@@ -308,18 +319,24 @@ pub fn plan_rederivation(
 ) -> RederivationPlan {
     let by_id: HashMap<&str, &TranscriptSegmentRow> =
         stored.iter().map(|row| (row.id.as_str(), row)).collect();
+    let reader_named: HashSet<_> = existing_speakers
+        .iter()
+        .filter(|s| is_reader_named(s))
+        .map(|s| s.id.as_str())
+        .collect();
     let protected = |id: &str| -> bool {
-        by_id
-            .get(id)
-            .is_some_and(|row| is_manual_reason(row.speaker_update_reason.as_deref()))
+        by_id.get(id).is_some_and(|row| {
+            is_manual_reason(row.speaker_update_reason.as_deref())
+                || row
+                    .speaker_id
+                    .as_deref()
+                    .is_some_and(|id| reader_named.contains(id))
+        })
     };
 
     let mut plan = RederivationPlan {
         examined_rows: stored.len(),
-        protected_rows: stored
-            .iter()
-            .filter(|row| is_manual_reason(row.speaker_update_reason.as_deref()))
-            .count(),
+        protected_rows: stored.iter().filter(|row| protected(&row.id)).count(),
         ..Default::default()
     };
 
@@ -330,7 +347,7 @@ pub fn plan_rederivation(
     // on a corrected meeting.
     let mut stored_key_members: HashMap<&str, BTreeSet<&str>> = HashMap::new();
     for row in stored {
-        if is_manual_reason(row.speaker_update_reason.as_deref()) {
+        if protected(&row.id) {
             continue;
         }
         if let Some(key) = row.turn_key.as_deref() {
@@ -372,15 +389,42 @@ pub fn plan_rederivation(
                 .extend(row.rejected_profile_ids.iter().map(String::as_str));
         }
     }
+    let recognised: HashMap<_, _> = replayed
+        .iter()
+        .filter(|r| !protected(&r.segment_id))
+        .filter_map(|r| {
+            Some((
+                r.cluster_id.as_deref()?,
+                r.recognised_profile_id.as_deref()?,
+            ))
+        })
+        .collect();
+    let automatically_linked: HashSet<_> = existing_speakers
+        .iter()
+        .filter(|s| s.match_source == "voice_library")
+        .map(|s| s.id.as_str())
+        .collect();
     let allowed_owner = |cluster: &str, speaker: &str| {
         !speaker_profiles.get(speaker).is_some_and(|profile| {
-            cluster_rejections
+            (recognised
                 .get(cluster)
-                .is_some_and(|rejected| rejected.contains(profile))
+                .is_some_and(|found| found != profile)
+                && !reader_named.contains(speaker))
+                || (automatically_linked.contains(speaker)
+                    && recognised.get(cluster) != Some(profile))
+                || cluster_rejections
+                    .get(cluster)
+                    .is_some_and(|rejected| rejected.contains(profile))
         })
     };
-    let cluster_owner =
-        map_clusters_to_speakers(stored, replayed, &by_id, &protected, &allowed_owner);
+    let cluster_owner = map_clusters_to_speakers(
+        replayed,
+        &by_id,
+        &protected,
+        &allowed_owner,
+        existing_speakers,
+        &recognised,
+    );
 
     // An existing row the engine recognised, which nobody has ever named, may
     // take that name (LUM-0245 / LUM-0224 AC1). Never a named row, never a
@@ -394,7 +438,6 @@ pub fn plan_rederivation(
                 .as_ref()
                 .is_none_or(|p| p.trim().is_empty())
         })
-        .filter(|speaker| speaker.match_source != "manual")
         .map(|speaker| (speaker.id.as_str(), speaker))
         .collect();
     for (cluster, owner) in cluster_owner.iter() {
@@ -448,6 +491,23 @@ pub fn plan_rederivation(
         minted.insert(cluster, id);
     }
 
+    let admitted: HashSet<&str> = cluster_owner
+        .values()
+        .map(String::as_str)
+        .chain(
+            existing_speakers
+                .iter()
+                .filter(|speaker| is_reader_named(speaker))
+                .map(|speaker| speaker.id.as_str()),
+        )
+        .chain(
+            stored
+                .iter()
+                .filter(|row| protected(&row.id))
+                .filter_map(|row| row.speaker_id.as_deref()),
+        )
+        .collect();
+
     // ---- per group -------------------------------------------------------
     for group in groups {
         let movable: Vec<&ReplayedRow> = group
@@ -497,7 +557,10 @@ pub fn plan_rederivation(
             let owner = match row.cluster_id.as_deref() {
                 // No opinion is not an opinion of "nobody" — leave the stored
                 // owner alone unless explicit negative evidence rejects it.
-                None => stored_owner.clone(),
+                None => stored_owner.clone().filter(|id| {
+                    !row.clear_automatic_owner
+                        && (!row.require_admitted_owner || admitted.contains(id.as_str()))
+                }),
                 Some(cluster) => cluster_owner
                     .get(cluster)
                     .cloned()
@@ -565,13 +628,13 @@ fn ordered_clusters(replayed: &[ReplayedRow]) -> Vec<&str> {
 /// A protected row casts no vote: one corrected line must not be able to drag a
 /// whole re-derived cluster onto its speaker.
 fn map_clusters_to_speakers<'a>(
-    stored: &'a [TranscriptSegmentRow],
     replayed: &'a [ReplayedRow],
     by_id: &HashMap<&'a str, &'a TranscriptSegmentRow>,
     protected: &dyn Fn(&str) -> bool,
     allowed_owner: &dyn Fn(&str, &str) -> bool,
+    existing: &[SpeakerRow],
+    recognised: &HashMap<&'a str, &str>,
 ) -> HashMap<&'a str, String> {
-    let _ = stored;
     let mut weight: HashMap<(&str, String), i64> = HashMap::new();
     for row in replayed {
         let (Some(cluster), Some(stored_row)) = (
@@ -609,6 +672,41 @@ fn map_clusters_to_speakers<'a>(
 
     let mut cluster_owner: HashMap<&str, String> = HashMap::new();
     let mut claimed: HashSet<String> = HashSet::new();
+    // Reserve the local IDs for fresh voice-library matches before overlaps from a
+    // stale automatic assignment can claim those IDs for a different voice.
+    let mut by_profile: HashMap<&str, Vec<&str>> = HashMap::new();
+    for speaker in existing {
+        if let Some(profile) = &speaker.voice_profile_id {
+            by_profile.entry(profile).or_default().push(&speaker.id);
+        }
+    }
+    for cluster in ordered_clusters(replayed) {
+        if let Some(ids) = recognised
+            .get(cluster)
+            .and_then(|profile| by_profile.get(profile))
+        {
+            let preferred = pairs.iter().find_map(|((candidate, id), _)| {
+                (*candidate == cluster
+                    && ids.contains(&id.as_str())
+                    && !claimed.contains(id)
+                    && allowed_owner(cluster, id))
+                .then_some(id.as_str())
+            });
+            if let Some(id) = preferred {
+                claimed.insert(id.to_string());
+                cluster_owner.insert(cluster, id.to_string());
+                continue;
+            }
+            if let Some(&id) = ids
+                .iter()
+                .filter(|id| !claimed.contains(**id) && allowed_owner(cluster, id))
+                .min()
+            {
+                claimed.insert(id.to_string());
+                cluster_owner.insert(cluster, id.to_string());
+            }
+        }
+    }
     for ((cluster, speaker_id), _) in pairs {
         if cluster_owner.contains_key(cluster) || claimed.contains(&speaker_id) {
             continue;
@@ -669,6 +767,9 @@ pub struct ReplayRequest<'a> {
 /// vendor — the engine implementation is covered separately by
 /// `speaker_engine::der_eval::captured_live_local_first_replay`.
 pub trait SpeakerReplaySource {
+    fn expected_speaker_count(&self) -> Option<usize> {
+        None
+    }
     fn replay(
         &self,
         request: &ReplayRequest<'_>,
@@ -758,10 +859,10 @@ pub fn run_rederivation(
         ));
     }
     feed_order(&mut stored);
-    let protected_rows = stored
-        .iter()
-        .filter(|row| is_manual_reason(row.speaker_update_reason.as_deref()))
-        .count();
+    let (_, protected_rows) = db
+        .saved_rederivation_counts(meeting_id)
+        .map_err(|error| RederiveError::new("replay_failed", error.to_string()))?;
+    let protected_rows = protected_rows as usize;
 
     let audio_path = resolve_audio(db, meeting_id)?;
 
@@ -794,7 +895,7 @@ pub fn run_rederivation(
         .get_speakers(meeting_id)
         .map_err(|error| RederiveError::new("replay_failed", error.to_string()))?
         .into_iter()
-        .filter(|speaker| speaker.match_source.eq_ignore_ascii_case("manual"))
+        .filter(|speaker| is_reader_named(speaker))
         .map(|speaker| speaker.id)
         .collect();
 
@@ -819,6 +920,25 @@ pub fn run_rederivation(
         .get_speakers(meeting_id)
         .map_err(|error| RederiveError::new("replay_failed", error.to_string()))?;
     let plan = plan_rederivation(&stored, &replayed, &existing_speakers);
+    if let Some(limit) = replay.expected_speaker_count() {
+        let projected: HashMap<_, _> = plan
+            .rewrites
+            .iter()
+            .map(|r| (r.segment_id.as_str(), r.speaker_id.as_deref()))
+            .collect();
+        let owners: HashSet<_> = stored
+            .iter()
+            .filter_map(|row| {
+                projected
+                    .get(row.id.as_str())
+                    .copied()
+                    .unwrap_or(row.speaker_id.as_deref())
+            })
+            .collect();
+        if owners.len() > limit {
+            return Err(RederiveError::new("speaker_count_conflict", "The retained speakers and your corrections exceed the supplied count. Review the speaker assignments or increase the count."));
+        }
+    }
 
     if plan.is_empty() {
         return Ok(RederivationOutcome {

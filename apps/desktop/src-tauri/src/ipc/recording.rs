@@ -651,7 +651,7 @@ pub fn stop_recording(
                         match crate::speaker_rederivation::run_rederivation(
                             &db_clone,
                             &meeting_id,
-                            &crate::speaker_rederivation::row_replay::RowAnchoredReplay,
+                            &crate::speaker_rederivation::row_replay::RowAnchoredReplay::default(),
                         ) {
                             Ok(outcome) => {
                                 log::info!(

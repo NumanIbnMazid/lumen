@@ -8026,6 +8026,14 @@ impl DbHandle {
         self.insert_speaker(meeting_id, label)
     }
 
+    pub fn saved_rederivation_counts(&self, meeting_id: &str) -> Result<(i64, i64), DbError> {
+        let conn = self.conn.lock().unwrap();
+        let sql = format!("SELECT COUNT(*), COUNT(*) FILTER (WHERE NOT {} OR (lower(s.match_source)='manual' AND trim(coalesce(s.name,'')) <> ''))
+            FROM transcript_segment ts LEFT JOIN speaker s ON s.id=ts.speaker_id AND s.meeting_id=ts.meeting_id
+            WHERE ts.meeting_id=?1",crate::speaker_rederivation::NOT_MANUAL_REASON_SQL);
+        Ok(conn.query_row(&sql, [meeting_id], |row| Ok((row.get(0)?, row.get(1)?)))?)
+    }
+
     pub fn get_speakers(&self, meeting_id: &str) -> Result<Vec<SpeakerRow>, DbError> {
         let conn = self.conn.lock().unwrap();
         Self::get_speakers_conn(&conn, meeting_id)
@@ -10106,21 +10114,24 @@ impl DbHandle {
 
         // Guard 1 — re-read intent inside the transaction.
         for rewrite in rewrites {
-            let current: Option<(String, Option<String>)> = tx
+            let current: Option<(String, Option<String>, bool)> = tx
                 .query_row(
-                    "SELECT meeting_id, speaker_update_reason FROM transcript_segment
-                     WHERE id = ?1",
+                    "SELECT ts.meeting_id, ts.speaker_update_reason,
+                            EXISTS(SELECT 1 FROM speaker s WHERE s.id=ts.speaker_id
+                                   AND s.meeting_id=ts.meeting_id AND lower(s.match_source)='manual' AND trim(coalesce(s.name,'')) <> '')
+                     FROM transcript_segment ts WHERE ts.id = ?1",
                     params![rewrite.segment_id],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                 )
                 .optional()?;
-            let Some((row_meeting_id, reason)) = current else {
+            let Some((row_meeting_id, reason, reader_named)) = current else {
                 // The row vanished mid-run. Rewriting the rest would leave the
                 // meeting partly re-derived against a transcript that moved.
                 tx.rollback()?;
                 return Ok(None);
             };
             if row_meeting_id != meeting_id
+                || reader_named
                 || crate::speaker_rederivation::is_manual_reason(reason.as_deref())
             {
                 tx.rollback()?;
@@ -10140,8 +10151,7 @@ impl DbHandle {
                         updated_at = ?3, row_version = row_version + 1
                   WHERE id = ?4 AND meeting_id = ?5
                     AND (name IS NULL OR TRIM(name) = '')
-                    AND (voice_profile_id IS NULL OR TRIM(voice_profile_id) = '')
-                    AND match_source <> 'manual'",
+                    AND (voice_profile_id IS NULL OR TRIM(voice_profile_id) = '')",
                 params![
                     speaker.name,
                     speaker.voice_profile_id,
