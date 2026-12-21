@@ -302,8 +302,13 @@ when native sizing follows a platform convention instead.
 
 #### Microphone
 
-The first native recording may request microphone access. Approve it only for
-the intended Lumen debug or packaged app. If it was previously denied:
+Signed macOS builds run under Hardened Runtime and carry the
+`com.apple.security.device.audio-input` entitlement alongside
+`NSMicrophoneUsageDescription` in `Info.plist`. When microphone capture starts,
+Lumen checks `AVCaptureDevice` audio authorization, triggers the native prompt
+on `NotDetermined`, and fails closed with `CAPTURE_PERMISSION` when access is
+denied or restricted rather than recording silent zeroed frames. Approve it only
+for the intended Lumen debug or packaged app. If it was previously denied:
 
 1. Open **Apple menu → System Settings → Privacy & Security → Microphone**.
 2. Enable the intended Lumen app/build.

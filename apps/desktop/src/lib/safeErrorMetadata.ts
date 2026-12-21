@@ -16,6 +16,8 @@ const ACTIONS: Readonly<Record<string, string>> = {
   get_active_meeting_id: 'Find active recording',
   is_recording_active: 'Check recording status',
   mute_audio: 'Change microphone mute',
+  check_screen_recording_permission: 'Check system audio permission',
+  request_screen_recording_permission: 'Request system audio permission',
   get_settings: 'Load settings',
   get_custom_vocabulary: 'Load vocabulary',
   save_custom_vocabulary: 'Save vocabulary',

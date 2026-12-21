@@ -287,6 +287,12 @@ impl Mixer {
     }
 }
 
+impl Drop for Mixer {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Worker
 // ---------------------------------------------------------------------------
@@ -771,6 +777,18 @@ mod queue_tests {
         assert_eq!(buf.len(), MAX_BUFFER_SAMPLES);
         assert_eq!(buf.front().copied(), Some(50.0));
         assert_eq!(buf.back().copied(), Some((MAX_BUFFER_SAMPLES + 49) as f32));
+    }
+
+    #[test]
+    fn dropping_mixer_halts_worker_thread_cleanly() {
+        let ring = Arc::new(AudioRingBuffer::new());
+        let rms = Arc::new(Mutex::new(0.0_f32));
+        let writer: SharedWriter = Arc::new(Mutex::new(None));
+        let mixer = Mixer::new(writer, Arc::clone(&ring), rms, false);
+        let state_probe = Arc::clone(&mixer.state);
+        assert!(!state_probe.stop_flag.load(Ordering::SeqCst));
+        drop(mixer);
+        assert!(state_probe.stop_flag.load(Ordering::SeqCst));
     }
 }
 
