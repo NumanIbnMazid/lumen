@@ -135,6 +135,36 @@ impl RecordingHandle {
         mixer::MIXED_RATE
     }
 
+    fn debug_replay_audio_path() -> Option<String> {
+        #[cfg(debug_assertions)]
+        {
+            match (
+                crate::sync::supabase_auth::isolated_debug_replay_active(),
+                std::env::var("LUMEN_TEST_AUDIO_FILE"),
+            ) {
+                (true, Ok(path)) if !path.trim().is_empty() => Some(path.trim().to_string()),
+                _ => None,
+            }
+        }
+        #[cfg(not(debug_assertions))]
+        {
+            None
+        }
+    }
+
+    /// Preflight recording readiness (not already active + macOS microphone TCC
+    /// authorization) without locking `self.inner`, inserting DB rows, creating
+    /// a session WAV, or spawning `"lumen-mixer"`.
+    pub fn preflight_start(&self) -> Result<(), AudioError> {
+        if self.is_active() {
+            return Err(AudioError::AlreadyRecording);
+        }
+        if Self::debug_replay_audio_path().is_none() {
+            mic::ensure_microphone_permission().map_err(AudioError::Cpal)?;
+        }
+        Ok(())
+    }
+
     /// Start recording.
     ///
     /// `mic_device` — microphone to capture (None = system default).
@@ -149,6 +179,9 @@ impl RecordingHandle {
         capture_system_audio: bool,
         start_mic_muted: bool,
     ) -> Result<(), AudioError> {
+        self.preflight_start()?;
+        let replay_audio_path = Self::debug_replay_audio_path();
+
         let mut guard = crate::sync_util::safe_lock(&self.inner);
         if guard.is_some() {
             return Err(AudioError::AlreadyRecording);
@@ -197,25 +230,25 @@ impl RecordingHandle {
         ));
         mixer.set_mic_muted(start_mic_muted);
 
-        // File-as-mic test harness (LUM-0088 Enabler 1): in DEBUG builds only,
-        // `LUMEN_TEST_REPLAY=1` plus `LUMEN_TEST_AUDIO_FILE=<clip.wav>` swaps
-        // the cpal mic for a real-time WAV source so a live session (vendor STT
-        // + diarization) can be driven headlessly. The explicit mode flag
-        // prevents stale fixture variables from silently replacing a user's
-        // microphone in a debug app. It can never activate in a release build.
         #[cfg(debug_assertions)]
-        let mic_stream = match (
-            crate::sync::supabase_auth::isolated_debug_replay_active(),
-            std::env::var("LUMEN_TEST_AUDIO_FILE"),
-        ) {
-            (true, Ok(path)) if !path.trim().is_empty() => {
-                mic::start_file_stream(path.trim(), Arc::clone(&mixer)).map_err(AudioError::Cpal)?
-            }
-            _ => mic::start_stream(mic_device, Arc::clone(&mixer)).map_err(AudioError::Cpal)?,
+        let mic_stream_res = match replay_audio_path.as_deref() {
+            Some(path) => mic::start_file_stream(path, Arc::clone(&mixer)),
+            None => mic::start_stream(mic_device, Arc::clone(&mixer)),
         };
         #[cfg(not(debug_assertions))]
-        let mic_stream =
-            mic::start_stream(mic_device, Arc::clone(&mixer)).map_err(AudioError::Cpal)?;
+        let mic_stream_res = mic::start_stream(mic_device, Arc::clone(&mixer));
+
+        let mic_stream = match mic_stream_res {
+            Ok(stream) => stream,
+            Err(err) => {
+                mixer.stop();
+                drop(mixer);
+                drop(writer);
+                let _ = std::fs::remove_file(&wav_path);
+                let _ = std::fs::remove_dir(&meeting_dir);
+                return Err(AudioError::Cpal(err));
+            }
+        };
         let streams = vec![mic_stream];
 
         let (system_audio, system_audio_warning) = if capture_system_audio {

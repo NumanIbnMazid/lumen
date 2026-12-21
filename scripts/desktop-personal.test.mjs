@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { personalArguments, personalEnvironment } from './desktop-personal.mjs';
 
@@ -59,4 +60,25 @@ test('personal launch refuses replay isolation variables before stripping their 
     () => personalEnvironment({ LUMEN_TEST_DATA_DIR: '/synthetic/replay' }),
     /isolated replay/
   );
+});
+
+test('macOS bundle declares microphone usage description and hardened-runtime audio-input entitlement', () => {
+  const tauriConf = JSON.parse(
+    readFileSync(new URL('../apps/desktop/src-tauri/tauri.conf.json', import.meta.url), 'utf8')
+  );
+  assert.equal(tauriConf.bundle?.macOS?.infoPlist, 'Info.plist');
+  assert.equal(tauriConf.bundle?.macOS?.entitlements, 'Entitlements.plist');
+
+  const infoPlist = readFileSync(
+    new URL('../apps/desktop/src-tauri/Info.plist', import.meta.url),
+    'utf8'
+  );
+  assert.match(infoPlist, /<key>NSMicrophoneUsageDescription<\/key>/);
+
+  const entitlements = readFileSync(
+    new URL('../apps/desktop/src-tauri/Entitlements.plist', import.meta.url),
+    'utf8'
+  );
+  assert.match(entitlements, /<key>com\.apple\.security\.device\.audio-input<\/key>\s*<true\/>/);
+  assert.doesNotMatch(entitlements, /com\.apple\.security\.app-sandbox/);
 });

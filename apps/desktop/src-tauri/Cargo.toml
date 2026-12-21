@@ -91,7 +91,10 @@ tiny_http = "0.12"
 
 # ScreenCaptureKit bindings for macOS system-audio loopback (macOS 12.3+).
 [target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6.2"
 keyring = { version = "3.6.3", optional = true, default-features = false, features = ["apple-native"] }
+objc2 = "0.6.4"
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["NSString", "std"] }
 screencapturekit = "0.3"
 # CoreML execution provider (Apple Neural Engine / GPU) for the on-device ONNX
 # models — opt-in via `LUMEN_ONNX_EP=coreml` (LUM-0093). macOS-only; the prebuilt

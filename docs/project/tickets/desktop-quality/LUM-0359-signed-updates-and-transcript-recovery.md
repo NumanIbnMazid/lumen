@@ -3,7 +3,7 @@
 **Status:** In Progress
 **Issue:** #593
 **Created:** 2026-12-01
-**Updated:** 2026-12-01
+**Updated:** 2026-12-22
 **Owner:** Numan Ibn Mazid
 **Track:** desktop-quality
 **Priority:** P1
@@ -22,3 +22,5 @@ Use Soniox STT v6 for personal and managed live transcription. Update the offlin
 Fix excess speaker identities when reanalyzing saved recordings. Preserve manual decisions and distinguish weak acoustic evidence from a new person. Support a known count for a single run, and measure assigned lines as well as speaker count.
 
 Focused checks cover Bengali partial rendering in WebKit and Chromium, saved transcript reuse after a failed recap, and signed release selection with an optional prerelease channel. A disposable macOS app passed native update replacement with the release signing key. The saved-speaker regressions exercise local public audio with a decoy enrolled voice, short turns, stale automatic labels, and reader corrections. The installable candidate is tracked in PR #594.
+
+2026-12-22: Signed macOS builds enable Hardened Runtime, which requires `com.apple.security.device.audio-input` in bundled entitlements so CoreAudio does not deliver zeroed microphone buffers while ScreenCaptureKit continues capturing system audio. Add `apps/desktop/src-tauri/Entitlements.plist`, reference it from `tauri.conf.json`, preflight and prompt for `AVCaptureDevice` microphone authorization before opening `cpal` input streams on macOS, fail closed with `CAPTURE_PERMISSION` when microphone access is denied or restricted, and classify clean empty live-caption sessions without reporting an unknown failure. Selected `natural-writing` for owner-facing updates and an independent `research` subagent for code review.
