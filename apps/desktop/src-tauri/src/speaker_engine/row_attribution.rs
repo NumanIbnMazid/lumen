@@ -76,6 +76,7 @@ mod linkage;
 mod local_separation;
 #[path = "row_attribution/long_meeting.rs"]
 mod long_meeting;
+mod saved_roster;
 #[path = "row_attribution/small_groups.rs"]
 mod small_groups;
 
@@ -482,6 +483,9 @@ pub enum Reason {
     /// Alone and too short to found, but an enrolled voice matches it
     /// decisively — corroboration from outside the meeting.
     LibraryVouched,
+    /// Too little meeting-wide evidence to keep an anonymous owner.
+    UnconfirmedSpeaker,
+    OutsideSavedRoster,
 }
 
 impl Reason {
@@ -495,6 +499,8 @@ impl Reason {
             Reason::Enclosed => "row_enclosed_by_agreement",
             Reason::Corroborated => "row_corroborated",
             Reason::LibraryVouched => "row_library_vouched",
+            Reason::UnconfirmedSpeaker => "row_unconfirmed_speaker",
+            Reason::OutsideSavedRoster => "row_outside_saved_roster",
         }
     }
 }
@@ -502,6 +508,8 @@ impl Reason {
 /// Knobs, so a harness can sweep them without editing constants.
 #[derive(Debug, Clone, Copy)]
 pub struct Opts {
+    /// Optional participant count supplied for saved reanalysis.
+    pub expected_speaker_count: Option<usize>,
     pub found_z: f32,
     pub found_raw_floor: f32,
     /// The plain cosine two founding groups must reach on average ([`FOUND_GROUP_RAW_FLOOR`]).
@@ -596,6 +604,7 @@ pub struct Opts {
 impl Default for Opts {
     fn default() -> Self {
         Self {
+            expected_speaker_count: None,
             found_z: FOUND_Z,
             found_raw_floor: FOUND_RAW_FLOOR,
             found_group_raw_floor: Some(FOUND_GROUP_RAW_FLOOR),
@@ -1004,7 +1013,7 @@ fn attribute_saved_rows(
     admit_meeting(rows.len(), library, opts)?;
     let evidence = local_separation::collect(rows, samples, read, cancelled)?;
     let observed = observe()?;
-    let verdicts = attribute_meeting(
+    let mut verdicts = attribute_meeting(
         rows,
         library,
         opts,
@@ -1013,6 +1022,15 @@ fn attribute_saved_rows(
         &evidence.agreements,
         &evidence.voices,
         reader_rows,
+        cancelled,
+    )?;
+    saved_roster::reconcile(
+        rows,
+        &observed,
+        &evidence,
+        reader_rows,
+        &mut verdicts,
+        opts,
         cancelled,
     )?;
     if cancelled() {

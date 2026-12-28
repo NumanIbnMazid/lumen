@@ -28,6 +28,8 @@ describe('explainCaptureFailure', () => {
       'no_speech_detected',
       'transcription_unavailable',
       'recording_missing',
+      'batch_key_missing',
+      'batch_not_run',
     ]) {
       const explained = explainCaptureFailure({ code });
       expect(explained.unknown, code).toBe(false);
@@ -70,7 +72,7 @@ describe('explainCaptureFailure', () => {
 
   it('does not blame the user for a vendor or transport failure', () => {
     const explained = explainCaptureFailure({ code: 'transcription_unavailable' });
-    expect(explained.detail).toContain('Your audio is safe');
+    expect(explained.detail).toContain('you can try transcription again');
     expect(explained.headline).toBe('Transcription could not run for this session');
   });
 
@@ -101,6 +103,12 @@ describe('recoveryFailureMessage', () => {
     const msg = recoveryFailureMessage('plan_blocked', 'feature_not_in_plan');
     expect(msg).not.toContain('Recap tab');
     expect(msg).toContain(userMessageForQuotaReason('feature_not_in_plan'));
+  });
+
+  it('shows the provider setup when transcription succeeded but the recap failed', () => {
+    const msg = recoveryFailureMessage('recap_failed', null, 'Claude Code was not found.');
+    expect(msg).toContain('Personal AI');
+    expect(msg).not.toContain('Transcribing from audio');
   });
 
   it('admits ignorance when the backend sent no classification', () => {

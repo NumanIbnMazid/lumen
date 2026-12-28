@@ -235,7 +235,7 @@ describe('Recap tab on a session that captured nothing', () => {
     await render();
 
     expect(container.textContent).toContain('Transcription could not run for this session');
-    expect(container.textContent).toContain('Your audio is safe on this device');
+    expect(container.textContent).toContain('you can try transcription again');
   });
 
   it('keeps the normal Create-recap invitation on a session that has a transcript', async () => {
@@ -272,6 +272,26 @@ describe('Recap tab on a session that captured nothing', () => {
 
     expect(container.textContent).toContain('found nothing it could transcribe');
     expect(container.textContent).not.toContain('An unexpected problem occurred');
+  });
+
+  it('keeps recap available and gives the provider fix when a transcript already exists', async () => {
+    recoveryStatus.segmentCount = 3;
+    recoveryStatus.mode = 'reprocess';
+    recoveryStatus.captureFailure = { code: 'transcription_unavailable' };
+    await render();
+
+    await act(async () => {
+      emit('summary-error', {
+        meetingId: 'm1',
+        message: 'Claude Code was not found. Install it and sign in.',
+        code: 'recap_failed',
+      });
+    });
+    await flush();
+
+    expect(container.textContent).toContain('Personal AI');
+    expect(container.textContent).not.toContain('transcription service was unavailable');
+    expect(buttonLabelled('Generate recap')?.disabled).toBe(false);
   });
 
   it('classifies a storage failure even when the event code is unknown', async () => {

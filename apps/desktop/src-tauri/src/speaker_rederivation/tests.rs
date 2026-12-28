@@ -121,6 +121,8 @@ fn segment(
 
 fn replayed(segment_id: &str, turn_group: &str, cluster_id: Option<&str>) -> ReplayedRow {
     ReplayedRow {
+        require_admitted_owner: false,
+        clear_automatic_owner: false,
         rejected_profile_ids: Vec::new(),
         refused_cluster_ids: Vec::new(),
         segment_id: segment_id.to_string(),
@@ -141,6 +143,8 @@ fn replayed_recognised(
     profile_id: &str,
 ) -> ReplayedRow {
     ReplayedRow {
+        require_admitted_owner: false,
+        clear_automatic_owner: false,
         rejected_profile_ids: Vec::new(),
         refused_cluster_ids: Vec::new(),
         segment_id: segment_id.to_string(),
@@ -149,6 +153,48 @@ fn replayed_recognised(
         recognised_name: Some(name.to_string()),
         recognised_profile_id: Some(profile_id.to_string()),
     }
+}
+
+#[test]
+fn saved_roster_reuses_library_ids_and_clears_discarded_automatic_labels() {
+    let mut existing = speaker_row("person", "S1");
+    existing.voice_profile_id = Some("profile".into());
+    existing.match_source = "voice_library".into();
+    let stored = vec![
+        segment("known", 0, 2000, Some("old-auto"), None, None),
+        segment("fragment", 2000, 3500, Some("old-auto"), None, None),
+        segment("silent", 3500, 3700, Some("another-old"), None, None),
+        segment(
+            "manual",
+            4000,
+            5000,
+            Some("reader-choice"),
+            None,
+            Some("manual_reassign"),
+        ),
+    ];
+    let mut rejected = replayed("fragment", "t2", None);
+    rejected.clear_automatic_owner = true;
+    let mut silent = replayed("silent", "t3", None);
+    silent.require_admitted_owner = true;
+    let rows = vec![
+        replayed_recognised("known", "t1", "profile", "Reader", "profile"),
+        rejected,
+        silent,
+        replayed("manual", "t4", None),
+    ];
+    let plan = plan_rederivation(&stored, &rows, &[existing]);
+    let owner = |id: &str| {
+        plan.rewrites
+            .iter()
+            .find(|r| r.segment_id == id)
+            .map(|r| r.speaker_id.as_deref())
+    };
+    assert_eq!(owner("known"), Some(Some("person")));
+    assert_eq!(owner("fragment"), Some(None));
+    assert_eq!(owner("silent"), Some(None));
+    assert_eq!(owner("manual"), None);
+    assert!(plan.new_speakers.is_empty());
 }
 
 fn speaker_row(id: &str, label: &str) -> SpeakerRow {
@@ -162,6 +208,66 @@ fn speaker_row(id: &str, label: &str) -> SpeakerRow {
         created_at: 0,
         updated_at: None,
     }
+}
+
+#[test]
+fn anonymous_reanalysis_needs_positive_evidence_to_reuse_an_automatic_library_name() {
+    let mut speaker = speaker_row("person", "S1");
+    speaker.name = Some("Enrolled".into());
+    speaker.voice_profile_id = Some("profile".into());
+    speaker.match_source = "voice_library".into();
+    let stored = vec![segment("r", 0, 2000, Some("person"), None, None)];
+    let replay = vec![replayed("r", "t", Some("anonymous"))];
+    let plan = plan_rederivation(&stored, &replay, std::slice::from_ref(&speaker));
+    assert_eq!(plan.new_speakers.len(), 1);
+    assert!(plan.new_speakers[0].voice_profile_id.is_none());
+    assert_eq!(
+        plan.rewrites[0].speaker_id.as_ref(),
+        Some(&plan.new_speakers[0].id)
+    );
+    speaker.match_source = "manual".into();
+    let manually_named = plan_rederivation(&stored, &replay, &[speaker]);
+    assert!(manually_named.new_speakers.is_empty());
+    assert!(manually_named.rewrites.is_empty());
+}
+
+#[test]
+fn reader_rename_survives_a_conflicting_fresh_match_with_an_existing_local_speaker() {
+    let mut reader = speaker_row("reader", "S1");
+    reader.match_source = "manual".into();
+    reader.name = Some("Reader name".into());
+    let mut other = speaker_row("other", "S2");
+    other.voice_profile_id = Some("profile-b".into());
+    other.match_source = "voice_library".into();
+    let stored = vec![segment("r", 0, 2000, Some("reader"), None, None)];
+    let replay = vec![replayed_recognised("r", "t", "profile-b", "B", "profile-b")];
+    for roster in [vec![reader.clone()], vec![reader.clone(), other]] {
+        let plan = plan_rederivation(&stored, &replay, &roster);
+        assert!(plan.rewrites.is_empty());
+        assert!(plan.new_speakers.is_empty());
+    }
+}
+
+#[test]
+fn saved_reader_named_and_movable_line_in_one_turn_remain_idempotent() {
+    let mut named = speaker_row("named", "S1");
+    named.match_source = "manual".into();
+    named.name = Some("Reader".into());
+    let mut rows = vec![
+        segment("fixed", 0, 2000, Some("named"), Some(&key('a')), None),
+        segment("movable", 2000, 3400, Some("auto"), None, None),
+    ];
+    let replay = vec![
+        replayed("fixed", "t", Some("c")),
+        replayed("movable", "t", Some("c")),
+    ];
+    let plan = plan_rederivation(&rows, &replay, std::slice::from_ref(&named));
+    assert_eq!(plan.protected_rows, 1);
+    assert_eq!(plan.rewrites.len(), 1);
+    assert_eq!(plan.rewrites[0].segment_id, "movable");
+    rows[1].turn_key = Some(plan.rewrites[0].turn_key.clone());
+    let second = plan_rederivation(&rows, &replay, &[named]);
+    assert!(second.is_empty());
 }
 
 /// A persisted turn key is `turn-` plus 32 hex digits and nothing else —
@@ -184,6 +290,48 @@ fn seed_meeting(db: &DbHandle, meeting_id: &str, labels: &[&str]) -> Vec<String>
         .iter()
         .map(|label| db.insert_speaker(meeting_id, label).unwrap().id)
         .collect()
+}
+
+#[test]
+fn restored_anonymous_speakers_remain_reanalyzable_and_a_later_rename_is_protected() {
+    let db = DbHandle::open_in_memory().unwrap();
+    let ids = seed_meeting(&db, "m", &["S1", "S2"]);
+    seed_rows(
+        &db,
+        "m",
+        &[segment("r", 0, 2000, Some(&ids[0]), None, None)],
+    );
+    db.with_test_conn(|conn| {
+        conn.execute(
+            "UPDATE speaker SET match_source='manual',name='  ' WHERE id=?1",
+            [&ids[0]],
+        )
+        .unwrap();
+    });
+    assert_eq!(db.saved_rederivation_counts("m").unwrap(), (1, 0));
+    let rewrite = crate::db::SpeakerRederivationRewrite {
+        segment_id: "r".into(),
+        speaker_id: Some(ids[1].clone()),
+        turn_key: key('c'),
+    };
+    let plan = plan_rederivation(
+        &db.get_transcript_segments("m").unwrap(),
+        &[replayed("r", "t", Some("voice"))],
+        &db.get_speakers("m").unwrap(),
+    );
+    assert_eq!(plan.protected_rows, 0);
+    db.update_speaker_name(&ids[0], "Reader").unwrap();
+    assert_eq!(db.saved_rederivation_counts("m").unwrap(), (1, 1));
+    assert!(db
+        .apply_speaker_rederivation("m", &[], &[], &[rewrite])
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        db.get_transcript_segments("m").unwrap()[0]
+            .speaker_id
+            .as_ref(),
+        Some(&ids[0])
+    );
 }
 
 /// Insert transcript rows straight through SQL — the shape the existing `db`

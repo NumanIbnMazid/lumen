@@ -44,9 +44,15 @@ use crate::speaker_engine::{embedder, segmentation};
 pub(crate) const MAX_RECORDING_MS: i64 = 3 * 60 * 60 * 1_000;
 
 /// The offline replay.
-pub struct RowAnchoredReplay;
+#[derive(Default)]
+pub struct RowAnchoredReplay {
+    pub expected_speaker_count: Option<usize>,
+}
 
 impl SpeakerReplaySource for RowAnchoredReplay {
+    fn expected_speaker_count(&self) -> Option<usize> {
+        self.expected_speaker_count
+    }
     fn replay(
         &self,
         request: &ReplayRequest<'_>,
@@ -152,7 +158,10 @@ impl SpeakerReplaySource for RowAnchoredReplay {
             &embedder,
             &segmenter,
             &reader_named_rows(request),
-            Opts::default(),
+            Opts {
+                expected_speaker_count: self.expected_speaker_count,
+                ..Opts::default()
+            },
             cancelled,
         )
         .map_err(attribution_error)?;
@@ -182,6 +191,7 @@ fn reader_named_rows(request: &ReplayRequest<'_>) -> Vec<ReaderRow> {
 fn attribution_error(error: String) -> RederiveError {
     match error.as_str() {
         "cancelled" => RederiveError::new("cancelled", "Stopped during speaker attribution. The transcript is unchanged."),
+        "speaker_count_conflict" => RederiveError::new("speaker_count_conflict", "The recording has more protected speaker identities than the supplied count. Review your speaker corrections or increase the count."),
         ATTRIBUTION_LIMIT => RederiveError::new(ATTRIBUTION_LIMIT, "This transcript exceeds the bounded speaker attribution work limit. The transcript is unchanged."),
         _ => {
             log::warn!("[rederive] speaker attribution or acoustic turn analysis failed: {error}");
@@ -212,7 +222,11 @@ pub(crate) fn project_verdicts(
                     )
                     && matches!(
                         verdict.reason,
-                        Reason::Enclosed | Reason::Ambiguous | Reason::NoVoicedAudio
+                        Reason::Enclosed
+                            | Reason::Ambiguous
+                            | Reason::NoVoicedAudio
+                            | Reason::UnconfirmedSpeaker
+                            | Reason::OutsideSavedRoster
                     )
             })
         })
@@ -314,6 +328,8 @@ pub(crate) fn project_verdicts(
             let recognised =
                 verdict.reason != crate::speaker_engine::row_attribution::Reason::Locked;
             ReplayedRow {
+                require_admitted_owner: verdict.reason == Reason::UnconfirmedSpeaker,
+                clear_automatic_owner: verdict.reason == Reason::OutsideSavedRoster,
                 segment_id: row.id.clone(),
                 rejected_profile_ids: verdict.rejected_profile_ids.clone(),
                 refused_cluster_ids: verdict
@@ -327,7 +343,10 @@ pub(crate) fn project_verdicts(
                     .as_deref()
                     .filter(|_| recognised)
                     .and_then(|profile| names.get(profile).map(|n| (*n).to_string())),
-                recognised_profile_id: verdict.speaker.clone().filter(|_| recognised),
+                recognised_profile_id: verdict
+                    .speaker
+                    .clone()
+                    .filter(|id| recognised && names.contains_key(id.as_str())),
                 cluster_id,
             }
         })
@@ -372,7 +391,7 @@ mod tests {
             profile_negatives: Vec::new(),
             reader_named_speakers: Vec::new(),
         };
-        let error = RowAnchoredReplay
+        let error = RowAnchoredReplay::default()
             .replay(&request, &|| true)
             .expect_err("must refuse");
         assert_eq!(error.code, "cancelled");
@@ -426,7 +445,9 @@ mod tests {
             profile_negatives: Vec::new(),
             reader_named_speakers: Vec::new(),
         };
-        let error = RowAnchoredReplay.replay(&request, &|| false).unwrap_err();
+        let error = RowAnchoredReplay::default()
+            .replay(&request, &|| false)
+            .unwrap_err();
         assert_eq!(error.code, ATTRIBUTION_LIMIT);
         assert!(error.message.contains("unchanged"));
         assert_eq!(serde_json::to_value(&finals).unwrap(), before);
@@ -454,7 +475,9 @@ mod tests {
             profile_negatives: Vec::new(),
             reader_named_speakers: Vec::new(),
         };
-        let error = RowAnchoredReplay.replay(&request, &|| false).unwrap_err();
+        let error = RowAnchoredReplay::default()
+            .replay(&request, &|| false)
+            .unwrap_err();
         assert_ne!(error.code, ATTRIBUTION_LIMIT);
     }
 
@@ -474,7 +497,7 @@ mod tests {
                 profile_negatives: Vec::new(),
                 reader_named_speakers: Vec::new(),
             };
-            RowAnchoredReplay
+            RowAnchoredReplay::default()
                 .replay(&request, &|| false)
                 .unwrap_err()
                 .code
@@ -641,7 +664,7 @@ mod end_to_end {
             reader_named_speakers: Vec::new(),
         };
 
-        let replayed = RowAnchoredReplay
+        let replayed = RowAnchoredReplay::default()
             .replay(&request, &|| false)
             .expect("replay ran");
         let _ = std::fs::remove_file(&wav);
@@ -676,6 +699,8 @@ mod end_to_end {
         }
     }
 
+    include!("row_replay/public_roster_tests.rs");
+
     /// The reader's own correction is never overwritten, and it is used as
     /// evidence rather than ignored.
     #[test]
@@ -707,7 +732,7 @@ mod end_to_end {
             profile_negatives: Vec::new(),
             reader_named_speakers: Vec::new(),
         };
-        let replayed = RowAnchoredReplay
+        let replayed = RowAnchoredReplay::default()
             .replay(&request, &|| false)
             .expect("replay ran");
         let _ = std::fs::remove_file(&wav);

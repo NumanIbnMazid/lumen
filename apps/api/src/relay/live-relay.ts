@@ -646,7 +646,7 @@ function normalizeForDedup(s: string): string {
 }
 
 const SONIOX_WS_URL = 'wss://stt-rt.soniox.com/transcribe-websocket';
-const SONIOX_MODEL = 'stt-rt-v5';
+const SONIOX_MODEL = 'stt-rt-v6';
 
 /**
  * How the relay opens its Soniox connection: the key goes with the connection,

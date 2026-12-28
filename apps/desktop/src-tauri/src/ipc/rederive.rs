@@ -58,14 +58,8 @@ pub struct RederiveAccepted {
 }
 
 fn counts(db: &DbHandle, meeting_id: &str) -> Result<(i64, i64), RederiveError> {
-    let rows = db
-        .get_transcript_segments(meeting_id)
-        .map_err(|error| RederiveError::new("replay_failed", error.to_string()))?;
-    let protected = rows
-        .iter()
-        .filter(|row| speaker_rederivation::is_manual_reason(row.speaker_update_reason.as_deref()))
-        .count();
-    Ok((rows.len() as i64, protected as i64))
+    db.saved_rederivation_counts(meeting_id)
+        .map_err(|error| RederiveError::new("replay_failed", error.to_string()))
 }
 
 #[tauri::command]
@@ -120,9 +114,16 @@ pub fn rederive_speakers_status(
 #[tauri::command]
 pub fn rederive_speakers(
     meeting_id: String,
+    expected_speaker_count: Option<usize>,
     db: tauri::State<'_, Arc<DbHandle>>,
     app: AppHandle,
 ) -> Result<RederiveAccepted, RederiveError> {
+    if expected_speaker_count.is_some_and(|count| !(1..=64).contains(&count)) {
+        return Err(RederiveError::new(
+            "invalid_speaker_count",
+            "Choose between 1 and 64 speakers.",
+        ));
+    }
     let status = rederive_speakers_status(meeting_id.clone(), db.clone())?;
     if status.in_flight {
         return Err(RederiveError::new(
@@ -183,12 +184,15 @@ pub fn rederive_speakers(
         // nobody has fixtured makes it worse, an operator needs to be able to
         // put the old path back without a release.
         let use_grid = std::env::var("LUMEN_REDERIVE_USE_GRID").as_deref() == Ok("1");
-        let source: &dyn speaker_rederivation::SpeakerReplaySource = if use_grid {
-            log::info!("[rederive] LUMEN_REDERIVE_USE_GRID=1 — using the live-engine replay");
-            &EngineReplay
-        } else {
-            &RowAnchoredReplay
-        };
+        let source: &dyn speaker_rederivation::SpeakerReplaySource =
+            if use_grid && expected_speaker_count.is_none() {
+                log::info!("[rederive] LUMEN_REDERIVE_USE_GRID=1 — using the live-engine replay");
+                &EngineReplay
+            } else {
+                &RowAnchoredReplay {
+                    expected_speaker_count,
+                }
+            };
         match speaker_rederivation::run_rederivation(&db, &thread_meeting_id, source) {
             Ok(outcome) => {
                 if outcome.status == "changed" {

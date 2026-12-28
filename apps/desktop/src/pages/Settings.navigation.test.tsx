@@ -6,12 +6,15 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { type Settings, SettingsProvider, normalizeSettingsInbound } from '../hooks/useSettings.js';
 import { PersonalChat } from './PersonalChat.js';
 import { SettingsPage } from './Settings.js';
-const mocks = vi.hoisted(() => ({ invoke: vi.fn() }));
+const mocks = vi.hoisted(() => ({ invoke: vi.fn(), authConfigured: false }));
 vi.mock('@tauri-apps/api/core', () => ({ invoke: mocks.invoke }));
 vi.mock('@tauri-apps/api/event', () => ({ listen: async () => () => {} }));
 vi.mock('@tauri-apps/plugin-log', () => ({ error: async () => {} }));
 vi.mock('../hooks/useCloudEntitlements.js', () => ({
   useCloudEntitlements: () => ({ loading: false, status: { managedMode: false, apiBase: null } }),
+}));
+vi.mock('../hooks/useSupabaseAuth.js', () => ({
+  useSupabaseAuth: () => ({ supabaseUrlConfigured: mocks.authConfigured, signedIn: false }),
 }));
 vi.mock('../components/HelpDiagnosticsPanel.js', () => ({ HelpDiagnosticsPanel: () => null }));
 vi.mock('../components/SummaryTemplateManagerModal.js', () => ({
@@ -33,6 +36,7 @@ function Location() {
 }
 beforeEach(() => {
   vi.useFakeTimers();
+  mocks.authConfigured = false;
   persisted = normalizeSettingsInbound({
     configRevision: 1,
     theme: 'midnight',
@@ -48,19 +52,23 @@ beforeEach(() => {
       return persisted;
     }
     if (command === 'get_settings' || command === 'get_settings_boot') return persisted;
-    if (command === 'list_audio_input_devices') return [];
+    if (command === 'list_audio_input_devices' || command === 'list_devices') return [];
+    if (command === 'get_personal_backup_status' || command === 'get_personal_backup_storage') {
+      throw new Error('Synthetic backup data unavailable');
+    }
     return null;
   });
   host = document.createElement('div');
+  document.body.append(host);
   root = createRoot(host);
 });
-async function render(path: string | undefined) {
+async function render(path: string | undefined, entry = '/settings?tab=recap') {
   const { claudeCodePath: _previousPath, ...withoutPath } = persisted;
   persisted = path === undefined ? withoutPath : { ...withoutPath, claudeCodePath: path };
   await act(async () =>
     root.render(
       <SettingsProvider>
-        <MemoryRouter initialEntries={['/settings?tab=recap']}>
+        <MemoryRouter initialEntries={[entry]}>
           <Location />
           <Link to="/chat">Go to chat</Link>
           <Routes>
@@ -74,6 +82,7 @@ async function render(path: string | undefined) {
 }
 afterEach(() => {
   act(() => root.unmount());
+  host.remove();
   vi.useRealTimers();
   mocks.invoke.mockReset();
 });
@@ -82,6 +91,49 @@ function tab(name: string) {
     (button) => button.textContent === name
   );
 }
+it('shows personal backup for an old Devices link without mounting the managed panels', async () => {
+  await render(undefined, '/settings?tab=devices');
+  expect(tab('Devices')).toBeUndefined();
+  expect(tab('Storage & backup')?.getAttribute('aria-selected')).toBe('true');
+  expect(host.querySelector('[aria-label="Recordings folder path"]')).not.toBeNull();
+  expect(host.textContent).not.toContain('Cloud library sync');
+  expect(mocks.invoke).not.toHaveBeenCalledWith('list_devices');
+});
+
+it('retains registered Devices and cloud sync for a configured sync-only deployment', async () => {
+  mocks.authConfigured = true;
+  await render(undefined, '/settings?tab=devices');
+  expect(tab('Devices')?.getAttribute('aria-selected')).toBe('true');
+  expect(mocks.invoke).toHaveBeenCalledWith('list_devices');
+  await act(async () => tab('Storage & backup')?.click());
+  expect(host.textContent).toContain('Cloud library sync');
+});
+
+it('moves focus and switches panels with the arrow keys, Home and End', async () => {
+  await render(undefined, '/settings?tab=general');
+  const press = async (key: string) => {
+    await act(async () =>
+      document.activeElement?.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true }))
+    );
+  };
+  tab('General')?.focus();
+  await press('ArrowRight');
+  const storage = tab('Storage & backup');
+  expect(document.activeElement).toBe(storage);
+  expect(storage?.tabIndex).toBe(0);
+  expect(tab('General')?.tabIndex).toBe(-1);
+  const activePanel = host.querySelector('[role="tabpanel"]:not([hidden])');
+  expect(activePanel?.id).toBe(storage?.getAttribute('aria-controls'));
+  expect(activePanel?.getAttribute('aria-labelledby')).toBe(storage?.id);
+  await press('End');
+  expect(document.activeElement).toBe(tab('Help'));
+  await press('Home');
+  expect(document.activeElement).toBe(tab('General'));
+  await press('ArrowLeft');
+  expect(document.activeElement).toBe(tab('Help'));
+  expect(tab('Help')?.getAttribute('aria-selected')).toBe('true');
+});
+
 it('activates Help links after entering through an AI settings deep link and changing tabs', async () => {
   await render('claude');
   await act(async () => tab('General')?.click());

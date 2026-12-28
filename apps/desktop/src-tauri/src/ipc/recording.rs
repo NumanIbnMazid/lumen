@@ -186,6 +186,12 @@ fn begin_recording(handle: &Arc<RecordingHandle>, db: &Arc<DbHandle>) -> Result<
         log::error!("[recording] start_recording refused: {e}");
         return Err(e);
     }
+    if let Err(e) = handle.preflight_start() {
+        log::error!(
+            "[recording] start_recording failed: audio capture could not start for meeting {meeting_id}: {e}"
+        );
+        return Err(e.to_string());
+    }
     if let Err(e) = db.insert_meeting(&meeting_id) {
         log::error!(
             "[recording] start_recording failed: could not create meeting {meeting_id}: {e}"
@@ -249,7 +255,13 @@ pub async fn start_recording(
             Ok(Ok(_)) => {}
         }
     }
-    let meeting_id = begin_recording(&handle, &db)?;
+    let handle_for_start = Arc::clone(&handle);
+    let db_for_start = Arc::clone(&db);
+    let meeting_id = tauri::async_runtime::spawn_blocking(move || {
+        begin_recording(&handle_for_start, &db_for_start)
+    })
+    .await
+    .map_err(|e| format!("recording start task failed: {e}"))??;
 
     // Seed the enrolled voice library into the live acoustic engine (LUM-0072)
     // so vendor-agnostic recognition can name known voices from turn one. This
@@ -651,7 +663,7 @@ pub fn stop_recording(
                         match crate::speaker_rederivation::run_rederivation(
                             &db_clone,
                             &meeting_id,
-                            &crate::speaker_rederivation::row_replay::RowAnchoredReplay,
+                            &crate::speaker_rederivation::row_replay::RowAnchoredReplay::default(),
                         ) {
                             Ok(outcome) => {
                                 log::info!(

@@ -1,3 +1,4 @@
+import { invoke } from '@tauri-apps/api/core';
 import { useCallback, useEffect, useState } from 'react';
 
 import { APP_NAME, REPOSITORY_URL } from '../lib/brand.js';
@@ -5,6 +6,103 @@ import type { DiagnosticInfo } from '../lib/diagnosticsTypes.js';
 import { invokeWithFeedback } from '../lib/invokeWithFeedback.js';
 
 const LICENSE_URL = `${REPOSITORY_URL}/blob/main/LICENSE`;
+
+type UpdateStatus = {
+  includePrereleases: boolean | null;
+  revision: number;
+} & (
+  | { kind: 'disabled' | 'checking' | 'current' }
+  | { kind: 'downloading' | 'ready' | 'error'; detail: string }
+);
+
+function UpdateControls() {
+  const [status, setStatus] = useState<UpdateStatus | null>(null);
+  const [saving, setSaving] = useState(false);
+  useEffect(() => {
+    let closed = false;
+    let timer: ReturnType<typeof setTimeout>;
+    async function refresh() {
+      try {
+        const next = await invoke<UpdateStatus>('get_app_update_status');
+        if (closed) return;
+        setStatus((previous) =>
+          previous && next && previous.revision > next.revision ? previous : next
+        );
+        if (next && next.kind !== 'disabled') {
+          timer = setTimeout(refresh, 3000);
+        }
+      } catch {
+        if (!closed) setStatus(null);
+      }
+    }
+    void refresh();
+    return () => {
+      closed = true;
+      clearTimeout(timer);
+    };
+  }, []);
+
+  if (!status || status.kind === 'disabled') return null;
+  const messages = {
+    checking: 'Checking for updates…',
+    current: 'You have the latest release.',
+    downloading: 'Downloading a signed update…',
+    ready: 'The update will install when you quit Lumen after your meeting.',
+    error: status.kind === 'error' ? status.detail : '',
+  };
+  return (
+    <section className="glass space-y-2 rounded-2xl p-5">
+      <h3 className="text-sm font-semibold">Automatic updates</h3>
+      {typeof status.includePrereleases === 'boolean' && (
+        <label className="flex items-start gap-2 text-sm">
+          <input
+            type="checkbox"
+            className="mt-1"
+            checked={status.includePrereleases}
+            disabled={saving}
+            onChange={async (event) => {
+              const include = event.currentTarget.checked;
+              setSaving(true);
+              try {
+                const result = await invokeWithFeedback<UpdateStatus>(
+                  'set_app_update_prereleases',
+                  { include }
+                );
+                if (result.ok) setStatus(result.data);
+              } finally {
+                setSaving(false);
+              }
+            }}
+          />
+          <span>
+            Include prereleases
+            <span className="block text-xs" style={{ color: 'var(--lumen-text-secondary)' }}>
+              Also download published test versions from GitHub. Changing this checks for updates
+              now.
+            </span>
+          </span>
+        </label>
+      )}
+      <output className="block text-sm" style={{ color: 'var(--lumen-text-secondary)' }}>
+        {status.kind === 'ready' && `Version ${status.detail} is ready. `}
+        {messages[status.kind]}
+      </output>
+      {(status.kind === 'current' || status.kind === 'error') && (
+        <button
+          type="button"
+          className="lumen-interactive-hover rounded-xl border px-3 py-2 text-sm"
+          style={{ borderColor: 'var(--lumen-glass-border)' }}
+          onClick={() => {
+            setStatus({ ...status, kind: 'checking' });
+            void invokeWithFeedback('check_for_app_update');
+          }}
+        >
+          Check for updates
+        </button>
+      )}
+    </section>
+  );
+}
 
 export function AboutPanel() {
   const [info, setInfo] = useState<DiagnosticInfo | null>(null);
@@ -85,6 +183,7 @@ export function AboutPanel() {
         </p>
       )}
 
+      <UpdateControls />
       <section className="flex flex-wrap gap-3">
         <button
           type="button"

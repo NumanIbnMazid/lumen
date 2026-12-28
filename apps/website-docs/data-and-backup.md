@@ -4,6 +4,16 @@
 
 Lumen stores its library in local SQLite and encrypts recording audio with a device-local key. SQLite contains readable transcript, summary, note and voice-profile data; local settings contain provider credentials. File permissions and operating-system disk encryption matter. Do not describe the whole library as encrypted.
 
+By default, Lumen saves recordings inside the current user's home folder.
+
+| Operating system | Default recordings folder |
+| --- | --- |
+| macOS | `~/.lumen/recordings` |
+| Linux | `~/.lumen/recordings` |
+| Windows | `%USERPROFILE%\.lumen\recordings` |
+
+Use **Settings → Storage & backup → Recordings on this device** to change where new recordings are saved. Existing recordings stay in their original folders. Use Personal backup for copies that can travel to another device.
+
 Never put the application directory, working SQLite database, WAL/SHM files, settings, login tokens or device key in a cloud-sync folder. Copying an encrypted audio file alone is not portable recovery.
 
 ## Personal backup

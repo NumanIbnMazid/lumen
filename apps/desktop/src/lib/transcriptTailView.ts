@@ -73,19 +73,31 @@ export function livePartialDisplayText(
   if (!trailingFinalText) return next;
   const prev = trailingFinalText.trim();
   if (!prev) return next;
-  if (next.localeCompare(prev, undefined, { sensitivity: 'base' }) === 0) return '';
-  if (next.toLocaleLowerCase().startsWith(prev.toLocaleLowerCase())) {
+  if (next.slice(0, prev.length).toLocaleLowerCase() === prev.toLocaleLowerCase()) {
     return next.slice(prev.length).trim();
   }
+  if (next.localeCompare(prev, undefined, { sensitivity: 'base' }) === 0) return '';
   // Some vendors send only the newest suffix rather than a cumulative snapshot.
   return next;
 }
 
-function joinTurnText(prefix: string, suffix: string): string {
+function joinTurnText(prefix: string, suffix: string, partialText: string): string {
   const left = prefix.trim();
   const right = suffix.trim();
   if (!left) return right;
   if (!right) return left;
+  // A cumulative snapshot supplies its own boundary, even inside a word.
+  const raw = partialText.trim();
+  const boundary = raw.length - right.length;
+  if (boundary > 0 && raw.endsWith(right)) {
+    const prefixEnd = raw.slice(0, boundary).trimEnd().length;
+    return left + raw.slice(prefixEnd);
+  }
+  // A suffix-only event may start with a dependent vowel sign or continue
+  // a Bengali conjunct after a hasanta.
+  if (/^[\p{M}\u200c\u200d]/u.test(right) || /\u09cd[\u200c\u200d]?$/u.test(left)) {
+    return left + right;
+  }
   return `${left} ${right}`;
 }
 
@@ -152,7 +164,11 @@ export function coalesceTrailingProvisionalTurn(
 
 /** Full text for the one stable active row: committed prefix + mutable suffix. */
 export function liveTurnDisplayText(committedPrefix: string, partialText: string): string {
-  return joinTurnText(committedPrefix, livePartialDisplayText(committedPrefix, partialText));
+  return joinTurnText(
+    committedPrefix,
+    livePartialDisplayText(committedPrefix, partialText),
+    partialText
+  );
 }
 
 /**
@@ -348,7 +364,7 @@ function keyedActiveTurn(
       turnKey,
       speakerId: explicitSpeaker ?? last.speakerId,
       endMs: Math.max(last.endMs, endMs),
-      text: joinTurnText(last.text, suffix),
+      text: joinTurnText(last.text, suffix, partial.text),
       speakerUpdatedAt:
         partial.speaker_updated_at ?? partial.speakerUpdatedAt ?? last.speakerUpdatedAt,
       speakerUpdateReason:

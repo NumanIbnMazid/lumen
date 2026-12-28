@@ -6,8 +6,11 @@ hero:
   tagline: Local recording, live captions and grounded summaries with accounts you control.
   actions:
     - theme: brand
-      text: Get started
+      text: Set up Lumen
       link: /quickstart
+    - theme: alt
+      text: Download
+      link: https://github.com/NumanIbnMazid/lumen/releases/latest
     - theme: alt
       text: View source
       link: https://github.com/NumanIbnMazid/lumen
