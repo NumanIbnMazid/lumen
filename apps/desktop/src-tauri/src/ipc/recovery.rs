@@ -34,7 +34,6 @@ use crate::{
         pipeline::{assess_playback_source, playback_encrypted_path_from_db, PlaybackAvailability},
         settings::{load_settings_from_disk, merge_settings_from_db},
     },
-    meeting_abort::POST_PROCESSING_ABORTED_MSG,
     post_meeting::PostMeetingRun,
 };
 
@@ -358,7 +357,7 @@ pub fn retranscribe_meeting(
 
         if let Err(e) = crate::post_meeting::run_post_meeting_with_options(
             &mid,
-            &audio_path,
+            Some(&audio_path),
             &resolved_template,
             recap_lang,
             settings.summary_detail_level.as_str(),
@@ -367,30 +366,7 @@ pub fn retranscribe_meeting(
             &db_c,
             &app_c,
         ) {
-            if e == POST_PROCESSING_ABORTED_MSG {
-                let _ = app_c.emit(
-                    "post-processing-cancelled",
-                    serde_json::json!({ "meetingId": mid }),
-                );
-                return;
-            }
-            // LUM-0152: persist and classify with the same vocabulary the empty
-            // state reads, so a failed recovery explains itself in the session
-            // view instead of pointing at a tab that says "unexpected".
-            let failure = crate::post_meeting::capture_failure::record_post_meeting_error(&mid, &e);
-            log::warn!(
-                "[lumen] retranscribe failed for {mid} ({}): {e}",
-                failure.code
-            );
-            let _ = app_c.emit(
-                "summary-error",
-                serde_json::json!({
-                    "meetingId": mid,
-                    "message": e,
-                    "code": failure.code,
-                    "reason": failure.reason,
-                }),
-            );
+            e.emit(&app_c, &mid);
         }
     });
 

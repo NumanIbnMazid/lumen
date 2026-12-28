@@ -302,8 +302,13 @@ when native sizing follows a platform convention instead.
 
 #### Microphone
 
-The first native recording may request microphone access. Approve it only for
-the intended Lumen debug or packaged app. If it was previously denied:
+Signed macOS builds run under Hardened Runtime and carry the
+`com.apple.security.device.audio-input` entitlement alongside
+`NSMicrophoneUsageDescription` in `Info.plist`. When microphone capture starts,
+Lumen checks `AVCaptureDevice` audio authorization, triggers the native prompt
+on `NotDetermined`, and fails closed with `CAPTURE_PERMISSION` when access is
+denied or restricted rather than recording silent zeroed frames. Approve it only
+for the intended Lumen debug or packaged app. If it was previously denied:
 
 1. Open **Apple menu → System Settings → Privacy & Security → Microphone**.
 2. Enable the intended Lumen app/build.
@@ -1238,13 +1243,40 @@ The primary sidebar surfaces are:
   with its own confirmation. **How Lumen identifies voices** is open while the
   library is empty and a one-line toggle once it has voices (LUM-0302);
 - **Automations** — post-meeting automation settings;
-- **Settings** — General, Cloud & sync, Devices, Transcription, Recap,
-  Appearance, Storage, Help, and About.
+- **Settings** — General, Storage & backup, Transcription, AI & summaries,
+  About, and Help. Configured managed deployments also show Devices and the
+  Cloud library sync panel.
 
 On **Live**, configure **Microphone**, **Spoken language**, optional **Recap
 defaults**, **Capture system audio**, and the meeting-mute privacy option before
 starting. Microphone and spoken language lock during recording; system audio
 can be toggled during a live session.
+
+#### Automatic desktop updates
+
+1. On a disposable OS account, install an updater-enabled release and create a
+   synthetic recording. Record the app version shown in Settings > About.
+2. Launch the app with a newer signed stable release available. The
+   repository is public, so no GitHub sign-in is needed. A private fork needs
+   GitHub CLI signed in with read access. In Settings > About, check that Automatic
+   updates shows the download and then the version ready to install.
+3. Keep a fixture recording active and confirm the app stays open. Stop the
+   recording, let it finish saving, and quit normally. Reopen the same app,
+   check its version and play the original recording from the library.
+4. With the current version installed, select Check for updates and confirm
+   the current-release message. In a disposable build pointed at a test feed,
+   serve a package with an invalid signature. Confirm that the update fails
+   and the version stays the same after quitting and reopening.
+5. When a newer signed GitHub prerelease with a numeric tag is available
+   on the official feed, leave Include prereleases off
+   and verify the stable release stays selected. Turn it on in Settings >
+   About. Confirm the newer prerelease downloads. Turn the option off again
+   while the update is ready. Quit, reopen, and confirm the version and
+   preference stayed on the stable channel. Enable the option again and
+   check that the downloaded prerelease installs on a normal quit.
+
+Repeat the installation step for each supported OS, architecture, and
+installer format. Record any OS permission prompt and the installed version.
 
 #### Transcript backup setup and reinstall
 
@@ -1515,7 +1547,9 @@ of any saved meeting that has rows, both the Transcript and Audio Playback panes
 carry one muted strip: it says who said each line was decided while the meeting
 was recorded, and offers **Work out the speakers again**. That action replays
 the meeting's own saved audio through the engine in the current binary and
-rewrites `speaker_id` and `turn_key` for that meeting only.
+rewrites `speaker_id` and `turn_key` for that meeting only. If you know how many
+people spoke, enter that number in **Number of speakers** before starting. Leave
+it empty for automatic detection. The setting applies only to this run.
 
 This strip replaced an earlier statement that said Lumen never listens to the
 recording again. That sentence was true until this action existed; if you see it
@@ -1993,9 +2027,15 @@ command for that lane.
   provider and verify its own optional password field; recording-only setup
   must finish without a trial claim or account. Returning users keep settings.
 - Personal installs: the sidebar shows Personal workspace and opens Storage & backup.
-  General has no account-plan upsell. A configured managed account retains its
-  account controls; even a speech BYOK entitlement must not expose personal AI
-  selection while calls route through the managed service.
+  General has no account-plan upsell. The Devices tab and Cloud library sync panel
+  are hidden. An old Devices link opens Storage & backup. A configured managed or
+  sync-only deployment retains its device and sync controls. A speech BYOK
+  entitlement must not expose personal AI selection while calls route through the
+  managed service.
+- Settings keyboard check: Tab enters the selected Settings tab. Left and Right
+  switch sections and move focus, wrapping at the ends. Home and End select
+  the first and last sections. Confirm the visible panel is labelled by the
+  selected tab and hidden panels stay out of the tab order.
 - Settings → AI & summaries: select each API provider and Claude Code; verify
   only relevant fields, masked keys, explicit CLI sharing consent and actionable
   missing configuration. The Claude Code setup copy names `claude auth status`
@@ -2018,6 +2058,9 @@ command for that lane.
   explicit readable-export consent, audio space warning, disabled/no-selection state,
   invalid limit, save, local success, partial audio, paused cap/full disk and retry.
   A cloud-client local write must never say the remote upload is verified.
+- In Settings → Storage & backup → Recordings on this device, check that
+  the recording folder saves automatically. Use a disposable path. Existing
+  recordings should still open from their original locations.
 - Refresh Storage usage; verify complete/incomplete/unavailable measurements and the
   overlap warning. Review older copies must preserve content not covered by newer
   revisions and must not imply original recordings were removed. With synthetic
@@ -2059,6 +2102,13 @@ The simulator uses synthetic content and 12 synthetic speaker IDs. Use it for:
 - keyboard/focus and accessibility-tree checks;
 - partial-to-final rendering, speaker heal, scroll-follow, and empty/error UI;
 - daybreak and dark-theme screenshots.
+
+#### README and setup guide screenshots
+
+`node tests/e2e/scripts/capture-docs-screenshots.mjs` rebuilds the pictures in
+`docs/images/screens/` from this lane. It needs `cwebp` and Google Chrome, uses
+invented meetings and never opens a library. Pass names to rebuild only some,
+for example `recap transcript`. Look at every picture before committing it.
 
 #### Attributed speech reading and precise correction
 

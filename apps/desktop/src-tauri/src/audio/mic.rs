@@ -10,6 +10,139 @@ use serde::Serialize;
 
 use crate::audio::mixer::{Mixer, StreamResampler};
 
+#[cfg(any(target_os = "macos", test))]
+pub const MACOS_MICROPHONE_PERMISSION_DENIED_MSG: &str =
+    "macOS microphone permission denied: allow Lumen in System Settings > Privacy & Security > Microphone, then try again.";
+
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MicrophonePermissionStatus {
+    Authorized,
+    Denied,
+    Restricted,
+    NotDetermined,
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_av_authorization_status(raw: isize) -> MicrophonePermissionStatus {
+    match raw {
+        0 => MicrophonePermissionStatus::NotDetermined,
+        1 => MicrophonePermissionStatus::Restricted,
+        2 => MicrophonePermissionStatus::Denied,
+        3 => MicrophonePermissionStatus::Authorized,
+        // Unknown OS status fails closed rather than silently recording zeros.
+        _ => MicrophonePermissionStatus::Denied,
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn evaluate_microphone_permission<F>(
+    status: MicrophonePermissionStatus,
+    request_access: F,
+) -> Result<(), String>
+where
+    F: FnOnce() -> bool,
+{
+    match status {
+        MicrophonePermissionStatus::Authorized => Ok(()),
+        MicrophonePermissionStatus::NotDetermined => {
+            if request_access() {
+                Ok(())
+            } else {
+                Err(MACOS_MICROPHONE_PERMISSION_DENIED_MSG.to_string())
+            }
+        }
+        MicrophonePermissionStatus::Denied | MicrophonePermissionStatus::Restricted => {
+            Err(MACOS_MICROPHONE_PERMISSION_DENIED_MSG.to_string())
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod macos_permission {
+    #[cfg(not(test))]
+    use std::sync::{mpsc, Mutex};
+    #[cfg(not(test))]
+    use std::time::Duration;
+
+    #[cfg(not(test))]
+    use block2::RcBlock;
+    #[cfg(not(test))]
+    use objc2::runtime::Bool;
+    use objc2::{msg_send, runtime::AnyClass};
+    use objc2_foundation::NSString;
+
+    use super::{parse_av_authorization_status, MicrophonePermissionStatus};
+
+    #[link(name = "AVFoundation", kind = "framework")]
+    extern "C" {
+        static AVMediaTypeAudio: *const NSString;
+    }
+
+    pub fn status() -> MicrophonePermissionStatus {
+        let Some(cls) = AnyClass::get(c"AVCaptureDevice") else {
+            log::warn!("[lumen] AVCaptureDevice class unavailable; failing closed on microphone permission");
+            return MicrophonePermissionStatus::Denied;
+        };
+        // SAFETY: `AVMediaTypeAudio` is an immutable framework constant exported by
+        // `AVFoundation`, and `+[AVCaptureDevice authorizationStatusForMediaType:]`
+        // is thread-safe and side-effect free.
+        let raw: isize = unsafe {
+            let media_type = AVMediaTypeAudio;
+            if media_type.is_null() {
+                return MicrophonePermissionStatus::Denied;
+            }
+            msg_send![cls, authorizationStatusForMediaType: &*media_type]
+        };
+        parse_av_authorization_status(raw)
+    }
+
+    #[cfg(not(test))]
+    pub fn prompt_if_undetermined() -> bool {
+        let Some(cls) = AnyClass::get(c"AVCaptureDevice") else {
+            return false;
+        };
+        let (tx, rx) = mpsc::sync_channel::<bool>(1);
+        let sender_slot = Mutex::new(Some(tx));
+        // `RcBlock` lives on the heap so Objective-C's `Block_copy` retains a
+        // valid reference even if `recv_timeout` returns before the callback runs.
+        let handler = RcBlock::new(move |granted: Bool| {
+            if let Ok(mut guard) = sender_slot.lock() {
+                if let Some(sender) = guard.take() {
+                    let _ = sender.send(granted.as_bool());
+                }
+            }
+        });
+        // SAFETY: `requestAccessForMediaType:completionHandler:` copies the block and
+        // invokes it on an AVFoundation dispatch queue once the user responds.
+        unsafe {
+            let media_type = AVMediaTypeAudio;
+            if media_type.is_null() {
+                return false;
+            }
+            let _: () = msg_send![
+                cls,
+                requestAccessForMediaType: &*media_type,
+                completionHandler: &*handler
+            ];
+        }
+        rx.recv_timeout(Duration::from_secs(60)).unwrap_or(false)
+    }
+}
+
+#[cfg(all(target_os = "macos", not(test)))]
+pub(crate) fn ensure_microphone_permission() -> Result<(), String> {
+    let status = macos_permission::status();
+    log::info!("[lumen] macOS microphone authorization status: {status:?}");
+    evaluate_microphone_permission(status, macos_permission::prompt_if_undetermined)
+}
+
+#[cfg(any(not(target_os = "macos"), test))]
+pub(crate) fn ensure_microphone_permission() -> Result<(), String> {
+    Ok(())
+}
+
 // Resampler lives on the cpal/WASAPI callback thread (not the spawn thread). `thread_local`
 // avoids `Send` issues with `Rc` and mutex poisoning if drain ever panicked.
 thread_local! {
@@ -87,6 +220,8 @@ pub fn start_stream(
     device_name: Option<String>,
     mixer: Arc<Mixer>,
 ) -> Result<StreamHandle, String> {
+    ensure_microphone_permission()?;
+
     let host = cpal::default_host();
     let device = if let Some(ref name) = device_name {
         host.input_devices()
@@ -363,5 +498,93 @@ mod file_source_tests {
         // Samples are normalized to roughly [-1, 1].
         let peak = mono.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
         assert!(peak <= 1.5, "normalized amplitude, peak {peak}");
+    }
+}
+
+#[cfg(test)]
+mod permission_tests {
+    use super::{
+        evaluate_microphone_permission, parse_av_authorization_status, MicrophonePermissionStatus,
+        MACOS_MICROPHONE_PERMISSION_DENIED_MSG,
+    };
+
+    #[test]
+    fn maps_av_authorization_codes_and_fails_closed_on_unknown() {
+        assert_eq!(
+            parse_av_authorization_status(0),
+            MicrophonePermissionStatus::NotDetermined
+        );
+        assert_eq!(
+            parse_av_authorization_status(1),
+            MicrophonePermissionStatus::Restricted
+        );
+        assert_eq!(
+            parse_av_authorization_status(2),
+            MicrophonePermissionStatus::Denied
+        );
+        assert_eq!(
+            parse_av_authorization_status(3),
+            MicrophonePermissionStatus::Authorized
+        );
+        assert_eq!(
+            parse_av_authorization_status(99),
+            MicrophonePermissionStatus::Denied
+        );
+        assert_eq!(
+            parse_av_authorization_status(-1),
+            MicrophonePermissionStatus::Denied
+        );
+    }
+
+    #[test]
+    fn authorized_status_allows_stream_without_prompting() {
+        let mut prompted = false;
+        let res = evaluate_microphone_permission(MicrophonePermissionStatus::Authorized, || {
+            prompted = true;
+            false
+        });
+        assert!(res.is_ok());
+        assert!(!prompted);
+    }
+
+    #[test]
+    fn undetermined_status_prompts_once_and_propagates_decision() {
+        let granted =
+            evaluate_microphone_permission(MicrophonePermissionStatus::NotDetermined, || true);
+        assert!(granted.is_ok());
+
+        let denied =
+            evaluate_microphone_permission(MicrophonePermissionStatus::NotDetermined, || false);
+        assert_eq!(denied.unwrap_err(), MACOS_MICROPHONE_PERMISSION_DENIED_MSG);
+    }
+
+    #[test]
+    fn denied_and_restricted_statuses_fail_closed_without_prompting() {
+        for status in [
+            MicrophonePermissionStatus::Denied,
+            MicrophonePermissionStatus::Restricted,
+        ] {
+            let mut prompted = false;
+            let err = evaluate_microphone_permission(status, || {
+                prompted = true;
+                true
+            })
+            .expect_err("denied or restricted mic status must fail closed");
+            assert!(!prompted);
+            assert_eq!(err, MACOS_MICROPHONE_PERMISSION_DENIED_MSG);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_av_foundation_microphone_status_queries_cleanly() {
+        let status = super::macos_permission::status();
+        assert!(matches!(
+            status,
+            MicrophonePermissionStatus::Authorized
+                | MicrophonePermissionStatus::Denied
+                | MicrophonePermissionStatus::Restricted
+                | MicrophonePermissionStatus::NotDetermined
+        ));
     }
 }

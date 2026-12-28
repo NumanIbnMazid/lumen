@@ -109,18 +109,12 @@ fn resolve_executable(configured: &str) -> Result<PathBuf, String> {
         "Claude Code was not found. Install it, sign in using its own app, and set its executable path in Settings → AI & summaries → Personal AI.".to_string()
     };
     let path = if configured == "claude" {
-        std::env::var_os("PATH")
-            .into_iter()
-            .flat_map(|paths| std::env::split_paths(&paths).collect::<Vec<_>>())
-            .map(|dir| {
-                dir.join(if cfg!(windows) {
-                    "claude.exe"
-                } else {
-                    "claude"
-                })
-            })
-            .find(|path| path.is_file())
-            .ok_or_else(missing)?
+        let search_path = std::env::var_os("PATH").unwrap_or_default();
+        find_installed_cli(
+            std::env::split_paths(&search_path),
+            dirs::home_dir().as_deref(),
+        )
+        .ok_or_else(missing)?
     } else {
         let path = PathBuf::from(configured);
         if !path.is_absolute() || !path.is_file() {
@@ -137,6 +131,34 @@ fn resolve_executable(configured: &str) -> Result<PathBuf, String> {
         return Err("Select the native Claude Code .exe, not a shell or batch script.".into());
     }
     Ok(path)
+}
+
+// Desktop launchers often omit the user's native Claude installation from PATH.
+fn find_installed_cli(
+    paths: impl Iterator<Item = PathBuf>,
+    home: Option<&Path>,
+) -> Option<PathBuf> {
+    let name = if cfg!(windows) {
+        "claude.exe"
+    } else {
+        "claude"
+    };
+    paths
+        .chain(home.map(|dir| dir.join(".local/bin")))
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join(name))
+        .find(|path| {
+            let Ok(metadata) = path.metadata() else {
+                return false;
+            };
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
+            }
+            #[cfg(not(unix))]
+            metadata.is_file()
+        })
 }
 
 fn check_flags(help: &[u8]) -> Result<(), String> {
@@ -439,6 +461,28 @@ mod tests {
         env!("CARGO_MANIFEST_DIR"),
         "/../fixtures/claude-code-2.1.296-help-options.txt"
     ));
+
+    #[test]
+    fn desktop_launcher_can_find_the_native_install_outside_path() {
+        let home = WorkingDirectory::new().unwrap();
+        let bin = home.0.join(".local/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let executable = bin.join(if cfg!(windows) {
+            "claude.exe"
+        } else {
+            "claude"
+        });
+        std::fs::write(&executable, b"fixture").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        assert_eq!(
+            find_installed_cli(std::iter::empty(), Some(&home.0)),
+            Some(executable)
+        );
+    }
 
     #[test]
     fn authentication_status_requires_consistent_boolean_and_exit_code() {

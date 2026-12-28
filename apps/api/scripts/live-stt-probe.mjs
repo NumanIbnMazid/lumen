@@ -482,7 +482,7 @@ function sonioxSocketOptions(token) {
 
 function sonioxStartRequest(language) {
   return {
-    model: 'stt-rt-v5',
+    model: 'stt-rt-v6',
     audio_format: 'pcm_s16le',
     sample_rate: 16_000,
     num_channels: 1,
@@ -498,7 +498,7 @@ function sonioxStartRequest(language) {
 
 async function runSoniox(audio, language, options) {
   const ledger = makeLedger('soniox');
-  ledger.model = 'stt-rt-v5';
+  ledger.model = 'stt-rt-v6';
   ledger.nativeScoreKind = 'soniox_final_token_confidence';
   ledger.durationMs = audio.length / PCM_BYTES_PER_MS;
   const token = await sonioxToken(`lumen-live-probe-${Date.now()}`);

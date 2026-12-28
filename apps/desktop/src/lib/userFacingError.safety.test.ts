@@ -35,6 +35,22 @@ describe('actionable safe reports', () => {
     [{ response: { status: 429 } }, 'PROVIDER_LIMIT'],
     [{ cause: { code: 'ENOSPC' } }, 'STORAGE_FULL'],
     ['microphone permission denied', 'CAPTURE_PERMISSION'],
+    [
+      'macOS microphone permission denied: allow Lumen in System Settings > Privacy & Security > Microphone, then try again.',
+      'CAPTURE_PERMISSION',
+    ],
+    [
+      'no transcript lines were produced for 14s of audio (completion state: complete)',
+      'NO_SPEECH_DETECTED',
+    ],
+    [
+      'no transcript lines were produced for 14s of audio (completion state: incomplete)',
+      'NETWORK',
+    ],
+    [
+      'no transcript lines were produced for 30s of audio (12s could not be delivered to Soniox in time)',
+      'NETWORK',
+    ],
     ['No input device available', 'AUDIO_DEVICE'],
     [{ message: 'SQLITE_BUSY' }, 'DATABASE_BUSY'],
     ['window not found', 'WINDOW_ERROR'],

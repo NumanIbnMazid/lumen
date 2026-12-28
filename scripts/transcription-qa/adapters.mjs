@@ -70,7 +70,7 @@ export class SonioxBatchAdapter {
   } = {}) {
     this.id = 'soniox';
     this.apiKey = apiKey;
-    this.model = model || 'stt-async-v5';
+    this.model = model || 'stt-async-v6';
   }
   available() {
     return Boolean(this.apiKey);

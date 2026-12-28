@@ -16,7 +16,7 @@
  * decision table is testable without Tauri.
  */
 
-import { userMessageForQuotaReason } from './userFacingError.js';
+import { describeUnknownError, userMessageForQuotaReason } from './userFacingError.js';
 
 /** Mirrors `CaptureFailure` in `src-tauri/src/post_meeting/capture_failure.rs`. */
 export type CaptureFailure = {
@@ -80,7 +80,21 @@ export function explainCaptureFailure(
       return {
         headline: 'Transcription could not run for this session',
         detail:
-          'The transcription service could not be reached, so this recording was never turned into text. Your audio is safe on this device and can be transcribed again.',
+          'The transcription service was unavailable. If this session has saved audio, you can try transcription again.',
+        unknown: false,
+      };
+    case 'batch_not_run':
+      return {
+        headline: 'No transcript was saved',
+        detail:
+          'Automatic transcription after recording is off. You can transcribe the saved audio from this session.',
+        unknown: false,
+      };
+    case 'batch_key_missing':
+      return {
+        headline: 'Saved audio needs a transcription key',
+        detail:
+          'Add your Speechmatics API key in Settings → Transcription, then choose Transcribe from saved audio.',
         unknown: false,
       };
     case 'recording_missing':
@@ -109,8 +123,12 @@ export function explainCaptureFailure(
  */
 export function recoveryFailureMessage(
   code: string | null | undefined,
-  reason: string | null | undefined
+  reason: string | null | undefined,
+  message?: string
 ): string {
+  if (code === 'recap_failed') {
+    return describeUnknownError(message, { command: 'generate_summary' }).userMessage;
+  }
   const explanation = explainCaptureFailure(code ? { code, reason: reason ?? null } : null);
   if (explanation.unknown) {
     return 'Transcribing from audio did not finish, and Lumen could not tell why. Your audio is unchanged — you can try again.';

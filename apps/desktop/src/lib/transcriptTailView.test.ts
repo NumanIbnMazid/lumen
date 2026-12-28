@@ -3,6 +3,7 @@ import type { TranscriptSegment } from '../hooks/useTranscript.js';
 import { type Sentence, mergePartialIntoSentences } from './transcript.js';
 import {
   livePartialDisplayText,
+  liveTurnDisplayText,
   resolveTailViewState,
   sentencesWithPartial,
   tailPrefixCount,
@@ -49,6 +50,19 @@ describe('livePartialDisplayText', () => {
 
   it('removes the committed prefix from a cumulative partial snapshot', () => {
     expect(livePartialDisplayText('How are', 'How are you today')).toBe('you today');
+  });
+});
+
+describe('liveTurnDisplayText', () => {
+  it.each([
+    ['ব', 'বি', 'বি'],
+    ['গ্রা', 'গ্রাম', 'গ্রাম'],
+    ['শ', 'িল্প', 'শিল্প'],
+    ['বিদ্', 'যা', 'বিদ্যা'],
+    ['এক', 'এক দুই', 'এক দুই'],
+    ['এক', 'দুই', 'এক দুই'],
+  ])('joins committed %s with partial %s', (prefix, partial, expected) => {
+    expect(liveTurnDisplayText(prefix, partial)).toBe(expected);
   });
 });
 

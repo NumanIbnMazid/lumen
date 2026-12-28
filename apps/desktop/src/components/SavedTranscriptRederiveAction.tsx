@@ -166,6 +166,8 @@ function isForMeeting(payload: unknown, meetingId: string): boolean {
 export function SavedTranscriptRederiveAction({ meetingId }: { meetingId: string }) {
   const [status, setStatus] = useState<RederiveStatus | null>(null);
   const [running, setRunning] = useState(false);
+  const [speakerCount, setSpeakerCount] = useState('');
+  const countRef = useRef<HTMLInputElement>(null);
   const [outcome, setOutcome] = useState<string | null>(null);
 
   const actionRef = useRef<HTMLButtonElement | null>(null);
@@ -204,6 +206,7 @@ export function SavedTranscriptRederiveAction({ meetingId }: { meetingId: string
 
   useEffect(() => {
     setStatus(null);
+    setSpeakerCount('');
     setRunning(false);
     setOutcome(null);
     engagedRef.current = false;
@@ -240,17 +243,22 @@ export function SavedTranscriptRederiveAction({ meetingId }: { meetingId: string
   }, [meetingId, refresh]);
 
   const start = useCallback(async () => {
+    if (countRef.current && !countRef.current.reportValidity()) return;
     engagedRef.current = true;
     setOutcome(null);
     setRunning(true);
     try {
-      await invoke('rederive_speakers', { meeting_id: meetingId, meetingId });
+      await invoke('rederive_speakers', {
+        meeting_id: meetingId,
+        meetingId,
+        ...(speakerCount ? { expectedSpeakerCount: Number(speakerCount) } : {}),
+      });
     } catch (error) {
       setRunning(false);
       setOutcome(failureMessage(error));
       void refresh();
     }
-  }, [meetingId, refresh]);
+  }, [meetingId, refresh, speakerCount]);
 
   const stop = useCallback(async () => {
     engagedRef.current = true;
@@ -331,6 +339,28 @@ export function SavedTranscriptRederiveAction({ meetingId }: { meetingId: string
           {!blockedMessage && protectedNote ? ` ${protectedNote}` : null}
         </p>
       )}
+
+      {canOffer && !running ? (
+        <label className="inline-flex items-center gap-1.5">
+          Number of speakers
+          <input
+            ref={countRef}
+            type="number"
+            min={1}
+            max={64}
+            step={1}
+            placeholder="Auto"
+            value={speakerCount}
+            onChange={(event) => setSpeakerCount(event.currentTarget.value)}
+            className="lumen-rederive-action w-16 rounded-md border px-2 text-xs"
+            style={{
+              background: 'var(--lumen-input-fill)',
+              borderColor: 'var(--lumen-glass-border)',
+              color: 'var(--lumen-text-primary)',
+            }}
+          />
+        </label>
+      ) : null}
 
       {canOffer ? (
         <button

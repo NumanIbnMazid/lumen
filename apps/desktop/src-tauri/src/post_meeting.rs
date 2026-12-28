@@ -587,13 +587,54 @@ impl PostMeetingRun {
     }
 }
 
+#[derive(Debug)]
+pub enum PostMeetingError {
+    Transcript(String),
+    Recap(String),
+}
+
+impl From<String> for PostMeetingError {
+    fn from(message: String) -> Self {
+        Self::Transcript(message)
+    }
+}
+
+impl PostMeetingError {
+    pub fn emit(self, app: &AppHandle, meeting_id: &str) {
+        let message = match &self {
+            Self::Transcript(message) | Self::Recap(message) => message,
+        };
+        if message == POST_PROCESSING_ABORTED_MSG {
+            let _ = app.emit(
+                "post-processing-cancelled",
+                serde_json::json!({ "meetingId": meeting_id }),
+            );
+            return;
+        }
+        let (code, reason) = match &self {
+            Self::Transcript(error) => {
+                let failure = capture_failure::record_post_meeting_error(meeting_id, error);
+                (failure.code, failure.reason)
+            }
+            Self::Recap(_) => ("recap_failed".into(), None),
+        };
+        log::warn!("[lumen] meeting follow-up failed ({code})");
+        let _ = app.emit(
+            "summary-error",
+            serde_json::json!({
+                "meetingId": meeting_id, "message": message, "code": code, "reason": reason,
+            }),
+        );
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "the public orchestration API preserves its established caller contract"
 )]
 pub fn run_post_meeting(
     meeting_id: &str,
-    encrypted_path: &Path,
+    encrypted_path: Option<&Path>,
     recap_template_id: &str,
     recap_output_language: &str,
     recap_detail_level: &str,
@@ -602,7 +643,7 @@ pub fn run_post_meeting(
     settings: &Settings,
     db: &Arc<DbHandle>,
     app: &AppHandle,
-) -> Result<(), String> {
+) -> Result<(), PostMeetingError> {
     run_post_meeting_with_options(
         meeting_id,
         encrypted_path,
@@ -622,7 +663,7 @@ pub fn run_post_meeting(
 )]
 pub fn run_post_meeting_with_options(
     meeting_id: &str,
-    encrypted_path: &Path,
+    encrypted_path: Option<&Path>,
     recap_template_id: &str,
     recap_output_language: &str,
     recap_detail_level: &str,
@@ -630,7 +671,7 @@ pub fn run_post_meeting_with_options(
     settings: &Settings,
     db: &Arc<DbHandle>,
     app: &AppHandle,
-) -> Result<(), String> {
+) -> Result<(), PostMeetingError> {
     let PostMeetingRun {
         persist_batch_transcript,
         replace_existing_recap,
@@ -638,15 +679,8 @@ pub fn run_post_meeting_with_options(
         user_requested_recovery,
     } = run;
 
-    if !encrypted_path.is_file() {
-        return Err(format!(
-            "Recording not found at {} — the session recording may have been deleted or moved.",
-            encrypted_path.display()
-        ));
-    }
-
     if should_abort_post_processing(db.as_ref(), meeting_id) {
-        return Err(POST_PROCESSING_ABORTED_MSG.into());
+        return Err(POST_PROCESSING_ABORTED_MSG.to_owned().into());
     }
 
     let recap_tpl = crate::db::sanitize_recap_template_id(recap_template_id);
@@ -663,7 +697,7 @@ pub fn run_post_meeting_with_options(
         recap_detail
     };
 
-    let existing_lines = transcript_lines_from_db(db.as_ref(), meeting_id).unwrap_or_default();
+    let existing_lines = transcript_lines_from_db(db.as_ref(), meeting_id)?;
     let need_stt = should_run_batch_stt(
         persist_batch_transcript,
         existing_lines.len(),
@@ -675,10 +709,13 @@ pub fn run_post_meeting_with_options(
         existing_lines
     } else {
         if should_abort_post_processing(db.as_ref(), meeting_id) {
-            return Err(POST_PROCESSING_ABORTED_MSG.into());
+            return Err(POST_PROCESSING_ABORTED_MSG.to_owned().into());
         }
 
-        let tmp_wav = stage_wav_for_batch(encrypted_path, meeting_id)?;
+        let recording = encrypted_path
+            .filter(|path| path.is_file())
+            .ok_or_else(|| "Recording not found on this device.".to_string())?;
+        let tmp_wav = stage_wav_for_batch(recording, meeting_id)?;
 
         let db_abort = Arc::clone(db);
         let mid_abort = meeting_id.to_string();
@@ -734,22 +771,18 @@ pub fn run_post_meeting_with_options(
                 return Ok(outcome.transcript_lines);
             }
 
-            let (api_key, region_override) = if cloud_configured
-                || crate::cloud::api_client::managed_release_build()
-            {
-                return Err(crate::cloud::api_client::managed_sign_in_required_message());
-            } else {
-                let key = settings
+            let (api_key, region_override) =
+                if cloud_configured || crate::cloud::api_client::managed_release_build() {
+                    return Err(crate::cloud::api_client::managed_sign_in_required_message());
+                } else {
+                    let key = settings
                         .speechmatics_api_key
                         .as_deref()
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
-                        .ok_or_else(|| {
-                            "Add your Speechmatics API key in Settings → Transcription to transcribe saved audio."
-                                .to_string()
-                        })?;
-                (key.to_string(), None::<String>)
-            };
+                        .ok_or_else(|| capture_failure::MISSING_BATCH_KEY_ERR.to_string())?;
+                    (key.to_string(), None::<String>)
+                };
 
             let sm_fallback = settings.summary_output_language.trim();
             let sm_fallback = if sm_fallback.is_empty() {
@@ -785,14 +818,20 @@ pub fn run_post_meeting_with_options(
     // still return an empty `transcript_lines` (e.g. silence). Treat that as cooperative cancel so
     // the UI gets `post-processing-cancelled` instead of a scary `summary-error`.
     if should_abort_post_processing(db.as_ref(), meeting_id) {
-        return Err(POST_PROCESSING_ABORTED_MSG.into());
+        return Err(POST_PROCESSING_ABORTED_MSG.to_owned().into());
     }
 
     if transcript_lines.is_empty() {
-        // LUM-0152: the single literal every caller classifies. Kept as a shared
-        // constant so a reword cannot silently turn a diagnosed session back
-        // into "An unexpected problem occurred."
-        return Err(capture_failure::NO_USABLE_LINES_ERR.into());
+        let reason = if need_stt {
+            capture_failure::NO_USABLE_LINES_ERR
+        } else {
+            capture_failure::BATCH_NOT_RUN_ERR
+        };
+        return Err(reason.to_owned().into());
+    }
+    if !need_stt || persist_batch_transcript {
+        // The transcript is already on disk even if its AI recap fails later.
+        capture_failure::clear(meeting_id);
     }
 
     // Resolve speaker labels to user-assigned names before generating the recap.
@@ -801,7 +840,7 @@ pub fn run_post_meeting_with_options(
     let transcript_lines = resolve_speaker_names_for_recap(db, meeting_id, &transcript_lines);
 
     if should_abort_post_processing(db.as_ref(), meeting_id) {
-        return Err(POST_PROCESSING_ABORTED_MSG.into());
+        return Err(POST_PROCESSING_ABORTED_MSG.to_owned().into());
     }
 
     let recap_uses_batch_transcript = if need_stt {
@@ -863,22 +902,19 @@ pub fn run_post_meeting_with_options(
         settings,
         db,
         app,
-    )?;
+    )
+    .map_err(PostMeetingError::Recap)?;
 
     if !persist_batch_transcript {
         let source = db
             .transcript_document_source(meeting_id)
-            .map_err(|e| format!("read transcript document source: {e}"))?
+            .map_err(|e| PostMeetingError::Recap(format!("read transcript document source: {e}")))?
             .unwrap_or_else(|| "live_only".to_string());
         db.sync_transcript_document_snapshot(meeting_id, &source)
-            .map_err(|e| format!("sync_transcript_document_snapshot: {e}"))?;
+            .map_err(|e| {
+                PostMeetingError::Recap(format!("sync_transcript_document_snapshot: {e}"))
+            })?;
     }
-
-    // This pass produced a transcript and a recap, so any recorded reason for the
-    // session being empty is now false. Leaving it behind would be its own
-    // dishonesty — the empty-state notice would keep explaining a failure the
-    // user has already recovered from.
-    capture_failure::clear(meeting_id);
 
     Ok(())
 }

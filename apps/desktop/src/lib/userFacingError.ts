@@ -614,6 +614,43 @@ function classifyUnknownError(raw: string, command?: string): Classification {
     };
   }
   if (
+    /no transcript lines were produced for \d+(?:\.\d+)?s of audio \(\d+(?:\.\d+)?s could not be delivered/i.test(
+      raw
+    )
+  ) {
+    return {
+      title: 'Live captions connection fell behind',
+      userMessage:
+        'Audio could not be delivered to the live caption service in time. Your local recording is saved; check your network connection and retry.',
+      code: C_NETWORK,
+      summary: 'Live caption audio uplink dropped frames and committed no transcript lines.',
+    };
+  }
+  if (
+    /no transcript lines were produced for \d+(?:\.\d+)?s of audio \(completion state:\s*complete\)/i.test(
+      raw
+    )
+  ) {
+    return {
+      title: 'No speech detected',
+      userMessage:
+        'Live captions received the audio stream, but no speech was detected. Check that your microphone is unmuted, the right input device is selected, and microphone permission is allowed in system settings.',
+      code: 'NO_SPEECH_DETECTED',
+      summary: 'The live caption stream completed cleanly without detecting speech.',
+    };
+  }
+  if (
+    /no transcript lines were produced for \d+(?:\.\d+)?s of audio \(completion state:/i.test(raw)
+  ) {
+    return {
+      title: 'Live captions interrupted',
+      userMessage:
+        'The live caption stream ended before confirming completion, and no lines were committed. Your local recording is saved; check your connection and retry.',
+      code: C_NETWORK,
+      summary: 'The live caption stream ended in an incomplete state without committing lines.',
+    };
+  }
+  if (
     /(?:no|missing|unavailable|not found|disconnected).{0,50}(?:input device|audio device|microphone)|(?:input device|audio device|microphone).{0,50}(?:unavailable|not found|disconnected)|failed.{0,50}(?:input stream|audio input|microphone)/i.test(
       raw
     ) ||

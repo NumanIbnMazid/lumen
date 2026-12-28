@@ -16,17 +16,21 @@ export function transcriptSentenceTextClass(opts: {
   return parts.join(' ');
 }
 
-/** Imperative DOM patch for the in-flight tail — append-only when possible. */
+/** Keep a live line in one text node so the browser shapes marks with their letters. */
 export function patchTailTextContent(el: HTMLSpanElement, nextText: string): void {
   if (!el.isConnected) return;
   try {
-    const prev = el.textContent ?? '';
-    if (prev === nextText) return;
-    if (nextText.startsWith(prev) && prev.length > 0) {
-      el.append(nextText.slice(prev.length));
-      return;
+    const text = el.firstChild;
+    if (text instanceof Text && !text.nextSibling) {
+      if (text.data === nextText) return;
+      if (nextText.startsWith(text.data)) {
+        text.appendData(nextText.slice(text.length));
+      } else {
+        text.data = nextText;
+      }
+    } else {
+      el.textContent = nextText;
     }
-    el.textContent = nextText;
   } catch {
     // Node detached mid-patch (tail row unmounted) — safe to ignore.
   }

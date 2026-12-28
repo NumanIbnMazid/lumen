@@ -77,7 +77,7 @@ const SEED: SeedVendor[] = [
     supportsCodeSwitching: true,
     authMode: 'temp-token',
     notes:
-      'Live adapter implemented (stt-rt-v5, direct WebSocket with scoped temporary key, multilingual code-switch). Bengali/DER accuracy still pending the LUM-0056 bakeoff.',
+      'Live adapter implemented (stt-rt-v6, direct WebSocket with scoped temporary key, multilingual code-switch). Bengali/DER accuracy still pending the LUM-0056 bakeoff.',
   },
   {
     id: 'gladia',
