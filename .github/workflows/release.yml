@@ -351,32 +351,24 @@ jobs:
           prerelease: ${{ contains(github.ref_name, '-') }}
           generate_release_notes: true
           body: |
-            ### Lumen personal edition
+            ### Lumen ${{ github.ref_name }}
 
-            Record locally and connect your own speech and AI providers in Settings. No Lumen account or managed-service subscription is required. Vendor API usage is billed by the provider; subscription eligibility depends on the assistant integration you select.
+            [![Downloads of this release](https://img.shields.io/github/downloads/${{ github.repository }}/${{ github.ref_name }}/total?label=downloads)](https://github.com/${{ github.repository }}/releases)
 
-            Personal backups can be saved to a folder managed by your own storage client. Review the data and recovery guide before enabling automatic exports.
+            New to Lumen? Follow the [setup guide](https://github.com/${{ github.repository }}/blob/main/apps/website-docs/quickstart.md).
 
-            ### Installers
+            ### Choose your installer
 
-            Pick the row that matches your OS and CPU (`rustc -vV` → `host:`).
+            | System | File name ends with |
+            | --- | --- |
+            | macOS, Apple silicon | `_aarch64.dmg` |
+            | macOS, Intel | `_x64.dmg` |
+            | Windows, x64 | `_x64-setup.exe` or `_x64_en-US.msi` |
+            | Windows, ARM64 | `_arm64-setup.exe` or `_arm64_en-US.msi` |
+            | Linux, x64 | `_amd64.deb` or `_amd64.AppImage` |
+            | Linux, ARM64 | `_arm64.deb` or `_aarch64.AppImage` |
 
-            | OS / CPU | Rust target | Bundled installers |
-            |----------|-------------|-------------------|
-            | macOS Apple Silicon | `aarch64-apple-darwin` | `.dmg` |
-            | macOS Intel | `x86_64-apple-darwin` | `.dmg` |
-            | Linux x64 | `x86_64-unknown-linux-gnu` | `.deb`, `.AppImage` |
-            | Linux ARM64 | `aarch64-unknown-linux-gnu` | `.deb`, `.AppImage` |
-            | Windows x64 | `x86_64-pc-windows-msvc` | `*-setup.exe` (NSIS), `.msi` |
-            | Windows ARM64 | `aarch64-pc-windows-msvc` | `*-setup.exe` (NSIS), `.msi` |
+            The other files are for automatic updates.
 
-            ### macOS first launch
-
-            Manual builds and tagged builds without an Apple certificate use a local test signature. A tagged build can use a Developer ID certificate and Apple notarization credentials. Check the build's signing status and normal operating-system trust prompts before installing.
-
-            ### Windows trust
-
-            When `WINDOWS_CODESIGN_PFX_BASE64` and `WINDOWS_CODESIGN_PASSWORD` secrets are configured, installers are Authenticode-signed. Otherwise treat as test builds.
-
-            **Settings → About** shows version **${{ github.ref_name }}**.
+            **Before publishing:** describe what changed, state whether the macOS and Windows files are signed, and name anything that wasn't tested.
           files: dist/*
