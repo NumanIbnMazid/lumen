@@ -39,8 +39,8 @@
 #                 participant never appears at all. This leg is the only one
 #                 that reproduces it (LUM-0276).
 #
-# Models: token-free sherpa-onnx GitHub releases. The embedder is fetched here
-# if absent; the pyannote segmentation model is fetched by the test itself
+# Models: token-free downloads. The embedder comes from a fixed revision of the
+# sherpa-onnx author's model repository (LUM-0360) and is fetched here if absent; the pyannote segmentation model is fetched by the test itself
 # (`ensure_segmentation_model_available`). Everything caches under
 # ~/.lumen/models and ${XDG_CACHE_HOME:-~/.cache}/lumen/eval — safe to re-run.
 #
@@ -70,7 +70,7 @@ TAURI="$ROOT/apps/desktop/src-tauri"
 OUT="${TMPDIR:-/tmp}/lumen-speaker-harness"
 MODELS="$HOME/.lumen/models"
 EMB_FILE="$MODELS/speaker-embedding-wespeaker-resnet34-lm.onnx"
-EMB_URL="https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/wespeaker_en_voxceleb_resnet34_LM.onnx"
+EMB_URL="https://huggingface.co/csukuangfj/speaker-embedding-models/resolve/a8055d6daef723a6a4ecf4de233708575bf4994f/wespeaker_en_voxceleb_resnet34_LM.onnx"
 EMB_SHA256="e9848563da86f263117134dfd7ad63c92355b37de492b55e325400c9d9c39012"
 LEG="${1:-all}"
 

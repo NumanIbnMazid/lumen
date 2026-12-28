@@ -33,8 +33,10 @@ use super::fbank::{apply_cmn, FbankComputer, NUM_BINS};
 
 /// Where the model lives on disk.
 pub const EMBEDDING_MODEL_FILE: &str = "speaker-embedding-wespeaker-resnet34-lm.onnx";
-/// Public, token-free download source (sherpa-onnx model zoo release).
-pub const EMBEDDING_MODEL_URL: &str = "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/wespeaker_en_voxceleb_resnet34_LM.onnx";
+/// Public, token-free download source: the sherpa-onnx author's model repository
+/// at a fixed revision. The release asset used before was replaced in place on
+/// 2026-12-07, so every new install failed the checksum below (LUM-0360).
+pub const EMBEDDING_MODEL_URL: &str = "https://huggingface.co/csukuangfj/speaker-embedding-models/resolve/a8055d6daef723a6a4ecf4de233708575bf4994f/wespeaker_en_voxceleb_resnet34_LM.onnx";
 pub const EMBEDDING_MODEL_SHA256: &str =
     "e9848563da86f263117134dfd7ad63c92355b37de492b55e325400c9d9c39012";
 /// Persisted next to every stored embedding; embeddings with a different tag
@@ -336,5 +338,22 @@ impl SpeakerEmbedder {
             *x /= norm;
         }
         Ok(Some(emb))
+    }
+}
+
+#[cfg(test)]
+mod download_source_tests {
+    use super::EMBEDDING_MODEL_URL;
+
+    /// A branch or release asset can change under a pinned checksum, and then no
+    /// new install can download the model (LUM-0360). A commit cannot.
+    #[test]
+    fn the_model_address_names_a_fixed_revision() {
+        let revision = EMBEDDING_MODEL_URL
+            .split_once("/resolve/")
+            .and_then(|(_, rest)| rest.split('/').next())
+            .expect("the address names a revision");
+        assert_eq!(revision.len(), 40, "expected a full commit id: {revision}");
+        assert!(revision.bytes().all(|b| b.is_ascii_hexdigit()));
     }
 }

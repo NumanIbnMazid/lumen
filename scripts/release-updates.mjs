@@ -10,6 +10,7 @@ const formats = {
   ],
   'unknown-linux-gnu': [
     ['deb', '.deb'],
+    ['rpm', '.rpm'],
     ['appimage', '.AppImage'],
   ],
   'pc-windows-msvc': [
@@ -76,12 +77,14 @@ export function manifest(directory, version, repo, publicKey, includeMsi = true)
     for (const [target, suffix] of [
       [`darwin-${arch}-app`, `${mac}.app.tar.gz`],
       [`linux-${arch}-deb`, `${deb}.deb`],
+      [`linux-${arch}-rpm`, `Lumen-${version}-1.${arch}.rpm`],
       [`linux-${arch}-appimage`, `${appImage}.AppImage`],
       [`windows-${arch}-nsis`, `${win}-setup.exe`],
       [`windows-${arch}-msi`, `${win}_en-US.msi`],
     ]) {
       if (!includeMsi && target.endsWith('-msi')) continue;
-      const name = `Lumen_${version}_${suffix}`;
+      // RPM names follow that format's own name-version-release.arch pattern.
+      const name = suffix.endsWith('.rpm') ? suffix : `Lumen_${version}_${suffix}`;
       const path = join(directory, name);
       const signature = readFileSync(`${path}.sig`, 'utf8').trim();
       verifySignature(readFileSync(path), signature, publicKey);

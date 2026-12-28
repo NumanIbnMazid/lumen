@@ -16,10 +16,14 @@ Open the [latest release](https://github.com/NumanIbnMazid/lumen/releases/latest
 | Windows on ARM | `_arm64-setup.exe` |
 | Ubuntu or Debian, most PCs | `_amd64.deb` |
 | Ubuntu or Debian on ARM | `_arm64.deb` |
+| Fedora, most PCs | `.x86_64.rpm` |
+| Fedora on ARM | `.aarch64.rpm` |
 | Other Linux, most PCs | `_amd64.AppImage` |
 | Other Linux on ARM | `_aarch64.AppImage` |
 
 Not sure which Mac you have? Open the Apple menu and choose **About This Mac**. On Windows, open **Settings > System > About** and read **System type**.
+
+Windows also has `.msi` files, which suit a managed work computer. If you're not sure, choose the setup file. Don't install both.
 
 The other files in the list (`.app.tar.gz`, `.sig` and `latest.json`) are for automatic updates. You don't need to download them.
 
@@ -32,7 +36,7 @@ Each release includes `SHA256SUMS.txt`. Compare its value with the one your comp
 shasum -a 256 ~/Downloads/Lumen_*.dmg
 
 # Linux
-sha256sum ~/Downloads/Lumen_*
+sha256sum ~/Downloads/Lumen[_-]*
 ```
 
 ```powershell
@@ -65,6 +69,12 @@ For Ubuntu or Debian:
 
 ```sh
 sudo apt install ./Lumen_*_amd64.deb
+```
+
+For Fedora:
+
+```sh
+sudo dnf install ./Lumen-*.x86_64.rpm
 ```
 
 For other distributions, make the AppImage executable and run it:
