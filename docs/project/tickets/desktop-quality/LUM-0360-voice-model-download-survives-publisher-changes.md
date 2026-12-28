@@ -1,6 +1,6 @@
 # LUM-0360: Voice model download survives publisher changes
 
-**Status:** In Progress
+**Status:** Done
 **Track:** desktop-quality
 **Priority:** P1
 **Type:** quality
@@ -61,11 +61,11 @@ None. The model bytes and the stored model tag don't change.
 - [x] Every leg of `scripts/speaker-harness.sh all` passes from an empty model folder.
 - [x] A test fails if the address stops naming a fixed revision.
 - [x] The update feed accepts signed `.rpm` packages and rejects changed ones.
-- [ ] v1.0.4 is published with `.dmg`, `.exe`, `.msi`, `.deb`, `.rpm` and `.AppImage` files.
+- [x] v1.0.4 is published with `.dmg`, `.exe`, `.msi`, `.deb`, `.rpm` and `.AppImage` files.
 
 ## Verification
 
-- [ ] `pnpm ci:parity --commit <sha>`
+- [x] `pnpm ci:parity --commit <sha>`
 - [x] The speaker harness from an empty model folder
 - [x] A fresh download through the app's own code
 
@@ -86,3 +86,5 @@ Turn on GitHub Actions for this repository so the workflow can build the `.msi` 
 - 2026-12-28: PR #596 merged as commit ff01fb5d after every hosted check passed.
 - 2026-12-28: The owner asked to remove the tool credit lines from the commit history and authorized a force push to `main`. 641 credit lines were removed from 566 commit messages on all branches and tags. The files, authors and dates of every commit are unchanged. Commits made through GitHub lost their "Verified" badge. Commit ids in this repository's documents and comments now use the new ids. A full backup of the old history is kept outside the repository.
 - 2026-12-28: The first signed v1.0.4 build passed on five of six targets, including the signing steps. The Intel Mac build stayed in the LLVM install step for over an hour, because Homebrew has no ready-made LLVM package for Intel Macs and compiled it from source. The run was cancelled before it created a release. The Intel build now uses the LLVM 18 that GitHub's runner image includes.
+- 2026-12-28: GitHub had no free Apple silicon machine and dropped that build three times. The other five targets built and signed on GitHub from commit fecfa803. The Apple silicon files were built on the owner's Mac from the same files, and the owner signed the update archive.
+- 2026-12-28: Published v1.0.4 as the latest release with 28 files. All 12 update signatures verify against the app's built-in key, GitHub's hashes match the local files, and the feed serves v1.0.4. Signed out, all 12 installer links work and a downloaded Mac installer matches its checksum. `pnpm ci:parity` passed on the pull request before the build workflow fixes, and PR Checks passed after them. Not tested: installation on real Windows or Linux computers, an update from v1.0.3, and a microphone recording with these installers.
