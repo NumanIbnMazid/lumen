@@ -8,9 +8,7 @@ This board is a compact status index. Detailed scope, acceptance criteria, and v
 
 ## In Progress
 
-| Ticket | Status | Priority | Outcome |
-| --- | --- | --- | --- |
-| [LUM-0361](./tickets/operations/LUM-0361-docs-site-and-weekly-audit-run-again.md) | In Progress | P2 | Publish the docs site and get the weekly audit passing again. #600. |
+No tickets from the current release work.
 
 ## In Review
 
@@ -24,6 +22,7 @@ Personal desktop reliability and setup, 2026-11-04.
 
 | Ticket | Status | Priority | Outcome |
 | --- | --- | --- | --- |
+| [LUM-0361](./tickets/operations/LUM-0361-docs-site-and-weekly-audit-run-again.md) | Done | P2 | Published the docs site and got the weekly audit passing again. #600. |
 | [LUM-0360](./tickets/desktop-quality/LUM-0360-voice-model-download-survives-publisher-changes.md) | Done | P1 | Restored the voice model download on new installs, and published v1.0.4 with `.msi` and `.rpm` packages. #595. |
 | [LUM-0354](./tickets/desktop-quality/LUM-0354-readable-backup-and-storage-controls.md) | Done | P1 | Selective local/cloud-client backups, readable folders, storage limits and safe cleanup merged in PR #587, commit 7b196520. All 13 CI checks and full local verification passed; updated app installed. Direct cloud integration remains #581. |
 | [LUM-0350](./tickets/desktop-quality/LUM-0350-chatgpt-plan-connection.md) | Done | P1 | Official ChatGPT plan connection, account model catalog and recap/chat transport merged in PR #585, commit 3297b528; local verification and all 13 CI checks passed. Live sign-in and inference remain untested. |
