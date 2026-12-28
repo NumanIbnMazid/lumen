@@ -206,10 +206,21 @@ jobs:
 
       - name: Install LLVM (libclang for coreaudio-sys bindgen)
         if: runner.os == 'macOS'
+        shell: bash
         run: |
-          brew install llvm
-          echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
-          echo "LIBCLANG_PATH=$(brew --prefix llvm)/lib" >> "$GITHUB_ENV"
+          set -euo pipefail
+          # Homebrew has no ready-made LLVM for Intel Macs and would compile it for
+          # over an hour. The Intel runner image already includes LLVM 18.
+          if [[ "$(uname -m)" == x86_64 ]]; then
+            formula=llvm@18
+          else
+            formula=llvm
+            brew install "$formula"
+          fi
+          prefix="$(brew --prefix "$formula")"
+          test -e "$prefix/lib/libclang.dylib"
+          echo "$prefix/bin" >> "$GITHUB_PATH"
+          echo "LIBCLANG_PATH=$prefix/lib" >> "$GITHUB_ENV"
 
       - name: Ensure NASM is available for Windows x64 crypto builds
         if: matrix.target == 'x86_64-pc-windows-msvc'
