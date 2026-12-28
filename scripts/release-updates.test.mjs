@@ -74,10 +74,12 @@ const targets = {
   'x86_64-unknown-linux-gnu': [
     ['appimage', 'Lumen_1.2.3_amd64.AppImage', 'linux-x86_64-appimage'],
     ['deb', 'Lumen_1.2.3_amd64.deb', 'linux-x86_64-deb'],
+    ['rpm', 'Lumen-1.2.3-1.x86_64.rpm', 'linux-x86_64-rpm'],
   ],
   'aarch64-unknown-linux-gnu': [
     ['appimage', 'Lumen_1.2.3_aarch64.AppImage', 'linux-aarch64-appimage'],
     ['deb', 'Lumen_1.2.3_arm64.deb', 'linux-aarch64-deb'],
+    ['rpm', 'Lumen-1.2.3-1.aarch64.rpm', 'linux-aarch64-rpm'],
   ],
   'x86_64-pc-windows-msvc': [
     ['nsis', 'Lumen_1.2.3_x64-setup.exe', 'windows-x86_64-nsis'],
@@ -113,7 +115,7 @@ test('stages six native targets and verifies every payload selected by the manif
       };
     }
   }
-  assert.equal(Object.keys(expected).length, 10);
+  assert.equal(Object.keys(expected).length, 12);
   assert.deepEqual(manifest(dist, version, repo, publicPacket()), { version, platforms: expected });
 
   for (const rows of Object.values(targets)) {
@@ -131,6 +133,10 @@ test('stages six native targets and verifies every payload selected by the manif
     platforms: expected,
   });
 
-  writeFileSync(join(dist, 'Lumen_1.2.3_x64-setup.exe'), 'changed after signing');
-  assert.throws(() => manifest(dist, version, repo, publicPacket(), false));
+  for (const changed of ['Lumen_1.2.3_x64-setup.exe', 'Lumen-1.2.3-1.x86_64.rpm']) {
+    const original = readFileSync(join(dist, changed));
+    writeFileSync(join(dist, changed), 'changed after signing');
+    assert.throws(() => manifest(dist, version, repo, publicPacket(), false));
+    writeFileSync(join(dist, changed), original);
+  }
 });

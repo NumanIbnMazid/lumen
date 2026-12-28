@@ -40,10 +40,10 @@ Get the file for your computer from the [latest release](https://github.com/Numa
 | --- | --- |
 | macOS, Apple silicon | `_aarch64.dmg` |
 | macOS, Intel | `_x64.dmg` |
-| Windows, x64 | `_x64-setup.exe` |
-| Windows, ARM64 | `_arm64-setup.exe` |
-| Linux, x64 | `_amd64.deb` or `_amd64.AppImage` |
-| Linux, ARM64 | `_arm64.deb` or `_aarch64.AppImage` |
+| Windows, x64 | `_x64-setup.exe` or `_x64_en-US.msi` |
+| Windows, ARM64 | `_arm64-setup.exe` or `_arm64_en-US.msi` |
+| Linux, x64 | `_amd64.deb`, `.x86_64.rpm` or `_amd64.AppImage` |
+| Linux, ARM64 | `_arm64.deb`, `.aarch64.rpm` or `_aarch64.AppImage` |
 
 The installers aren't signed by Apple or Microsoft yet, so you'll see a warning the first time you open Lumen. The [setup guide](apps/website-docs/quickstart.md) explains what to do and how to check your download. Linux support is early, so test a recording on your distribution first.
 

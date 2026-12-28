@@ -18,7 +18,7 @@ permissions:
 jobs:
   # ------------------------------------------------------------------
   # Build one installer per OS + CPU (Rust target triple).
-  # Each job: pnpm tauri build -> .dmg / .deb / .AppImage / .msi / .exe.
+  # Each job: pnpm tauri build -> .dmg / .deb / .rpm / .AppImage / .msi / .exe.
   # ------------------------------------------------------------------
   build:
     strategy:
@@ -39,17 +39,19 @@ jobs:
 
           - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
-            bundles: deb,appimage
+            bundles: deb,rpm,appimage
             upload_glob: |
               apps/desktop/src-tauri/target/x86_64-unknown-linux-gnu/release/bundle/deb/*.deb
+              apps/desktop/src-tauri/target/x86_64-unknown-linux-gnu/release/bundle/rpm/*.rpm
               apps/desktop/src-tauri/target/x86_64-unknown-linux-gnu/release/bundle/appimage/*.AppImage
             artifact_name: lumen-x86_64-unknown-linux-gnu
 
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
-            bundles: deb,appimage
+            bundles: deb,rpm,appimage
             upload_glob: |
               apps/desktop/src-tauri/target/aarch64-unknown-linux-gnu/release/bundle/deb/*.deb
+              apps/desktop/src-tauri/target/aarch64-unknown-linux-gnu/release/bundle/rpm/*.rpm
               apps/desktop/src-tauri/target/aarch64-unknown-linux-gnu/release/bundle/appimage/*.AppImage
             artifact_name: lumen-aarch64-unknown-linux-gnu
 
@@ -365,8 +367,8 @@ jobs:
             | macOS, Intel | `_x64.dmg` |
             | Windows, x64 | `_x64-setup.exe` or `_x64_en-US.msi` |
             | Windows, ARM64 | `_arm64-setup.exe` or `_arm64_en-US.msi` |
-            | Linux, x64 | `_amd64.deb` or `_amd64.AppImage` |
-            | Linux, ARM64 | `_arm64.deb` or `_aarch64.AppImage` |
+            | Linux, x64 | `_amd64.deb`, `.x86_64.rpm` or `_amd64.AppImage` |
+            | Linux, ARM64 | `_arm64.deb`, `.aarch64.rpm` or `_aarch64.AppImage` |
 
             The other files are for automatic updates.
 
