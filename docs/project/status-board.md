@@ -11,6 +11,7 @@ This board is a compact status index. Detailed scope, acceptance criteria, and v
 | Ticket | Status | Priority | Outcome |
 | --- | --- | --- | --- |
 | [LUM-0359](./tickets/desktop-quality/LUM-0359-signed-updates-and-transcript-recovery.md) | In Progress | P1 | Deliver signed updates, macOS microphone entitlement and permission preflight, live Bengali text, recap recovery, and the public v1.0.3 release page, README and setup guide. #593. |
+| [LUM-0360](./tickets/desktop-quality/LUM-0360-voice-model-download-survives-publisher-changes.md) | In Progress | P1 | Restore the voice model download on new installs, and add `.rpm` packages for v1.0.4. #595. |
 
 ## Done
 
