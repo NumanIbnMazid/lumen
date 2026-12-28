@@ -7,7 +7,7 @@
 **Created:** 2026-07-31
 **Updated:** 2026-09-26
 **Issue:** #252
-**Landed:** commit 1b7678c71d0a1567987135b098739bd0af69146a, commit 73d453e625a9b8e1cd523eac8322994857fae8be, commit b04f21eedc1b907f6b0aaa8c117abf9a46ba24f1
+**Landed:** commit 66236baae5ae0ae978468308bbe7feb54ee43ad1, commit f89a3fb9b6541907668230ce1df582eb71a079e2, commit 79cabebb512119779a738c380b4f3fbc3f901c07
 **Related:** LUM-0134 (voice tags on unnamed live speakers), LUM-0164 (live-transcript
 accessibility), LUM-0175 (live-transcript waiting copy), LUM-0192 (speaker identification
 for short turns)
@@ -371,7 +371,7 @@ None.
   recorded rather than chased.
 
 - 2026-08-05 — **Correction to the entry above: the 360-character long-turn split was reverted**
-  (`b04f21e`), so the case it declared closed is open again. An independent reviewer found the
+  (`79cabeb`), so the case it declared closed is open again. An independent reviewer found the
   split shipping data loss: one 550-character final plus one appended final produced row ids
   `[L, L#0, L#1, L, L#0, L#1, L#2, N]` — duplicate React keys and ~500 duplicated characters,
   permanently. The per-piece loop pushed the same segment index once per piece and broke the
@@ -501,7 +501,7 @@ None.
 
 ## 2026-08-09 — autonomous repair-forward resume
 
-The owner resumed the cross-vendor quality run after commit `73d453e6`. The prior checkpoint's
+The owner resumed the cross-vendor quality run after commit `f89a3fb9`. The prior checkpoint's
 latest measurement is the baseline for this pass: the experimental caption policy increased
 reader-visible truncation from 10 events / 491 removed characters to 12 / 569, so it is not an
 acceptable endpoint even though it reduced some mixed-speaker rows.
@@ -538,7 +538,7 @@ because it compares coding agents rather than speech-system behaviour.
 
 ## 2026-08-11 — semantic paragraph and all-surface implementation checkpoint
 
-The shared cross-vendor presentation work is committed as `1b7678c`. Home, Overlay, Pulse, and
+The shared cross-vendor presentation work is committed as `66236ba`. Home, Overlay, Pulse, and
 saved transcripts now use the same semantic paragraph projection, keep immutable child-line keys,
 and preserve the live partial/final node while bounding a 10,000-line same-owner paragraph to 160
 mounted children. Tail-follow work is generation-scoped and cancelled across meeting/key/lane,

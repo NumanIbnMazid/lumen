@@ -7,7 +7,7 @@
 **Created:** 2026-07-31
 **Updated:** 2026-09-26
 **Issue:** #258
-**Landed:** commit 65bbcef7200aa70057b9a7b7549a5bb27d57d4ba, commit 02beacc8a69a2fffeeb8339ece9f335e3e5bb69b, commit 408ca521802f725778ca6087eacff9536f032b89, commit b4bc84316c60ba0f8b700807c5e18b1d6d355e34, commit eb7c12866d734b3c2dee776427c06c86b58a3b49, commit a8531f51f3f3225ee7172a6b5fa761fce3e9a085
+**Landed:** commit 62902f4fa07850fa21586890eb713f1308151844, commit a23cd5dfe359dd1e1b77232fabe206e8f9096a6f, commit 369a0cc345068038cb533cfbe61af9d4b0a5da46, commit 7c4e8fe5451636421465c090f1f2572de351aa07, commit 97a2dcdff9143045c0cebbc17705eb2218341202, commit 04309c87892524d8cc9c81e0674994855e789986
 **Related:** LUM-0196 (caption hint), LUM-0191 (live caption reflow), LUM-0174 (Pulse plan notice)
 
 ## Problem
@@ -92,12 +92,12 @@ The owner ran the real desktop app and reported five symptoms. Work landed the s
 the native interactive lane and by red-before/green-after tests. Commits on
 `feat/phase1-app-hardening`:
 
-- `65bbcef` a brief speaker gets their own name
-- `02beacc` live captions open themselves while recording
-- `408ca52` a speaker's name is never taken away once shown
-- `b4bc843` a merge keeps the speaker with more evidence, not the earlier one
-- `eb7c128` a long same-speaker paragraph has room to breathe
-- `a8531f5` a name survives the merge that takes its cluster away
+- `62902f4` a brief speaker gets their own name
+- `a23cd5d` live captions open themselves while recording
+- `369a0cc` a speaker's name is never taken away once shown
+- `7c4e8fe` a merge keeps the speaker with more evidence, not the earlier one
+- `97a2dcd` a long same-speaker paragraph has room to breathe
+- `04309c8` a name survives the merge that takes its cluster away
 
 Measured in the native lane on the registered AMI clip: **the live-caption lag is the vendor, not
 Lumen** — every final took 4.8–5.6 s at Soniox against a 0.0–0.1 s Lumen uplink, 13 of 13.

@@ -8,7 +8,7 @@
 **Created:** 2026-09-02
 **Updated:** 2026-09-02 (cause corrected after measurement)
 **Issue:** #360
-**Landed:** commit c83e3bc0
+**Landed:** commit 82ba671b
 **Related:** LUM-0137 (clean fixtures hide natural-meeting accuracy), LUM-0267
 (the row-level attribution fix that landed on top of this), LUM-0071
 (the threshold this ticket argues was calibrated on the wrong distribution)

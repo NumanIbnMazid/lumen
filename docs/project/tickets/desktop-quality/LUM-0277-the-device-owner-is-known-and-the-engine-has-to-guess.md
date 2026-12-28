@@ -8,7 +8,7 @@
 **Created:** 2026-09-02
 **Updated:** 2026-09-02
 **Issue:** #365
-**Landed:** commit 6e795cd8
+**Landed:** commit ac333ec7
 **Related:** LUM-0276 (the cohort-normalised assignment this builds on, and
 where the provenance signal was first measured and set aside)
 

@@ -8,7 +8,7 @@
 **Created:** 2026-09-02
 **Updated:** 2026-09-02
 **Issue:** #356
-**Landed:** commit 55cba7e8
+**Landed:** commit 33b4682d
 **Related:** LUM-0272 (found while making the CI gates trustworthy), LUM-0262
 (a transcript hook test flakes under suite load)
 

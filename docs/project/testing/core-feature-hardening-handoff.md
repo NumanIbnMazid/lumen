@@ -553,7 +553,7 @@ fallback protocol is used.
 ## 2026-07-30 policy-integrity continuation (LUM-0189)
 
 This continuation began from published commit
-`a20c6dcedfed746f6365736739fc9dab9da3e3ea` on
+`62fd3f63818dc3694410d1c2bfe7cda51f8c46a0` on
 `feat/phase1-app-hardening`. It implements the second routing-policy integrity
 boundary without claiming the still-open circuit-breaker or all-vendor live
 matrix.

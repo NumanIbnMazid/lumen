@@ -1,7 +1,7 @@
 # LUM-0336: Words the vendor had not confirmed are kept when a live session ends
 
 **Status:** In Review
-**Landed:** cab6cb522d9044b7c44d89cc40e49380a935c303
+**Landed:** 5baee69ec610b4bc998f76fb1c5d6c13d8b740bd
 **Issue:** #539
 **Created:** 2026-10-13
 **Updated:** 2026-10-23
@@ -198,7 +198,7 @@ Out of scope:
   of the registered public ES2004b (its first 450 s played as the microphone, managed Soniox,
   nobody enrolled), on a test API from a scratch copy of `main` whose Soniox session limit is
   cut to 300 s (never committed), so the vendor ends the session about five minutes in: a
-  development build of `main` (commit 0a045d63), then one of this branch (commit 36064dff), each
+  development build of `main` (commit 015c839a), then one of this branch (commit 36064dff), each
   with a fresh data folder, the Mac idle and nothing else of mine running. Scored on the audio
   file's clock, fitted from each run's lines, a reference word counting as covered when a saved
   line overlaps it with 0.3 s of slack; counts and times only:
@@ -247,10 +247,10 @@ Out of scope:
   that blocks the vendor's address for a few seconds during a run, or a development-only setting
   that lets the app use a local relay, which loosens a security check.
 
-2026-10-23: PR #554 merged as commit cab6cb52 after a fresh independent review and local-parity-pass at commit 73197833 (3121 TypeScript tests, 2364 Rust tests). Hosted CI was retried and remains billing-blocked with zero steps. The current request authorized review and merge. The session-limit native comparison remains the recorded evidence; an actual dropped-connection native measurement remains unverified, so this ticket is In Review. LUM-0342 keeps the forced-abort and sender-error follow-up.
+2026-10-23: PR #554 merged as commit 5baee69e after a fresh independent review and local-parity-pass at commit 73197833 (3121 TypeScript tests, 2364 Rust tests). Hosted CI was retried and remains billing-blocked with zero steps. The current request authorized review and merge. The session-limit native comparison remains the recorded evidence; an actual dropped-connection native measurement remains unverified, so this ticket is In Review. LUM-0342 keeps the forced-abort and sender-error follow-up.
 
 2026-10-23: The strict repository gate found that the added receive-loop signal made the Soniox function exceed Clippy's argument limit. The workflow parity gate uses Clippy without warning denial, so the earlier parity pass did not establish this stricter gate. A behavior-preserving typed group for receive lifecycle signals is being prepared with existing Soniox tests and fresh strict verification; no lint suppression or gate change.
 
 2026-10-23: The receive-signal grouping passed independent review, strict cargo clippy with warnings denied, and the existing Soniox suite (77 passed, one ignored real-vendor latency probe). No receive-loop logic, signal values, waits or lint rules changed. Full integration verification follows in PR #558.
 
-2026-10-23: The behavior-preserving receive-signal cleanup landed in PR #558 as commit 7a976df5. Full strict pnpm verify and clean-worktree CI parity passed at commit d5a535e5; the verified and squash trees match. Session-end preservation remains in review because the actual native network-drop acceptance measurement has not been performed; LUM-0342 remains open for the separate send-side failure case.
+2026-10-23: The behavior-preserving receive-signal cleanup landed in PR #558 as commit 4a92af27. Full strict pnpm verify and clean-worktree CI parity passed at commit d5a535e5; the verified and squash trees match. Session-end preservation remains in review because the actual native network-drop acceptance measurement has not been performed; LUM-0342 remains open for the separate send-side failure case.

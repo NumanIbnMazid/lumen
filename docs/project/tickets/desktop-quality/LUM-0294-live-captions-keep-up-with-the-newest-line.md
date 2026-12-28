@@ -4,7 +4,7 @@
 **Issue:** #429
 **Created:** 2026-09-26
 **Updated:** 2026-09-30
-**Landed:** commit 345bbd91d504bfebd160c9b4446a8a7797bf10e4 (PR #431)
+**Landed:** commit d5b100a5f28f00eeb6c0077bae0e8feb50f753cf (PR #431)
 **Owner:** Numan Ibn Mazid
 **Track:** desktop-quality
 **Priority:** P1
@@ -61,7 +61,7 @@ for several seconds before being named shows up as a stack of identical headings
 ### Out of scope
 
 - The words "Unknown speaker": they stay. The owner chose them over "Identifying…" in commit
-  `e3897fc` (2026-07-25), and this ticket does not reopen that.
+  `11d2d37` (2026-07-25), and this ticket does not reopen that.
 - Grouping in saved transcripts: unchanged.
 - How quickly the engine names a line (LUM-0295) and where turns begin and end (LUM-0292).
 
@@ -166,7 +166,7 @@ from it: a touch now counts only when it drags the view up, so a swipe back down
 keeps the follow (touchscreens; a Mac trackpad sends wheel events). LUM-0297's example now uses a
 scroll that shows the difference.
 
-2026-09-29 — Landed on main as commit 345bbd91 (PR #431) under the recorded local-verification
+2026-09-29 — Landed on main as commit d5b100a5 (PR #431) under the recorded local-verification
 protocol: clean-commit `pnpm ci:parity` passed at the verified head, whose tree the squash commit
 matches, after three independent reviews. In Review until the reader checks with real input run in
 the watched lane.

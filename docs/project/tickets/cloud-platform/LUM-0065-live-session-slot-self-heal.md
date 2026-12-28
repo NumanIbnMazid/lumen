@@ -16,7 +16,7 @@ Owner-reported in live testing (2026-07-09): starting live captions fails with
 
 **Root cause.** The API reserves a concurrency slot per live session in the `live_session` table (`tryOpenSession`, `apps/api/src/db/postgres.ts`) and releases it via `/session/close`. The desktop calls `close_session` **only on graceful finalize** (`apps/desktop/src-tauri/src/ipc/recording.rs:373`, fire-and-forget, no retry). Any ungraceful exit — crash, force-quit, dropped network, killed process during testing — never fires it, leaving a row with `closed_at = null`. Because `sessionId == meeting_id` (a fresh UUID per recording) and the default `concurrencyLimit` is 1, every subsequent recording gets a **different** id and is blocked by the orphaned slot. There was **no TTL or reaper**, so the account was bricked until a manual DB edit.
 
-## Fix (shipped e36216d)
+## Fix (shipped b69b969)
 
 Track per-session liveness and reap dead slots before enforcing the cap:
 
@@ -42,7 +42,7 @@ Track per-session liveness and reap dead slots before enforcing the cap:
 
 ## Status audit — 2026-08-19
 
-- Status corrected from `In Review` to `In Progress`. `main` sits at `95b44b8` and has not moved
+- Status corrected from `In Review` to `In Progress`. `main` sits at `1b01946` and has not moved
   since 2026-07-25; no commit implementing this ticket is reachable from it, so there is nothing
   for a reviewer to review and `scripts/check-ticket-status.mjs` would refuse the claim. The work
   itself was not re-scoped — only the status was made checkable.

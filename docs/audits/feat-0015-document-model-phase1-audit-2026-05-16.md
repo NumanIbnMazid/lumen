@@ -1,7 +1,7 @@
 # Audit: feat/0015-document-model-phase1
 
 **Date:** 2026-05-16
-**Base:** `main` @ `6aed449`
+**Base:** `main` @ `a6a80b9`
 **Head:** `feat/0015-document-model-phase1` @ `3a86c76`
 **Scope:** 50 commits, 97 files, +23,434 / −2,237 LOC
 **Auditor:** Claude Opus 4.7 (5 parallel sub-audits per `docs/guides/05-BRANCH_AUDIT_PROMPT.md`)

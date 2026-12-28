@@ -713,7 +713,7 @@ layer above it can invent one.
 ## The measurement rule this ticket must be worked under (2026-08-19)
 
 A change bounding the turn ledger's vendor-token fallback was shipped and reverted the same day
-(commit `daf8598b`, reverted by commit `b94f201a`). It is worth reading before attempting this again, because the
+(commit `a7c92e49`, reverted by commit `6891fc9b`). It is worth reading before attempting this again, because the
 trap is not obvious and it has now caught three separate attempts on this ticket.
 
 **Row-level purity metrics are monotonically purchasable.** `impureRows` and `crossSpeakerFinals`
@@ -753,7 +753,7 @@ LUM-0207's defect, and trading into it is not progress.
 Four changes have been built against this defect. None survived on evidence, and all three that
 reached code failed the same way: correct mechanism, no production effect.
 
-1. **Clock-bounded token fallback** — shipped as commit `daf8598b`, reverted by commit `b94f201a`.
+1. **Clock-bounded token fallback** — shipped as commit `a7c92e49`, reverted by commit `6891fc9b`.
    A speaker-blind 4.5 s chop reproduced its numbers exactly; final-by-final comparison of the two
    paid captures showed **zero** finals changed attribution.
 2. **Floor-change boundary** via `another_voice_heard_before` — discarded before commit. That
@@ -771,7 +771,7 @@ same-epoch span carries that token with a confident corroborated owner, or that 
 among the voices the timeline heard there.
 
 **The vendor's diarization has nothing left to say about the remaining rows.** Combined with the
-`None` bridge already attributing 23 rows on a live session (commit `2bcd02a4`), that is the whole
+`None` bridge already attributing 23 rows on a live session (commit `c76ee8c4`), that is the whole
 of what the vendor knows, extracted.
 
 ### Where this ticket's residue actually lives
@@ -965,7 +965,7 @@ supports and leave the rest visibly unattributed, which is the owner's own recor
 own sweep**, so no value below it had ever been measured. The standing note that "0.40 is
 the only value in the sweep clearing both published floors" was true and one-sided.
 
-Measured in a detached worktree at HEAD `2c4ff2fd` with the sweep extended downward — a
+Measured in a detached worktree at HEAD `db7aca5b` with the sweep extended downward — a
 diagnostic edit, never committed. Both legs reproduce the shipped numbers exactly at 0.40,
 which is what validates the run.
 
@@ -1003,7 +1003,7 @@ It does **not** license lowering the threshold. That buys AMI and breaks the Lib
 gate. `gates.rs` stays untouched.
 
 It sets a concrete, now demonstrably reachable target for the constrained-clustering work
-(the pyannote must-link / cannot-link evidence that commit `9b9fda55` carried into the code and
+(the pyannote must-link / cannot-link evidence that commit `f74af98b` carried into the code and
 left unconsumed): **AMI at 4–5 clusters with B3-F1 ≥0.925, LibriSpeech unchanged at 18
 clusters / 0.944 / 17.94%.** Constraints can merge AMI's spurious clusters without
 loosening the global threshold LibriSpeech depends on — which is the whole reason to
@@ -1019,7 +1019,7 @@ Built and measured, then reverted. The unapplied diff is kept as
 `rejected-constrained-clustering.patch` in the run directory; the full trace is in
 `work-constrained-clustering.md`.
 
-The idea was the one commit `9b9fda55` set up and left unconsumed: inside a 10 s window pyannote
+The idea was the one commit `f74af98b` set up and left unconsumed: inside a 10 s window pyannote
 already assigns each run a local speaker slot, so two runs in different slots are
 *different people at that moment* (cannot-link) and two runs in the same slot are
 *probably one person* (must-link). Feeding that to clustering costs nothing extra.
@@ -1056,7 +1056,7 @@ cosine). What is new is that the *cannot*-link direction is unreliable too, so n
 direction of this evidence source is safe, and the asymmetric design that was supposed to
 contain the known failure does not contain the unknown one.
 
-**Consequence for the ticket:** the local-slot evidence carried by commit `9b9fda55` should stay
+**Consequence for the ticket:** the local-slot evidence carried by commit `f74af98b` should stay
 unconsumed. It is not a missing wire; it is a signal too noisy to use. No tenth approach on
 this evidence source.
 

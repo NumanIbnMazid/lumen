@@ -1,12 +1,12 @@
 # LUM-0208 — Correcting one speaker row silently relabels the rows either side
 
 **Status:** Done
-<!-- Not In Review: the half-open-range fix below (264ce76) is committed on this branch but not
-     merged into `main`. `git merge-base --is-ancestor 264ce76 main` fails, so the guard's own
+<!-- Not In Review: the half-open-range fix below (f33a3ff) is committed on this branch but not
+     merged into `main`. `git merge-base --is-ancestor f33a3ff main` fails, so the guard's own
      rule (a status of In Review/Done must name a commit reachable from the integration
      branch) is not satisfied yet. Setting this ticket to In Review would be the exact defect
      LUM-0147 exists to prevent. -->
-**Landed:** <not merged — committed as 264ce76 on `feat/phase1-app-hardening`; `main` is at 95b44b8 and is not a descendant>; commit 264ce76a7c1b9ccd6a1e0976f234839339cda297
+**Landed:** <not merged — committed as f33a3ff on `feat/phase1-app-hardening`; `main` is at 1b01946 and is not a descendant>; commit f33a3ffa1eee66b4ad5d2dae288515d9327af43f
 **Track:** desktop-quality
 **Priority:** P0
 **Type:** bug

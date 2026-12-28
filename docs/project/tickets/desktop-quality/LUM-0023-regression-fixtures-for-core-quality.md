@@ -117,4 +117,4 @@ No production schema changes.
 
 - 2026-07-25 — **Owner: "Yes, do these." → back to In Progress.** Commissioned scope: SpeakerQuickPicker/SpeakerManagementPanel component tests, `ipc/cloud_sync.rs` + `batch_transcript_persist.rs` Rust tests, E2E reassign silent-skip hardening.
 
-- 2026-07-26 — **Done.** Owner merged PR #154 (`5ece8e0`); commissioned scope complete.
+- 2026-07-26 — **Done.** Owner merged PR #154 (`6a43ae0`); commissioned scope complete.

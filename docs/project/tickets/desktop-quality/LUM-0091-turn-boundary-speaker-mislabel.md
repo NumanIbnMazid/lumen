@@ -1,7 +1,7 @@
 # LUM-0091 — New speaker's first seconds get attributed to the previous speaker
 
 **Status:** In Review
-**Landed:** commit 65bbcef7200aa70057b9a7b7549a5bb27d57d4ba, commit 408ca521802f725778ca6087eacff9536f032b89, commit b4bc84316c60ba0f8b700807c5e18b1d6d355e34, commit eb7c12866d734b3c2dee776427c06c86b58a3b49, commit a8531f51f3f3225ee7172a6b5fa761fce3e9a085
+**Landed:** commit 62902f4fa07850fa21586890eb713f1308151844, commit 369a0cc345068038cb533cfbe61af9d4b0a5da46, commit 7c4e8fe5451636421465c090f1f2572de351aa07, commit 97a2dcdff9143045c0cebbc17705eb2218341202, commit 04309c87892524d8cc9c81e0674994855e789986
 **Track:** desktop-quality
 **Priority:** P1
 **Owner:** Unassigned
@@ -111,8 +111,8 @@ Tested the `MIN_TURN_SAMPLES` / `MIN_EMBED_SAMPLES` floor against the guard (mea
 embedder needs ≥1.2 s of a voice), NOT a tunable threshold. The acoustic-threshold lever was already ruled
 out (LUM-0071), and now the segmentation/embedder floor is too. The owner-facing symptom is instead
 **mitigated** by the heal chain already shipped: single-observation acoustic consolidation (iter 4) heals the
-mislabel on the FIRST turn, G1 live-heal (LUM-0101, 6328fb3) applies it during recording, and the G2
-"✓ corrected" marker (f0ae6a0) makes the brief swap legible. **G1 gap fixed (iter 62, adversarial review):** the
+mislabel on the FIRST turn, G1 live-heal (LUM-0101, a74f9a4) applies it during recording, and the G2
+"✓ corrected" marker (a8fba36) makes the brief swap legible. **G1 gap fixed (iter 62, adversarial review):** the
 `speaker-heal` event was wired ONLY into the acoustic-embedding path (`embedding_worker.rs`); the Speechmatics
 `SpeakersResult` vendor-print path (`speechmatics.rs` — WireEcho/PrintOverlap recognition + `consolidate_speaker_clusters`)
 performs the same committed-row merges but emitted only `speaker-updated` (a no-op while live), so a
@@ -239,12 +239,12 @@ The owner ran the real desktop app and reported five symptoms. Work landed the s
 the native interactive lane and by red-before/green-after tests. Commits on
 `feat/phase1-app-hardening`:
 
-- `65bbcef` a brief speaker gets their own name
-- `02beacc` live captions open themselves while recording
-- `408ca52` a speaker's name is never taken away once shown
-- `b4bc843` a merge keeps the speaker with more evidence, not the earlier one
-- `eb7c128` a long same-speaker paragraph has room to breathe
-- `a8531f5` a name survives the merge that takes its cluster away
+- `62902f4` a brief speaker gets their own name
+- `a23cd5d` live captions open themselves while recording
+- `369a0cc` a speaker's name is never taken away once shown
+- `7c4e8fe` a merge keeps the speaker with more evidence, not the earlier one
+- `97a2dcd` a long same-speaker paragraph has room to breathe
+- `04309c8` a name survives the merge that takes its cluster away
 
 Measured in the native lane on the registered AMI clip: **the live-caption lag is the vendor, not
 Lumen** — every final took 4.8–5.6 s at Soniox against a 0.0–0.1 s Lumen uplink, 13 of 13.

@@ -591,7 +591,7 @@ const MIN_EMBED_TURN_MS: i64 = 1_200;
 /// guard on the *first* arm of an if/else-if chain does not suppress the final's
 /// wake-up — it falls through into the vendor arm — so every final ≥ 1.2 s was
 /// still enqueuing an off-grid context while the clock was running, which is the
-/// exact opposite of what that guard was added (in `21347f4`) to do. The rule is
+/// exact opposite of what that guard was added (in `b64da40`) to do. The rule is
 /// extracted here so it is stated once and can be asserted directly; the old
 /// regression test used a 40 ms final, which never reached the vendor arm and so
 /// could not observe the fall-through.
@@ -2698,7 +2698,7 @@ pub struct LiveTranscriptBuffer {
     /// on-grid context can start exactly where the seed's own window ended
     /// instead of re-deriving `[0, cadence)` from scratch — the two windows
     /// tile instead of the second nesting the first (review finding 1 on
-    /// commit `530516dc`: nesting embedded, and taught, the session's opening span
+    /// commit `99b84331`: nesting embedded, and taught, the session's opening span
     /// twice, which is exactly the "opening 2 s mints a phantom cluster"
     /// risk the seed's own doc names).
     local_context_seed_end_ms: AtomicI64,
@@ -7120,7 +7120,7 @@ impl LiveTranscriptBuffer {
     /// only exists when it is strictly less than the cadence). The worker
     /// reads that back to give the first on-grid context an explicit start
     /// at the seed's own end, so the two windows tile instead of the second
-    /// nesting the first (review finding 1 on commit `530516dc`).
+    /// nesting the first (review finding 1 on commit `99b84331`).
     fn claim_local_context_end(&self, end_ms: i64) -> bool {
         let advance_ms = self.local_context_advance_ms;
         let seed_ms =
@@ -14588,7 +14588,7 @@ mod tests {
         //
         // Independent review A-3 (taken over into this round because the file
         // is shared): this used to hand-roll `next_grid_ms = CADENCE_MS`,
-        // modelling the grid used before commit 563cfc5d (4 000, 8 000, …) that production no
+        // modelling the grid used before commit 5b98c0a0 (4 000, 8 000, …) that production no
         // longer produces — `LocalContextClock` now seeds a session's first
         // tick at `EARLY_FIRST_CONTEXT_MS` (2 000) and resumes the SAME
         // un-shifted grid after it (LUM-0192 cause 3's phase-shift fix), so
@@ -16645,7 +16645,7 @@ mod tests {
         assert!(!buffer.activate_soniox_boundary_epoch(&replay));
     }
 
-    // Test 1: the mechanism using ONLY code that predates 65bbcef by weeks
+    // Test 1: the mechanism using ONLY code that predates 62902f4 by weeks
     // (ordinary two-observation promotion via `assign_turn_acoustically`).
     #[test]
     fn a_name_survives_the_merge_that_takes_its_cluster_away() {
@@ -16798,8 +16798,8 @@ mod tests {
     }
 
     // Test 2: the SAME revocation reaching a population that could not have
-    // been promoted at all before 65bbcef (single observation, minted
-    // through the cannot-link door 4907eb3 opened).
+    // been promoted at all before 62902f4 (single observation, minted
+    // through the cannot-link door 378f78e opened).
     #[test]
     fn a_brief_speakers_name_also_survives_a_later_gray_zone_cluster() {
         let b = LiveTranscriptBuffer::new("m-scratch-promotion-revocation-cannot-link".into());
@@ -16826,7 +16826,7 @@ mod tests {
             .unwrap_or_else(|| panic!("target row present in {first:?}"));
         assert_ne!(
             first_target.match_source, "provisional",
-            "segmenter corroboration alone must promote a one-observation cluster (65bbcef)"
+            "segmenter corroboration alone must promote a one-observation cluster (62902f4)"
         );
 
         let later = b
@@ -16846,7 +16846,7 @@ mod tests {
         assert_ne!(
             second_target.match_source, "provisional",
             "the exact same revocation now also reaches a class of cluster that, before \
-             65bbcef, could never have been promoted in the first place"
+             62902f4, could never have been promoted in the first place"
         );
     }
 

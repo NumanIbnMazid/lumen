@@ -177,11 +177,11 @@ required hosted checks.
   in the archive. Thirty-three terminal items remain archived as completed
   history; they were not duplicated.
 - 2026-07-30 — Pushed the complete verified implementation series to
-  `feat/lum-0119-speaker-harness` through `e70c910`. The remote branch matched
+  `feat/lum-0119-speaker-harness` through `9fbbf0e`. The remote branch matched
   local `HEAD`, and the worktree was clean after the push. This ticket remains
   unmerged; PR #161 carries the review.
 - 2026-07-30 — Moved `In Progress` → `Blocked` after the final remote read-back.
-  Local `HEAD` and the remote branch match at `e355aad`, but every GitHub
+  Local `HEAD` and the remote branch match at `b816784`, but every GitHub
   Actions job was prevented from starting. GitHub's annotation says an account
   payment failed or the Actions spending limit must be increased. The jobs
   contain zero steps, so these are billing/startup failures rather than test

@@ -107,7 +107,7 @@ The panel styled its background, border and shadow from those tokens with **no f
 the scrim directly above it already had one. An undefined custom property invalidates the whole
 declaration. For this surface that is not hypothetical: the global handler is installed at boot and
 can fire **before stylesheets finish loading**, which is exactly when a legible error matters most.
-Every `var()` in the panel subtree now carries a literal fallback (commit `4a117587`), with five
+Every `var()` in the panel subtree now carries a literal fallback (commit `5810c935`), with five
 regression tests.
 
 ### Dismissal — not a code defect
@@ -152,7 +152,7 @@ items derived from it are withdrawn.
 instance itself, with `lumen.log` silent. It stands, and so does the scope above: distinguish not
 signed in, no entitlement, no microphone permission, and vendor unreachable, and log the cause.
 
-The fallback hardening (commit `4a117587`) also stands on its own reasoning — the global handler is
+The fallback hardening (commit `5810c935`) also stands on its own reasoning — the global handler is
 installed at boot and can fire before stylesheets load — but it is **not** evidenced by anything in
 this ticket, and no rendering defect in the current source has been demonstrated.
 
@@ -202,7 +202,7 @@ that should be doubted.
 - **The `UNEXPECTED` report itself**: recorded, but attribution is uncertain for the same reason
   as everything else here. Re-run it before acting.
 - **Withdrawn and staying withdrawn**: the panel-rendering, non-dismissal and persistence claims.
-- **Commit `4a117587`** (fallbacks in `globalErrorHandlers.ts`) stands on its own reasoning — the
+- **Commit `5810c935`** (fallbacks in `globalErrorHandlers.ts`) stands on its own reasoning — the
   handler is installed at boot and can fire before stylesheets load — and is **not** evidenced by
   anything here.
 
@@ -236,7 +236,7 @@ undismissable in earlier observations, which is now explained — those were the
 `/Applications/Lumen.app`, a build predating the current source.
 
 **Withdrawn for good:** the panel-rendering, non-dismissal and persistence claims. The
-fallbacks at commit `4a117587` remain justified on their own reasoning (the handler is installed at boot
+fallbacks at commit `5810c935` remain justified on their own reasoning (the handler is installed at boot
 and can fire before stylesheets load) but were never evidenced by this ticket, and nothing here
 should be read as a rendering regression.
 
@@ -284,7 +284,7 @@ Two further facts from the same screen:
 
 **The silent log had a mundane cause.** Roughly fifty lines of `start_recording`
 (`ipc/recording.rs`) carried four failure paths and not one logging statement. Logging was never
-broken — nobody had put a line there. Fixed at commit `d17759f6`: a request is logged when it
+broken — nobody had put a line there. Fixed at commit `397c62fa`: a request is logged when it
 arrives, and a failure names which of the four steps produced it. The risky section moved into
 `begin_recording` so it can be tested directly, and the test was proven to catch the defect by
 removing just the new log lines and watching it fail with nothing captured.
@@ -329,7 +329,7 @@ typed, actionable message with the Cloud & sync route when the live caption back
 Landed at commit `d633c51e` (worktree commit `7a363486`, review round applied in full). The trace
 established that pressing Record never fails outright for a signed-out user — the consequence
 flows through the already-typed `live-captions-blocked` mechanism (`reason: "not_signed_in"`,
-typed and logged since commit `4a7a0b86` and commit `d17759f6`). The real gap was Pulse: both surfaces that render
+typed and logged since commit `37aa927f` and commit `397c62fa`). The real gap was Pulse: both surfaces that render
 the sign-in sentence (the plan notice banner and the transcript empty-state) offered no route.
 
 Both now carry a **Go to Cloud & sync** button. Pulse has no router, so the button invokes a new

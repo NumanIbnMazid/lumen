@@ -4,7 +4,7 @@
 **Issue:** #438
 **Created:** 2026-09-30
 **Updated:** 2026-09-30
-**Landed:** commit 09525ce64911c76b70e6a7602537d13f595d8359 (PR #446), commit a5f2b2262db5844597a2eb2b2ba33f75662a0a7a (PR #451)
+**Landed:** commit 3ad7542260d22a2f982b49bb62845098e9314ca5 (PR #446), commit 80b774ae3e041fe09ec778fab99d50b324fb11ab (PR #451)
 **Owner:** Numan Ibn Mazid
 **Track:** desktop-quality
 **Priority:** P0
@@ -322,6 +322,6 @@ in-domain wrong names are).
 2026-09-30 — Both parts landed on main under the recorded local-verification protocol (`pnpm
 ci:parity` passed at the verified head, whose tree the squash commit matches; the owner's written
 authorization is quoted on the PR): PR #446 (a library name only for the group that is that person)
-as commit 09525ce6, and PR #451 (only for a voice that stands out as them, when that person is
-absent) as commit a5f2b226. In Review: what remains is verification — criterion 3 (the read-only
+as commit 3ad75422, and PR #451 (only for a voice that stands out as them, when that person is
+absent) as commit 80b774ae. In Review: what remains is verification — criterion 3 (the read-only
 replay of the reported meeting, counts only) and a native check with a partial library.

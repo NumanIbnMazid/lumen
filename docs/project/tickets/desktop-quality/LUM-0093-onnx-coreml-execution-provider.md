@@ -13,7 +13,7 @@ devices / bigger models, not a live-latency lever).
 **Owner:** Unassigned
 **Created:** 2026-07-12
 **Issue:** #132
-**Landed:** commits 5d2a5c0 (merged to `main`)
+**Landed:** commits 809bbee (merged to `main`)
 **Related:** LUM-0090 (live latency root cause), `speaker_engine/embedder.rs`,
 `speaker_engine/segmentation.rs`, `Cargo.toml`
 

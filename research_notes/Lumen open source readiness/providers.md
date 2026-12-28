@@ -1,6 +1,6 @@
 # Personal providers and assistant integrations
 
-Research observed 2026-11-03, against repository base `317a2701`. Product code was read only. No credentials, private recordings, vendor inference, or native app sessions were used. Code citations refer to this base; implementation may move lines.
+Research observed 2026-11-03, against repository base `9b1c46b6`. Product code was read only. No credentials, private recordings, vendor inference, or native app sessions were used. Code citations refer to this base; implementation may move lines.
 
 ## What works today and what prevents independent use?
 

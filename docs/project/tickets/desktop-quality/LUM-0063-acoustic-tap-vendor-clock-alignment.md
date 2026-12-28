@@ -7,7 +7,7 @@
 **Created:** 2026-07-09
 **Updated:** 2026-08-19
 **Issue:** #103
-**Landed:** commits 44287a1 (merged to `main`)
+**Landed:** commits bfec4a7 (merged to `main`)
 **Related:** LUM-0055 (acoustic speaker engine), LUM-0056 (quality scorer + DER bakeoff — validation gate)
 
 ## Problem

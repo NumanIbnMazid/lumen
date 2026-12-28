@@ -8,7 +8,7 @@
 **Created:** 2026-09-02
 **Updated:** 2026-09-02 (merged in PR #355)
 **Issue:** #354
-**Landed:** commit 55cba7e8
+**Landed:** commit 33b4682d
 **Related:** LUM-0147 (the guard this breaks), LUM-0113 (repair the PR CI merge
 gate)
 
@@ -48,7 +48,7 @@ Reproduced exactly, in a fresh clone of this repository:
 ```text
 $ node scripts/check-ticket-status.mjs
 NEW status claims not backed by merged code (65):
-  LUM-0022  [not-merged]  commit 09925c3 is not an ancestor of main
+  LUM-0022  [not-merged]  commit ffaf15f is not an ancestor of main
   …
 
 $ node scripts/check-ticket-status.mjs --base origin/main

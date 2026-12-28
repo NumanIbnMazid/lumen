@@ -1,12 +1,12 @@
 # LUM-0207 — One speaker's monologue shatters into many rows
 
 **Status:** In Review
-<!-- Not In Review: both fixes below (4a8b320, f1dd186) are committed on this branch but not
-     merged into `main`. `git merge-base --is-ancestor 4a8b320 main` fails, so the guard's own
+<!-- Not In Review: both fixes below (23a137f, 73a6967) are committed on this branch but not
+     merged into `main`. `git merge-base --is-ancestor 23a137f main` fails, so the guard's own
      rule (a status of In Review/Done must name a commit reachable from the integration
      branch) is not satisfied yet. Setting this ticket to In Review would be the exact defect
      LUM-0147 exists to prevent. -->
-**Landed:** <not merged — committed as 4a8b320 and f1dd186 on `feat/phase1-app-hardening`; `main` is at 95b44b8 and is not a descendant>; commit 4a8b320e123183ff5ec793beb3fb4b018761c05b, commit f1dd1861b6f0c54988600838a1c866dca604edfe, commit 1b7678c71d0a1567987135b098739bd0af69146a, commit 65bbcef7200aa70057b9a7b7549a5bb27d57d4ba, commit 02beacc8a69a2fffeeb8339ece9f335e3e5bb69b, commit 408ca521802f725778ca6087eacff9536f032b89, commit b4bc84316c60ba0f8b700807c5e18b1d6d355e34, commit eb7c12866d734b3c2dee776427c06c86b58a3b49, commit a8531f51f3f3225ee7172a6b5fa761fce3e9a085
+**Landed:** <not merged — committed as 23a137f and 73a6967 on `feat/phase1-app-hardening`; `main` is at 1b01946 and is not a descendant>; commit 23a137f6e8926b1322e703424a31ac3e57c7a3c7, commit 73a6967f4282e94fbc2e23aee47176ec1263b0fe, commit 66236baae5ae0ae978468308bbe7feb54ee43ad1, commit 62902f4fa07850fa21586890eb713f1308151844, commit a23cd5dfe359dd1e1b77232fabe206e8f9096a6f, commit 369a0cc345068038cb533cfbe61af9d4b0a5da46, commit 7c4e8fe5451636421465c090f1f2572de351aa07, commit 97a2dcdff9143045c0cebbc17705eb2218341202, commit 04309c87892524d8cc9c81e0674994855e789986
 **Track:** desktop-quality
 **Priority:** P1
 **Owner:** Unassigned
@@ -150,7 +150,7 @@ grouping, not inside it.
 
 ## 2026-08-11 — semantic paragraph presentation implemented across surfaces
 
-Commit `1b7678c` replaces repeated same-owner articles with one semantic paragraph on Home,
+Commit `66236ba` replaces repeated same-owner articles with one semantic paragraph on Home,
 Overlay, Pulse, and saved transcripts. Every backend turn keeps its immutable child key, timing,
 text, correction, and playback control; a different or honestly unknown owner still hard-splits the
 paragraph. The large-monologue path mounts at most 160 children and uses bounded sparse geometry,
@@ -166,12 +166,12 @@ The owner ran the real desktop app and reported five symptoms. Work landed the s
 the native interactive lane and by red-before/green-after tests. Commits on
 `feat/phase1-app-hardening`:
 
-- `65bbcef` a brief speaker gets their own name
-- `02beacc` live captions open themselves while recording
-- `408ca52` a speaker's name is never taken away once shown
-- `b4bc843` a merge keeps the speaker with more evidence, not the earlier one
-- `eb7c128` a long same-speaker paragraph has room to breathe
-- `a8531f5` a name survives the merge that takes its cluster away
+- `62902f4` a brief speaker gets their own name
+- `a23cd5d` live captions open themselves while recording
+- `369a0cc` a speaker's name is never taken away once shown
+- `7c4e8fe` a merge keeps the speaker with more evidence, not the earlier one
+- `97a2dcd` a long same-speaker paragraph has room to breathe
+- `04309c8` a name survives the merge that takes its cluster away
 
 Measured in the native lane on the registered AMI clip: **the live-caption lag is the vendor, not
 Lumen** — every final took 4.8–5.6 s at Soniox against a 0.0–0.1 s Lumen uplink, 13 of 13.

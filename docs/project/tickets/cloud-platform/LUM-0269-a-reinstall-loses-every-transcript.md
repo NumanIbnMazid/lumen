@@ -8,7 +8,7 @@
 **Created:** 2026-08-29
 **Updated:** 2026-09-14
 **Issue:** #344
-**Landed:** a78e25effe9ffc28199a2856c681f26dfcebb687
+**Landed:** a741e52af7e85680e03e435071260309ce4188de
 **Related:** LUM-0160 (the containment that caused this), LUM-0159, LUM-0264
 (folders/tags have the same class of gap), LUM-0033
 
@@ -298,4 +298,4 @@ All four additional review findings are repaired and independently accepted for 
 
 ## Landed implementation; native recovery QA remains — 2026-09-14
 
-PR #345 merged as commit SHA `a78e25effe9ffc28199a2856c681f26dfcebb687`. Its tree exactly matches independently reviewed candidate `1988f4f3280fe88352ff5b5165f4534a042452c2`. Complete clean-commit local parity passed all applicable jobs: 2651 TypeScript tests passed with84 skipped;1639 Rust tests passed with51 skipped. Python jobs were inapplicable because no sidecar exists. Hosted jobs could not start because of billing; the existing owner authorization and exact report are recorded in the PR, with hosted rerun follow-up #390. Linux, hosted workflow mechanics, service/secret-dependent steps, Linux Tauri bindings and Node20 remain outside local coverage. Real two-device cloud/native-key-store restoration has not been exercised, so the ticket is In Review and its end-to-end acceptance remains unchecked. Earlier pending-review/parity notes are historical.
+PR #345 merged as commit SHA `a741e52af7e85680e03e435071260309ce4188de`. Its tree exactly matches independently reviewed candidate `1988f4f3280fe88352ff5b5165f4534a042452c2`. Complete clean-commit local parity passed all applicable jobs: 2651 TypeScript tests passed with84 skipped;1639 Rust tests passed with51 skipped. Python jobs were inapplicable because no sidecar exists. Hosted jobs could not start because of billing; the existing owner authorization and exact report are recorded in the PR, with hosted rerun follow-up #390. Linux, hosted workflow mechanics, service/secret-dependent steps, Linux Tauri bindings and Node20 remain outside local coverage. Real two-device cloud/native-key-store restoration has not been exercised, so the ticket is In Review and its end-to-end acceptance remains unchecked. Earlier pending-review/parity notes are historical.

@@ -88,7 +88,7 @@ None for planning. Any implementation ticket that changes data shapes must updat
   LUM-0108. Bot-join services rejected. All ACs (evaluate calendars, evaluate Zoom/Meet/Teams,
   settings/permission flows, mute documentation) satisfied by the doc.
 
-- 2026-07-25 — **Owner reviewed → Done.** Delivered via PR #152 (merged `3424542`).
+- 2026-07-25 — **Owner reviewed → Done.** Delivered via PR #152 (merged `fee67d5`).
 
 
 ## Status corrected, 2026-08-28

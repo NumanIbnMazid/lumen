@@ -114,7 +114,7 @@ Given the above, only two directions can work, and picking between them is desig
   three vendors. Opening extra rows is exactly the LUM-0223 regression shape; trading LUM-0207's
   defect for LUM-0223's is not a fix.
 - `totalHeaders` and `rowsPerSpan` on speechmatics (11 spans, max 5 rows/span today) re-measured —
-  a ledger change that starts minting extra turns is the `4d4aed6` regression shape those numbers
+  a ledger change that starts minting extra turns is the `a37e0f8` regression shape those numbers
   exist to catch.
 - Verified on the free replay lane (`scripts/build-meeting-evidence-capture.sh` with
   `LUMEN_CAPTURE_DIR`). No vendor spend is needed for this.

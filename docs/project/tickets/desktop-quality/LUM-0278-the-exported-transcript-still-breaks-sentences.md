@@ -8,7 +8,7 @@
 **Created:** 2026-09-03
 **Updated:** 2026-09-04
 **Issue:** https://github.com/NumanIbnMazid/lumen/issues/381
-**Landed:** commit 5b084453
+**Landed:** commit e9ff1922
 **Related:** LUM-0233 (fixed this in the display layer and stopped there)
 
 ## Problem

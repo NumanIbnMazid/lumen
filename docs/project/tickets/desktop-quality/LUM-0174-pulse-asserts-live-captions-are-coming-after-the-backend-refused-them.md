@@ -188,7 +188,7 @@ None. The durable `plan_blocked` record already exists.
   LUM-0175's `**Related:**` line cites it and production comments reference it, so it was a
   dangling reference. **Visual proof was still being captured when this was written** — W40 §3–§5
   (evidence, screenshots, owner-data isolation) were unfilled. Check that file before treating the
-  fix as verified. **Nothing committed; status stays In Progress** — `main` is `95b44b8` and
+  fix as verified. **Nothing committed; status stays In Progress** — `main` is `1b01946` and
   nothing in this arc has merged.
 
 ## Board sync — 2026-09-26

@@ -1,7 +1,7 @@
 # LUM-0350: Connect ChatGPT plan models through official personal OAuth
 
 **Status:** Done
-**Landed:** 35226d32ef07656d7a9325aed2928460d09b87e1
+**Landed:** 3297b528b93ee1ffe2f4d2f556c47bd61e68e62a
 **Issue:** #567
 **Created:** 2026-11-03
 **Updated:** 2026-11-04

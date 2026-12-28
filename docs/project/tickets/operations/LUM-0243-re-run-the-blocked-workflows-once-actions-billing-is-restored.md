@@ -16,7 +16,7 @@
 proceeds on recorded local verification instead of hosted CI. This is that ticket.
 
 GitHub Actions on this repository is billing-blocked. Every job on the `PR Checks`
-run for commit `802f2c5c` completed as **failed within 2 to 4 seconds with zero
+run for commit `0aab074d` completed as **failed within 2 to 4 seconds with zero
 steps executed**, annotated:
 
 > The job was not started because recent account payments have failed or your
@@ -42,7 +42,7 @@ That is an infrastructure block, not a code failure.
 
 ## Recorded evidence being checked against
 
-- Parity report: `reports/ci-parity/802f2c5c82bb60808bcf14ed16af86e8bbf29781.json`,
+- Parity report: `reports/ci-parity/0aab074dce0d7587112fee1ebd6180ec7e6364e9.json`,
   verdict `local-parity-pass`, 11 of 11 required jobs accounted for (9 passed, the 2
   Python jobs skipped because `apps/sidecar` is not in the repo, which is what the
   hosted job does too).
@@ -74,45 +74,45 @@ steps). PR #517 (LUM-0324) merged on recorded local verification with the owner'
 written authorization ("Skip the github billing. Manually verify by yourself."): `pnpm
 ci:parity` gave `local-parity-pass` at the merged tree and `bash
 scripts/speaker-harness.sh` passed. When runners start jobs again, re-run PR Checks
-and Speaker harness on commit 379e50d4 and compare them with the evidence on the pull
+and Speaker harness on commit 8239a630 and compare them with the evidence on the pull
 request.
 
 2026-10-08 (later): three more merges landed on recorded local verification under the same
 block, each with the owner's written authorization and `local-parity-pass` at its exact tree.
-Re-run PR Checks on commit 5287d34b (PR #519, documentation)
-and on commit 0b4bc378 (PR #520, documentation),
-and both PR Checks and Speaker harness on commit 12ac5bf5 (PR #522, LUM-0326, speaker engine).
+Re-run PR Checks on commit 7015450a (PR #519, documentation)
+and on commit 60dd307f (PR #520, documentation),
+and both PR Checks and Speaker harness on commit 40580cba (PR #522, LUM-0326, speaker engine).
 The evidence for each is on its pull request and in the comments on #305.
 
 2026-10-09: two more merges landed on recorded local verification under the same block, each
 with the owner's written authorization and `local-parity-pass` at its exact tree. Re-run PR
-Checks on commit 67bc9093 (PR #523, documentation)
-and on commit 1f1d54cd (PR #524, LUM-0323, a test and documentation).
+Checks on commit f62f22d9 (PR #523, documentation)
+and on commit 61c5f870 (PR #524, LUM-0323, a test and documentation).
 The evidence for each is on its pull request and in the comments on #305.
 
-2026-10-09 (later): Re-run PR Checks also on commit 51c99bdc (PR #525, documentation)
-and on commit 64627996 (PR #527, LUM-0222 and LUM-0327, tests and test-only seams); both merged on
+2026-10-09 (later): Re-run PR Checks also on commit 66cfa9df (PR #525, documentation)
+and on commit cb43f50a (PR #527, LUM-0222 and LUM-0327, tests and test-only seams); both merged on
 recorded local verification with the owner's written authorization and `local-parity-pass` at
 their exact trees. The evidence is on each pull request and in the comments on #305.
 
 2026-10-13: three more merges landed on recorded local verification under the same block, each
 with the owner's written authorization and `local-parity-pass` at its exact tree. Re-run PR
-Checks and Speaker harness on commit 2c587ee6 (PR #537, LUM-0328, the pass at Stop over a whole
-long meeting) and on commit ba1009d8 (PR #543, LUM-0333, a development-only capture and the
-replay bench), and PR Checks on commit 987f4905 (PR #542, LUM-0335, the live reconnect loop).
+Checks and Speaker harness on commit f3e9d5ef (PR #537, LUM-0328, the pass at Stop over a whole
+long meeting) and on commit e156aec1 (PR #543, LUM-0333, a development-only capture and the
+replay bench), and PR Checks on commit 63dbb74b (PR #542, LUM-0335, the live reconnect loop).
 The speaker harness passed locally at the first two. The evidence is on each pull request and
 in the comments on #305.
 
 2026-10-14: four more merges landed on recorded local verification under the same block, each
 with the owner's written authorization and `local-parity-pass` at its exact tree. Re-run PR
-Checks on commit f7e04fad (PR #546, LUM-0339, the agents' disk budget), commit e5efc24c (PR
-#547, LUM-0329, a small silent speaker rests while recording), commit efa8e996 (PR #549,
-LUM-0337, the Soniox key in the connection request) and commit e94f14e6 (PR #550, LUM-0338,
+Checks on commit 34563373 (PR #546, LUM-0339, the agents' disk budget), commit 30fb6572 (PR
+#547, LUM-0329, a small silent speaker rests while recording), commit b258bdf6 (PR #549,
+LUM-0337, the Soniox key in the connection request) and commit a1dc6ea5 (PR #550, LUM-0338,
 vendor errors read by their own names). None of them touches the speaker engine, so the Speaker
 harness does not run on them. The evidence is on each pull request and in the comments on #305.
 
-2026-10-23: PR #554 merged as commit cab6cb52 after a fresh local-parity-pass at commit 73197833 and independent review. Re-run PR Checks on this commit when billing is restored; the refreshed verification table and platform gaps are recorded on #554.
+2026-10-23: PR #554 merged as commit 5baee69e after a fresh local-parity-pass at commit 73197833 and independent review. Re-run PR Checks on this commit when billing is restored; the refreshed verification table and platform gaps are recorded on #554.
 
-2026-10-23: PR #556 merged as commit 380e5aa8 after fresh local-parity-pass and the full speaker harness at commit 60a641d0. Re-run PR Checks and Speaker Regression Harness after billing recovery; exact commands, output, review limits and coverage gaps are recorded on #556.
+2026-10-23: PR #556 merged as commit fc61cd31 after fresh local-parity-pass and the full speaker harness at commit 60a641d0. Re-run PR Checks and Speaker Regression Harness after billing recovery; exact commands, output, review limits and coverage gaps are recorded on #556.
 
-2026-10-23: PR #558 landed as commit 7a976df5 after strict pnpm verify and clean-worktree local-parity-pass at commit d5a535e5. The CI provider still ran zero steps (PR Checks run 39837414223), with the account payment/spending-limit annotation. The repository owner must restore GitHub Actions billing, then rerun PR Checks for this commit and the earlier recorded commits, including the final status-records PR linked from #557. Both Project status fields are reconciled to Blocked; the old Status=Blocked / Lumen Status=Todo mismatch is removed.
+2026-10-23: PR #558 landed as commit 4a92af27 after strict pnpm verify and clean-worktree local-parity-pass at commit d5a535e5. The CI provider still ran zero steps (PR Checks run 39837414223), with the account payment/spending-limit annotation. The repository owner must restore GitHub Actions billing, then rerun PR Checks for this commit and the earlier recorded commits, including the final status-records PR linked from #557. Both Project status fields are reconciled to Blocked; the old Status=Blocked / Lumen Status=Todo mismatch is removed.

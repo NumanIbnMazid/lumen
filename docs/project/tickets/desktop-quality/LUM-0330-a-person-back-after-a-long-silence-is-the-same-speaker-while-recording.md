@@ -2,7 +2,7 @@
 
 **Status:** In Review
 **Issue:** #532
-**Landed:** 380e5aa84c83e688ccb294f5c437b14456887f48
+**Landed:** fc61cd310c46ee0591d9c10ff7f4f611cc3a4dbd
 **Created:** 2026-10-11
 **Updated:** 2026-10-23
 **Owner:** Numan Ibn Mazid
@@ -1050,7 +1050,7 @@ its result goes with the pull request.
 **Still to do.** The gate and the speaker harness at the final commit; the pull request; and the
 owner's decisions on the cases above, among them which vote to keep for a group a name leads.
 
-The branch was rebased onto `main` (commit 0a045d63) after this note was written, which changed
+The branch was rebased onto `main` (commit 015c839a) after this note was written, which changed
 every commit's hash and no commit's content. The hashes in these notes are from before that. The
 ones this note leans on are now:
 commit 798dd213 is commit d3d1bc01;
@@ -1063,4 +1063,4 @@ The run's records hold the whole map.
 
 2026-10-23: Review resumed on the request to finalize and merge. Fresh independent reviewer found no new blocking defect and recommends the reviewed vote, with the existing regressions and LUM-0340/0341/0343 kept visible. Rebased onto PR #554; only status-board conflicts required resolution, and the speaker code and runbook are byte-identical to the reviewed commit b9989a27. Fresh current-head parity and full speaker harness are required before merge.
 
-2026-10-23: PR #556 merged as commit 380e5aa8 after fresh full local CI parity and the complete speaker harness passed at commit 60a641d0. The squash tree matches the verified tree. Independent correctness review found no new blocking defect. This is an incremental improvement: criteria 2 and 3 remain unmet, including five of 21 historical long runs regressing at the 120-line floor and the early-return rename limitation. LUM-0340, LUM-0341 and LUM-0343 remain open. No new native replay or repeat of the long-run comparison is claimed. Hosted CI ran zero steps because of billing; re-run is tracked in LUM-0243.
+2026-10-23: PR #556 merged as commit fc61cd31 after fresh full local CI parity and the complete speaker harness passed at commit 60a641d0. The squash tree matches the verified tree. Independent correctness review found no new blocking defect. This is an incremental improvement: criteria 2 and 3 remain unmet, including five of 21 historical long runs regressing at the 120-line floor and the early-return rename limitation. LUM-0340, LUM-0341 and LUM-0343 remain open. No new native replay or repeat of the long-run comparison is claimed. Hosted CI ran zero steps because of billing; re-run is tracked in LUM-0243.

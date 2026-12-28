@@ -1,7 +1,7 @@
 # LUM-0154 — Excessive unknown-speaker lines in saved transcripts
 
 **Status:** In Review
-**Landed:** commit 447b13c72bdbad6a9ecaabdd777fc990733acade
+**Landed:** commit f3b87cb97a745a0df689e57d524a1bac17c854b3
 **Track:** desktop-quality
 **Priority:** P0
 **Owner:** Unassigned

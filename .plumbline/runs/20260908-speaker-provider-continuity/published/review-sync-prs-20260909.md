@@ -2,7 +2,7 @@
 
 Do not merge these heads unchanged. Two key-management defects can orphan encrypted backups; sync cursor defects can silently lose restored rows.
 
-Reviewed exact heads: PR 345 `d8a1452879aa5811c58ba6a041bd62fa10874704`; PR 347 `4619b08ee9c8d475bdc57e741461f14a22587ba5`. Current main was independently verified with `git ls-remote origin refs/heads/main` as `049496f0fe0d4894cd49f3ac43243be2afb83394`, matching local `origin/main`. The earlier `0f91fbc0c6903b8d224abf7df3a740a582b1e526` value came from the PR metadata baseRefOid and is historical, not current main. Both current-main triple-dot diffs were also inspected; this reference correction does not change the findings. Neither head is an ancestor of that main. Main lacks transcript_key.rs and still has transcript body sync disabled. PR 347 contains all of PR 345 plus its folder/tag changes; integrate repaired 345 first, then rebase 347 onto the landed result without dropping repairs.
+Reviewed exact heads: PR 345 `d8a1452879aa5811c58ba6a041bd62fa10874704`; PR 347 `4619b08ee9c8d475bdc57e741461f14a22587ba5`. Current main was independently verified with `git ls-remote origin refs/heads/main` as `f2fd01b626d67837ba7d17fed3a7348d90802a0c`, matching local `origin/main`. The earlier `b7245850a7d21cc0b71a0f21a5a6eab3f57daf12` value came from the PR metadata baseRefOid and is historical, not current main. Both current-main triple-dot diffs were also inspected; this reference correction does not change the findings. Neither head is an ancestor of that main. Main lacks transcript_key.rs and still has transcript body sync disabled. PR 347 contains all of PR 345 plus its folder/tag changes; integrate repaired 345 first, then rebase 347 onto the landed result without dropping repairs.
 
 ## Merge blockers
 

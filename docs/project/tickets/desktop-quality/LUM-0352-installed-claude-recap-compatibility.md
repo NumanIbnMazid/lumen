@@ -1,7 +1,7 @@
 # LUM-0352: Installed Claude can generate recaps when documented options are hidden from help
 
 **Status:** Done
-**Landed:** 09ebda8e299b4e76d8fc3ba70158944e90d3a95b (PR #574)
+**Landed:** 0b0070f5c9924d8f694c19c260ef8a04dbcf6e88 (PR #574)
 **Issue:** #573
 **Created:** 2026-11-03
 **Updated:** 2026-11-03

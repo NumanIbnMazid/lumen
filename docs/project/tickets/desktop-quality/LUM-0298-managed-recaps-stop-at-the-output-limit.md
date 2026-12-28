@@ -4,7 +4,7 @@
 **Issue:** #436
 **Created:** 2026-09-27
 **Updated:** 2026-10-06
-**Landed:** commit 505677368462fa051b78b7e52165b34e548ba40a (PR #439), commit ee9f39954d0abb1150ac6b7914bcc3731ef70a29 (PR #442), commit bc238fc75c7af552e7a3dd6b1e753090027557d7 (PR #488)
+**Landed:** commit 8b14f657128b76a5ba064301c94b8af2236a0dec (PR #439), commit c2869b8f8112962c3929e46410a095e688f9dc3d (PR #442), commit 82971a94156cef0e7a6e1d18a8ce263f1a533bff (PR #488)
 **Owner:** Numan Ibn Mazid
 **Track:** desktop-quality
 **Priority:** P0
@@ -136,7 +136,7 @@ provider code, and the claude-api skill does not apply (the recap models here ar
 models behind the AssemblyAI gateway). The AssemblyAI gateway documentation confirmed
 `reasoning_effort` is supported for GPT-5 models. An independent reviewer agent before merge.
 
-2026-09-29 — Landed on main as commit 50567736 (PR #439) under the recorded local-verification
+2026-09-29 — Landed on main as commit 8b14f657 (PR #439) under the recorded local-verification
 protocol: clean-commit `pnpm ci:parity` passed at the verified head, whose tree the squash commit
 matches, after an independent review (approve with nits, all addressed). In Review until a native run
 shows a fixture meeting getting a complete recap on the managed route (criterion 1).
@@ -190,7 +190,7 @@ section that is still over its maximum by whole units instead of rejecting the r
   recap if the repair repeats it. Next step on this ticket: measure how often the repair clears it,
   then decide between a prompt change and leaving out an uncited sentence with a notice.
 
-2026-09-30 — PR #442 (keep a recap whose section runs long) landed on main as commit ee9f3995 under
+2026-09-30 — PR #442 (keep a recap whose section runs long) landed on main as commit c2869b8f under
 the recorded local-verification protocol (`pnpm ci:parity` passed at the verified head, whose tree
 the squash commit matches; the owner's written authorization is quoted on the PR). In the native
 check of every open fix (a local build including it, the synthetic five-voice fixture, managed
@@ -237,7 +237,7 @@ above: 3 of 22 replayed recaps are refused for an uncited framing sentence.
 
 2026-10-06 — Landed and closed.
 
-- PR #488 (keep a recap whose only fault is an uncited point) merged on main as commit bc238fc7, a
+- PR #488 (keep a recap whose only fault is an uncited point) merged on main as commit 82971a94, a
   squash of the reviewed and checked head, after an independent review and a delta review (both
   approve), CI 13 of 13, and a native check of that build (driven native core lane, background
   variant, the registered five-voice fixture, managed Soniox): five speakers for five voices, and

@@ -1,7 +1,7 @@
 # Design doc: desktop speaker-sync integration (LUM-0025, correction leg)
 
 Shaped via engineering-review rigor (autonomous, owner away). The cloud sync CLIENT is done +
-tested (`apps/desktop/src-tauri/src/cloud/sync.rs`, commit a7567c2). This doc specs how it wires
+tested (`apps/desktop/src-tauri/src/cloud/sync.rs`, commit 339cc3f). This doc specs how it wires
 into the desktop's local speaker model — the step that makes the correction leg real in the
 product.
 
@@ -41,7 +41,7 @@ blocked on it.
 
 **Interim autonomous call:** treat the desktop correction leg as ALREADY served by Turso; keep the
 `/sync/*` endpoints + reconciler as the mobile/web path (Option B), and do NOT wire them into the
-desktop until LUM-0033 picks A vs B. The reconciler (commit ce68c61) is a harmless pure function
+desktop until LUM-0033 picks A vs B. The reconciler (commit 1250520) is a harmless pure function
 either way. Full LUM-0033 reset is owner-gated (P0, explicit "define before implementing").
 
 ---
@@ -88,7 +88,7 @@ The wiring notes below are RETAINED for reference but are BLOCKED by the finding
 `correctedAt`/`updatedAt` with `deviceId` as a deterministic tie-break. A newer un-pushed local
 Manual edit wins over an older remote one. Recognizer guesses never sync, so only user-set Manual
 labels ever cross the device boundary. Implemented + tested as pure `reconcile_named_speaker` /
-`reconcile_speaker_correction` (`cloud/sync.rs`, commit ce68c61). Decision 69e0949c.
+`reconcile_speaker_correction` (`cloud/sync.rs`, commit 1250520). Decision 69e0949c.
 
 **D2 — 409 UX [RESOLVED].** Silent last-write-wins rebase, logged for diagnostics, **no blocking
 modal in v1** (label re-correction is cheap; matches cloud-sync-v2 posture). Decision 52ff7fd5.

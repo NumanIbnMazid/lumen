@@ -2,7 +2,7 @@
 
 **Status:** Done
 **Issue:** #531
-**Landed:** commit e5efc24c (PR #547)
+**Landed:** commit 30fb6572 (PR #547)
 **Created:** 2026-10-11
 **Updated:** 2026-10-14
 **Owner:** Numan Ibn Mazid
@@ -433,7 +433,7 @@ gates passed at commit cb591c9a, the one before this note and its test: "2314 te
 passed, 78 skipped" in Rust and 3,116 app tests. They run again on the head before the pull
 request.
 
-2026-10-14 (evening): Done. Pull request #547 merged as commit e5efc24c on the owner's written
+2026-10-14 (evening): Done. Pull request #547 merged as commit 30fb6572 on the owner's written
 authorization of 2026-10-14 ("Verify , observe and merge as needed.", given for #546, #547, #549
 and #550). Hosted CI could not run (account billing), so the merge went through the recorded
 local verification of `.rules/blocked-verification.mdc`: after #546 had merged, the branch was

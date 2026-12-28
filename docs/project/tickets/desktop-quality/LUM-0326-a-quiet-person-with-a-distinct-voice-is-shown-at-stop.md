@@ -2,7 +2,7 @@
 
 **Status:** Done
 **Issue:** #521
-**Landed:** commit 12ac5bf5 (PR #522)
+**Landed:** commit 40580cba (PR #522)
 **Created:** 2026-10-08
 **Updated:** 2026-10-08
 **Owner:** Numan Ibn Mazid
@@ -154,7 +154,7 @@ briefed with `.plumbline/agents/reviewer.md`); the writing-for-humans skill for 
 
 2026-10-08: Landed and closed.
 
-- PR #522 merged on main as commit 12ac5bf5, a squash of the reviewed and checked head,
+- PR #522 merged on main as commit 40580cba, a squash of the reviewed and checked head,
   commit 135c3a24 (its tree is the head's tree), after an independent review that asked for
   changes and a follow-up review that approved with nits; every item and nit taken is in the
   merged change.
@@ -165,7 +165,7 @@ briefed with `.plumbline/agents/reviewer.md`); the writing-for-humans skill for 
   `local-parity-pass` at the merged tree, and `bash scripts/speaker-harness.sh` passed on macOS
   at commit 1580fd69, whose app code and fixtures are the same. The evidence and its coverage gaps
   (not Linux; workflow mechanics; Node 22 instead of 20) are on the pull request. Follow-up:
-  LUM-0243 re-runs both workflows on commit 12ac5bf5 when billing is back.
+  LUM-0243 re-runs both workflows on commit 40580cba when billing is back.
 - **Acceptance:** criterion 1 holds on the three captures replayed (all four people of ES2002a);
   2 (no replay or library run changes), 3 (the cost is recorded) and 4 (tests pin each condition)
   hold; 5 holds as restated: on a fresh capture in the app the rule kept quiet person A and the

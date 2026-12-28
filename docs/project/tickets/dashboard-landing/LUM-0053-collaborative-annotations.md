@@ -74,4 +74,4 @@ in "team searchable archive."
 
 - 2026-07-05 — Created from the coverage verification gap (in-transcript collaboration implicit only).
 
-- 2026-07-25 — **Owner reviewed → Done.** Delivered via PR #152 (merged `3424542`).
+- 2026-07-25 — **Owner reviewed → Done.** Delivered via PR #152 (merged `fee67d5`).

@@ -2,7 +2,7 @@
 
 **Status:** Done
 **Issue:** #530
-**Landed:** commit 2c587ee6 (PR #537)
+**Landed:** commit f3e9d5ef (PR #537)
 **Created:** 2026-10-11
 **Updated:** 2026-10-13
 **Owner:** Numan Ibn Mazid
@@ -150,7 +150,7 @@ captured.
 
 ## Notes
 
-2026-10-13: Done. Pull request #537 merged as commit 2c587ee6 on the owner's written authorization of 2026-10-13 ("Merge everything to main.", given for #537, #542 and #543). Hosted CI could not
+2026-10-13: Done. Pull request #537 merged as commit f3e9d5ef on the owner's written authorization of 2026-10-13 ("Merge everything to main.", given for #537, #542 and #543). Hosted CI could not
 run (account billing), so the merge went through the recorded local verification of
 `.rules/blocked-verification.mdc`: `pnpm ci:parity` gave `local-parity-pass` and the speaker
 harness passed at the commit that merged, and the squash commit's tree is that commit's tree.
@@ -182,7 +182,7 @@ What each build saved, read on the file's clock (speech under the right speaker,
 nobody; speakers shown for the 4 people). These replace the table of 2026-10-12 and every
 figure quoted from it:
 
-| Meeting | `main` (commit aa97f277) | This branch |
+| Meeting | `main` (commit 47bcbda1) | This branch |
 | --- | --- | --- |
 | ES2004b, 39 min | 91.1 / 5.5 / 3.4, 4 shown | 91.1 / 5.2 / 3.6, 4 shown (commit 88e8dfae) |
 | ES2004 a to d, 132 min | 42.4 / 52.9 / 4.6, 4 shown | 88.9 / 6.2 / 4.9, 4 shown (commit d3130409) |
@@ -574,7 +574,7 @@ the paragraph on criterion 5 are replaced): The app itself, `main` against the b
 microphone into development builds of both (driven native lane, background variant; managed
 Soniox; nobody enrolled; a fresh disposable data root each time). What each build saved:
 
-| Meeting and machine | `main` (commit aa97f277) | This branch |
+| Meeting and machine | `main` (commit 47bcbda1) | This branch |
 | --- | --- | --- |
 | ES2004b, 39 min, quiet machine | 77.2 / 20.3 / 2.5, 4 shown | 77.4 / 19.7 / 2.9, 4 shown (commit 88e8dfae) |
 | ES2004 a to d, 132 min, busy machine | 38.7 / 57.9 / 3.4, 4 shown | 72.1 / 24.4 / 3.5, 4 shown (commit d3130409) |

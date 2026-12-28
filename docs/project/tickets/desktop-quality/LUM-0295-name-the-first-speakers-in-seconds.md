@@ -4,7 +4,7 @@
 **Issue:** #430
 **Created:** 2026-09-26
 **Updated:** 2026-09-30
-**Landed:** commit ce89f0e117971a53674ec3c6aa6bdf95d4029f8b (PR #434)
+**Landed:** commit e2e2a5f85982120e5b37bb1ab4285281d66422f8 (PR #434)
 **Owner:** Numan Ibn Mazid
 **Track:** desktop-quality
 **Priority:** P1
@@ -119,7 +119,7 @@ is absent before the window is shown; the redundant second cursor was removed an
 the real race; this ticket and the runbook now describe what shipped. Each rewritten test was shown
 to fail against the change it guards. First-name criterion carried to LUM-0299.
 
-2026-09-29 — Landed on main as commit ce89f0e1 (PR #434) under the recorded local-verification
+2026-09-29 — Landed on main as commit e2e2a5f8 (PR #434) under the recorded local-verification
 protocol: clean-commit `pnpm ci:parity` passed at the verified head, whose tree the squash commit
 matches, after the independent review and its delta check (approve with nits, both addressed). In
 Review; the first-name criterion continues in LUM-0299.

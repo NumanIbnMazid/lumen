@@ -3787,7 +3787,7 @@ fn captured_live_local_first_replay() {
     // Review finding A-1 (LUM-0192 cause 3): this used to seed
     // `next_context_end_ms = cadence_ms` and hand-roll its own loop below,
     // independently of the production scheduler it is supposed to mirror --
-    // so this harness kept measuring the 4 s grid used before commit 563cfc5d even after a
+    // so this harness kept measuring the 4 s grid used before commit 5b98c0a0 even after a
     // live recording's first context moved to 2 s. Sharing `LocalContextClock`
     // closes that gap; this replay is `#[ignore]`d and needs private data, so
     // it is not part of `scripts/speaker-harness.sh` and this does not touch

@@ -6,7 +6,7 @@ Supersedes `HANDOFF-2026-08-29.md`, which is still correct about the speaker
 engine's history and wrong about what is next. Ordered by what will cost you
 most if you miss it.
 
-`main` is unchanged at commit `0f91fbc`. Everything below is on the branches listed in this handoff,
+`main` is unchanged at commit `b724585`. Everything below is on the branches listed in this handoff,
 with open PRs at the time, none merged.
 
 ---
@@ -15,7 +15,7 @@ with open PRs at the time, none merged.
 
 The previous handoff opens with two commits reaching `main` with no push and no
 PR, and says to find the mechanism before doing more work. **It did not recur.**
-`origin/main` is still at `0f91fbc`, and no commit from this session reached it.
+`origin/main` is still at `b724585`, and no commit from this session reached it.
 
 The likely reason is mundane and worth recording: that session ran alongside a
 second worktree at `~/conductor/workspaces/lumen/belgrade` and a concurrent

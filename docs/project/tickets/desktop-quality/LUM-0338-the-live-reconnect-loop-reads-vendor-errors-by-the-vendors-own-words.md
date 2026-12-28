@@ -2,7 +2,7 @@
 
 **Status:** Done
 **Issue:** #541
-**Landed:** commit e94f14e6 (PR #550)
+**Landed:** commit a1dc6ea5 (PR #550)
 **Created:** 2026-10-13
 **Updated:** 2026-10-14
 **Owner:** Numan Ibn Mazid
@@ -250,7 +250,7 @@ Out of scope:
   (`cargo clippy --workspace --all-targets`) has no warning in the changed files; rustfmt, the
   privacy scan and the ticket checks are clean. Three independent reviews: request changes,
   request changes, approve with nits; every finding is answered above.
-- 2026-10-14 (evening): Done. Pull request #550 merged as commit e94f14e6 on the owner's written
+- 2026-10-14 (evening): Done. Pull request #550 merged as commit a1dc6ea5 on the owner's written
   authorization of 2026-10-14 ("Verify , observe and merge as needed.", given for #546, #547,
   #549 and #550). Hosted CI could not run (account billing), so the merge went through the
   recorded local verification of `.rules/blocked-verification.mdc`: after #546, #547 and #549

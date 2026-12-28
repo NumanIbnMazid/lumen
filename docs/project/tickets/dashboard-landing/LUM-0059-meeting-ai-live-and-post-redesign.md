@@ -49,8 +49,8 @@ engineering-advanced-skills:rag-architect for retrieval/grounding design; senior
 
 ## Notes / updates
 
-- 2026-07-12 — **Pre-redesign quality fix landed (bb05f7f):** the existing session AI-chat truncated the transcript context from the START, so on a meeting over the 120k-char budget it kept the opening and silently dropped the END — exactly where decisions + action items live (what users ask the chat about). Added a pure `fit_transcript_lines` head+tail fitter (~30% opening + ~70% recent + an elision marker; recency weighted heavier for Q&A) and routed both the live-snapshot and SQLite context builders through it. 3 Rust unit tests. This hardens the current chat while the ticket's larger redesign (live Q&A + post-meeting chat, absorbs LUM-0045) stays Todo pending product scoping.
-- 2026-07-12 — **Pre-redesign quality fix #2 (77e1b12):** bounded the AI-chat multi-turn history. `send_chat` was pushing the FULL persisted conversation into every LLM request; an ever-growing chat inflated tokens/cost/latency and compounded the 120k transcript toward the model's context limit. Added `recent_history` (keep the last 20 turns at the send_chat choke point — protects both managed-proxy and direct paths). 2 Rust tests. Together with the transcript head+tail fit (bb05f7f) + fence sanitization (3a470df), the current chat's context handling is now budget-safe + injection-hardened while the larger redesign stays Todo.
+- 2026-07-12 — **Pre-redesign quality fix landed (b9ccfcb):** the existing session AI-chat truncated the transcript context from the START, so on a meeting over the 120k-char budget it kept the opening and silently dropped the END — exactly where decisions + action items live (what users ask the chat about). Added a pure `fit_transcript_lines` head+tail fitter (~30% opening + ~70% recent + an elision marker; recency weighted heavier for Q&A) and routed both the live-snapshot and SQLite context builders through it. 3 Rust unit tests. This hardens the current chat while the ticket's larger redesign (live Q&A + post-meeting chat, absorbs LUM-0045) stays Todo pending product scoping.
+- 2026-07-12 — **Pre-redesign quality fix #2 (b786e0b):** bounded the AI-chat multi-turn history. `send_chat` was pushing the FULL persisted conversation into every LLM request; an ever-growing chat inflated tokens/cost/latency and compounded the 120k transcript toward the model's context limit. Added `recent_history` (keep the last 20 turns at the send_chat choke point — protects both managed-proxy and direct paths). 2 Rust tests. Together with the transcript head+tail fit (b9ccfcb) + fence sanitization (9fa136c), the current chat's context handling is now budget-safe + injection-hardened while the larger redesign stays Todo.
 
 ## Notes / updates (2026-07-25)
 
@@ -129,4 +129,4 @@ engineering-advanced-skills:rag-architect for retrieval/grounding design; senior
   instrumentation → recall@k baseline gate. **Owner checklist:** live p90 ≤ 6 s via LUM-0094
   (`grep ai-latency`), and PR #154 review/merge.
 
-- 2026-07-26 — **Done.** Owner merged PR #154 (`5ece8e0`). Live p90 check + embedding-stage gate remain recorded above as owner/future items.
+- 2026-07-26 — **Done.** Owner merged PR #154 (`6a43ae0`). Live p90 check + embedding-stage gate remain recorded above as owner/future items.

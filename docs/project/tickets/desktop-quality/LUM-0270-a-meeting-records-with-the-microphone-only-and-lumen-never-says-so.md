@@ -8,7 +8,7 @@
 **Created:** 2026-09-01
 **Updated:** 2026-09-02 (merged in PR #352)
 **Issue:** #351
-**Landed:** commit de5c4763
+**Landed:** commit 08243de9
 **Related:** LUM-0174 (an error during a recording is never a detail), LUM-0248
 (a network blip ends transcription for the whole meeting), LUM-0257 (a vendor at
 its limit)

@@ -1,6 +1,6 @@
 # LUM-0100 — Cloud-sync / Settings UI bug-hunt findings
 
-**Status:** Done — all 5 findings resolved (`78cab2e` fixed #2 pause-flicker + #5 missing-timeout; #1/#4 fixed prior; #3 verified false positive)
+**Status:** Done — all 5 findings resolved (`e47ebe2` fixed #2 pause-flicker + #5 missing-timeout; #1/#4 fixed prior; #3 verified false positive)
 **Track:** desktop-quality
 **Priority:** P2
 **Owner:** Unassigned
@@ -25,7 +25,7 @@ Verify each against current code before fixing (line numbers may drift). Ranked 
   (and `count === rows.length` always — `useUnresolvedSyncConflicts.ts:59`), so the section + dialog fully
   UNMOUNT at zero conflicts, resetting `dialogOpen`. A later conflict re-mounts with `dialogOpen=false`, so
   the dialog cannot spontaneously reopen. No fix needed.
-- **#2 + #5 FIXED** (`78cab2e`, `CloudSyncSettingsPanel.tsx`): #2 — the optimistic pause value is now held
+- **#2 + #5 FIXED** (`e47ebe2`, `CloudSyncSettingsPanel.tsx`): #2 — the optimistic pause value is now held
   until the real summary catches up (an effect clears it on match, with a 6s safety-revert `PAUSE_RECONCILE_MS`)
   instead of being nulled in `finally`, so the checkbox no longer flickers and survives a dropped refresh
   (the periodic poll reconciles it). #5 — `withTimeout()` (`ACTION_TIMEOUT_MS` 15s) now wraps every

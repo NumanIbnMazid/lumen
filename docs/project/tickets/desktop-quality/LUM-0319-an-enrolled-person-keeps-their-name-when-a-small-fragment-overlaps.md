@@ -1,7 +1,7 @@
 # LUM-0319: An enrolled person keeps their name when a small fragment overlaps their lines
 
 **Status:** Done
-**Landed:** commit 1f9c2c5a41dead29631b393ec81741d9993315f1 (PR #505)
+**Landed:** commit 8503712525e325976e520550f62261a3ff17333c (PR #505)
 **Issue:** #500
 **Created:** 2026-10-06
 **Updated:** 2026-10-07
@@ -113,7 +113,7 @@ before any merge.
 
 2026-10-07: Landed and closed.
 
-- PR #505 merged on main as commit 1f9c2c5a, a squash of the reviewed and checked head, after an
+- PR #505 merged on main as commit 85037125, a squash of the reviewed and checked head, after an
   independent review (request changes, all addressed) and an approving delta review, CI 14 of 14
   including the DER regression gate, undo checks each caught (seven, then eight on the reworked
   code), a library bench run of its build at commit b2197955 that reproduced the lab build's

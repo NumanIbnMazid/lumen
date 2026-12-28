@@ -2,7 +2,7 @@
 
 **Status:** Done
 **Issue:** #535
-**Landed:** commit ba1009d8 (PR #543)
+**Landed:** commit e156aec1 (PR #543)
 **Created:** 2026-10-12
 **Updated:** 2026-10-13
 **Owner:** Numan Ibn Mazid
@@ -258,10 +258,10 @@ lead, both in milliseconds:
 
 | Run | As recorded before | On the file's clock | Clock used |
 | --- | --- | --- | --- |
-| Two hours, `main` (commit aa97f277) | 38.7 / 57.9 / 3.4, 4 shown | 42.4 / 52.9 / 4.6, 4 shown, one person without a speaker | `0:6100,3610300:2410,7220560:-2600` |
+| Two hours, `main` (commit 47bcbda1) | 38.7 / 57.9 / 3.4, 4 shown | 42.4 / 52.9 / 4.6, 4 shown, one person without a speaker | `0:6100,3610300:2410,7220560:-2600` |
 | Two hours, LUM-0328's code (commit d3130409) | 72.1 / 24.4 / 3.5, 4 shown | 88.9 / 6.2 / 4.9, 4 shown | `0:6500,3610560:2700,7220780:-1320` |
 | Two hours, LUM-0328's head with this capture (commit dfa64f5f) | 71.9 / 24.0 / 4.1, 5 shown | 88.4 / 6.3 / 5.3, 5 shown | `0:6310,3610180:2510,7220380:-1720` |
-| 39 minutes, `main` (commit aa97f277) | 77.2 / 20.3 / 2.5, 4 shown | 91.1 / 5.5 / 3.4, 4 shown | `0:3930` |
+| 39 minutes, `main` (commit 47bcbda1) | 77.2 / 20.3 / 2.5, 4 shown | 91.1 / 5.5 / 3.4, 4 shown | `0:3930` |
 | 39 minutes, LUM-0328's branch (commit 88e8dfae) | 77.4 / 19.7 / 2.9, 4 shown | 91.1 / 5.2 / 3.6, 4 shown | `0:3810` |
 
 With the clock given, the capture and the bench agree:
@@ -388,12 +388,12 @@ skipped".
 
 2026-10-13: Authorized. Asked about the open pull requests (#537 and #542 by number, this one
 described as able to merge only after #537), the owner answered in writing: "Merge everything
-to main." #537 merged as commit 2c587ee6 and #542 as commit 987f4905. This branch was replayed
+to main." #537 merged as commit f3e9d5ef and #542 as commit 63dbb74b. This branch was replayed
 onto `main` as it is after both (its own change is the same, checked line for line outside
 the status board) and the local run of the CI gates and the speaker harness is repeated at the
 new head before the merge, because the evidence has to be for the commit that merges.
 
-2026-10-13: Done. Pull request #543 merged as commit ba1009d8 on the owner's written authorization of 2026-10-13 ("Merge everything to main.", given for #537, #542 and #543). Hosted CI could not
+2026-10-13: Done. Pull request #543 merged as commit e156aec1 on the owner's written authorization of 2026-10-13 ("Merge everything to main.", given for #537, #542 and #543). Hosted CI could not
 run (account billing), so the merge went through the recorded local verification of
 `.rules/blocked-verification.mdc`: `pnpm ci:parity` gave `local-parity-pass` (2301 Rust tests
 passed) and the speaker harness passed at the commit that merged. All four acceptance criteria

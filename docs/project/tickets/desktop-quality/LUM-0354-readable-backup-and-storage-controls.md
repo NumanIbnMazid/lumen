@@ -1,7 +1,7 @@
 # LUM-0354: Make personal backups readable, selective and space-aware
 
 **Status:** Done
-**Landed:** 1b5f321d198bea63f769e77bfd2500a4da398566
+**Landed:** 7b19652033125e96b253b8be46014811c46bd079
 **Issue:** #579
 **Created:** 2026-11-04
 **Updated:** 2026-11-04

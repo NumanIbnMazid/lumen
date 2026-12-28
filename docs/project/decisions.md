@@ -43,7 +43,7 @@ Decided (eng, auto): resolve `auto` language BEFORE vendor routing in the batch 
 detected language drives selectors + attribution, via the existing `LanguageDetector` capability
 seam (optional `deps.languageDetector`, `FakeLanguageDetector` for tests). Manual language never
 calls the detector; no detector → fallbackLanguage. Real Speechmatics language-ID adapter deferred
-to a follow-up (needs the vendor API shape — research before coding). Commit 3de5980.
+to a follow-up (needs the vendor API shape — research before coding). Commit 3c785af.
 
 ## 2026-07-06 — LUM-0034 desktop five-surface IA (devkit loop, design pass)
 Decided (design, auto): five surfaces — Live Meeting / Meetings Library / Speaker Studio /
@@ -57,7 +57,7 @@ visual language).
 Decided (eng, auto): the meeting record carries no language field, so placing the LanguageChip
 correctly requires persisting per-meeting declared+detected language (new ticket LUM-0054, Rust
 DB + sync + TS). A global-setting proxy would mislabel historical meetings — rejected. This turn's
-clean slice was the contract-parity test guarding the sync/paid-path wire schemas. Commit 25978a9.
+clean slice was the contract-parity test guarding the sync/paid-path wire schemas. Commit 672e92c.
 
 ## 2026-07-06 — LUM-0054 slice 1: schema-first, minimal blast radius (devkit loop)
 Decided (eng, auto): land the per-meeting language as an additive storage slice first — new nullable
@@ -66,7 +66,7 @@ mirrored in Turso per LUM-0033) plus DB accessors + a round-trip test — WITHOU
 `MeetingRow` SELECT sites or `SessionRow`. Rationale: nullable additive columns need no backfill and
 can't regress reads; deferring the read-model + write-site wiring to slice 2 keeps each turn
 independently verifiable and reviewable. Non-owner-gated (no cost/billing/data-loss surface).
-Commit 9ac2c99.
+Commit 2195c88.
 
 ## 2026-07-06 — LUM-0054 slice 2(c): read-model surfacing before write sites (devkit loop)
 Decided (eng, auto): surface `declared_language`/`detected_language` on the `MeetingRow` read model
@@ -75,7 +75,7 @@ until slice 2(a/b) writes them, but exposing them on the read model is additive,
 unblocks the LanguageChip UI + a language filter independently of the record-start/post-meeting
 plumbing (which touches more entangled command handlers). Verified single-threaded (118/118 db);
 the parallel failures are a pre-existing test-isolation bug (task_b4d8fb37), not a regression.
-Commit 98bf28c.
+Commit feecac7.
 
 ## 2026-07-06 — LUM-0054 slice 2(a/b): reuse existing detected-language extraction (devkit loop)
 Decided (eng, auto): for the post-meeting `detected_language` write, REUSE the already-computed
@@ -86,10 +86,10 @@ Rationale: the desktop batch path already extracts the detected language for per
 that metadata is only present when the job ran `language:"auto"` — so a present `meta_lang` is exactly
 "detection ran," which is the semantics `detected_language` needs. Record-start writes `declared_language`
 from `settings.transcription_language` (warn-on-error, never fails a recording). The post-meeting write
-reads declared first to preserve the user's choice. Commit 41b65f1.
+reads declared first to preserve the user's choice. Commit 9920b1e.
 
 ## 2026-07-06 — LUM-0054 → In Review (not Done): live-QA gates closure (devkit loop)
-Decided (eng, auto): with slice 3 (LanguageChip on SessionDetail, commit 789b8ff) the whole
+Decided (eng, auto): with slice 3 (LanguageChip on SessionDetail, commit cd702c3) the whole
 storage→read-model→write→UI path is shipped and all three acceptance criteria are met in code. Move
 LUM-0054 to In Review rather than Done because criteria 1 & 2 assert observable UI behavior on a
 recorded meeting, which needs a live-QA pass with real audio — and real multilingual/code-switch
@@ -104,7 +104,7 @@ list page already loads the full result set for client pagination, and `search_m
 SELECTs the language columns, so a server-side WHERE would add query surface + a Rust round-trip for
 zero UX gain at current scale. Extracted the filter/derivation to a pure lib (`sessionLanguageFilter`)
 so the logic is unit-tested without mounting the hook-heavy SessionsList. Revisit only if the library
-moves to server-side pagination. Commit 4001a17.
+moves to server-side pagination. Commit 62201ba.
 
 ## 2026-07-06 — LUM-0034 phase F: Automations mirrors an existing setting, no new backend (devkit loop)
 Decided (eng+design, auto): the first real Automations rule surfaces the EXISTING
@@ -113,7 +113,7 @@ a new automation store. Rationale: it's a genuine "set it and it happens" rule, 
 plumbed, so phase F ships something real with zero new backend/schema (keeping the slice green-adjacent
 and low-risk). The setting is cost-adjacent (batch transcription can incur Speechmatics cost), so the
 card preserves the existing cost caveat and the loop does NOT flip it — it's a user-operated control,
-default off. Templates/Integrations remain sign-posted for their own tickets. Commit 653976b.
+default off. Templates/Integrations remain sign-posted for their own tickets. Commit 3240be5.
 
 - 2026-07-26 **LUM-0119 fixtures/CI** (superseded 2026-07-30): commit derived
   LibriSpeech excerpts (~5 MB, CC BY 4.0 + ATTRIBUTION) under

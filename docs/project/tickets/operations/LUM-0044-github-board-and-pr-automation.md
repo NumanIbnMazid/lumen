@@ -7,7 +7,7 @@
 **Created:** 2026-07-05  
 **Updated:** 2026-08-19
 **Issue:** #84
-**Landed:** commits 29d5476, 508d722 (merged to `main`)
+**Landed:** commits f725cd7, 76f7cb2 (merged to `main`)
 **Related:** `docs/project/redesign/project-board-automation.md`, `LUM-0040`
 
 ## Problem

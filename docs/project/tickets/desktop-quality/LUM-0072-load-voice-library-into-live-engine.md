@@ -5,7 +5,7 @@
 **Priority:** P0
 **Created:** 2026-07-11
 **Issue:** #112
-**Landed:** commits a288e2f (merged to `main`)
+**Landed:** commits b89575d (merged to `main`)
 **Related:** LUM-0064 (vendor-agnostic acoustic recognition — this supplies its inputs), LUM-0071 (threshold), LUM-0055 (identity core)
 
 ## Problem

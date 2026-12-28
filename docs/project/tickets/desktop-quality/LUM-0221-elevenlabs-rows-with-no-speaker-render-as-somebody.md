@@ -1,7 +1,7 @@
 # LUM-0221 — ElevenLabs rows with no speaker are rendered as somebody
 
 **Status:** In Review
-**Landed:** commit 13dee29a79cc271460695cb0e40c3cd2bf8cda77
+**Landed:** commit 8ffcfed62924b89b9d397b63bf6d9162bf3fd65a
 **Issue:** #283
 **Track:** desktop-quality
 **Priority:** P1
@@ -23,7 +23,7 @@ caption-quality (`meetingCaptionQuality.test.ts`) scorers both read:
 
 - **501 frames**, **6,031 row-renders** total.
 - **2,433 of those row-renders carry a null `speaker_id`** (verified by direct count against the
-  capture file, not only the figure already recorded in commit `fab9aa4`'s message, which matches).
+  capture file, not only the figure already recorded in commit `d5b1491`'s message, which matches).
 - **Every roster entry** in `elevenlabs-meeting-speakers.json` — all 4 — is at `match_source:
   "unknown"`. Not one is `provisional`.
 
@@ -157,7 +157,7 @@ capture fixture belongs in the eventual fix ticket or a separate fixture-registr
 ## 2026-08-12 — the under-clustering reading now has evidence
 
 The ticket recorded two readings and deliberately picked neither: an instrumentation gap, or genuine
-under-clustering. The free capture-replay lane (`b188600`) measured it.
+under-clustering. The free capture-replay lane (`ef9ac32`) measured it.
 
 Replaying each vendor's already-captured finals through today's engine, on the same registered AMI
 slice, which has **four** participants:
@@ -188,4 +188,4 @@ cargo nextest run --manifest-path apps/desktop/src-tauri/Cargo.toml \
 
 ## Board sync — 2026-09-26
 
-In Review: the live redesign (LUM-0287, PR #427, commit 13dee29a) replaces the mechanism this ticket describes. Needs one re-measurement on the new path (and, for LUM-0265, the owner's confirmation that the accepted regression is resolved) before Done. The ticket's own diagnosis already found the cause is under-clustering (ElevenLabs collapsing 4 real speakers into 3); the row-anchored pass (landed for saved, extended to live by the pending redesign) fixes exactly that by embedding each row's own audio instead of trusting the vendor's collapsed clusters
+In Review: the live redesign (LUM-0287, PR #427, commit 8ffcfed6) replaces the mechanism this ticket describes. Needs one re-measurement on the new path (and, for LUM-0265, the owner's confirmation that the accepted regression is resolved) before Done. The ticket's own diagnosis already found the cause is under-clustering (ElevenLabs collapsing 4 real speakers into 3); the row-anchored pass (landed for saved, extended to live by the pending redesign) fixes exactly that by embedding each row's own audio instead of trusting the vendor's collapsed clusters

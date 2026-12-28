@@ -81,4 +81,4 @@ None for planning. Any implementation ticket that changes data shapes must updat
   (shared-contracts + OCC sync + LUM-0053 annotations); one additive ask: platform column in
   device diagnostics. Sequencing non-goal enforced: nothing starts before desktop/cloud stability.
 
-- 2026-07-25 — **Owner reviewed → Done.** Delivered via PR #152 (merged `3424542`).
+- 2026-07-25 — **Owner reviewed → Done.** Delivered via PR #152 (merged `fee67d5`).

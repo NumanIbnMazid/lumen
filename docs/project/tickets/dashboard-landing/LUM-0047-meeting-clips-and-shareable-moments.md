@@ -86,4 +86,4 @@ TBD by implementation plan. Update `packages/shared-contracts` first if cloud da
   infra. Rejected: AI "best moments" reels (wedge dilution) and video clips (Lumen captures
   audio). No cloud egress, no new vendor, no billing change in C1.
 
-- 2026-07-25 — **Owner reviewed → Done.** Delivered via PR #152 (merged `3424542`).
+- 2026-07-25 — **Owner reviewed → Done.** Delivered via PR #152 (merged `fee67d5`).

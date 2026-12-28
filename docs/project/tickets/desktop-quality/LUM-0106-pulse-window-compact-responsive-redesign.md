@@ -7,7 +7,7 @@
 **Created:** 2026-07-14
 **Updated:** 2026-08-19
 **Issue:** #139
-**Landed:** commits cc2349d, a098fd2, ac28852 (merged to `main`)
+**Landed:** commits 81da15e, d372640, 477fe16 (merged to `main`)
 **Related:** LUM-0034, LUM-0042, LUM-0098
 
 ## Problem

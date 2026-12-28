@@ -8,7 +8,7 @@
 **Created:** 2026-09-04
 **Updated:** 2026-09-26
 **Issue:** https://github.com/NumanIbnMazid/lumen/issues/417
-**Landed:** commit 447b13c72bdbad6a9ecaabdd777fc990733acade (2026-09-26: PR #418, the saved-transcript path only; the live path that acceptance criterion 1 measures has not landed); commit 13dee29a79cc271460695cb0e40c3cd2bf8cda77
+**Landed:** commit f3b87cb97a745a0df689e57d524a1bac17c854b3 (2026-09-26: PR #418, the saved-transcript path only; the live path that acceptance criterion 1 measures has not landed); commit 8ffcfed62924b89b9d397b63bf6d9162bf3fd65a
 **Related:** LUM-0285 (the fixture and every eliminated lever), LUM-0284,
 LUM-0279, LUM-0276, LUM-0277, LUM-0267
 
@@ -489,7 +489,7 @@ the review is not the author's own.
 
 ## Reviewed integration repair — 2026-09-14
 
-PR #418 remains unmerged. Its effective feature diff and reviewed safety fixes are prepared on local branch `codex/pr418-reviewed-integration`, based on landed main commit `a78e25ef`, preserving PR345 recovery. Subsequent main now includes PR347; rebasing/integrating this candidate onto it and full clean-commit parity remain pending. Provider integration stays in #423.
+PR #418 remains unmerged. Its effective feature diff and reviewed safety fixes are prepared on local branch `codex/pr418-reviewed-integration`, based on landed main commit `a741e52a`, preserving PR345 recovery. Subsequent main now includes PR347; rebasing/integrating this candidate onto it and full clean-commit parity remain pending. Provider integration stays in #423.
 
 The candidate preserves model/account-scoped negative-only evidence, rejects incomplete library snapshots, bounds/cancels clustering without partial persistence, retains manual locks, and keeps overlap exclusions through assignment, naming, projection and saved-speaker fallback. Actual in-memory persistence regressions cover both profile-linked and anonymous/no-library refusals, with manual, no-observation, unrelated-owner and valid-alternative controls. Recognition thresholds and frozen captures remain unchanged.
 
@@ -499,7 +499,7 @@ Earlier shape/vendor scores in this ticket are historical measurements, not fres
 
 ## PR #418 merged — 2026-09-26
 
-**What landed.** PR #418 merged to `main` as commit 447b13c7 on 2026-09-26, so the
+**What landed.** PR #418 merged to `main` as commit f3b87cb9 on 2026-09-26, so the
 "PR #418 remains unmerged" line above is out of date. When a recording stops, Lumen now
 works out who spoke each saved row from that row's own audio. The speaker limits that pass
 sets now hold through naming and saving: for example, two rows that overlap in time cannot
