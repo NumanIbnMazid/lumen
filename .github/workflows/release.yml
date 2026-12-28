@@ -254,7 +254,8 @@ jobs:
             : "${TAURI_SIGNING_PRIVATE_KEY:?Configure the release updater signing key}"
             config=(--config src-tauri/tauri.updater.conf.json)
           fi
-          pnpm desktop:personal build --target "${{ matrix.target }}" --bundles "${{ matrix.bundles }}" "${config[@]}"
+          # macOS runs bash 3.2, which rejects an empty array under set -u.
+          pnpm desktop:personal build --target "${{ matrix.target }}" --bundles "${{ matrix.bundles }}" ${config[@]+"${config[@]}"}
 
       # Authenticode-sign Windows installers so Smart App Control / SmartScreen trust them
       # without Defender exclusions. Configure repo secrets WINDOWS_CODESIGN_PFX_BASE64 + PASSWORD.
