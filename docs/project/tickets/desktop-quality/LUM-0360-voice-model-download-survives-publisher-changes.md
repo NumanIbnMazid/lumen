@@ -57,17 +57,17 @@ None. The model bytes and the stored model tag don't change.
 
 ## Acceptance criteria
 
-- [ ] An empty home folder downloads the model through the app's own code, and the file matches the pinned SHA-256.
-- [ ] Every leg of `scripts/speaker-harness.sh all` passes from an empty model folder.
-- [ ] A test fails if the address stops naming a fixed revision.
-- [ ] The update feed accepts signed `.rpm` packages and rejects changed ones.
+- [x] An empty home folder downloads the model through the app's own code, and the file matches the pinned SHA-256.
+- [x] Every leg of `scripts/speaker-harness.sh all` passes from an empty model folder.
+- [x] A test fails if the address stops naming a fixed revision.
+- [x] The update feed accepts signed `.rpm` packages and rejects changed ones.
 - [ ] v1.0.4 is published with `.dmg`, `.exe`, `.msi`, `.deb`, `.rpm` and `.AppImage` files.
 
 ## Verification
 
 - [ ] `pnpm ci:parity --commit <sha>`
-- [ ] The speaker harness from an empty model folder
-- [ ] A fresh download through the app's own code
+- [x] The speaker harness from an empty model folder
+- [x] A fresh download through the app's own code
 
 ## Risks / edge cases
 
@@ -80,3 +80,4 @@ Turn on GitHub Actions for this repository so the workflow can build the `.msi` 
 ## Notes / updates
 
 - 2026-12-28: Found while running the speaker harness for PR #594. The address served a file with SHA-256 starting `ce2c5db3`, dated 2026-12-07. The pinned file is unchanged at an older revision of the author's model repository. The segmentation model still matches its pin. Selected no extra skills or agents, because the change is small and the existing gates cover it.
+- 2026-12-28: From an empty model folder, the app's own code and the harness both downloaded the model, and both files matched the pin. Every harness leg passed: nspk, meeting, live, ami, rows and library. The ami leg first stopped on a 503 from the corpus server and passed with a checksum-verified copy from earlier the same day. The optional test `every_row_comes_back_as_the_reader_who_spoke_it` fails: one line of six comes back unnamed. It fails the same way on commit 3611823f, before PR #594, so neither change caused it. No required check runs that test. It needs its own ticket if the owner wants it settled.
