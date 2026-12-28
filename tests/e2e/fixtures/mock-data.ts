@@ -11,7 +11,11 @@ export const NOW_MS = Date.now();
 export const MOCK_MEETING = {
   id: MEETING_ID,
   title: 'Q3 Product Demo — Engineering Review',
+  status: 'done',
   createdAt: NOW_MS - 2700_000, // 45 min ago
+  startedAt: NOW_MS - 2700_000,
+  segmentCount: 8,
+  speakerCount: 3,
   durationMs: 2700_000,
   endedAt: NOW_MS - 60_000,
   encryptedAudioPath: '/tmp/test-recording.aes',
@@ -24,9 +28,30 @@ export const MOCK_MEETING = {
 // ── Speakers ──────────────────────────────────────────────────────────────────
 
 export const MOCK_SPEAKERS = [
-  { id: 'spk-001', meetingId: MEETING_ID, label: 'L1', name: 'Alex Johnson', color: '#6366f1' },
-  { id: 'spk-002', meetingId: MEETING_ID, label: 'L2', name: 'Sam Rivera', color: '#22c55e' },
-  { id: 'spk-003', meetingId: MEETING_ID, label: 'L3', name: 'Jordan Lee', color: '#f59e0b' },
+  {
+    id: 'spk-001',
+    meeting_id: MEETING_ID,
+    label: 'L1',
+    name: 'Alex Johnson',
+    match_source: 'manual',
+    created_at: NOW_MS - 2700_000 + 1,
+  },
+  {
+    id: 'spk-002',
+    meeting_id: MEETING_ID,
+    label: 'L2',
+    name: 'Sam Rivera',
+    match_source: 'manual',
+    created_at: NOW_MS - 2700_000 + 2,
+  },
+  {
+    id: 'spk-003',
+    meeting_id: MEETING_ID,
+    label: 'L3',
+    name: 'Jordan Lee',
+    match_source: 'manual',
+    created_at: NOW_MS - 2700_000 + 3,
+  },
 ];
 
 // ── Transcript segments (≈ 90 seconds of dialogue) ────────────────────────────
@@ -139,10 +164,10 @@ export const MOCK_TRANSCRIPT_SEGMENTS = [
 export const MOCK_SUMMARY = {
   id: 'sum-001',
   meetingId: MEETING_ID,
-  templateId: 'meeting',
+  template: 'meeting',
+  provider: 'mock',
   outputLanguage: 'en',
   detailLevel: 'standard',
-  status: 'complete',
   createdAt: NOW_MS - 30_000,
   title: 'Q3 Product Demo — Engineering Review',
   sections: [
@@ -182,9 +207,9 @@ export const MOCK_SUMMARY = {
     'Sam: Benchmark latency on Windows WebView2 for parity check',
     'Jordan: Test conflict resolution UX with the mobile team before release',
   ],
-  timestamps: [
-    { id: 'ts-001', summaryId: 'sum-001', label: 'Transcription pipeline walkthrough', timeS: 23 },
-    { id: 'ts-002', summaryId: 'sum-001', label: 'Cloud sync demo', timeS: 63 },
+  keyTimestamps: [
+    { label: 'Transcription pipeline walkthrough', timeS: 23 },
+    { label: 'Cloud sync demo', timeS: 63 },
   ],
 };
 
@@ -195,6 +220,7 @@ export const MOCK_NOTES = [
     id: 'note-001',
     meetingId: MEETING_ID,
     timestampMs: 14_000,
+    transcriptSegmentId: null,
     text: 'Check the dual-channel spec in the docs',
     createdAt: NOW_MS - 2_600_000,
     updatedAt: NOW_MS - 2_600_000,
@@ -203,6 +229,7 @@ export const MOCK_NOTES = [
     id: 'note-002',
     meetingId: MEETING_ID,
     timestampMs: 63_000,
+    transcriptSegmentId: null,
     text: 'Follow up: Turso OCC behaviour under high-contention writes',
     createdAt: NOW_MS - 2_500_000,
     updatedAt: NOW_MS - 2_500_000,
@@ -303,6 +330,9 @@ export const MOCK_SESSION_LIST = [
   {
     id: 'prev-meeting-001',
     title: 'Weekly Engineering Standup',
+    status: 'done',
+    segmentCount: 5,
+    speakerCount: 2,
     createdAt: NOW_MS - 86_400_000,
     durationMs: 900_000,
     encryptedAudioPath: '/tmp/standup.aes',
@@ -314,6 +344,9 @@ export const MOCK_SESSION_LIST = [
   {
     id: 'prev-meeting-002',
     title: 'Design Review — Session Detail UX',
+    status: 'done',
+    segmentCount: 5,
+    speakerCount: 2,
     createdAt: NOW_MS - 2 * 86_400_000,
     durationMs: 3600_000,
     encryptedAudioPath: '/tmp/design.aes',

@@ -45,6 +45,21 @@ export interface MockTranscriptSegment {
   isFinal: boolean;
 }
 
+/** The snake_case row that the Rust backend sends for one transcript segment. */
+function toWireSegment(segment: MockTranscriptSegment) {
+  const speaker = MOCK_SPEAKERS.find((s) => s.label === segment.speakerLabel);
+  return {
+    id: segment.id,
+    meeting_id: segment.meetingId,
+    start_ms: segment.startMs,
+    end_ms: segment.endMs,
+    text: segment.text,
+    language: 'en',
+    speaker_id: speaker?.id ?? null,
+    created_at: Date.now(),
+  };
+}
+
 // ── Script builder ────────────────────────────────────────────────────────────
 
 function buildRecordingMockScript(
@@ -205,10 +220,33 @@ function buildRecordingMockScript(
       /* Sessions / meetings */
       case 'search_meetings':
         return DATA.sessions;
+      case 'search_meetings_page':
+        return {
+          items: DATA.sessions,
+          total: DATA.sessions.length,
+          unfilteredTotal: DATA.sessions.length,
+          availableLanguages: ['en'],
+          page: 1,
+          pageSize: (args && args.pageSize) || 7,
+        };
+      case 'list_folders':
+      case 'list_tags':
+      case 'tags_for_meeting':
+      case 'list_meeting_conflicts':
+      case 'list_summary_versions':
+      case 'list_todays_events':
+        return [];
       case 'list_meetings':
         return DATA.sessions;
       case 'get_meeting':
-        return DATA.sessions.find(s => s.id === (args?.id || MEETING_ID)) ?? DATA.meeting;
+      {
+        const row = DATA.sessions.find(s => s.id === (args?.id || MEETING_ID)) ?? DATA.meeting;
+        if (row.id !== MEETING_ID || mock.recordingState === 'idle') return row;
+        // The backend describes a meeting in progress as unfinished.
+        return Object.assign({}, row, {
+          status: 'recording', recordingStatus: 'recording', endedAt: null, durationMs: null,
+        });
+      }
       case 'list_trashed_meetings':
         return [];
       case 'rename_meeting':
@@ -220,16 +258,16 @@ function buildRecordingMockScript(
         return null;
 
       /* Speakers */
-      case 'get_speakers':
+      case 'speakers_list':
         return DATA.speakers;
       case 'list_voice_library_profiles':
         return DATA.voiceProfiles;
 
       /* Transcript */
       case 'get_transcript_segments':
-        return DATA.transcriptSegments.filter(s => s.isFinal !== false);
       case 'get_transcript_segments_since':
-        return DATA.transcriptSegments.filter(s => (args?.sinceMs ?? 0) <= (s.startMs ?? 0));
+        // While recording, rows arrive only as events, so a live test can't pass on saved rows.
+        return mock.recordingState === 'idle' ? DATA.transcriptSegments : [];
 
       /* Summary */
       case 'get_summary':
@@ -337,7 +375,7 @@ export async function injectRecordingMock(
     sessions: MOCK_SESSION_LIST,
     speakers: MOCK_SPEAKERS,
     summary: MOCK_SUMMARY,
-    transcriptSegments: MOCK_TRANSCRIPT_SEGMENTS,
+    transcriptSegments: MOCK_TRANSCRIPT_SEGMENTS.filter((s) => s.isFinal).map(toWireSegment),
     notes: MOCK_NOTES,
     voiceProfiles: MOCK_VOICE_PROFILES,
     meeting: MOCK_MEETING,
@@ -353,9 +391,15 @@ export async function emitTranscriptSegment(
   page: Page,
   segment: MockTranscriptSegment
 ): Promise<void> {
-  await page.evaluate((seg) => {
-    window.__LUMEN_MOCK__?.emit('transcript-segment', seg);
-  }, segment);
+  await page.evaluate(
+    ({ event, row }) => {
+      window.__LUMEN_MOCK__?.emit(event, row);
+    },
+    {
+      event: segment.isFinal ? 'transcript-segment' : 'transcript-partial',
+      row: toWireSegment(segment),
+    }
+  );
 }
 
 /**
