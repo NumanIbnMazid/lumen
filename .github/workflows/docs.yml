@@ -6,6 +6,8 @@ on:
     paths:
       - 'apps/website-docs/**'
       - 'docs/**'
+      - '.github/workflows/docs.yml'
+  workflow_dispatch:
 
 permissions:
   contents: read

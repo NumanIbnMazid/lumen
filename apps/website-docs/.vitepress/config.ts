@@ -3,6 +3,8 @@ import { defineConfig } from 'vitepress';
 export default defineConfig({
   title: 'Lumen',
   description: 'Privacy-first AI meeting companion',
+  // GitHub Pages serves this project under /lumen/.
+  base: '/lumen/',
   themeConfig: {
     nav: [
       { text: 'Home', link: '/' },

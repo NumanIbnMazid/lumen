@@ -75,6 +75,7 @@ apps/website-docs/.vitepress/cache/
 
 # Test reports (generated artefacts)
 reports/
+tests/e2e/test-results/
 !reports/.gitkeep
 
 # Local transcription-qa fixtures: decrypted PRIVATE meeting audio + labels. Never commit.

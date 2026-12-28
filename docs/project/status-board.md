@@ -8,7 +8,9 @@ This board is a compact status index. Detailed scope, acceptance criteria, and v
 
 ## In Progress
 
-No tickets from the current release work.
+| Ticket | Status | Priority | Outcome |
+| --- | --- | --- | --- |
+| [LUM-0361](./tickets/operations/LUM-0361-docs-site-and-weekly-audit-run-again.md) | In Progress | P2 | Publish the docs site and get the weekly audit passing again. #600. |
 
 ## In Review
 

@@ -120,7 +120,8 @@ jobs:
   e2e:
     name: E2E tests (Playwright)
     if: ${{ !inputs.skip_e2e }}
-    runs-on: ubuntu-latest
+    # Playwright 1.60 has no browser build for Ubuntu 26.04. Raise this with Playwright.
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
