@@ -4,7 +4,7 @@
 **Issue:** #421
 **Created:** 2026-09-08
 **Updated:** 2026-09-26
-**Landed:** commit 03c5e26ecdb88e57350ea8aa1c4915adaf2ad9f4 (PR #423, 2026-09-26)
+**Landed:** commit 3da345d0511e224474bfd537938b9c527b0cbcdf (PR #423, 2026-09-26)
 **Owner:** Numan Ibn Mazid
 **Track:** cloud-platform
 **Priority:** P0
@@ -53,6 +53,6 @@ Live usage requires verified provider rate cards. Missing AssemblyAI realtime ca
 2026-09-14 administrative pricing repair: create-only live rates now require an explicit verified source and are committed atomically with their audit entry. Startup preserves operator live prices and separate input/output defaults. Independent review accepted all corrections; API/dashboard/package gate passed 1,015 tests with eight existing database skips. Browser testing created a synthetic rate in a separate temporary memory store, verified stored cost and source, rejected a duplicate without replacement, and found exactly one audit entry. No actual vendor price, production write, real PostgreSQL concurrency or native outbox recovery is claimed. Native speaker accuracy remains open. Supabase guidance and an independent database reviewer were selected for this unit.
 
 ## Landed — 2026-09-26
-PR #423 merged to `main` as commit 03c5e26e, after an independent review of its rebase and a clean-commit local parity pass (hosted CI is billing-blocked). Managed AssemblyAI live transcription with local or provider diarization is now on `main`.
+PR #423 merged to `main` as commit 3da345d0, after an independent review of its rebase and a clean-commit local parity pass (hosted CI is billing-blocked). Managed AssemblyAI live transcription with local or provider diarization is now on `main`.
 
 **Why In Review, not Done.** Direct AssemblyAI tests kept every reference word with zero error, but the acceptance criterion asks for managed sessions end to end in the app, in both diarization modes. That native run is blocked on this machine (macOS Accessibility for the automation host, and the test stack's database is unreachable — see LUM-0287).

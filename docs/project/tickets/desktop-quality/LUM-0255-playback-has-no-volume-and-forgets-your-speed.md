@@ -1,13 +1,13 @@
 # LUM-0255 — Playback has no volume, and forgets your speed
 
-**Status:** In Review
+**Status:** Done
 **Track:** desktop-quality
 **Priority:** P2
 **Type:** bug
 **Owner:** Numan Ibn Mazid
 **Created:** 2026-08-28
-**Updated:** 2026-08-28
-**Landed:** commit 3ecc42df
+**Updated:** 2026-12-28
+**Landed:** commit 5a433ab7
 **Issue:** #322
 **Related:** LUM-0254
 
@@ -60,3 +60,7 @@ The request said redesign, and this is a capability fix rather than a visual one
 still ~950 lines inline in `SessionDetail.tsx` with no component of its own, which is the thing that
 makes it hard to change. Extracting it is worth doing and is deliberately not bundled here — a
 layout refactor hidden inside a volume fix would make both harder to review and to revert.
+
+## Closed, 2026-12-28
+
+The owner asked for finished issues to be reviewed and closed. The 12 playback preference tests pass in hosted CI. Moving the player into its own component was out of scope. PR Checks run 52356613213 passed on the PR #596 tree, which is identical to commit ff01fb5d on `main`.

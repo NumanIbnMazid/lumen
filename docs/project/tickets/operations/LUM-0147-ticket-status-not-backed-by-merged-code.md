@@ -2,10 +2,10 @@
 
 **Status:** In Progress
 <!-- Not In Review: the guard is committed but NOT merged. `git merge-base --is-ancestor
-     46ae469 main` fails, so the guard's own rule (a status of In Review/Done must name a
+     0490544 main` fails, so the guard's own rule (a status of In Review/Done must name a
      commit reachable from the integration branch) is not satisfied yet. Setting this ticket
      to In Review would be the exact defect it exists to prevent. -->
-**Landed:** <not merged — committed as 46ae469 on `feat/lum-0119-speaker-harness`; `main` is at 95b44b8 and is not a descendant>
+**Landed:** <not merged — committed as 0490544 on `feat/lum-0119-speaker-harness`; `main` is at 1b01946 and is not a descendant>
 **Track:** operations
 **Priority:** P1
 **Owner:** Unassigned
@@ -117,7 +117,7 @@ is failing.
 - [x] `node --test scripts/check-ticket-status.test.mjs` → `tests 29 / pass 29 / fail 0`.
 - [x] Confirm no false positive on a ticket whose work is genuinely merged.
       **Done against real git history, not injected mocks.** LUM-0060 now carries
-      `**Landed:** 436175c, c50d4b8, cc2e78a (main)` — three real commits for its
+      `**Landed:** 4b4afd1, 7ff7c45, e042c2e (main)` — three real commits for its
       PII-redaction work — and the guard reports **no violation for it at all**
       (it was previously in the baseline as `missing-landed`; it is now absent from
       both the new and the baselined lists).
@@ -126,8 +126,8 @@ is failing.
 
       | Input | Guard verdict |
       | --- | --- |
-      | `436175c, c50d4b8, cc2e78a` (merged to `main`) | clean — no violation |
-      | `28e5da4` (real commit, branch-only, ahead of `main`) | `not-merged: commit 28e5da4 is not an ancestor of main` |
+      | `4b4afd1, 7ff7c45, e042c2e` (merged to `main`) | clean — no violation |
+      | `13f66a6` (real commit, branch-only, ahead of `main`) | `not-merged: commit 13f66a6 is not an ancestor of main` |
       | `deadbee1234` (nonexistent) | `unknown-commit: commit deadbee1234 does not exist in this repository` |
 
       This matters because a guard that fails *everything* is indistinguishable from

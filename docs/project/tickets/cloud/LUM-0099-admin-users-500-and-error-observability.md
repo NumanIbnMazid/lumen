@@ -6,7 +6,7 @@
 **Owner:** Unassigned
 **Created:** 2026-07-13
 **Issue:** #216
-**Landed:** commits db1be0e, 2b53755, 26c13a9, aea000b (merged to `main`)
+**Landed:** commits af0f9d6, c34a9c7, 8a6fb07, f395069 (merged to `main`)
 **Related:** LUM-0060 (safe-error envelope + report flow), LUM-0022 (access log), LUM-0013 (admin users
 list), `apps/api/src/app.ts`, `apps/api/src/observability/error-log.ts`
 
@@ -69,7 +69,7 @@ the userId), so the admin list still loads and the failing account/column is nam
 longer 500 the whole admin view. Test: a store whose `getUsageRollup` throws a column error → endpoint
 returns 200 with that user zeroed + the cause logged. Full api suite green (255).
 
-**Durable fix landed (iter 40, commit `aea000b`):** added idempotent `add column if not exists` patches to
+**Durable fix landed (iter 40, commit `f395069`):** added idempotent `add column if not exists` patches to
 `ensureSchemaPatches` for the five `usage_event` columns the read path selects by name — `billable_seconds`,
 `in_tokens`, `out_tokens`, `est_cost_usd`, `metadata` (one statement per column, mirroring the proven
 `app_user`/`app_config` patches; nullable, no backfill → strict no-op when present). A migration-lagged DB

@@ -1,7 +1,7 @@
 # LUM-0317 — A recap is not lost to a key timestamp past the meeting
 
 **Status:** Done
-**Landed:** commit a1caddf74c1685ad61a6df3c344dfd83632aa335 (PR #493)
+**Landed:** commit 20bd760488ffc123d3659054c8ffaf76a4c5f3bc (PR #493)
 **Issue:** #491
 **Created:** 2026-10-06
 **Updated:** 2026-10-06
@@ -113,7 +113,7 @@ reader sees; a fresh reviewer agent before merge.
 
 2026-10-06 — Landed and closed.
 
-- PR #493 merged on main as commit a1caddf7, a squash of the reviewed and checked head, after an
+- PR #493 merged on main as commit 20bd7604, a squash of the reviewed and checked head, after an
   independent review and a follow-up review of the fixes (both approve), CI 13 of 13, and a native
   check of that build (driven native core lane, background variant, the registered five-voice
   fixture, managed Soniox, launched with the owner's consent while the Mac was in use): five

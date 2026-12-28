@@ -8,7 +8,7 @@
 **Created:** 2026-08-28
 **Updated:** 2026-09-14
 **Issue:** #334
-**Landed:** c7390fbfd79446b20f32eba7221f4fa852eec95f
+**Landed:** 2101cdb2d356c19e345b455611204882a4e87133
 **Related:** LUM-0258, LUM-0261
 
 ## What happens
@@ -191,7 +191,7 @@ review, exact clean-commit parity and real two-device cloud QA remain pending.
 
 ## Landed — 2026-09-14
 
-PR #347 squash-merged as commit `c7390fbfd79446b20f32eba7221f4fa852eec95f`.
+PR #347 squash-merged as commit `2101cdb2d356c19e345b455611204882a4e87133`.
 Its tree exactly equals independently reviewed candidate commit
 `cc5c2be471380d373eb5ea27cfbc975602bb8230`, which passed full clean-commit
 local parity: 2,651 TypeScript tests passed/84 skipped and 1,676 Rust tests

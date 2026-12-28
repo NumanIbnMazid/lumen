@@ -1,7 +1,7 @@
 # LUM-0314 — The CI gate fails when a check never ran
 
 **Status:** Done
-**Landed:** commit 3d8d0692f4711beeddf3bb847a3e1762110c4c79 (PR #498)
+**Landed:** commit 70dc3887084f3ed60b90830207d029e672bb264f (PR #498)
 **Issue:** #481
 **Created:** 2026-10-06
 **Updated:** 2026-10-06
@@ -93,7 +93,7 @@ Capabilities: none beyond the repository's own CI; a fresh reviewer agent before
 
 2026-10-06 — Landed and closed.
 
-- PR #498 merged on main as commit 3d8d0692, a squash of the reviewed and checked head, after an
+- PR #498 merged on main as commit 70dc3887, a squash of the reviewed and checked head, after an
   independent review (approve with nits, applied) and CI 13 of 13 on the final commit, where `CI
   Pass`, guard included, printed "All CI jobs passed."
 - **Acceptance criteria met.** (1) A run with needed jobs cancelled shows `CI Pass` red, naming each

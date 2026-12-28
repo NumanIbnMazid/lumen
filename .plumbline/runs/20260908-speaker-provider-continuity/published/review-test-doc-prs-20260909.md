@@ -1,6 +1,6 @@
 # Review of PRs #348 and #349 — 2026-09-09
 
-Reviewed PR #348 at commit e538ac73157513c83ff006384e68a7aa491197cf (`origin/review-pr-348`) and PR #349 at commit 68525d058ab08e1e5ebe884c0ae03bd225d7d73e (`origin/review-pr-349`), against their merge base and current `origin/main` at commit 049496f0. Source was read using Git objects; no checkout, source edit, commit, push, or merge was performed.
+Reviewed PR #348 at commit e538ac73157513c83ff006384e68a7aa491197cf (`origin/review-pr-348`) and PR #349 at commit 68525d058ab08e1e5ebe884c0ae03bd225d7d73e (`origin/review-pr-349`), against their merge base and current `origin/main` at commit f2fd01b6. Source was read using Git objects; no checkout, source edit, commit, push, or merge was performed.
 
 ## Findings, most serious first
 

@@ -2,7 +2,7 @@
 
 **Status:** Done
 **Issue:** #560
-**Landed:** f329ba88f6bb19244b57f7c8f974aa062772b6fd
+**Landed:** 01988b5821aec06fda8daee6165a3216ffe0db8c
 **Created:** 2026-11-02
 **Updated:** 2026-11-03
 **Owner:** Numan Ibn Mazid
@@ -65,7 +65,7 @@ Independent reviews caught and corrected handoff export logging, inherited manag
 
 ## Delivery and follow-ups
 
-Implementation merged through [PR #561](https://github.com/NumanIbnMazid/lumen/pull/561) as commit `f329ba88f6bb19244b57f7c8f974aa062772b6fd`. All required hosted checks were green before the squash merge; PR Checks run 41508865246 and speaker harness run 41508865319 provide the final CI evidence. The full integrated feature/JavaScript gate passed 3,153 TypeScript and 2,479 native tests, with 84/79 configured skips. The native dependency unit also passed 2,479 tests, with 79 skips and one passing test with a background-thread cleanup warning; no baseline cause is asserted. Browser QA passed 17 checks plus two final screenshot checks. Current production JavaScript audit reports zero advisories. The new-commit secret scan passed; the historical scan's 36 findings were individually triaged as synthetic/noncredential material.
+Implementation merged through [PR #561](https://github.com/NumanIbnMazid/lumen/pull/561) as commit `01988b5821aec06fda8daee6165a3216ffe0db8c`. All required hosted checks were green before the squash merge; PR Checks run 41508865246 and speaker harness run 41508865319 provide the final CI evidence. The full integrated feature/JavaScript gate passed 3,153 TypeScript and 2,479 native tests, with 84/79 configured skips. The native dependency unit also passed 2,479 tests, with 79 skips and one passing test with a background-thread cleanup warning; no baseline cause is asserted. Browser QA passed 17 checks plus two final screenshot checks. Current production JavaScript audit reports zero advisories. The new-commit secret scan passed; the historical scan's 36 findings were individually triaged as synthetic/noncredential material.
 
 - [LUM-0346 / #562](../cloud-platform/LUM-0346-resolve-legacy-native-transport-advisories.md) tracks residual native dependencies and framework warnings.
 - [LUM-0347 / #563](../operations/LUM-0347-verify-open-source-publication-and-installers.md) tracks hosting privacy, security reporting, exact redistribution notices and signed/native/account release evidence. Repository visibility is unchanged.

@@ -17,7 +17,7 @@ rows. That measurement read the **last frame** of the capture, which is the end 
 not what anybody experiences. When the same capture was re-scored frame by frame against the
 speaker roster as it stood *at each frame*, the worst row read "Unknown speaker" for 38 frames —
 about 9.1 seconds. `meetingCaptionQuality.test.ts` has carried that as a running `.fails`
-acceptance test since commit `37214853`, so this ticket has been Done and failing at the same time.
+acceptance test since commit `ce2bd574`, so this ticket has been Done and failing at the same time.
 
 The owner reported it again on 2026-08-07 in the same breath as three other live-caption defects:
 "Still a lot of transcriptions are falling under unknown speaker."
@@ -255,7 +255,7 @@ and the gate then either hides it (Unknown) or invents a participant (phantom).
 **This is what LUM-0210 is for.** pyannote already decides which of *its* local speakers each frame
 belongs to, which is direct must-link/cannot-link evidence — "this two-second fragment is the same
 voice as that forty-second turn" — and it was computed, used for padding, and thrown away. It is now
-carried out of segmentation (commit `9b9fda55`) and nothing consumes it yet. Consuming it is the
+carried out of segmentation (commit `f74af98b`) and nothing consumes it yet. Consuming it is the
 repair for both defects above, and it does not require trading one fixture against another the way
 a threshold move does.
 
@@ -326,12 +326,12 @@ The owner ran the real desktop app and reported five symptoms. Work landed the s
 the native interactive lane and by red-before/green-after tests. Commits on
 `feat/phase1-app-hardening`:
 
-- `65bbcef` a brief speaker gets their own name
-- `02beacc` live captions open themselves while recording
-- `408ca52` a speaker's name is never taken away once shown
-- `b4bc843` a merge keeps the speaker with more evidence, not the earlier one
-- `eb7c128` a long same-speaker paragraph has room to breathe
-- `a8531f5` a name survives the merge that takes its cluster away
+- `62902f4` a brief speaker gets their own name
+- `a23cd5d` live captions open themselves while recording
+- `369a0cc` a speaker's name is never taken away once shown
+- `7c4e8fe` a merge keeps the speaker with more evidence, not the earlier one
+- `97a2dcd` a long same-speaker paragraph has room to breathe
+- `04309c8` a name survives the merge that takes its cluster away
 
 Measured in the native lane on the registered AMI clip: **the live-caption lag is the vendor, not
 Lumen** — every final took 4.8–5.6 s at Soniox against a 0.0–0.1 s Lumen uplink, 13 of 13.

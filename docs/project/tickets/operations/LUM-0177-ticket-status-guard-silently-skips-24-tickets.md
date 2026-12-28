@@ -19,7 +19,7 @@ id came back null (`:139`, `if (!ticket.id) continue;`). The 24 oldest ticket fi
 `# LUM — Title` with the number stripped from the heading, so **the guard never evaluates them at
 all** — and it reports success while doing it.
 
-Measured on the working tree at HEAD `cb3637d`, by re-running the guard's own exported
+Measured on the working tree at HEAD `99bb6c7`, by re-running the guard's own exported
 `parseTicketFile`/`evaluate` over the real ticket directory:
 
 | | |

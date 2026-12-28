@@ -212,7 +212,7 @@ implementation.
   **Measured, every number from a command run in this working tree.** Meeting-shaped fixture,
   scoring the spans the product actually attributes:
 
-  | metric | before (`e44b59f`) | after |
+  | metric | before (`5870fc9`) | after |
   | --- | --- | --- |
   | turns embedded | 27 | 38 |
   | **miss% — the "Unknown speaker" rate** | **21.76%** | **11.71%** |
@@ -223,7 +223,7 @@ implementation.
 
   Live local-first replay of the same fixture through the production worker:
 
-  | | before (`e44b59f`) | after |
+  | | before (`5870fc9`) | after |
   | --- | --- | --- |
   | rows showing "Unknown speaker" | 0/30 | 0/30 |
   | durable speakers vs truth | 4 vs 4 | 4 vs 4 |
@@ -2200,7 +2200,7 @@ clean.
 
 ## 2026-08-20 — this ticket, not LUM-0223, holds most of the error
 
-Measured at HEAD `2c4ff2fd` with `bash scripts/speaker-harness.sh`, AMI ES2004a 720–840 s.
+Measured at HEAD `db7aca5b` with `bash scripts/speaker-harness.sh`, AMI ES2004a 720–840 s.
 The harness had been filtering the decomposition out of its own summary; it now prints.
 
 ```
@@ -2237,7 +2237,7 @@ confusion-side. None was scored against miss.
 ### 2026-08-20 — the 25.49% decomposed, with zero residual
 
 Measured against the same AMI ES2004a 720–840 s fixture, in an isolated worktree pinned at
-HEAD `b6e4b365`. Reference speaker time in the window is 139.45 s; missed speech is 35.54 s.
+HEAD `266f46e8`. Reference speaker time in the window is 139.45 s; missed speech is 35.54 s.
 
 | cause | seconds | % of ref speaker-secs | share of miss |
 | --- | ---: | ---: | ---: |
@@ -2349,7 +2349,7 @@ agent's call.
 
 ### 2026-08-20 — shipped, and verified on live paid vendor sessions
 
-Shipped in commit `15c2432a`: a run survives brief overlap that still contains its own speaker,
+Shipped in commit `c156e9b3`: a run survives brief overlap that still contains its own speaker,
 bounded at `MIN_TURN_SAMPLES / 11`. Harness: AMI DER **27.65% → 26.46%**, B3-F1 0.902
 (time-weighted 0.973 → 0.970), LibriSpeech **unchanged** at 17.94% / 0.944 / 18 clusters.
 1359 Rust tests pass, clippy and fmt clean.
@@ -2360,10 +2360,10 @@ against the registry before sending). Two runs per commit, same worktree, one co
 
 | commit | rows | unattributed rows | durable speakers |
 | --- | ---: | ---: | ---: |
-| commit `3bd62731` (before) | 267 | 37 | **3 / 4** |
-| commit `3bd62731` (before) | 265 | 36 | **3 / 4** |
-| commit `15c2432a` (after) | 267 | 35 | **4 / 4** |
-| commit `15c2432a` (after) | 266 | 34 | **4 / 4** |
+| commit `a6419afd` (before) | 267 | 37 | **3 / 4** |
+| commit `a6419afd` (before) | 265 | 36 | **3 / 4** |
+| commit `c156e9b3` (after) | 267 | 35 | **4 / 4** |
+| commit `c156e9b3` (after) | 266 | 34 | **4 / 4** |
 
 **A speaker who was never durably identified now is, on both runs.** That is the owner's
 "some speakers are not identifying correctly and showing as unknown", moved on the lane
@@ -2390,8 +2390,8 @@ An independent audit of `der_eval.rs`'s B-cubed implementation (full trace in th
    numerically with the repo's own math: merging correct turns *lowers* the gated score with zero
    attribution change, and splitting correct turns *raises* it (0.847 → 0.916 in simulation) —
    the exact "purchasable by chopping rows" direction this ticket family has been burned by
-   (commit `daf8598b`, reverted as commit `b94f201a`).
-2. **The honest metric already ships.** `bcubed_weighted` (time-weighted, landed in commit `15c2432a`
+   (commit `a7c92e49`, reverted as commit `6891fc9b`).
+2. **The honest metric already ships.** `bcubed_weighted` (time-weighted, landed in commit `c156e9b3`
    with in-file rationale predating the 0.4 s question) is printed on every harness run and
    asserted by nothing. It is invariant under merging/splitting of correct turns, and it does
    catch real misattribution: the unbounded-overlap variant scores 0.954 with confusion 3.21%.
@@ -2485,7 +2485,7 @@ Remaining review notes recorded, not blocking: the `is_padded()` teach-path comm
 `embedding_worker.rs` now states the bounded contamination honestly; if AMI confusion ever
 moves, the lever is carrying the overlapped share on the turn and gating `teach`, not padding.
 
-## 2026-08-21 — the sole voice of a meeting is numbered, not "Unknown speaker" (commit `0e84ea32`)
+## 2026-08-21 — the sole voice of a meeting is numbered, not "Unknown speaker" (commit `58645a10`)
 
 Found by the new background native lane (LUM-0237), on the first live session it ever drove:
 an 8 s single-reader fixture produced two finals — 2.9 s and 4.1 s with a 180 ms gap — which
@@ -2664,7 +2664,7 @@ render through `projectTranscriptParagraphs`, which decides the reader-visible h
 `canonicalSpeakerOwnerKey` alone and never reads the flag — a null owner is always a hard paragraph
 boundary there, unchanged by anything in this entry. `TranscriptSentenceRowInner`, the one
 component that does honour `continuesSpeaker` to suppress a repeated header, has rendered on no
-production path since commit `1b7678c7` ("render semantic paragraphs on every surface") — it is test-only
+production path since commit `66236baa` ("render semantic paragraphs on every surface") — it is test-only
 today (`<TranscriptStreamingTailRow`/`<TranscriptSentenceRow` appear only in test files). So this
 entry's whole measured table is a statement about this repository's own scorer and about the live
 tail's internal state, not yet about what a reader reads. `meetingRowTruth.test.ts`'s own
@@ -2772,7 +2772,7 @@ range still shows visually (new information, not a repeat), marked `aria-hidden`
 also feed the computed name a second time. Landed as an amend to commit `178393fb` (unpushed, rewritten via
 non-interactive `git rebase --onto` — the row-sequence-fixture commits from a concurrent, unrelated
 implementer had landed on top in the meantime, touching zero files in common; all five preserved
-with byte-identical `git patch-id`, only their parent changed): `e4d533dc1cc5e8e73a4ecce5f2c3e1c62e77a42d`.
+with byte-identical `git patch-id`, only their parent changed): `223a0041a48a6c76601763c5abce24c1b198d2aa`.
 
 **The bulk-correct control gap is worse than first scoped.** The original entry in
 `findings/paragraph-lane.md` named, as a deliberate trade-off, that a continuation block's header
@@ -2935,7 +2935,7 @@ in this same working tree throughout.
 
 ## 2026-08-21 — review response: the production re-derivation path shares the clock, and the quality rationale is stated as a risk, not an equivalence
 
-Independent review of commit `563cfc5d`
+Independent review of commit `5b98c0a0`
 (`.plumbline/runs/20260819-vendor-diarization-and-transcript-readability/findings/reviewer-early-first-context-and-window-claim-withhold.md`,
 section A): "correct, ship-able, two things to fix first." Both are fixed here; a third, lower
 grade finding is deferred and one is applied.
@@ -2944,7 +2944,7 @@ grade finding is deferred and one is applied.
 The review found that `apps/desktop/src-tauri/src/speaker_rederivation/engine_replay.rs:129` — the
 shipped "work out this meeting's speakers again" feature (`ipc/rederive.rs:167` →
 `EngineReplay`, real production code, not a harness) — hand-rolled its own copy of the cadence loop
-and still seeded it at a full cadence tick. After commit `563cfc5d`, a live recording's grid was 2, 6,
+and still seeded it at a full cadence tick. After commit `5b98c0a0`, a live recording's grid was 2, 6,
 10 s while a re-derivation of the very same meeting ran 4, 8, 12 s: the fix did not reach the
 feature whose entire job is to apply today's engine to old audio, and a re-derivation could now
 disagree with the live pass for a scheduling reason that has nothing to do with better evidence.
@@ -3030,7 +3030,7 @@ review named). `live_transcript_buffer.rs` untouched, per the coordinator's expl
 
 ## 2026-08-21 — the early first context's grid-phase regression, measured live and fixed
 
-**A paid, native live-vendor verification of commit `563cfc5d` found a real regression this ticket's own
+**A paid, native live-vendor verification of commit `5b98c0a0` found a real regression this ticket's own
 free-lane proof could not see.** Two fresh Speechmatics captures plus one ElevenLabs capture at
 `HEAD` (after every fix recorded above) all showed the intended gain — first local acoustic
 evidence at 2.64 s instead of 4.08 s — but on both Speechmatics and ElevenLabs a real speaker who
@@ -3039,7 +3039,7 @@ where the equivalent speaker in a `main` capture from the same fixture was promo
 `durable_speakers` went 4/4 → 3/4 on both affected vendors. Soniox stayed 4/4 (its speaker layout on
 this fixture differs enough that the affected window never mattered for it).
 
-**The mechanism, traced rather than guessed.** commit `563cfc5d` re-seeded `LocalContextClock`'s whole
+**The mechanism, traced rather than guessed.** commit `5b98c0a0` re-seeded `LocalContextClock`'s whole
 recurrence: `next_end_ms` started at `EARLY_FIRST_CONTEXT_MS` (2 s) and every later tick was
 `+= advance_ms` **from there** — 2, 6, 10, 14 s at the shipping 4 s default, not 2, 4, 8, 12, 16 s.
 That kept every gap uniform (so `claim_local_context_end` never had a reason to refuse a tick,
@@ -3150,7 +3150,7 @@ steady-state grid's absolute phase moved back to where it always was.
   `LocalContextClock` (previous entry's A-1 fix) and inherits the corrected schedule with no code
   change; it carries no hard-coded schedule assertion to update. The third hand-rolled cadence loop,
   `meeting_evidence_capture_replay` (`der_eval.rs:4124`), still does not consume `LocalContextClock`
-  at all (never did, before or after commit `563cfc5d`) and is unaffected either way — noted again, still
+  at all (never did, before or after commit `5b98c0a0`) and is unaffected either way — noted again, still
   not this unit's to fix, still active ground for other in-flight work.
 
 **Red-proof, actually run.** Reverted only `claim_local_context_end` to its pre-fix form (kept every
@@ -3207,7 +3207,7 @@ tests; one existing test corrected —
 schedule corrected). `apps/desktop/src-tauri/src/speaker_engine/der_eval.rs` — read only, not
 modified; confirmed it needs no change (see Tests above).
 
-### Post-fix live verification — 2026-08-21 night, paid legs at commit `530516dc`
+### Post-fix live verification — 2026-08-21 night, paid legs at commit `99b84331`
 
 | vendor | rows | unattributed (this morning → now) | durable | first speaker evidence |
 | --- | ---: | ---: | ---: | ---: |
@@ -3228,7 +3228,7 @@ evidence at that instant, which the grid phase changes. The Speechmatics scorer'
 on this capture reads 3, all of the scorer tie-break shape documented in the mislabel trace
 (vendor-mixed finals; the engine is right about the transcribed words).
 
-## 2026-08-21 — review of commit `530516dc`: the seed's window tiles instead of nesting
+## 2026-08-21 — review of commit `99b84331`: the seed's window tiles instead of nesting
 
 Independent review (`reviewer-early-context-grid-phase.md`) returned "request changes": the phase
 fix itself was confirmed correct, but the seed's window `[0, 2_000)` being a strict subset of the
@@ -3319,7 +3319,7 @@ wrapper; nit hoist). `apps/desktop/src-tauri/src/speaker_engine/embedding_worker
 (`local_cadence_start_ms`; both dispatch call sites; doc updates; budget comment fix; two new
 tests; one existing test's comment clarified). This ticket — the fixes above and this entry.
 
-### Tiled-window build, live — 2026-08-21 night, paid legs at commit `e0d897a2`
+### Tiled-window build, live — 2026-08-21 night, paid legs at commit `bc4fd116`
 
 After the review-driven tiling follow-up (the seed's window no longer nests inside the first grid
 window, so no opening audio is taught twice): Speechmatics 265 rows / 27 unattributed /
@@ -3335,7 +3335,7 @@ recorded** (`findings/b3-scorer-audit.md`, the 2026-08-21 entries above), delega
 orchestrator (chat, 2026-08-22). That is yes to (1) the metric swap, unconditionally, and (2)
 shipping the 0.4 s bound, conditional on the pre-registered criteria still holding when
 re-measured against today's tree — recorded in the next entry, because one thing changed
-underneath the original measurement: the earned-refill budget (commit `c1a2b2c7`/commit `3823609c`) shipped
+underneath the original measurement: the earned-refill budget (commit `04e157bc`/commit `bcbb5737`) shipped
 **after** the `/3` row in the 2026-08-21 table was measured, against the older *cumulative*
 budget. `MIN_TURN_SAMPLES / 3` combined with the earned refill had never been measured.
 

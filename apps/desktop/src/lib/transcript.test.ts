@@ -409,7 +409,7 @@ describe('appendSegmentsToSentences', () => {
  * measured on the same three captures: 13 / 12 / 8 rendered rows became
  * 34 / 19 / 19, sixteen of speechmatics' twenty-one new rows repeated the name
  * of the row above them, and the splits landed mid-sentence. That is LUM-0207,
- * the defect the owner reported twice and commit 486040ee removed, arriving back
+ * the defect the owner reported twice and commit f6e78ecf removed, arriving back
  * as the side effect of fixing the other three.
  *
  * Both errors are one error: reading `speaker_id: null` as a claim about

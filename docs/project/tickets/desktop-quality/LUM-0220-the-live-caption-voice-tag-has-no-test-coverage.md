@@ -17,7 +17,7 @@ LUM-0219 (the same file's other source-vs-behaviour gap), LUM-0206
 on the **live-caption** row path (`getLiveCaptionLineProps`). Nothing in the desktop test suite covers
 it.
 
-The only test of this expression's shape covers a different call site. Commit `fab9aa4` rewrote the
+The only test of this expression's shape covers a different call site. Commit `d5b1491` rewrote the
 `LUM-0154` guard in `useVoiceTags.test.tsx` to render `<LiveTranscript isFollowingLiveRecording={false}
 />` and read `[data-voice-tag]` out of the DOM for the **saved/post-meeting** row path
 (`getSavedLineProps`, line 1183 — the identical expression, one function over). That commit's own
@@ -26,7 +26,7 @@ live-caption copy of the same expression does not (so it is bound to the path th
 
 Proved again directly for this ticket: deleting `voiceTag: transcriptVoiceTag(s.speakerId)` at line
 1127 leaves the entire desktop suite green — 21/21 on the voice-tag suite, no other failure anywhere.
-This is a pre-existing gap; `fab9aa4` did not introduce it, it only proved the gap exists while fixing
+This is a pre-existing gap; `d5b1491` did not introduce it, it only proved the gap exists while fixing
 the neighbouring saved-path test.
 
 ## User impact
@@ -41,12 +41,12 @@ apart while the meeting is still running. Nothing in the suite would catch it.
 ### In scope
 
 - Test coverage for the live-caption row path's `voiceTag: transcriptVoiceTag(s.speakerId)`
-  (`LiveTranscript.tsx:1127`), equivalent to the DOM assertion `fab9aa4` added for the saved path.
+  (`LiveTranscript.tsx:1127`), equivalent to the DOM assertion `d5b1491` added for the saved path.
 
 ### Out of scope
 
 - Any change to `LiveTranscript.tsx` itself.
-- The saved-path test (already covered by the `LUM-0154` block `fab9aa4` added).
+- The saved-path test (already covered by the `LUM-0154` block `d5b1491` added).
 - LUM-0219's F2 source-lock rewrite — related, tracked separately.
 
 ## Implementation plan
@@ -72,7 +72,7 @@ apart while the meeting is still running. Nothing in the suite would catch it.
 ## Verification
 
 - `pnpm --filter @lumen/desktop test -- --run useVoiceTags`.
-- The mutation-at-1127 proof above, recorded in the PR the way `fab9aa4`'s commit message recorded it
+- The mutation-at-1127 proof above, recorded in the PR the way `d5b1491`'s commit message recorded it
   for the saved path.
 
 ## Risks / edge cases
@@ -85,9 +85,9 @@ None needed.
 
 ## Notes / updates
 
-- 2026-08-12 — Filed from a mutation check performed while reviewing `fab9aa4`: deleting the
+- 2026-08-12 — Filed from a mutation check performed while reviewing `d5b1491`: deleting the
   live-caption `voiceTag` expression passes the full desktop suite unchanged.
 - 2026-08-12 — Capability discovery: same finding as LUM-0219 — `tdd`/`tdd-guide` are listed in this
   session's skill catalog but resolve to dangling symlinks, so neither loaded; no other cataloged skill
-  matched a Vitest/RTL DOM-assertion task. Following the pattern `fab9aa4` already established for the
+  matched a Vitest/RTL DOM-assertion task. Following the pattern `d5b1491` already established for the
   sibling saved-path test in the same file.

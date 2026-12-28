@@ -8,7 +8,7 @@
 **Created:** 2026-09-03
 **Updated:** 2026-09-04
 **Issue:** https://github.com/NumanIbnMazid/lumen/issues/387
-**Landed:** commit 97218e01
+**Landed:** commit 22f96fb1
 
 ## Problem
 

@@ -4,7 +4,7 @@
 **Issue:** #473
 **Created:** 2026-09-30
 **Updated:** 2026-10-08
-**Landed:** commit 91c95d55 (#474), commit 94215686 (#483); parts of the work, the rest deferred
+**Landed:** commit d233d470 (#474), commit 28c9dce2 (#483); parts of the work, the rest deferred
 **Owner:** Numan Ibn Mazid
 **Track:** desktop-quality
 **Priority:** P1
@@ -184,7 +184,7 @@ by up to 100 ms with two seeds). Run-local tools: `whole-meeting-legs.py`, `regr
   catalog lists skills (engineering, design, code review and others); none changes this measurement
   work. The independent review stays a separate agent in the reviewer role, as for #470 and #472.
 
-2026-10-01 — Landing record: PR #474 merged as commit 91c95d55, on the owner's decision to merge with
+2026-10-01 — Landing record: PR #474 merged as commit d233d470, on the owner's decision to merge with
 the Linux speaker-harness check red, because it fails identically on main (LUM-0313). Before the
 merge: PR Checks passed on hosted Linux, the independent review approved, and the built app's
 native check on the synthetic five-voice meeting showed five speakers for five voices, each holding
@@ -240,7 +240,7 @@ The full bench with the no-blink change, at 12, 14 and 16:
 Under the owner's condition the rule does not ship: every setting that changes anything either
 hides a genuine quiet speaker with a look-alike voice or shows more wrong names while the meeting
 runs. The branch stays for reference, not merged (`feat/lum-0311-hide-lookalike-fragments`, at
-commit a1cfd27f).
+commit 03342a28).
 
 Where the fragments come from. On the whole meetings, 74.7% of the speech in extra groups is
 crosstalk (lines where two people talk at once, each for at least a fifth of the line), against
@@ -422,7 +422,7 @@ CI guards its wiring; a test pins the share bar chosen for a crosstalk group's f
 checks: 25 for the rule, 24 caught by tests; the trim of frames past the audio cannot be told apart
 because the turn cutter already stops at the audio's end.
 
-2026-10-06 — Landed: PR #483 merged as commit 94215686, a squash of the reviewed head
+2026-10-06 — Landed: PR #483 merged as commit 28c9dce2, a squash of the reviewed head
 (commit b68dc134), with every check green including the Linux speaker harness. Before the merge the
 native app check ran twice (driven native core lane, background variant; a build of commit b68dc134;
 the synthetic five-voice fixture; managed Soniox; nobody enrolled; a fresh data root each time).

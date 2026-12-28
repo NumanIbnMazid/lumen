@@ -4,7 +4,7 @@
 **Kind:** feature audit
 **Date:** 2026-05-17
 **Revision:** r1
-**Base:** `main` @ `4d9fc3b`
+**Base:** `main` @ `e79432d`
 **Scope:** Cloud sync feature inventory on `main` (not a single-PR diff)
 **Auditor:** Cursor agent (Opus 4.7) — composed from three parallel sub-audits
 **Supersedes:** _none_

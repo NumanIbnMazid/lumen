@@ -1,7 +1,7 @@
 # LUM-0234 — Two vendors' row-sequence legs can never measure anything
 
 **Status:** Done
-**Landed:** commit `c9349de5` and commit `b8ce067c` (merged to `main` via merge commit `9efddce2`, PR #242)
+**Landed:** commit `52e794f0` and commit `e31d6f4b` (merged to `main` via merge commit `156a1fa5`, PR #242)
 **Track:** desktop-quality
 **Priority:** P2
 **Type:** bug
@@ -92,7 +92,7 @@ readers) makes both missing events certain by construction: every turn is follow
 sub-floor silence, and two speakers enter with sub-embed-floor utterances placed 400 ms before a
 context boundary and then earn promotion tens of seconds later. The deterministic build
 (`scripts/transcription-qa/build-paused-meeting-fixture.mjs`, tested) refuses to write unless
-every guarantee measures true in the produced audio. Landed at commit `c9349de5`.
+every guarantee measures true in the produced audio. Landed at commit `52e794f0`.
 
 Remaining scope: point the two vendors' row-sequence legs (and the TS reflow guard's captures)
 at this fixture and run one paid validation leg per vendor. If Soniox still attributes
@@ -192,7 +192,7 @@ captures run and pass.
 
 ## 2026-08-26 — landed
 
-The branch merged to `main` at merge commit `9efddce2` (PR #242). The condition this
+The branch merged to `main` at merge commit `156a1fa5` (PR #242). The condition this
 ticket's own closing line named — "acceptance criteria are met on the branch; it closes
 when the branch lands on `main`" — is now satisfied, so the status moves to Done. The
-fixture wiring at commit `c9349de5` is reachable from `main`.
+fixture wiring at commit `52e794f0` is reachable from `main`.

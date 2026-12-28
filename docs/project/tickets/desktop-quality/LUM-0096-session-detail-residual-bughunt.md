@@ -7,7 +7,7 @@
 **Created:** 2026-07-12
 **Issue:** #213
 **Related:** LUM-0092, loopdriver iter 23 Session Detail bug-hunt (the High-severity AI-assistant lock-up
-and the chat session-bleed were already fixed in commit `eb2ecec`). `apps/desktop/src/pages/SessionDetail.tsx`,
+and the chat session-bleed were already fixed in commit `7f641d6`). `apps/desktop/src/pages/SessionDetail.tsx`,
 `apps/desktop/src/hooks/useSessions.ts`, `apps/desktop/src/components/SessionRecapTab.tsx`
 
 ## Findings (verified by code trace; not yet fixed)

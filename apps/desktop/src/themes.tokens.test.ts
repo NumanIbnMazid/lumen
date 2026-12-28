@@ -494,7 +494,7 @@ describe('daybreak speaker-colour contrast (WCAG AA)', () => {
 // 11/60 slots measure 4.44:1. Re-derive before any such move.
 //
 // This guard is real, not decorative: replaying the pre-repair palette
-// (git HEAD cb3637d) against this same constant yields 15/60 tokens below 4.5:1,
+// (git HEAD 99bb6c7) against this same constant yields 15/60 tokens below 4.5:1,
 // worst 2.07:1 (`--lumen-speaker-label-20` = rgb(101 82 244)) — `failures` would
 // be non-empty and the assertion would fail.
 // W46 NOTE — this guard still asserts against a hand-copied constant, which is

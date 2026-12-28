@@ -7,7 +7,7 @@
 **Created:** 2026-07-09
 **Updated:** 2026-08-19
 **Issue:** #104
-**Landed:** commits ce28ecd (merged to `main`)
+**Landed:** commits ebd0ca7 (merged to `main`)
 **Related:** LUM-0055 (acoustic engine — built the matcher), LUM-0025 (negative learning), LUM-0056 (DER validation gate)
 
 ## Problem

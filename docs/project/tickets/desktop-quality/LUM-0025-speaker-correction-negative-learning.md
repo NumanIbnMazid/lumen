@@ -7,7 +7,7 @@
 **Created:** 2026-07-01  
 **Updated:** 2026-08-19
 **Issue:** #65
-**Landed:** commits ce68c61, a7567c2, e519622, 2be8509, 25978a9 (merged to `main`)
+**Landed:** commits 1250520, 339cc3f, 9359349, ccf26ef, 672e92c (merged to `main`)
 **Related:** briefs/0024-speaker-engine-rewrite.md; briefs/0019-speaker-misidentification-analysis.md; docs/audits/speaker-identification-feature-audit-2026-06-11.md; docs/project/tickets/desktop-quality/LUM-0017-speaker-identification-quality.md
 
 ## Problem

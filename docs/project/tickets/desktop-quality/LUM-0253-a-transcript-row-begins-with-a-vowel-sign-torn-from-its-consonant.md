@@ -1,13 +1,13 @@
 # LUM-0253 — A transcript row begins with a vowel sign torn from its consonant
 
-**Status:** In Review
+**Status:** Done
 **Track:** desktop-quality
 **Priority:** P1
 **Type:** bug
 **Owner:** Numan Ibn Mazid
 **Created:** 2026-08-28
-**Updated:** 2026-08-28
-**Landed:** commit 8b9bb21f
+**Updated:** 2026-12-28
+**Landed:** commit 438f89c9
 **Issue:** #320
 **Related:** LUM-0227, LUM-0244, LUM-0252
 
@@ -73,3 +73,7 @@ A fresh Bengali capture on all three vendors, to establish whether the orphan is
 `transcript_segment` or only rendered, and whether Speechmatics and ElevenLabs tokenise Bengali the
 same way. The existing probe capture is from 2026-07-31 and its
 Soniox leg reported `status: failed` after 1.5 s, so it proves nothing about current models.
+
+## Closed, 2026-12-28
+
+The owner asked for finished issues to be reviewed and closed. The five tests for cuts before a vowel sign pass in hosted CI. PR Checks run 52356613213 passed on the PR #596 tree, which is identical to commit ff01fb5d on `main`.

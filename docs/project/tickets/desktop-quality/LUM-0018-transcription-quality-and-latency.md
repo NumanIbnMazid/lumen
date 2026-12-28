@@ -110,7 +110,7 @@ No schema changes.
 
 ## Status audit — 2026-08-19
 
-- Status corrected from `In Review` to `In Progress`. `main` sits at `95b44b8` and has not moved
+- Status corrected from `In Review` to `In Progress`. `main` sits at `1b01946` and has not moved
   since 2026-07-25; no commit implementing this ticket is reachable from it, so there is nothing
   for a reviewer to review and `scripts/check-ticket-status.mjs` would refuse the claim. The work
   itself was not re-scoped — only the status was made checkable.

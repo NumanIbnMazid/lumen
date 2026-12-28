@@ -1,7 +1,7 @@
 # LUM-0235 — The engine mints a speaker from near-silence
 
 **Status:** Done
-**Landed:** commit `0bb932a2` (merged to `main` via merge commit `9efddce2`, PR #242)
+**Landed:** commit `4ce24bef` (merged to `main` via merge commit `156a1fa5`, PR #242)
 **Track:** desktop-quality
 **Priority:** P2
 **Type:** bug
@@ -31,7 +31,7 @@ Every leg proved it was measurable first: `worker_started=true`, `embedder_loade
 
 ## Confirmed pre-existing
 
-Verified by running the same paid leg in a detached worktree at commit `ab0254b8`, immediately
+Verified by running the same paid leg in a detached worktree at commit `65c4531b`, immediately
 before this session's work: **identical `engine_speakers=1` and the same assertion failure.** Nothing in
 LUM-0227, LUM-0231, LUM-0232 or LUM-0233 causes it.
 
@@ -206,7 +206,7 @@ legs specifically.
 
 ## 2026-08-26 — landed
 
-The fix commit `0bb932a2` is now reachable from `main` (merge commit `9efddce2`, PR #242),
+The fix commit `4ce24bef` is now reachable from `main` (merge commit `156a1fa5`, PR #242),
 so the landed-code guard that held this at In Progress is satisfied and the status moves to
 Done. Re-verified at the merge commit rather than assumed: `bash scripts/speaker-harness.sh`
 passes both legs with the published floors — `librispeech-20spk` DER 17.94% (bound 0.20),

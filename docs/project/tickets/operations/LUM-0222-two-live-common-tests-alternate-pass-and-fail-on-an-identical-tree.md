@@ -8,7 +8,7 @@
 **Created:** 2026-08-12
 **Updated:** 2026-10-09
 **Issue:** #284
-**Landed:** commit 64627996 (PR #527)
+**Landed:** commit cb43f50a (PR #527)
 
 ## Problem
 
@@ -18,7 +18,7 @@ the same source tree, with no change between runs:
 - `transcription::live_common::tests::boundary_heal_retries_three_times_and_generation_rollover_drops_stale_retry`
 - `transcription::live_common::tests::boundary_advisory_sidecar_is_two_slot_nonblocking_and_never_marks_incomplete`
 
-Measured on 2026-08-12 at commit `2d1305c`, running only those two tests, three times in a row:
+Measured on 2026-08-12 at commit `4727659`, running only those two tests, three times in a row:
 
 ```
 Summary  2 tests run: 1 passed, 1 failed, 1286 skipped
@@ -90,7 +90,7 @@ which had not been seen before.
 
 The original filing said "alternates". Measured properly since, the picture is worse.
 
-**Rate at HEAD `9277031d`, in a clean detached worktree with no in-flight work present**, five full
+**Rate at HEAD `497824cb`, in a clean detached worktree with no in-flight work present**, five full
 `cargo nextest run --no-fail-fast` runs:
 
 ```
@@ -194,7 +194,7 @@ send, or a `park`/`unpark` pair — and have the test block on it. Raising the t
 longer only moves the failure to a busier machine, and this ticket already forbids raising a bound to
 whatever the machine happened to produce.
 
-**Note on reproduction:** after `8887e8d` removed the two sibling wall-clock assertions, this test
+**Note on reproduction:** after `5ff8c19` removed the two sibling wall-clock assertions, this test
 went **11 consecutive runs green** (8 isolated at `-j 16`, 3 full-suite). That is consistent with the
 mechanism above rather than evidence of a fix — fewer failing tests means a shorter, less contended
 suite, which gives the worker a better chance inside its one second. It has not been fixed and should
@@ -296,12 +296,12 @@ writing-for-humans skill for owner-facing text.
   early. With only 1 s pushed the test fails at once; with a sampler that never reads it fails at
   the end of the run.
 - **Already fixed in the code since August** (no failures in the 20 runs): the heal test reads a
-  latch instead of racing a flag that clears itself (commit ec1dc1a1); the sidecar test, the second
+  latch instead of racing a flag that clears itself (commit 2d7e2655); the sidecar test, the second
   test in this ticket's title, retries its queue setup and keeps the fastest of five timings
-  (commit 48dccd5c, LUM-0247); the two 10,000-row database tests report their timing instead of
-  asserting it (commit 8887e8d8, and commit 48dccd5c for two more budgets in the meeting-library
+  (commit e4c41c8a, LUM-0247); the two 10,000-row database tests report their timing instead of
+  asserting it (commit 5ff8c190, and commit e4c41c8a for two more budgets in the meeting-library
   test); the two paused-planner tests hold a lock across their shared barrier slot, so a concurrent
-  test can no longer overwrite it (commit 2c2f712f).
+  test can no longer overwrite it (commit ad262f6a).
 - **The allocation test, split out as LUM-0327 and fixed here too.** It did not fail in 600 runs of
   it alone nor in the 20 full runs. The independent reviewer found the cause: in one test process
   (plain `cargo test`, not nextest), another test fills the process-wide pause slot that the
@@ -316,12 +316,12 @@ writing-for-humans skill for owner-facing text.
 
 2026-10-09: Landed and closed.
 
-- PR #527 merged on main as commit 64627996, a squash of the reviewed and checked head,
+- PR #527 merged on main as commit cb43f50a, a squash of the reviewed and checked head,
   commit 4010ad86 (its tree is the head's tree), after an independent review that asked for
   changes and a follow-up review that approved with nits; all of it is in the merged change.
 - **Hosted CI could not run:** GitHub Actions billing stopped every job before it started (zero
   steps). The owner chose "Merge it" for this pull request, so it merged on recorded local
   verification under `.rules/blocked-verification.mdc`: `pnpm ci:parity` gave `local-parity-pass`
   at the merged tree. The evidence and its coverage gaps are on the pull request. Follow-up:
-  LUM-0243 re-runs PR Checks on commit 64627996 when billing is back.
+  LUM-0243 re-runs PR Checks on commit cb43f50a when billing is back.
 - **Acceptance:** 1, 2 and 3 hold as recorded above.

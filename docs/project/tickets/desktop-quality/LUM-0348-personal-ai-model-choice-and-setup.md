@@ -2,7 +2,7 @@
 
 **Status:** Done
 **Issue:** #565
-**Landed:** 31598d11482305b5cb638e3c62bcd232e3f06b9f
+**Landed:** e05328cedb402dd669467b1ded6eed5eb41d6f74
 **Created:** 2026-11-03
 **Updated:** 2026-11-03
 **Owner:** Numan Ibn Mazid

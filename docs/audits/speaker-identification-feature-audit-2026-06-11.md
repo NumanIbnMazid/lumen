@@ -4,7 +4,7 @@
 **Kind:** feature audit
 **Date:** 2026-06-11
 **Revision:** r1
-**Base:** `feat/speaker-identification-v2` @ 58a642a
+**Base:** `feat/speaker-identification-v2` @ 2022048
 **Scope:** feature inventory on `feat/speaker-identification-v2` (not a single-PR diff)
 **Auditor:** agent (fix pass applied in the same branch — see "Fix notes" under each finding)
 **Supersedes:** _none_

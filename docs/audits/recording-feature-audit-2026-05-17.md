@@ -1,7 +1,7 @@
 # Audit: recording feature + pipeline (full feature pass)
 
 **Date:** 2026-05-17
-**Base:** `main` @ `705aedadb5078df45a8c47821a55e84837738e8b`
+**Base:** `main` @ `466ccf32e3e810b53d31afbcbcec341ae3227111`
 **Scope:** End-to-end recording surface on `main` (not a single-PR diff)
 **Auditor:** Automated pass against `docs/guides/06-FEATURE_AUDIT.md`, 5 parallel sub-audits
 

@@ -7,7 +7,7 @@
 **Created:** 2026-07-28
 **Updated:** 2026-09-26
 **Issue:** #187
-**Landed:** commit 447b13c72bdbad6a9ecaabdd777fc990733acade (the row-anchored saved pass that covers this ticket's criteria; the earlier feature-branch commit cited here never reached this repository)
+**Landed:** commit f3b87cb97a745a0df689e57d524a1bac17c854b3 (the row-anchored saved pass that covers this ticket's criteria; the earlier feature-branch commit cited here never reached this repository)
 **Related:** LUM-0103, LUM-0118, LUM-0124, LUM-0134, LUM-0154, LUM-0161
 
 ## Problem
@@ -71,10 +71,10 @@ must not be rewritten when the lost identity cannot be proven.
 
 ## Notes
 
-- **2026-07-30:** implementation commit `510e286` exists only in the
+- **2026-07-30:** implementation commit `6b9a67a` exists only in the
   unmerged feature stack. The ticket stays In Progress until it is reconstructed
   on clean history and passes final verification.
 
 ## Board sync — 2026-09-26
 
-In Review: The ticket's own cited commit (510e286) does not exist in this repository at all — unverifiable as written — but the landed row-attribution/row_replay work (protects manual and named ownership through persistence) covers the same acceptance criteria directly
+In Review: The ticket's own cited commit (6b9a67a) does not exist in this repository at all — unverifiable as written — but the landed row-attribution/row_replay work (protects manual and named ownership through persistence) covers the same acceptance criteria directly

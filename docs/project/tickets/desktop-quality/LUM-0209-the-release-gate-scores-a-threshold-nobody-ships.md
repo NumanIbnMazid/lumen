@@ -1,12 +1,12 @@
 # LUM-0209 — The speaker release gate scored a threshold nobody ships
 
 **Status:** Blocked
-<!-- Not In Review: the gate fix below (268876d) is committed on this branch but not merged
-     into `main`. `git merge-base --is-ancestor 268876d main` fails, so the guard's own rule
+<!-- Not In Review: the gate fix below (4871f16) is committed on this branch but not merged
+     into `main`. `git merge-base --is-ancestor 4871f16 main` fails, so the guard's own rule
      (a status of In Review/Done must name a commit reachable from the integration branch) is
      not satisfied yet. Setting this ticket to In Review would be the exact defect LUM-0147
      exists to prevent. Acceptance criterion 4 is also still open (owner decision below). -->
-**Landed:** <not merged — committed as 268876d on `feat/phase1-app-hardening`; `main` is at 95b44b8 and is not a descendant>
+**Landed:** <not merged — committed as 4871f16 on `feat/phase1-app-hardening`; `main` is at 1b01946 and is not a descendant>
 **Track:** desktop-quality
 **Priority:** P1
 **Type:** test

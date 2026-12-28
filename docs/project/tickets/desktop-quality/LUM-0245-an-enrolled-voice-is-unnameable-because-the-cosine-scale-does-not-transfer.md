@@ -8,7 +8,7 @@
 **Owner:** Unassigned
 **Created:** 2026-08-27
 **Updated:** 2026-08-27
-**Landed:** <not merged — six commits through commit `469ec99e` on `fix/lum-0244-live-speaker-transcription`>
+**Landed:** <not merged — six commits through commit `b3d3aa4e` on `fix/lum-0244-live-speaker-transcription`>
 **Related:** LUM-0231, LUM-0244, LUM-0192, LUM-0206, LUM-0230, LUM-0073, LUM-0064
 
 ## What the owner sees
@@ -106,7 +106,7 @@ real meetings (**82 %**) never got a name. By month: 2026-06 0.0 %, 2026-07 20.2
 
 ### 2026-08-27 — Four changes landed, measured end to end
 
-**commit `9e07a97b` — decide identity against the roster's own noise floor.**
+**commit `c2825a2e` — decide identity against the roster's own noise floor.**
 `acoustic_library_match_iter` scores the candidate against every enrolled voice and decides on
 where the best score sits relative to the rest, instead of against a fixed cosine floor. The
 absolute gate stays as the fallback for a roster too small to estimate a noise floor, so small
@@ -114,13 +114,13 @@ libraries and the offline sweep's controlled subsets are unchanged. The runner-u
 identity-aware: two profiles that are each other's near-duplicate are one person, so there is no
 choice between two people to refuse.
 
-**commit `9511a491` — re-check a name after it is attached.** `withdraw_refuted_auto_name` runs at the
+**commit `11fec665` — re-check a name after it is attached.** `withdraw_refuted_auto_name` runs at the
 top of `apply_acoustic_recognition`, so a refuted name is withdrawn and the cluster re-resolved
 in one pass. It only fires once the evidence behind a name has grown by half again, and only
 below `MIN_ACOUSTIC_COSINE_TO_RETAIN_AUTO_NAME` (0.40) — which sits in an empty quarter-unit gap
 in the field data (supported names >= 0.610, refuted ones <= 0.361). Manual identities untouched.
 
-**commit `2fe1a39d` — let a thin fragment rejoin the room voice it belongs to.**
+**commit `adfae596` — let a thin fragment rejoin the room voice it belongs to.**
 `consolidate_local_first` stops being a no-op and runs a strictly asymmetric pass: only a cluster
 below `MIN_OBSERVATIONS_FOR_RELAXED_COHORT_Z` observations can be absorbed, only into one at or
 above it, only when it prefers that voice over every other established voice by
@@ -128,7 +128,7 @@ above it, only when it prefers that voice over every other established voice by
 symmetric predecessor was disabled because a labelled reader replay collapsed 15 readers into 13;
 all 15 were well-evidenced, so none is ever a candidate here.
 
-**commit `1d577f60` — privacy scrub.** The first three commits carried seven repository-privacy
+**commit `8d3ba768` — privacy scrub.** The first three commits carried seven repository-privacy
 violations (meeting identifiers, private-runtime provenance). `owner_replay.rs` became
 `field_replay.rs`, the meeting-id default was removed, and all provenance language was rewritten.
 The measurements are unchanged; only the sourcing moved. The full evidence lives in the run
@@ -176,8 +176,8 @@ acoustic evidence at all and can only be healed temporally.
 - `bash scripts/speaker-harness.sh` PASS both legs, byte-identical before and after the
   absorption pass: librispeech DER 17.94% / tw-B3-F1 0.957 (bounds 0.20 / 0.945); AMI DER 22.74%
   / tw-B3-F1 0.967 (bounds 0.38 / 0.960).
-- `pnpm ci:parity` → **local-parity-pass** at commit `1d577f60`. (The first two attempts failed on
-  `Test (Rust)`; so did the run at commit `f42fec2a`, the commit this work started from. `cargo nextest
+- `pnpm ci:parity` → **local-parity-pass** at commit `8d3ba768`. (The first two attempts failed on
+  `Test (Rust)`; so did the run at commit `6d6b5b93`, the commit this work started from. `cargo nextest
   run` passes 1422/1422 standalone, at `-j 16`, under `CI=1`, and in a clean detached worktree —
   it is a load-sensitive flake in the parity harness, not a code failure.)
 - Rust bin suite 1422 passed / 0 failed. TS 2550 passed. `cargo clippy --workspace
@@ -231,7 +231,7 @@ that speaker, by run length and neighbour distance:
 
 The uniform 750 ms allowance is wrong in both directions. The 250 ms - 1 s band is somebody
 else's "Yeah" — the LUM-0193 failure — and below 150 ms nothing is a turn at all. The allowance
-is now keyed on run duration (commit `469ec99e`): 2 s for a word sliver, the unchanged 750 ms for
+is now keyed on run duration (commit `b3d3aa4e`): 2 s for a word sliver, the unchanged 750 ms for
 anything that could be an utterance, acoustic refusal guard untouched. It reaches **108 of 663
 unknown rows (16.3%) at a measured 95.7%**, against the 98.7% of the rule it extends.
 
@@ -357,7 +357,7 @@ embeddings + names + correction negatives, before the first final). The replay c
 current engine" and was missing the one input that engine needs to recognise a person, so the two
 were never the same engine.
 
-Fixed in commit `ab722d83`: `ReplayRequest` carries the library, loaded by `run_rederivation`
+Fixed in commit `9f7a0559`: `ReplayRequest` carries the library, loaded by `run_rederivation`
 because that layer holds the DB and the replay deliberately does not — the same split the audio
 layer uses. A DB read failure degrades to "no acoustic library" exactly as the live seed does, so
 a missing library never blocks a re-derivation that would still improve clustering. The load goes
@@ -384,14 +384,14 @@ that person's cluster forked (a vendor relabel, a gap, a fresh acoustic context 
 reason a new cluster is born) it came back as another "Speaker N", with their name sitting in a
 library the engine was not reading.
 
-Fixed in commit `d4542b88`: after a successful enrollment the profile is pushed into the live
+Fixed in commit `48c9b3f7`: after a successful enrollment the profile is pushed into the live
 engine's library, reading the merged vector back from the database rather than reusing the
 cluster centroid, because the save is a count-weighted merge across sessions and the canonical
 library vector is what every other session matches against.
 
 **The audit is complete for this class.** Exactly two production sites construct a
 `LiveTranscriptBuffer` — `audio/mod.rs` (live, seeded by `ipc/recording.rs`) and
-`speaker_rederivation/engine_replay.rs` (fixed in commit `ab722d83`). Both now seed the library,
+`speaker_rederivation/engine_replay.rs` (fixed in commit `9f7a0559`). Both now seed the library,
 and the live one now also refreshes it when the library grows underneath it. The batch
 Speechmatics path builds no buffer and uses vendor-side diarization, so it is not in this class.
 

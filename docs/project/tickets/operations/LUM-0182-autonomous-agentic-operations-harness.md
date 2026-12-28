@@ -155,7 +155,7 @@ and behavior varies by tool and by session.
   the work is documentation plus one shell script.
 - **2026-07-30 — Blocked (delivered, waiting on the owner to unblock the
   merge chain):** full scope is implemented and pushed on
-  `docs/lum-0182-agentic-operations` (commit `63c0720`), PR #240, stacked on
+  `docs/lum-0182-agentic-operations` (commit `590236a`), PR #240, stacked on
   the LUM-0181 rules branch because `.rules/` exists only there — merge
   order is PR #161 then PR #240. Verification: `pnpm tickets:issues`
   (180 OK), `pnpm tickets:check` (no new unbacked claims),

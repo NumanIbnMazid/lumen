@@ -2,7 +2,7 @@
 
 **Status:** Done
 **Issue:** #538
-**Landed:** commit 987f4905 (PR #542)
+**Landed:** commit 63dbb74b (PR #542)
 **Created:** 2026-10-13
 **Updated:** 2026-10-13
 **Owner:** Numan Ibn Mazid
@@ -124,7 +124,7 @@ Out of scope:
 
 ## Notes
 
-- 2026-10-13: Done. Pull request #542 merged as commit 987f4905 on the owner's written authorization of 2026-10-13 ("Merge everything to main.", given for #537, #542 and #543).
+- 2026-10-13: Done. Pull request #542 merged as commit 63dbb74b on the owner's written authorization of 2026-10-13 ("Merge everything to main.", given for #537, #542 and #543).
   Hosted CI could not run (account billing), so the merge went through the recorded local
   verification of `.rules/blocked-verification.mdc`: after #537 had merged, the branch took
   `main` in and `pnpm ci:parity` gave `local-parity-pass` at the commit that merged (2289 Rust
@@ -139,7 +139,7 @@ Out of scope:
   met; nothing else is waiting.
 - 2026-10-13: No longer blocked. Asked about pull requests #537 and #542 by number, the
   owner answered in writing: "Merge everything to main." The branch takes in `main` as it
-  is after #537 (commit 2c587ee6; the only overlap was the status board) and the local run
+  is after #537 (commit f3e9d5ef; the only overlap was the status board) and the local run
   of the CI gates is repeated at the new head before the merge, because the evidence has to
   be for the commit that merges.
 - 2026-10-13: found while working on LUM-0333. Scores of long driven runs did not add up, and
@@ -210,7 +210,7 @@ Out of scope:
   whose session limit was shortened to 300 seconds in a scratch copy that was never
   committed):
 
-  | | App from `main` (commit aa97f277) | This branch (commit 051558f5) |
+  | | App from `main` (commit 47bcbda1) | This branch (commit 051558f5) |
   | --- | --- | --- |
   | The vendor ended the session | 303 s in | 303 s in |
   | The app's log | `at concurrency limit; backing off` | `the vendor ended the session at its allowed length; reconnecting with a new key` |

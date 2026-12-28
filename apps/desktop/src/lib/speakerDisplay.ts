@@ -19,7 +19,7 @@ export type SpeakerMatchStatus = 'auto' | 'manual' | 'unknown';
  *   subsystem behind it: the backend speaker projection has not arrived yet.
  *
  * **All three entries deliberately hold the same words today.** The owner made
- * that call in `e3897fc` (2026-07-25), which replaced `Identifying…` with
+ * that call in `11d2d37` (2026-07-25), which replaced `Identifying…` with
  * `Unknown speaker` at exactly these three sites. The two tests named
  * "labels a low-evidence voice honestly without promising background work" and
  * "labels an unassigned row as unknown instead of showing a permanent progress
@@ -208,7 +208,7 @@ export function stableSpeakerOrder(speakers: Speaker[]): string[] {
  * {@link SpeakerIdentityGap} until that projection arrives.
  *
  * This line said "render as `Identifying…`" until 2026-08-08. That was false:
- * `e3897fc` (2026-07-25) removed the last `Identifying…` literal from the app,
+ * `11d2d37` (2026-07-25) removed the last `Identifying…` literal from the app,
  * and `grep -rn Identifying apps/desktop/src apps/desktop/src-tauri/src` now
  * matches comments only — measured twice in this tree. Three more comments still
  * carry the same stale claim and are outside this file:

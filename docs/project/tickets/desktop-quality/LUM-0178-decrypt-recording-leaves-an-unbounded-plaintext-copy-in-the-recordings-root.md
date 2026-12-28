@@ -54,7 +54,7 @@ branch for a `.wav` that has a `.wav.enc` sibling, whose comment cites
 (`report.secured_redundant`). So the script does not defeat the sealing work; the sealing work
 anticipated it.
 
-**But that fix is unmerged.** `main` is `95b44b8`; this branch is 24 commits ahead and nothing has
+**But that fix is unmerged.** `main` is `1b01946`; this branch is 24 commits ahead and nothing has
 merged. On `main` the line is still `writeFileSync(outPath, plaintext);` — the umask version,
 0644 on a stock macOS account (verified: a no-mode `writeFileSync` under the ambient `umask 022`
 produces `644`; with `{mode: 0o600}` it produces `600`). `sweep_orphaned_plaintext_recordings`

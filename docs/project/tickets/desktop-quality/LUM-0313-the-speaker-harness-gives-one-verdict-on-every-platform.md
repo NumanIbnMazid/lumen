@@ -4,7 +4,7 @@
 **Issue:** #476
 **Created:** 2026-10-01
 **Updated:** 2026-10-01
-**Landed:** commit 5884425a (#478)
+**Landed:** commit 84d40d2e (#478)
 **Owner:** Numan Ibn Mazid
 **Track:** desktop-quality
 **Priority:** P1
@@ -19,7 +19,7 @@ shape (one voice holding most of the call, four brief voices over a degraded cal
 lines is left unnamed: its voice was heard but sat too close between two speakers to be placed
 (`row_ambiguous`), and the gate allows no unnamed line. The same code passes on macOS.
 
-Main (commit 2e9f2226) and PR #474 give identical results on all six shapes, line for line, in
+Main (commit fa286690) and PR #474 give identical results on all six shapes, line for line, in
 three Linux runs, so the failure is deterministic and older than #474.
 
 This gate has never passed on Linux. The shape was added on 2026-09-04 and the no-unnamed ceiling
@@ -176,7 +176,7 @@ then pin").
   for a non-number voice (the ninth undo check). Final: seven row-level tests and one live-engine
   test, nine undo checks, 825 passed.
 
-2026-10-01 — Landed: PR #478 merged as commit 5884425a, on the owner's decision ("merge when the
+2026-10-01 — Landed: PR #478 merged as commit 84d40d2e, on the owner's decision ("merge when the
 harness passes"), after three review rounds and with every hosted check green on Linux at the
 reviewed commit, the Speaker harness included: both pinned meetings verified by checksum, every
 reader covered, all six row-anchored shapes at 100%, and the four clean meetings' decoded audio
@@ -184,5 +184,5 @@ identical to macOS's. The speaker harness passes on Linux and macOS at the same 
 ceiling unchanged (acceptance criterion 2); the cause is recorded (criterion 1); an unnamed line's
 detail is printed in the log (criterion 3).
 
-2026-10-01 — Verified on main: the Speaker harness dispatched on main at commit 5884425a (hosted run
+2026-10-01 — Verified on main: the Speaker harness dispatched on main at commit 84d40d2e (hosted run
 36901473642) passes on Linux. Done.

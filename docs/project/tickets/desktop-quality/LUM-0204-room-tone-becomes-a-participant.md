@@ -1,12 +1,12 @@
 # LUM-0204 — Room tone becomes a participant
 
 **Status:** In Progress
-<!-- Not In Review: the corroboration-ceiling fix below (bc34bee) is committed on this branch
-     but not merged into `main`. `git merge-base --is-ancestor bc34bee main` fails, so the
+<!-- Not In Review: the corroboration-ceiling fix below (91ccf13) is committed on this branch
+     but not merged into `main`. `git merge-base --is-ancestor 91ccf13 main` fails, so the
      guard's own rule (a status of In Review/Done must name a commit reachable from the
      integration branch) is not satisfied yet. Setting this ticket to In Review would be the
      exact defect LUM-0147 exists to prevent. -->
-**Landed:** <not merged — committed as bc34bee on `feat/phase1-app-hardening`; `main` is at 95b44b8 and is not a descendant>
+**Landed:** <not merged — committed as 91ccf13 on `feat/phase1-app-hardening`; `main` is at 1b01946 and is not a descendant>
 **Track:** desktop-quality
 **Priority:** P1
 **Owner:** Unassigned

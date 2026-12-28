@@ -8,7 +8,7 @@
 **Created:** 2026-09-04
 **Updated:** 2026-10-01
 **Issue:** https://github.com/NumanIbnMazid/lumen/issues/390
-**Landed:** commit 2e9f2226 (main, verified on hosted CI; no code change)
+**Landed:** commit fa286690 (main, verified on hosted CI; no code change)
 **Related:** LUM-0281
 
 ## Problem
@@ -67,8 +67,8 @@ requests, so re-running it on each of the 35 commits merged since 2026-09-04 wou
 request per commit. The owner chose to verify the current main instead ("Current main only").
 
 - **PR Checks passes on Linux.** Every job of `pr.yml` passed on hosted Linux for main at
-  commit 2e9f2226 plus PR #474's change (runs 36867779982 and 36873382586); #474 then merged as
-  commit 91c95d55.
+  commit fa286690 plus PR #474's change (runs 36867779982 and 36873382586); #474 then merged as
+  commit d233d470.
 - **Parity agrees with the hosted run.** At PR #474's commit 7bcbdd3e the parity report and the
   hosted run both pass, job for job, so there is no disagreement to file against
   `scripts/ci-parity.mjs` (acceptance criterion 2).

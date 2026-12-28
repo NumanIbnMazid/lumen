@@ -4,7 +4,7 @@
 **Issue:** #464
 **Created:** 2026-09-30
 **Updated:** 2026-09-30
-**Landed:** commit 5ebb9687867f4fab3cde3d83fb2fdee5776ca69d (PR #466)
+**Landed:** commit f3bf3418dbebb8a507f12d860704f2b006d591d6 (PR #466)
 **Owner:** Numan Ibn Mazid
 **Track:** operations
 **Priority:** P2
@@ -93,7 +93,7 @@ prints its summary with no list after it, so no failure was read. When the list 
 holds no failing status, the parser now reads the whole output, as it already did without a
 summary; a new test pins the interrupted shape, and undoing the fallback fails it.
 
-2026-09-30 — PR #466 landed on main as commit 5ebb9687 under the recorded local-verification
+2026-09-30 — PR #466 landed on main as commit f3bf3418 under the recorded local-verification
 protocol (`pnpm ci:parity` passed at the verified head, whose tree the squash commit matches; the
 owner's written authorization is quoted on the PR). Every later merge that day ran the new gate.
 In Review: what remains is the next real failing parity run naming its test in the report.

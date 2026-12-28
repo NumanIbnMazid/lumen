@@ -18,7 +18,7 @@ visibility cannot bypass the barrier` fails intermittently.
 Measured: it failed once in three full-suite runs, then **zero times in four further full-suite
 runs**, and **zero times in six runs in isolation**. So one failure in seven full-suite runs — the
 first sample of one-in-three was luck, and the real rate is lower and harder to catch. Two
-`pnpm ci:parity` runs on the identical commit `57fc5dff` disagreed — the first reported
+`pnpm ci:parity` runs on the identical commit `26c80c22` disagreed — the first reported
 `Test (TS) … failed — 1 failed | 2619 passed`, the second `passed — 2620 passed`. Nothing changed
 between them.
 

@@ -4,7 +4,7 @@
 **Issue:** #432
 **Created:** 2026-09-27
 **Updated:** 2026-09-30
-**Landed:** commit da3237ed6e79a64b64345c1d3f627cefee91aa50 (PR #435)
+**Landed:** commit 77b488ca5edf5f3299511f45c7ee68b6f284b3ce (PR #435)
 **Owner:** Numan Ibn Mazid
 **Track:** desktop-quality
 **Priority:** P1
@@ -160,7 +160,7 @@ two-pass decision. Still owed: a native run of the shipped rules with display ti
 background-lane windows were covered by other windows in native runs 10a and 10b, so they did not
 paint and no timing was captured; the watched run LUM-0294 needs will measure both.
 
-2026-09-29 — Landed on main as commit da3237ed (PR #435) under the recorded local-verification
+2026-09-29 — Landed on main as commit 77b488ca (PR #435) under the recorded local-verification
 protocol, with the owner's written authorization (2026-09-29) and the two-pass first show the owner
 chose: `pnpm ci:parity` passed at the verified head, whose tree the squash commit matches, after an
 independent review and a delta check of its fixes. In Review until a watched native run records the

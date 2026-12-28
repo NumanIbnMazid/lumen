@@ -9,7 +9,7 @@ import {
 } from './meetingEvidenceCapture.testSupport.js';
 
 /**
- * Does the overlap-crediting change (commit `6100e0d9`) attribute the finals it newly
+ * Does the overlap-crediting change (commit `ae4fa979`) attribute the finals it newly
  * attributes *correctly*?
  *
  * `measured-overlap-crediting.md` establishes that the change cuts unattributed finals

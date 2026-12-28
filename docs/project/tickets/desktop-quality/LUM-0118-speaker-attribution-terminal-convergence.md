@@ -1,7 +1,7 @@
 # LUM-0118 — Speaker attribution terminal convergence
 
 **Status:** In Review
-**Landed:** commit 447b13c72bdbad6a9ecaabdd777fc990733acade
+**Landed:** commit f3b87cb97a745a0df689e57d524a1bac17c854b3
 **Track:** desktop-quality
 **Priority:** P0
 **Owner:** Unassigned
@@ -81,7 +81,7 @@ and retain an audit-safe distinction between unknown and named speech.
 
 ## Status audit — 2026-08-19
 
-- Status corrected from `In Review` to `In Progress`. `main` sits at `95b44b8` and has not moved
+- Status corrected from `In Review` to `In Progress`. `main` sits at `1b01946` and has not moved
   since 2026-07-25; no commit implementing this ticket is reachable from it, so there is nothing
   for a reviewer to review and `scripts/check-ticket-status.mjs` would refuse the claim. The work
   itself was not re-scoped — only the status was made checkable.

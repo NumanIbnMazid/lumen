@@ -1,13 +1,13 @@
 # LUM-0247 — Wall-clock assertions make the Rust gate unreliable
 
-**Status:** In Review
+**Status:** Done
 **Track:** operations
 **Priority:** P1
 **Type:** quality
 **Owner:** Numan Ibn Mazid
 **Created:** 2026-08-27
-**Updated:** 2026-08-27
-**Landed:** commit 48dccd5c
+**Updated:** 2026-12-28
+**Landed:** commit e4c41c8a
 **Issue:** #311
 **Related:** LUM-0187, LUM-0246
 
@@ -15,8 +15,8 @@
 
 `cargo nextest run` fails intermittently on a clean tree with no code change. Two consecutive full
 runs gave `1436 passed; 2 failed` and then `1438 passed; 0 failed`.
-A `pnpm ci:parity` run at commit `c5d450cd` reported **Test (Rust) passed, 1438/1438**;
-the next run, at commit `6ed84f6d`, reported **Test (Rust) failed** — same tree, different verdict.
+A `pnpm ci:parity` run at commit `a6ac436a` reported **Test (Rust) passed, 1438/1438**;
+the next run, at commit `2ab38881`, reported **Test (Rust) failed** — same tree, different verdict.
 
 That makes the gate unusable for its one job. While hosted CI is blocked (LUM-0187), the parity
 report is the *only* evidence standing behind a merge, and a gate that answers differently on
@@ -84,3 +84,7 @@ After: **12 consecutive full runs, 1438 passed / 0 failed / 0 flaky**, with no r
   `live_common.rs:2351` (5 ms), `live_common.rs:2355` (250 ms), `embedding_worker.rs:4579`
   (200 ms). Left alone deliberately — rewriting a test that has never failed is a guess, not a fix.
   The 5 ms one is the same shape as the bound corrected above and is the likeliest to surface next.
+
+## Closed, 2026-12-28
+
+The owner asked for finished issues to be reviewed and closed. The hosted Rust tests have now passed on three commits in a row. The bounds listed under "Not fixed here" have still never failed. PR Checks run 52356613213 passed on the PR #596 tree, which is identical to commit ff01fb5d on `main`.

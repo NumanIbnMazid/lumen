@@ -29,9 +29,9 @@ Independent reviews identified account/key and escrow concurrency defects in tra
 No PR has been merged in this resumed boundary. Updated per-PR reports accompany this record. Raw runtime files remain local. Cost is unmetered, not zero.
 
 ### 2026-09-09 — first integration completed
-PR #349 merged to main as `2c2f712fbc556ff8c38890ad94a259674b82ff0d`. The squash tree exactly matches the independently reviewed and fully verified `51a18337cbee58022b6cb19794a472d85793e333`: local parity passed all applicable jobs, with TypeScript2639 passed/84skipped and Rust1591 passed/51skipped. Evidence: https://github.com/NumanIbnMazid/lumen/pull/349#issuecomment-5590097945. Hosted CI remains billing-blocked; #390 tracks the hosted rerun. Five other PRs remain in progress.
+PR #349 merged to main as `ad262f6a5a63d8b357e952c5a3fc8d68a786e0ff`. The squash tree exactly matches the independently reviewed and fully verified `51a18337cbee58022b6cb19794a472d85793e333`: local parity passed all applicable jobs, with TypeScript2639 passed/84skipped and Rust1591 passed/51skipped. Evidence: https://github.com/NumanIbnMazid/lumen/pull/349#issuecomment-5590097945. Hosted CI remains billing-blocked; #390 tracks the hosted rerun. Five other PRs remain in progress.
 
-PR #348 merged to main as `f44ffbb8a1a2571a870f1a41001ff0c6845f1edd` after independent review and complete local parity at9371f57d6b8a85853644788f792d68a796853d10. TypeScript2639/Rust1591 passed; documented skips and host coverage gaps remain. Four PRs remain:345,347,418,423. Evidence: https://github.com/NumanIbnMazid/lumen/pull/348#issuecomment-5590221742.
+PR #348 merged to main as `912eb1d690d8386980e0dd19c999c6f28ab79a43` after independent review and complete local parity at9371f57d6b8a85853644788f792d68a796853d10. TypeScript2639/Rust1591 passed; documented skips and host coverage gaps remain. Four PRs remain:345,347,418,423. Evidence: https://github.com/NumanIbnMazid/lumen/pull/348#issuecomment-5590221742.
 
 ## September 14 earlier repair checkpoint
 
@@ -54,7 +54,7 @@ Remaining: resolve current backend/presentation quality against frozen source re
 
 ## September 14 integration and pricing update
 
-Three original PRs are now merged: #345, #348 and #349. PR #345 landed as commit SHA `a78e25effe9ffc28199a2856c681f26dfcebb687`, with a tree identical to reviewed candidate `1988f4f3280fe88352ff5b5165f4534a042452c2`. All applicable clean-commit local parity jobs passed: TypeScript2651 passed/84 skipped and Rust1639 passed/51 skipped. The absent Python sidecar jobs skipped just as they do in the hosted workflow. Current hosted run34775306873 executed zero steps because of billing. The PR records the full report, owner authorization and coverage gaps, with rerun follow-up #390. Real two-device restoration remains untested; LUM-0269 and both board status fields are In Review.
+Three original PRs are now merged: #345, #348 and #349. PR #345 landed as commit SHA `a741e52af7e85680e03e435071260309ce4188de`, with a tree identical to reviewed candidate `1988f4f3280fe88352ff5b5165f4534a042452c2`. All applicable clean-commit local parity jobs passed: TypeScript2651 passed/84 skipped and Rust1639 passed/51 skipped. The absent Python sidecar jobs skipped just as they do in the hosted workflow. Current hosted run34775306873 executed zero steps because of billing. The PR records the full report, owner authorization and coverage gaps, with rerun follow-up #390. Real two-device restoration remains untested; LUM-0269 and both board status fields are In Review.
 
 Commit SHA `f1bddd9b` adds audited admin creation of verified hourly live speech rates, transactional rate/audit persistence, duplicate protection shared with startup seeds, and clear stored-price details. After review repairs the API/dashboard/shared package selection passed1015 tests with8 existing database skips. A separate disposable browser test verified synthetic price creation, one audit record, stored-price readback, and duplicate rejection without changing the existing rate. No actual vendor price was invented or entered into production; native usage delivery and real PostgreSQL concurrency remain unverified.
 
@@ -95,7 +95,7 @@ Three original PRs remain merged and three remain open.
 
 ## PR #347 landed; speaker repair remains active
 
-PR #347 merged as commit `c7390fbfd79446b20f32eba7221f4fa852eec95f`, exactly
+PR #347 merged as commit `2101cdb2d356c19e345b455611204882a4e87133`, exactly
 matching the reviewed and tested tree at candidate
 `cc5c2be471380d373eb5ea27cfbc975602bb8230`. Full clean local parity passed:
 2,651 TypeScript tests/84 skipped; 1,676 Rust tests/51 skipped. All applicable
@@ -129,8 +129,8 @@ review passed 77. Both anonymous and profile-linked rejected owners remain
 excluded through saved database persistence, with manual and valid-alternative
 controls preserved. Earlier changes-required reports refer to superseded hashes.
 
-The candidate still needs integration from its `a78e25ef` base onto current
-main `c7390fbf`, integration review and full clean-commit parity. Four original
+The candidate still needs integration from its `a741e52a` base onto current
+main `2101cdb2`, integration review and full clean-commit parity. Four original
 PRs are merged; #418 and #423 remain open. Eleven frozen caption quality checks
 still fail on #423. Native capture cleanup is parked after human controls
 changed; no scored native acceptance is claimed. The exact local resume file

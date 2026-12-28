@@ -6,7 +6,7 @@
 **Owner:** Unassigned
 **Created:** 2026-07-12
 **Issue:** #124
-**Landed:** commits 822b652, d6853a3 (merged to `main`)
+**Landed:** commits 93581f8, 233498e (merged to `main`)
 **Related:** LUM-0058 (parent design), `docs/project/redesign/cloud-sync-redesign-2026-07-12.md`
 (phase 5), depends on LUM-0084, `apps/desktop/src/components/SyncConflict*.tsx`,
 `apps/desktop/src/hooks/useUnresolvedSyncConflicts.ts`

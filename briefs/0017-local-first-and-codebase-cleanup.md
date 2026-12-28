@@ -41,7 +41,7 @@ Goal in this work was a single coordinated cleanup that:
 
 ## What this session delivered
 
-### Phase 1 — Sidecar fully removed (commit `e5489d2`)
+### Phase 1 — Sidecar fully removed (commit `1096c68`)
 
 - **`apps/sidecar/` deleted** — Python package, FastAPI app, Dockerfile,
   PyInstaller spec, uv lockfile, tests, build scripts.

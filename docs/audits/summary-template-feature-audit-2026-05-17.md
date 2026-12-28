@@ -1,8 +1,8 @@
 # Audit: summary-template feature (full feature pass)
 
 **Date:** 2026-05-17  
-**Base:** `main` @ `02e0abc7a4bd60ce15bccab6698019ad9148fa9a`  
-**Head:** `main` @ `02e0abc7a4bd60ce15bccab6698019ad9148fa9a`  
+**Base:** `main` @ `7f890d2313b3616f35e58705bed948afef9cda38`  
+**Head:** `main` @ `7f890d2313b3616f35e58705bed948afef9cda38`  
 **Scope:** Feature / module inventory on `main` (not a single-PR diff)  
 **Auditor:** Automated pass against `docs/guides/05-CODE_AUDIT.md`
 

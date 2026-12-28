@@ -81,7 +81,7 @@ None.
   remains diagnostic-only and short-lived; a failed test command still fails the job.
   Awaiting GitHub's PR run and merge.
 
-- 2026-07-19 — PR #143 merged to `main` as `0f89f02` after every required
+- 2026-07-19 — PR #143 merged to `main` as `d78ba05` after every required
   check passed. This is complete: artifact quota/billing failures can no longer
   mask a successful test result, while lint, test, typecheck, Rust, Python,
   version, and security checks remain required.

@@ -4,7 +4,7 @@
 **Issue:** #424
 **Created:** 2026-09-09
 **Updated:** 2026-09-26
-**Landed:** commit 03c5e26ecdb88e57350ea8aa1c4915adaf2ad9f4 (last of the six PRs, #423, 2026-09-26)
+**Landed:** commit 3da345d0511e224474bfd537938b9c527b0cbcdf (last of the six PRs, #423, 2026-09-26)
 **Owner:** Numan Ibn Mazid
 **Track:** operations
 **Priority:** P0
@@ -40,17 +40,17 @@ Use ordinary PR squash merges and the owner-authorized billing-blocked local pro
 2026-09-09 scope addition: owner requested Plumbline runs in git. Publish reviewed run manifests, plans, decisions, verification snapshots and review findings under each run’s published directory. Raw runtime state, environment files and unsanitized captures stay ignored. This does not assert completion.
 
 ### 2026-09-09 — first integration completed
-PR #349 merged to main as `2c2f712fbc556ff8c38890ad94a259674b82ff0d`. The squash tree exactly matches the independently reviewed and fully verified `51a18337cbee58022b6cb19794a472d85793e333`: local parity passed all applicable jobs, with TypeScript2639 passed/84skipped and Rust1591 passed/51skipped. Evidence: https://github.com/NumanIbnMazid/lumen/pull/349#issuecomment-5590097945. Hosted CI remains billing-blocked; #390 tracks the hosted rerun. Five other PRs remain in progress.
+PR #349 merged to main as `ad262f6a5a63d8b357e952c5a3fc8d68a786e0ff`. The squash tree exactly matches the independently reviewed and fully verified `51a18337cbee58022b6cb19794a472d85793e333`: local parity passed all applicable jobs, with TypeScript2639 passed/84skipped and Rust1591 passed/51skipped. Evidence: https://github.com/NumanIbnMazid/lumen/pull/349#issuecomment-5590097945. Hosted CI remains billing-blocked; #390 tracks the hosted rerun. Five other PRs remain in progress.
 
-PR #348 merged to main as `f44ffbb8a1a2571a870f1a41001ff0c6845f1edd` after independent review and complete local parity at9371f57d6b8a85853644788f792d68a796853d10. TypeScript2639/Rust1591 passed; documented skips and host coverage gaps remain. Four PRs remain:345,347,418,423. Evidence: https://github.com/NumanIbnMazid/lumen/pull/348#issuecomment-5590221742.
+PR #348 merged to main as `912eb1d690d8386980e0dd19c999c6f28ab79a43` after independent review and complete local parity at9371f57d6b8a85853644788f792d68a796853d10. TypeScript2639/Rust1591 passed; documented skips and host coverage gaps remain. Four PRs remain:345,347,418,423. Evidence: https://github.com/NumanIbnMazid/lumen/pull/348#issuecomment-5590221742.
 
 2026-09-13: PRs #348 and #349 remain merged; #345, #347, #418 and #423 remain open. Recovered the interrupted transcript-sync changes exactly from the saved checkpoint and the organisation-sync repair from its local commit into durable worktrees. The owner reports continued speaker and live/saved display failures; the speech investigation is active under LUM-0287. Integration and accuracy acceptance remain incomplete.
 
 ## September 14 exact progress
 Four original PRs are merged (#345, #347, #348, #349); #418 and #423 remain open.
-PR #345 landed as commit `a78e25effe9ffc28199a2856c681f26dfcebb687` after
+PR #345 landed as commit `a741e52af7e85680e03e435071260309ce4188de` after
 full parity (2,651 TypeScript/1,639 Rust passed). PR #347 landed as commit
-`c7390fbfd79446b20f32eba7221f4fa852eec95f` after independent integration review
+`2101cdb2d356c19e345b455611204882a4e87133` after independent integration review
 and exact clean-commit parity (2,651 TypeScript/1,676 Rust passed). Both squash
 trees equal their tested candidates. Real two-device recovery/organisation QA
 remains In Review under LUM-0269/LUM-0264; hosted reruns remain tracked in #390.
@@ -67,6 +67,6 @@ with cleanup coordination unanswered. Audited live-rate creation and curated
 Plumbline records are pushed. No full speaker/native acceptance is claimed.
 
 ## All six pull requests merged — 2026-09-26
-Every PR in scope is now on `main`: #349, #348, #345, #347, #418 (commit 447b13c7) and #423 (commit 03c5e26e). Each merge followed the recorded local-verification protocol: an independent review, a clean-commit `pnpm ci:parity` pass on the exact merged tree, the owner's written authorization quoted on the PR, and the coverage gaps listed. #423 was rebased onto the reviewed #418 with #418's safety behaviour as the baseline in every conflict; its speaker results were measured identical before and after the rebase.
+Every PR in scope is now on `main`: #349, #348, #345, #347, #418 (commit f3b87cb9) and #423 (commit 3da345d0). Each merge followed the recorded local-verification protocol: an independent review, a clean-commit `pnpm ci:parity` pass on the exact merged tree, the owner's written authorization quoted on the PR, and the coverage gaps listed. #423 was rebased onto the reviewed #418 with #418's safety behaviour as the baseline in every conflict; its speaker results were measured identical before and after the rebase.
 
 **Why In Review, not Done.** Two parts of the original scope still need a real run: native desktop verification (blocked on this machine — macOS Accessibility for the automation host and an unreachable test database; see LUM-0287), and the two-device QA for #345/#347, tracked in LUM-0269 and LUM-0264. Hosted CI is re-run under #390 once billing is restored.

@@ -4,7 +4,7 @@
 **Issue:** #471
 **Created:** 2026-09-30
 **Updated:** 2026-10-09
-**Landed:** commit 2e9f2226 (#472; part of the work, the ticket stays open)
+**Landed:** commit fa286690 (#472; part of the work, the ticket stays open)
 **Owner:** Numan Ibn Mazid
 **Track:** desktop-quality
 **Priority:** P1
@@ -134,7 +134,7 @@ directory; audio under the evaluation cache). Nothing was measured with enrolled
   match and so is never filled — by code; not yet tested or measured with enrolled voices, since
   every replay here ran with nobody enrolled.
 
-2026-10-01 — Landing record: PR #472 merged on 2026-09-30 as commit 2e9f2226 (the owner authorized
+2026-10-01 — Landing record: PR #472 merged on 2026-09-30 as commit fa286690 (the owner authorized
 it under the local-verification protocol while hosted CI was blocked). The ticket stays In Progress:
 acceptance criterion 1 is not met, and the new-speaker mark is not built.
 
@@ -142,5 +142,5 @@ acceptance criterion 1 is not met, and the new-speaker mark is not built.
 shows its own label within about 1 s) now conflicts with the speaker floor the owner chose on
 2026-10-06 (LUM-0318): a new anonymous speaker is numbered once they hold 2 s early in a meeting,
 rising to 3% of the line time (at most 20 s), because a live test had shown 13 speakers for a
-15.6-minute meeting. What landed here: PR #472 (commit 2e9f2226). Reconsider if a rule can tell a
+15.6-minute meeting. What landed here: PR #472 (commit fa286690). Reconsider if a rule can tell a
 real newcomer from a fragment within a second, so the floor is no longer needed for that speaker.

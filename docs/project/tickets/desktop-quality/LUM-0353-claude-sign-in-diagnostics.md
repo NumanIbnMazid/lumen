@@ -9,7 +9,7 @@
 **Priority:** P1
 **Type:** bug
 **Related:** LUM-0352
-**Landed:** ea5272c0e63918c9cf7701f4c24ba435715f7728 (PR #577)
+**Landed:** f266e18f0dc3d5a8a00b1539e0bbb0a8b5d10b1e (PR #577)
 
 ## Problem
 Summary generation gets past compatibility checks but fails with a generic sign-in/usage message. The signed-in official CLI loses access to its login when Lumen strips the standard USER environment variable. Controlled auth-status checks reproduce loggedIn false with the old environment and true when only USER is restored. Lumen also needs a specific preflight error when sign-in is genuinely missing.

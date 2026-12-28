@@ -4,7 +4,7 @@
 **Issue:** #468
 **Created:** 2026-09-30
 **Updated:** 2026-10-09
-**Landed:** commit ef003f20 (PR #470; part of the work)
+**Landed:** commit b48ca186 (PR #470; part of the work)
 **Owner:** Numan Ibn Mazid
 **Track:** desktop-quality
 **Priority:** P1
@@ -166,7 +166,7 @@ Evidence (run directory): bench/names-sooner-a, -b, -c, -d and -continuous, with
 an independent review (findings/reviewer-pr470-20260930.md) recomputed the numbers from them.
 
 2026-10-09: Deferred on the owner's choice ("Defer both"). What landed: ElevenLabs finishes a line
-after 0.8 s of silence (PR #470, commit ef003f20), which halved its median wait. Criterion 2 (a
+after 0.8 s of silence (PR #470, commit b48ca186), which halved its median wait. Criterion 2 (a
 median of at most 3 s) is not met for ElevenLabs, and for managed Soniox every option tried was
 measured and rejected: the faster setting, `max_non_final_tokens_duration_ms`, and finishing words
 at a pause the desktop hears. Since then the speaker floor (LUM-0318) makes a new anonymous

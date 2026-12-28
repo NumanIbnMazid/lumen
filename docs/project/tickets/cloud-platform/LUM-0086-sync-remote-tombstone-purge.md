@@ -77,4 +77,4 @@ job reuses one libSQL connection with no new delete SQL.
 - **Verified:** 14 new fixture tests green; full `cargo test -p lumen sync` 133/133; `cargo check`,
   `cargo fmt --check` clean.
 
-- 2026-07-25 — **Owner reviewed → Done.** Delivered via PR #152 (merged `3424542`). Owner enabled `LUMEN_SYNC_TOMBSTONE_PURGE=1` in local .env (pre-launch, local IS the deployment); go-live checklist: set the same var in production env. Live two-tick verify at owner convenience.
+- 2026-07-25 — **Owner reviewed → Done.** Delivered via PR #152 (merged `fee67d5`). Owner enabled `LUMEN_SYNC_TOMBSTONE_PURGE=1` in local .env (pre-launch, local IS the deployment); go-live checklist: set the same var in production env. Live two-tick verify at owner convenience.

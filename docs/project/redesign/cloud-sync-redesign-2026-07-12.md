@@ -23,7 +23,7 @@ invisible to the user forever. A second, unused Postgres OCC sync path exists fo
 
 **A verification pass against current `main` (2026-07-12) found that F1, F2, and F50 are already
 fixed — but only for one table each, on branch work that post-dates the 2026-05-17 audit
-(`feat/cloud-sync-v2`, commits `56eb81c`, `3133269`, `f8d18eb`, merged `f18f4f3`).** This materially
+(`feat/cloud-sync-v2`, commits `7734c9b`, `040adca`, `143499b`, merged `c8ccad3`).** This materially
 changes the shape of this design: the hard, risky parts — the guarded-write primitive, the conflict
 ledger schema, and the conflict-resolution UI — are already built and running in production. **The
 remaining work is extending a proven pattern to 10 more tables, not inventing one from zero.**

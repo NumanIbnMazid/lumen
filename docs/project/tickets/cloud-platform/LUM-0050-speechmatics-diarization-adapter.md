@@ -7,7 +7,7 @@
 **Type:** Feature
 **Created:** 2026-07-05
 **Issue:** #90
-**Landed:** commits 5ccc2ec (merged to `main`)
+**Landed:** commits 04d2e4f (merged to `main`)
 **Related:** `LUM-0043`, `packages/ai-providers/src/index.ts`, `apps/api/src/providers/registry.ts`, `apps/api/src/providers/batch.ts`
 
 ## Problem

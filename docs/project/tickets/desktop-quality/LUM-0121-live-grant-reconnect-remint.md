@@ -20,7 +20,7 @@ first. The pre-incident relay path reconnected server-side with the master key, 
 this is a new operational gap for the direct route.
 
 Surfaced during the 2026-07-26 review of the Soniox direct temp-key provisioning
-work (commits `3a2ab00`, `7204164`).
+work (commits `7dbb180`, `8837b6f`).
 
 ## Scope
 
@@ -66,7 +66,7 @@ work (commits `3a2ab00`, `7204164`).
 
 ## Status audit — 2026-08-19
 
-- Status corrected from `In Review` to `In Progress`. `main` sits at `95b44b8` and has not moved
+- Status corrected from `In Review` to `In Progress`. `main` sits at `1b01946` and has not moved
   since 2026-07-25; no commit implementing this ticket is reachable from it, so there is nothing
   for a reviewer to review and `scripts/check-ticket-status.mjs` would refuse the claim. The work
   itself was not re-scoped — only the status was made checkable.

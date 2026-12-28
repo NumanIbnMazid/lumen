@@ -2,7 +2,7 @@
 
 **Status:** In Review
 **Issue:** #540
-**Landed:** commit efa8e996 (PR #549)
+**Landed:** commit b258bdf6 (PR #549)
 **Created:** 2026-10-13
 **Updated:** 2026-10-14
 **Owner:** Numan Ibn Mazid
@@ -209,7 +209,7 @@ Out of scope:
   connection code was run against Soniox with an own key instead (the latency check above), and
   the owner can repeat the run with their key in Settings if they want it through the window too.
 - 2026-10-14 (evening): landed; waiting for a release. Pull request #549 merged as
-  commit efa8e996 on the owner's written authorization of 2026-10-14 ("Verify , observe and
+  commit b258bdf6 on the owner's written authorization of 2026-10-14 ("Verify , observe and
   merge as needed.", given for #546, #547, #549 and #550). Hosted CI could not run (account
   billing), so the merge went through the recorded local verification of
   `.rules/blocked-verification.mdc`: after #546 and #547 had merged, the branch was rebased onto

@@ -28,7 +28,7 @@ speaker D contributes four remarks totalling **4.0 s**, all of them about a seco
 else speaks 24–38 s.
 
 Replayed through the production local-first worker
-(`captured_live_local_first_replay`), both at `e44b59f` and at `0bda9a9`:
+(`captured_live_local_first_replay`), both at `5870fc9` and at `7cf9117`:
 
 ```
 truth=4  distinct transcript owners=3  local hypotheses=3  durable speakers=3
@@ -48,11 +48,11 @@ in how a short turn's evidence is allowed to become, or join, an identity.
 Two mechanisms are candidates and this ticket must distinguish them by measurement, not by
 argument:
 
-1. **The recovered turn matches an existing cluster.** Since `0bda9a9`, a turn whose embedding
+1. **The recovered turn matches an existing cluster.** Since `7cf9117`, a turn whose embedding
    window had to be padded may recognise an existing voice but may never originate a new one
    (`SpeakerEngine::attribute_turn_to_known_voice`, added under LUM-0192). If D's padded embedding
    clears `MIN_ACOUSTIC_COSINE_FOR_MATCH` (0.45) against a neighbour, D is absorbed by
-   construction. At `e44b59f` the same rows had no embedding at all and fell to
+   construction. At `5870fc9` the same rows had no embedding at all and fell to
    `local_speaker_at`'s max-overlap lookup, which would hand them to whichever rolling context
    covered that time — a different route to the same wrong answer.
 2. **The promotion gate.** `MIN_CONFIRMED_LOCAL_SPEECH_MS` (5 s) with `MIN_CONFIRMED_LOCAL_FINALS`
@@ -390,7 +390,7 @@ terminality above is the hypothesis it should test first.
   an unknown row, which the veto now guarantees, rather than a confident wrong name.
 
 - 2026-08-09 — **Reopened against registered real-meeting vendor evidence; the synthetic replay is
-  necessary but not sufficient.** At published HEAD `73d453e6`, the focused AMI ES2004a meeting-row
+  necessary but not sufficient.** At published HEAD `f89a3fb9`, the focused AMI ES2004a meeting-row
   gate was run twice and reproduced identically. Speechmatics heard both scoreable 1–3 s
   interjections, Soniox heard both, and ElevenLabs heard one of two; the rendered row recall was
   nevertheless **0/2, 0/2, and 0/1**. Every heard interjection remained inside a row whose majority
@@ -419,4 +419,4 @@ terminality above is the hypothesis it should test first.
 
 ## Board sync — 2026-09-26
 
-Deferred: Superseded by the live redesign (LUM-0287, PR #427, commit 13dee29a): each turn is judged from its own audio, and the brief-speaker shape now scores 100% on the harness. Reopen if a real capture still absorbs a brief speaker.
+Deferred: Superseded by the live redesign (LUM-0287, PR #427, commit 8ffcfed6): each turn is judged from its own audio, and the brief-speaker shape now scores 100% on the harness. Reopen if a real capture still absorbs a brief speaker.

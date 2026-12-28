@@ -102,7 +102,7 @@ describe('speakerDisplay', () => {
     expect(speakerChipLabel(impossible, [])).toBe(speakerIdentityGapLabel('unpromoted'));
   });
 
-  // The next two tests pin the owner's copy decision in `e3897fc`
+  // The next two tests pin the owner's copy decision in `11d2d37`
   // (2026-07-25), which replaced `Identifying…` with `Unknown speaker` at
   // exactly the three sites the identity-gap table now covers. The reason is in
   // the test names: for a cluster the promotion gate never clears, a
@@ -187,7 +187,7 @@ describe('speakerDisplay', () => {
       // otherwise the first confirmed real person starts as Speaker 2.
       //
       // This comment said "visible only as \"Identifying…\"" until 2026-08-08.
-      // False since `e3897fc`: no code path in the app emits that string —
+      // False since `11d2d37`: no code path in the app emits that string —
       // `grep -rn Identifying apps/desktop/src apps/desktop/src-tauri/src`
       // matches comments only, measured twice in this tree.
       const order = speakerNumberingOrder([speaker({ id: 'real-speaker', created_at: 100 })]);
@@ -422,7 +422,7 @@ describe('SpeakerIdentityGap — one label was answering three questions', () =>
   it('all three gaps still read the same words, which is why no row grouping moved', () => {
     // Measured in this tree, twice, on 2026-08-08: splitting the label three
     // ways changed no gate figure, because the split is structural and the words
-    // are the owner's from `e3897fc`.
+    // are the owner's from `11d2d37`.
     //
     // If this test ever fails, the copy has diverged deliberately, and one gate
     // must be fixed in the SAME change or it will lie. Measured under exactly

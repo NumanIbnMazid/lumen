@@ -1,7 +1,7 @@
 # LUM-0233 — A paragraph's line breaks fall mid-sentence
 
 **Status:** Done
-**Landed:** commit a60a912f
+**Landed:** commit f6c65b59
 **Track:** desktop-quality
 **Priority:** P1
 **Type:** bug

@@ -4,7 +4,7 @@
 **Issue:** #419
 **Created:** 2026-09-05
 **Updated:** 2026-09-26
-**Landed:** commit 13dee29a79cc271460695cb0e40c3cd2bf8cda77 (PR #427, the live redesign)
+**Landed:** commit 8ffcfed62924b89b9d397b63bf6d9162bf3fd65a (PR #427, the live redesign)
 **Owner:** Numan Ibn Mazid
 **Track:** desktop-quality
 **Priority:** P0
@@ -149,7 +149,7 @@ What we measured, on the free offline harness with one shared scorer (headless l
 
 The design, in short: each turn is judged from its own audio, and identities carry over between passes. A new turn waits for enough audio before it shows a name. Older lines need more agreeing passes before they change. Manual corrections are never overridden. Stop runs the same method, so the saved transcript matches the live view. The measured cost is a first name after 0.6–0.9 s, and 0–3 later name changes per two-minute meeting (28 on Speechmatics word lines, down from 47).
 
-Also landed today: PR #418 merged to main as commit `447b13c7` after a clean-commit local parity pass. PR #423 is being rebased onto it, with the reviewed safety rules as the baseline in every conflict.
+Also landed today: PR #418 merged to main as commit `f3b87cb9` after a clean-commit local parity pass. PR #423 is being rebased onto it, with the reviewed safety rules as the baseline in every conflict.
 
 Capabilities used: three read-only investigators (live write seam, the incremental row-attribution interface, and PR integration state) plus an isolated integration worker. Root owns the design, implementation and publication. Independent review happens at each unit gate, and the repository runbook governs native testing. No new dependency.
 
@@ -167,5 +167,5 @@ Capabilities used: three read-only investigators (live write seam, the increment
 
 ## Landed — 2026-09-26
 
-The live redesign merged to `main` as commit `13dee29a` (PR #427) under the recorded local-verification protocol: clean-commit `pnpm ci:parity` passed at the verified head, the squash commit's tree is identical to it, and the fifth independent review accepted it with no blocking item. This ticket is In Review, not Done, because native desktop acceptance in the real window is still open on this machine (it needs the owner's Accessibility grant or a restored test database; see the run's attention file). The remaining measured limits are tracked in LUM-0292 (#425) and LUM-0293 (#426).
+The live redesign merged to `main` as commit `8ffcfed6` (PR #427) under the recorded local-verification protocol: clean-commit `pnpm ci:parity` passed at the verified head, the squash commit's tree is identical to it, and the fifth independent review accepted it with no blocking item. This ticket is In Review, not Done, because native desktop acceptance in the real window is still open on this machine (it needs the owner's Accessibility grant or a restored test database; see the run's attention file). The remaining measured limits are tracked in LUM-0292 (#425) and LUM-0293 (#426).
 

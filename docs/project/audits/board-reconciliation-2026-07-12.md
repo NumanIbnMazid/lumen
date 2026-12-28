@@ -43,7 +43,7 @@ Done, actively worked, or an AI-verifiable Todo.
 - **GDPR Art. 9 biometric sign-off** (legal decision on voiceprint egress + consent):
   LUM-0076, 0077 — desktop/server dark slices landed; push/pull waits on the decision.
 - **Production migration deploy**: LUM-0080 — run migration 0014 (0.70→0.45 acoustic
-  floor) against the prod DB per the issue #119 runbook. Code already shipped (7dd8ea6).
+  floor) against the prod DB per the issue #119 runbook. Code already shipped (be4a5a7).
 
 *In Review* items (0010, 0017, 0018, 0021, 0022, 0025, 0030, 0041, 0044, 0050, 0054,
 0058, 0060, 0062, 0063, 0064, 0065) are awaiting the owner's review/verification but do

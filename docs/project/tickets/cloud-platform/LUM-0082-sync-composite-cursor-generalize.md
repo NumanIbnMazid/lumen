@@ -101,7 +101,7 @@ verification against a real Turso replica (manual verification step, needs a liv
 **Owner:** Unassigned
 **Created:** 2026-07-12
 **Issue:** #121
-**Landed:** commits b494e61, 20b01f3, ca67ef5, dc9fcd9 (merged to `main`)
+**Landed:** commits 0054f34, 26448e0, b35cd58, 689f413 (merged to `main`)
 **Related:** LUM-0058 (parent design), `docs/project/redesign/cloud-sync-redesign-2026-07-12.md` (phase 2),
 `docs/audits/cloud-sync-feature-audit-2026-05-17.md` F2, `apps/desktop/src-tauri/src/sync/turso.rs`
 

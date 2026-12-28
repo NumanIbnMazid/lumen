@@ -4,7 +4,7 @@
 **Issue:** #462
 **Created:** 2026-09-30
 **Updated:** 2026-09-30
-**Landed:** commit b352ee44784ea8b7de844b6a8a3fd4d18bc893c9 (PR #463)
+**Landed:** commit 42e5811af5be63dad27ff7fd9823f4bf630c5fab (PR #463)
 **Owner:** Numan Ibn Mazid
 **Track:** desktop-quality
 **Priority:** P2
@@ -109,7 +109,7 @@ arrived. `appendTailParagraph` now applies the same rule; a live test on Home, t
 the saved view pins it (undo: the three live surfaces fail). Runbook: while a reply is still waiting,
 the name appears as it settles. Desktop suite passes.
 
-2026-09-30 — PR #463's change landed on main as commit b352ee44 under the recorded
+2026-09-30 — PR #463's change landed on main as commit 42e5811a under the recorded
 local-verification protocol (`pnpm ci:parity` passed at the verified head, whose tree the commit
 matches; the owner's written authorization is quoted on the PR). GitHub answered the merge request
 with an error after writing the commit and never marked the pull request merged, so it was closed by

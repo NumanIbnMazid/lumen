@@ -25,7 +25,7 @@ call site matches
 `useVoiceTagResolver\(\s*meetingId,\s*[A-Za-z0-9_]+,\s*voiceTagEligibleSpeakerIds,\s*voiceTagBudget\s*\)`
 against the raw source string.
 
-Commit `fab9aa4` (2026-08-12, same file) already removed a sibling assertion of exactly this shape.
+Commit `d5b1491` (2026-08-12, same file) already removed a sibling assertion of exactly this shape.
 The old `LUM-0154` guard matched `const rowProps = \{[\s\S]*?voiceTag: transcriptVoiceTag\(s\.speakerId\)`
 against `LiveTranscript.tsx`'s source text, and a refactor that turned that call site into a callback
 returning the literal directly made the regex stop matching while the behaviour underneath was
@@ -76,7 +76,7 @@ undetected.
 2. Assert on resolved voice-tag letters read from the DOM (or resolver output), in a shape that fails
    if either surface fed a *coalesced* finals list, or omitted `voiceTagEligibleSpeakerIds` /
    `voiceTagBudget`.
-3. Prove the replacement is behavioural with a mutation, the way `fab9aa4` proved the LUM-0154
+3. Prove the replacement is behavioural with a mutation, the way `d5b1491` proved the LUM-0154
    rewrite: temporarily make a surface feed the coalesced list and confirm the new test fails; restore
    it and confirm the test passes. Record the mutation result.
 4. Remove the `readFileSync` / regex assertions once the render-based replacement covers the same
@@ -94,7 +94,7 @@ undetected.
 ## Verification
 
 - `pnpm --filter @lumen/desktop test -- --run useVoiceTags`.
-- A documented mutation run (same discipline as `fab9aa4`'s own commit message) showing the new
+- A documented mutation run (same discipline as `d5b1491`'s own commit message) showing the new
   assertion is behavioural, not textual.
 
 ## Risks / edge cases
@@ -107,11 +107,11 @@ None needed.
 
 ## Notes / updates
 
-- 2026-08-12 — Filed while auditing test coverage after `fab9aa4` fixed the sibling LUM-0154 source-
+- 2026-08-12 — Filed while auditing test coverage after `d5b1491` fixed the sibling LUM-0154 source-
   text assertion in the same file; this block was not covered by that fix and is the same shape.
 - 2026-08-12 — Capability discovery: this session's skill catalog lists `tdd` and `tdd-guide`, but both
   resolve to dangling symlinks in this environment (no reachable `SKILL.md`), so neither loaded.
   `webapp-testing` is reachable but is a Playwright browser-automation toolkit, not a match for a
   Vitest/React Testing Library unit test. No cataloged skill matched "prove behaviour by rendering
   instead of matching source text" directly; the implementation plan above follows the pattern
-  `fab9aa4` already established in this same file rather than a packaged skill.
+  `d5b1491` already established in this same file rather than a packaged skill.

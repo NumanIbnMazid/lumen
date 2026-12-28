@@ -69,4 +69,4 @@ just at far lower volume:
   low-volume, and the meeting subtree (LUM-0086) captures the storage-growth risk the parent design
   (phase 6) was primarily concerned with.
 
-- 2026-07-25 — **Owner reviewed → Done.** Delivered via PR #152 (merged `3424542`).
+- 2026-07-25 — **Owner reviewed → Done.** Delivered via PR #152 (merged `fee67d5`).

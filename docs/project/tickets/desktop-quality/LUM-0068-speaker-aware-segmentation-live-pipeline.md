@@ -7,12 +7,12 @@
 **Created:** 2026-07-10
 **Updated:** 2026-07-10
 **Issue:** #108
-> **2026-07-10 — segmentation built + offline-validated (7857715).** `segmentation.rs`: pyannote-seg-3.0
+> **2026-07-10 — segmentation built + offline-validated (94de85b).** `segmentation.rs`: pyannote-seg-3.0
 > ONNX (token-free sherpa export) via `ort`, powerset decode → single-speaker turns; wired into der_eval
 > (`LUMEN_EVAL_SEG=pyannote`) + a full-pipeline DER evaluator. **Our shippable pipeline (seg → ResNet34 →
 > cluster) B3-F1 vs the reference-segment ceiling: Bengali 1.000 (=1.000), Eng-short 0.855 (vs 0.867),
 > Eng-long 0.981 (>0.934)** — matches/beats the ceiling; count-splits are pure fragmentation, not confusion.
-> **2026-07-10 — live wiring + production fetch LANDED (248ee04).** The embedding worker
+> **2026-07-10 — live wiring + production fetch LANDED (f42674c).** The embedding worker
 > (`embedding_worker.rs`) now segments each vendor turn's PCM into single-speaker sub-turns
 > (pyannote-seg) and embeds each with ResNet34, feeding the engine per sub-turn; label-less vendors bind the
 > segment to the dominant sub-turn's cluster; degrade-not-fail to whole-turn. Added
@@ -27,7 +27,7 @@
 > produced 4 identities: the live wiring fed every pyannote sub-turn under the vendor label, so a
 > correctly-detected interjection tripped the single-turn fork gate and re-pointed the named label to
 > "Speaker 3"/"Speaker 4". Fixed in LUM-0069 (dominant-sub-turn-only feeding + 2-consecutive-divergent
-> fork hysteresis + punctuation-only finals dropped; commits 1c72336/1dbc0ed, regression-tested).
+> fork hysteresis + punctuation-only finals dropped; commits 901c555/d89fcf8, regression-tested).
 > Re-verify on-device before closing.
 **Related:** LUM-0055, LUM-0056 (DER), LUM-0066 (acoustic clustering), LUM-0067 (embedder — co-ships), LUM-0063/0064
 

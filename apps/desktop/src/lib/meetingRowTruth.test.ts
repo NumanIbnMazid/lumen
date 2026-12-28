@@ -603,7 +603,7 @@ interface MonologueSpan {
  * counts rows and names; the purity gate above asks whether one row holds two
  * people. Neither asks the opposite question — whether one person's continuous
  * speech was rendered as several turns — which is why LUM-0207 shipped twice and
- * why commit 4d4aed6 split a sentence with every existing gate green.
+ * why commit a37e0f8 split a sentence with every existing gate green.
  *
  * A span extends across the row boundary only when both halves are the same
  * truth speaker *and* the acoustic gap between them is under `TURN_GAP_MS`, the
@@ -624,7 +624,7 @@ function monologueSpans(scored: Scored): MonologueSpan[] {
   // fresh header — on any change in `canonicalSpeakerOwnerKey` alone; it never
   // reads `continuesSpeaker`. `TranscriptSentenceRowInner`, the one component
   // that does honour the flag, has rendered on no production path since
-  // commit `1b7678c7` ("render semantic paragraphs on every surface"). So this gate
+  // commit `66236baa` ("render semantic paragraphs on every surface"). So this gate
   // scores a real, tested rule — the same rule `LiveTranscript.tsx` and
   // `LiveTranscriptPartialLayer.tsx` compute via `markSpeakerContinuations` —
   // but that rule is not yet consulted by what a reader actually sees. See
@@ -1261,7 +1261,7 @@ for (const vendor of VENDORS) {
      * D2, and the gate this repository never had.
      *
      * The audit's RC4 finding, stated plainly: no test here counts rows against
-     * one person's *continuous* speech, so commit 4d4aed6 shipped a change that
+     * one person's *continuous* speech, so commit a37e0f8 shipped a change that
      * cut a sentence in half with every existing gate green. Row purity cannot
      * see it — two rows that each hold nothing but A's words are both perfectly
      * pure and together are one sentence torn apart. The name gate cannot see it
@@ -1282,7 +1282,7 @@ for (const vendor of VENDORS) {
      * breaks into several rows — an unbroken one is the wall of text LUM-0203 was
      * about — and every one of these captures does it, so a gate on the count
      * would be unsatisfiable by any correct change. The count is the number that
-     * moves when a ledger change starts minting extra turns, which is what 4d4aed6
+     * moves when a ledger change starts minting extra turns, which is what a37e0f8
      * did, so it is recorded on every run.
      *
      * ## The one exclusion, and why it is not a loophole
@@ -1292,7 +1292,7 @@ for (const vendor of VENDORS) {
      * the defect the name gate above already owns; counting it twice would make
      * this gate a second, blurrier copy of that one. Spans whose only variation
      * is an *unattributed* row stay in scope on purpose — that is exactly
-     * 4d4aed6's shape, one person's speech split at the seam where attribution
+     * a37e0f8's shape, one person's speech split at the seam where attribution
      * had not landed yet, and excluding it would let the regression back through.
      * The excluded spans are printed, not hidden.
      *
@@ -1312,7 +1312,7 @@ for (const vendor of VENDORS) {
      * through `projectTranscriptParagraphs`, which decides the reader-visible
      * header count from `canonicalSpeakerOwnerKey` alone and never consults
      * `continuesSpeaker`. `TranscriptSentenceRowInner`, the one component that
-     * does honour it, has rendered on no production path since commit `1b7678c7`
+     * does honour it, has rendered on no production path since commit `66236baa`
      * ("render semantic paragraphs on every surface"). So a green here is a
      * green in *this scorer* and in the live tail's own internal state, not
      * yet in what a reader reads — that is the paragraph-lane follow-up LUM-0192
@@ -1524,7 +1524,7 @@ it('at least one generation-bound capture can enter fresh D3/D4 acceptance', (ct
  * Rust change cannot turn it red, so "it fails without the fix" cannot be shown
  * there. It is shown here instead, on the scorer itself, with the two renderings
  * of one sentence side by side — the one the owner has now, and the one commit
- * 4d4aed6 gave them.
+ * a37e0f8 gave them.
  *
  * These need no fixtures and run on a fresh clone, which is also the point: the
  * instrument stays honest where the captures are absent.
@@ -1598,7 +1598,7 @@ describe('rows per continuous same-speaker turn', () => {
   });
 
   it('does not count an unattributed interruption toward headers (DECISION 2)', () => {
-    // 4d4aed6's shape exactly: the split lands where the owner was still
+    // a37e0f8's shape exactly: the split lands where the owner was still
     // unresolved, so the row above says nobody. Row purity is perfect here —
     // every row holds only A's words — which is why the gates that existed
     // could not see it.

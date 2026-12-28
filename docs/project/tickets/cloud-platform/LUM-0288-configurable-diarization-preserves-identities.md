@@ -4,7 +4,7 @@
 **Issue:** #420
 **Created:** 2026-09-08
 **Updated:** 2026-09-26
-**Landed:** commit 03c5e26ecdb88e57350ea8aa1c4915adaf2ad9f4 (PR #423, 2026-09-26)
+**Landed:** commit 3da345d0511e224474bfd537938b9c527b0cbcdf (PR #423, 2026-09-26)
 **Owner:** Numan Ibn Mazid
 **Track:** cloud-platform
 **Priority:** P0
@@ -52,6 +52,6 @@ Preserve current defaults and existing signed configuration compatibility. Enabl
 2026-09-09 integration scope: owner explicitly requests review and merge of PRs #345, #347, #348, #349, #418 and #423 to main, with hosted billing CI bypass. Use their existing tickets for repairs, independent review per area, recorded local verification, sequential dependency-aware squash merges, and synchronized final board evidence. Scope excludes production data changes and permanent protection changes. M1 and existing repository ceilings continue; costs unmetered.
 
 ## Landed — 2026-09-26
-PR #423 merged to `main` as commit 03c5e26e, after an independent review of its rebase and a clean-commit local parity pass (hosted CI is billing-blocked). Local and provider diarization, shared permanent profiles and the admin mode controls are now on `main`.
+PR #423 merged to `main` as commit 3da345d0, after an independent review of its rebase and a clean-commit local parity pass (hosted CI is billing-blocked). Local and provider diarization, shared permanent profiles and the admin mode controls are now on `main`.
 
 **Why In Review, not Done.** The acceptance criterion is about real recordings: switching local ↔ provider across separate recordings must keep stored profile ids and corrections. That still needs a native desktop run with the test account, which is blocked on this machine (macOS Accessibility for the automation host, and the test stack's database is unreachable — see LUM-0287). Unit and headless tests cover the mechanisms.

@@ -1,7 +1,7 @@
 # LUM-0315 — A crosstalk group kept for an enrolled person ends up named
 
 **Status:** Done
-**Landed:** commit 71de76c28137ca63880146e22c4ac029fd703202 (PR #502)
+**Landed:** commit 23b036158853f5d46897ff3e3b27a0490d001e13 (PR #502)
 **Issue:** #484
 **Created:** 2026-10-06
 **Updated:** 2026-10-07
@@ -138,7 +138,7 @@ any merge.
 
 2026-10-07: Landed and closed.
 
-- PR #502 merged on main as commit 71de76c2, a squash of the reviewed and checked head, after an
+- PR #502 merged on main as commit 23b03615, a squash of the reviewed and checked head, after an
   independent review (request changes, small, all fixed) and a delta review (approve, no
   should-fix item), CI 14 of 14 including the DER regression gate, ten undo checks each caught,
   and a native check of that build (driven native core lane, background variant, the registered

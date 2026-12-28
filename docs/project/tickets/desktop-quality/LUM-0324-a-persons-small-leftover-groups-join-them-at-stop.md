@@ -2,7 +2,7 @@
 
 **Status:** Done
 **Issue:** #516
-**Landed:** commit 379e50d4 (PR #517)
+**Landed:** commit 8239a630 (PR #517)
 **Created:** 2026-10-07
 **Updated:** 2026-10-08
 **Owner:** Numan Ibn Mazid
@@ -145,7 +145,7 @@ writing-for-humans skill for owner-facing text.
 
 2026-10-08: Landed and closed.
 
-- PR #517 merged on main as commit 379e50d4, a squash of the reviewed and checked head,
+- PR #517 merged on main as commit 8239a630, a squash of the reviewed and checked head,
   commit f85b30b6 (its tree is the head's tree), after an independent review and two follow-up
   reviews: changes asked for twice and all made; the last approves with nits, which this record
   carries.
@@ -155,7 +155,7 @@ writing-for-humans skill for owner-facing text.
   --commit f85b30b6...` gave `local-parity-pass`, and `bash scripts/speaker-harness.sh` passed at
   the same commit on macOS. The evidence and its coverage gaps (not Linux; workflow mechanics; Node
   22 instead of 20) are on the pull request. The previous head, commit 77b0ecf9, had passed all 14
-  hosted checks. Follow-up: LUM-0243 re-runs both workflows on commit 379e50d4 when billing is back.
+  hosted checks. Follow-up: LUM-0243 re-runs both workflows on commit 8239a630 when billing is back.
 - **Native check** (driven native core lane, background variant, a build of commit f85b30b6): the
   five-voice fixture showed 5 speakers for 5 voices, each voice under exactly one speaker (5 of 30
   lines unnamed); the final pass decided every row; the recap saved 27 s after Stop with no banner.

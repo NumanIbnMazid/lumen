@@ -1,6 +1,6 @@
 # Lumen open source readiness and personal use
 
-Observed 2026-11-03 (Asia/Dhaka), baseline commit `317a2701fa0cd4aad560822b30d2878a9bff2311`. This is a repository-wide structural and product-entry audit, not a line-by-line security certification. Only this research artifact was written. No private application stores, environment secrets, credentials, running applications, paid vendor calls, repository visibility, or published history were changed.
+Observed 2026-11-03 (Asia/Dhaka), baseline commit `9b1c46b67ffe0536310dc1a7e4c1acf5b0d7adb4`. This is a repository-wide structural and product-entry audit, not a line-by-line security certification. Only this research artifact was written. No private application stores, environment secrets, credentials, running applications, paid vendor calls, repository visibility, or published history were changed.
 
 ## What prevents a new open-source user from succeeding?
 

@@ -4,7 +4,7 @@
 **Issue:** #448
 **Created:** 2026-09-30
 **Updated:** 2026-10-07
-**Landed:** commit ebf7bdf5 (PR #455), confirmed on main through commit aa2f62ef
+**Landed:** commit f25538b2 (PR #455), confirmed on main through commit 1255d60a
 **Owner:** Numan Ibn Mazid
 **Track:** desktop-quality
 **Priority:** P1
@@ -162,7 +162,7 @@ changed, and three corrections to the notes above:
   the offline evaluator and a run-local timing harness; the same independent reviewer for the delta
   check.
 
-2026-09-30 — PR #455 landed on main as commit ebf7bdf5 (a partial fix: the live engine now uses the
+2026-09-30 — PR #455 landed on main as commit f25538b2 (a partial fix: the live engine now uses the
 voice changes the segmentation model hears; held-out degraded audio keeps its look-alike voices
 apart). This ticket stays In Progress for the clean look-alike pair.
 

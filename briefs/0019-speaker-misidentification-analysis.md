@@ -15,11 +15,11 @@ as the same speaker. Previously it was working fine.*
 The speaker identification *code path* itself was not modified. The two
 relevant changes were structural:
 
-1. **Phase 2 (commit `7c8284a`)** — Added a `UNIQUE(meeting_id, label)`
+1. **Phase 2 (commit `c1a85f0`)** — Added a `UNIQUE(meeting_id, label)`
    constraint to `speaker`, plus the v30 → v31 dedupe migration that
    collapses any pre-existing duplicate `(meeting_id, label)` rows
    into one canonical row.
-2. **Phase 3 (commit `265403f`)** — The schema reset. On first launch
+2. **Phase 3 (commit `775d624`)** — The schema reset. On first launch
    of the new build, the existing user DB is backed up to
    `<path>.legacy-<unix-ts>.sqlite.bak` and recreated empty from the
    consolidated SCHEMA. **The voice library — `voice_profile` rows and
@@ -112,4 +112,4 @@ user pushes back on the data-side mitigations first.
 Nothing for this regression specifically — the analysis above is the
 deliverable. The other tasks the user requested (kill dead-code
 warnings, continue deferred items) ship in separate commits
-(`3133269` and following).
+(`040adca` and following).

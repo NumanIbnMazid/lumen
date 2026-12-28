@@ -1,7 +1,7 @@
 # LUM-0320: A long talker stays one speaker when one turn call is wrong
 
 **Status:** Done
-**Landed:** commit 07d9e85f1075e1c163f5b3ca4325e6ef011ddebd (PR #507)
+**Landed:** commit 95e46426ad160ac22af9305c1ae88d9ee9af73b7 (PR #507)
 **Issue:** #501
 **Created:** 2026-10-06
 **Updated:** 2026-10-07
@@ -135,7 +135,7 @@ library benches; an independent reviewer before any merge.
 
 2026-10-07: Landed and closed.
 
-- PR #507 merged on main as commit 07d9e85f, a squash of the reviewed and checked head, after an
+- PR #507 merged on main as commit 95e46426, a squash of the reviewed and checked head, after an
   independent review (request changes, all small, all addressed) and an approving delta review,
   CI green including the DER regression gate, undo checks each caught, and native checks: the
   AMI ES2004a whole meeting through the app saved 4 speakers for 4 people with the main talker as

@@ -4,7 +4,7 @@
 **Issue:** #460
 **Created:** 2026-09-30
 **Updated:** 2026-09-30
-**Landed:** commit eeb7f17d6024dbd211410190a8c0fc40cd210963 (PR #461)
+**Landed:** commit 58c979e3452d5079c837786786337b53604b5a29 (PR #461)
 **Owner:** Numan Ibn Mazid
 **Track:** desktop-quality
 **Priority:** P2
@@ -90,7 +90,7 @@ box by hand; it now uses exactly the test the transcript uses to tick the box by
 numbered voice with no name, not provisional), and a test pins that a provisional voice still asks
 (undo check: with the broader rule it fails). The branch is rebased onto main after #455.
 
-2026-09-30 — PR #461 landed on main as commit eeb7f17d under the recorded local-verification
+2026-09-30 — PR #461 landed on main as commit 58c979e3 under the recorded local-verification
 protocol (`pnpm ci:parity` passed at the verified head, whose tree the squash commit matches; the
 owner's written authorization is quoted on the PR). In Review: the code is in; what remains is the
 owner naming an unnamed speaker this way in a real meeting.

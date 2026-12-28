@@ -1,13 +1,13 @@
 # LUM-0246 — Meetings pagination snaps back to page one
 
-**Status:** In Review
+**Status:** Done
 **Track:** desktop-quality
 **Priority:** P2
 **Type:** bug
 **Owner:** Numan Ibn Mazid
 **Created:** 2026-08-27
-**Updated:** 2026-08-27
-**Landed:** commit c5d450cd
+**Updated:** 2026-12-28
+**Landed:** commit a6ac436a
 **Issue:** #310
 **Related:** LUM-0034
 
@@ -106,3 +106,7 @@ unchanged by it. See LUM-0245 for what they measure and why the captures are sta
 `Math.min(page, totalPages)` — the same shape as this fix, and correct there because nothing is
 async. `SessionsList` is the only server-paginated list in the desktop app, so this defect had
 exactly one site.
+
+## Closed, 2026-12-28
+
+The owner asked for finished issues to be reviewed and closed. The five page navigation tests pass in hosted CI. PR Checks run 52356613213 passed on the PR #596 tree, which is identical to commit ff01fb5d on `main`.

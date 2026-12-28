@@ -292,7 +292,7 @@ processor switching remains a separate product/privacy decision.
   append changes the tracked tree, so one documentation-inclusive rerun and
   fresh exact-tree reviews remain before publication.
 - 2026-07-30 — The generation/lease successor is published at
-  `a20c6dcedfed746f6365736739fc9dab9da3e3ea` on both retained branches and PR
+  `62fd3f63818dc3694410d1c2bfe7cda51f8c46a0` on both retained branches and PR
   #242. Final evidence passes: focused API 157/157, dedicated PostgreSQL 4/4,
   full Vitest 1,821 plus five intentional skips, all 14 typechecks, Biome over
   711 files, Rust format/Clippy/native tests, commit-scoped privacy, the speaker

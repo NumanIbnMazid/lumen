@@ -1,12 +1,12 @@
 # LUM-0205 — Live words appear under Unknown speaker, then move to the line above
 
 **Status:** In Review
-<!-- Not In Review: the caption-path fix below (267bc0d) is committed on this branch but not
-     merged into `main`. `git merge-base --is-ancestor 267bc0d main` fails, so the guard's own
+<!-- Not In Review: the caption-path fix below (865dbec) is committed on this branch but not
+     merged into `main`. `git merge-base --is-ancestor 865dbec main` fails, so the guard's own
      rule (a status of In Review/Done must name a commit reachable from the integration
      branch) is not satisfied yet. Setting this ticket to In Review would be the exact defect
      LUM-0147 exists to prevent. -->
-**Landed:** <not merged — committed as 267bc0d on `feat/phase1-app-hardening`; `main` is at 95b44b8 and is not a descendant>; commit 267bc0d4e125ba4e7368bdb06d8fb8cbed30e015
+**Landed:** <not merged — committed as 865dbec on `feat/phase1-app-hardening`; `main` is at 1b01946 and is not a descendant>; commit 865dbecbe8d1208d9dd7dd3ef7da30d5e8b35c9f
 **Track:** desktop-quality
 **Priority:** P0
 **Type:** bug

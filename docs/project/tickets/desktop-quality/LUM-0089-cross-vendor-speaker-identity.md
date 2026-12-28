@@ -6,7 +6,7 @@
 **Owner:** Unassigned
 **Created:** 2026-07-12
 **Issue:** #128
-**Landed:** commits 5353d6d, 041bde1, 17c8f1d (merged to `main`)
+**Landed:** commits 15d5059, e57363c, a6cf7af (merged to `main`)
 **Related:** LUM-0055 (acoustic engine), LUM-0064 (vendor-agnostic acoustic recognition),
 LUM-0071 (threshold recalibration), LUM-0088 (live-session test harness — REQUIRED to verify),
 `live_transcript_buffer.rs`, `speaker_engine/embedding_worker.rs`, `ipc/pipeline.rs`

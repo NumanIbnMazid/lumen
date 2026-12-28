@@ -955,7 +955,7 @@ fn is_local_db_artifact(name: &str, base: &str) -> bool {
 /// recently written transcript text verbatim), every sibling backup this code
 /// has ever produced — `*.bak`, `*.sqlite.bak`, `lumen.db.bak-*` — **and**
 /// `<dir>/backups/<stamp>/lumen.db{,-wal,-shm}`, the residue of the staged
-/// backup scheme removed in `265403f`. That last set is why this function had
+/// backup scheme removed in `775d624`. That last set is why this function had
 /// to grow: nothing in the tree writes `backups/` any more, but older installs
 /// can retain a full DB copy and WAL there, and the previous sibling-only scan
 /// could never have reached them — it does not
@@ -1144,7 +1144,7 @@ mod local_db_permission_tests {
             b"legacy",
         );
         // Regression guard for the gap this test was written for: the staged
-        // backup scheme removed in 265403f left full DB copies one level down
+        // backup scheme removed in 775d624 left full DB copies one level down
         // that keep the ORIGINAL name, so neither of the old filters (no
         // recursion, `.bak` required) could ever reach them.
         let staged_db = seed_0644(&dir.join("backups/synthetic-run-a/lumen.db"), b"staged");

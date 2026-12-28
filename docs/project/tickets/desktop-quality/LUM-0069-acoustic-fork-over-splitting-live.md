@@ -19,7 +19,7 @@ speaking 00:00–00:48) was re-pointed mid-meeting to a fresh anonymous "Speaker
 
 ## Root cause (code-confirmed)
 
-Two compounding defects in the LUM-0068 live wiring (248ee04):
+Two compounding defects in the LUM-0068 live wiring (f42674c):
 
 1. **Every sub-turn fed the label** — `embedding_worker.rs` pushed *all* pyannote
    sub-turn embeddings of a labelled vendor turn into `observe_turn_embedding` under
@@ -36,7 +36,7 @@ Two compounding defects in the LUM-0068 live wiring (248ee04):
 Secondary: punctuation-only Speechmatics finals (no `type=="word"` results) carry no
 diarization label → speaker-less "." rows.
 
-## Fix (landed 2026-07-11, commits 1c72336 + 1dbc0ed)
+## Fix (landed 2026-07-11, commits 901c555 + d89fcf8)
 
 - **Dominant-only feeding**: a labelled vendor turn is represented by its dominant
   (longest) sub-turn only; non-dominant sub-turns (interjections/noise) never refine

@@ -119,7 +119,7 @@ WKWebView (its fade-in never runs), so window-id screenshots came out blank whil
 tree showed every control; fronting the replay pid while the Mac was idle, then restoring the
 previous front pid, fixed that. Runbook Part III §1 and Part IV §3 updated.
 
-2026-09-30 — PR #465 landed on main as commit 421b105e (recorded local-verification protocol;
+2026-09-30 — PR #465 landed on main as commit f554616e (recorded local-verification protocol;
 the owner's authorization is quoted on the PR): `scripts/agents/native-lane/front-pid.swift` and
 runbook Part III §1 / Part IV §3 now front the background replay app by its process id through
 Accessibility, only after ten idle minutes and a check that each pid still names the intended app,

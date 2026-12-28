@@ -1,7 +1,7 @@
 # LUM-0228 — A block of one speaker's lines can only be corrected one row at a time
 
 **Status:** In Review
-**Landed:** commit bcda33ab06958b5dc258db4ce7d601c8e4dd2db1
+**Landed:** commit b202f5e6eea22db663b13fa5925224073ce7a1e6
 **Issue:** #290
 **Track:** desktop-quality
 **Priority:** P1

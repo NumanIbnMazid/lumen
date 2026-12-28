@@ -300,7 +300,7 @@ export function opensNewTurn(
  *   34 / 19 / 19, sixteen of speechmatics' twenty-one new rows carried the same
  *   name as the row above them, and the splits landed mid-sentence
  *   ("…basically on off volume" / "up and down channel one two"). That is
- *   LUM-0207, which commit 486040ee had removed, arriving again as the side
+ *   LUM-0207, which commit f6e78ecf had removed, arriving again as the side
  *   effect of fixing the first bullet.
  *
  * The evidence that separates them is what the engine said on *both* sides of

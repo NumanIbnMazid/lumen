@@ -1,13 +1,13 @@
 # LUM-0252 — A Bengali sentence never ends
 
-**Status:** In Review
+**Status:** Done
 **Track:** desktop-quality
 **Priority:** P1
 **Type:** bug
 **Owner:** Numan Ibn Mazid
 **Created:** 2026-08-28
-**Updated:** 2026-08-28
-**Landed:** commit 63a590cc
+**Updated:** 2026-12-28
+**Landed:** commit dedd8b39
 **Issue:** #319
 **Related:** LUM-0202, LUM-0227, LUM-0244
 
@@ -69,3 +69,7 @@ the rule stays "a row is complete once it ends on sentence punctuation".
   stored Bengali row, and LUM-0202 made breaks sticky, so the interaction has to be exercised rather
   than assumed.
 - A row of Bengali text ending in `।` renders as complete, not dimmed.
+
+## Closed, 2026-12-28
+
+The owner asked for finished issues to be reviewed and closed. The eight sentence-end tests pass in hosted CI, including Bengali text ending in a danda. PR Checks run 52356613213 passed on the PR #596 tree, which is identical to commit ff01fb5d on `main`.

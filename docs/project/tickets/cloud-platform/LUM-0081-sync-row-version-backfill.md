@@ -16,7 +16,7 @@ Audited both schema surfaces against the full table list (`meeting`, `recording`
 `summary_custom_template`):
 
 - **Local SQLite** (`db/mod.rs` `SCHEMA`): every table has carried `row_version` since brief
-  0018's forward-only-schema refactor (commit `265403f`), except `session_chat_message`
+  0018's forward-only-schema refactor (commit `775d624`), except `session_chat_message`
   (added later without it) — already backfilled via the `ALTER TABLE ... ADD COLUMN
   row_version` defensive migration at `db/mod.rs:1200`.
 - **Turso remote** (`sync/turso_bootstrap.rs` `TURSO_SCHEMA`): identical history — every

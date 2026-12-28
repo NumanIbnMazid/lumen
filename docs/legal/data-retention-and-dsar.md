@@ -52,10 +52,10 @@ machine-readable JSON export of the cloud-held categories — account,
 subscription/trial, usage (rollup + adjustments), and the label graph (speaker
 corrections + named speakers). It excludes transcripts, audio, and voiceprint
 embeddings, which are local-first and export from the desktop app. Landed
-2026-07-12 (906f980, LUM-0041).
+2026-07-12 (761f073, LUM-0041).
 
 A **Download my data** button in the landing account page calls this endpoint and
-saves the export as JSON (4161679). The export flow is complete end-to-end.
+saves the export as JSON (076edd6). The export flow is complete end-to-end.
 
 ## Retention enforcement
 

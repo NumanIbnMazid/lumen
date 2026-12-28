@@ -8,10 +8,10 @@ and both live and saved time/display behavior.
 
 | PR | Result | Merge commit | Remaining QA |
 | --- | --- | --- | --- |
-| #349 | Test lock and isolation repairs | `2c2f712f` | Recorded in PR |
-| #348 | Historical handoff documentation | `f44ffbb8` | No new feature acceptance |
-| #345 | Encrypted transcript recovery | `a78e25ef` | Real two-device restoration |
-| #347 | Folder/tag convergence and offline discovery | `c7390fbf` | Real two-device account walkthrough |
+| #349 | Test lock and isolation repairs | `ad262f6a` | Recorded in PR |
+| #348 | Historical handoff documentation | `912eb1d6` | No new feature acceptance |
+| #345 | Encrypted transcript recovery | `a741e52a` | Real two-device restoration |
+| #347 | Folder/tag convergence and offline discovery | `2101cdb2` | Real two-device account walkthrough |
 
 PR #347's exact reviewed candidate `cc5c2be4` passed all applicable clean local
 parity gates: 2,651 TypeScript tests passed/84 skipped and 1,676 Rust tests
@@ -28,7 +28,7 @@ in the all-short fallback, and a saved fallback that restored a refused name.
 The final repair is committed as `879ef26aaaf6c23fec47280f61555bf5ae87e390`
 and independently accepted: 77 focused tests passed; the author package gate
 passed 1,693 tests with 59 skips. The 24 committed files match the reviewed
-hashes. It is based on `a78e25ef`; integration onto current main `c7390fbf`,
+hashes. It is based on `a741e52a`; integration onto current main `2101cdb2`,
 review of any integration changes and full clean-commit parity remain pending.
 Do not merge an earlier reviewed-but-rejected patch.
 

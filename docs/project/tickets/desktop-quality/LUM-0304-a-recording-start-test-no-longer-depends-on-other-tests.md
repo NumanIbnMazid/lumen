@@ -1,10 +1,10 @@
 # LUM-0304 — A recording-start test no longer depends on state other tests leave behind
 
-**Status:** In Review
+**Status:** Done
 **Issue:** #449
 **Created:** 2026-09-30
-**Updated:** 2026-09-30
-**Landed:** commit f1ab266303d0e24d0ee87122ffb9a4f9b2f7f7e3 (PR #456)
+**Updated:** 2026-12-28
+**Landed:** commit 0535f9e4252fc32384a9109b99d86a6385206cc0 (PR #456)
 **Owner:** Numan Ibn Mazid
 **Track:** desktop-quality
 **Priority:** P2
@@ -66,8 +66,12 @@ threaded `cargo test --bin lumen ipc::` runs failed; after, 0 of 20 (criterion 1
 changing the "start_recording failed" wording of the error log still fails the test (criterion 2).
 Capabilities: none selected (a one-test change).
 
-2026-09-30 — PR #456 landed on main as commit f1ab2663 under the recorded local-verification
+2026-09-30 — PR #456 landed on main as commit 0535f9e4 under the recorded local-verification
 protocol (`pnpm ci:parity` passed at the verified head, whose tree the squash commit matches; the
 owner's written authorization is quoted on the PR); its independent review approved it (0 of 20
 threaded `ipc::` runs failed after the change, 11 of 20 before). In Review until the hosted re-run
 of the landed commit (LUM-0282) agrees.
+
+## Closed, 2026-12-28
+
+The owner asked for finished issues to be reviewed and closed. This ticket was waiting for a hosted run of the landed change, and that run now passes. PR Checks run 52356613213 passed on the PR #596 tree, which is identical to commit ff01fb5d on `main`.

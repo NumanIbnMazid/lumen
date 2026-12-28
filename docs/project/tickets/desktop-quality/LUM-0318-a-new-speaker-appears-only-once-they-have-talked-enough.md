@@ -1,7 +1,7 @@
 # LUM-0318 — A new speaker appears only once they have talked enough
 
 **Status:** Done
-**Landed:** commit 060019a9f7144008ff95db99b21b221ebbed5056 (PR #496)
+**Landed:** commit 115de1c2d1a1f19c68799a2d90f90149a86a7108 (PR #496)
 **Issue:** #494
 **Created:** 2026-10-06
 **Updated:** 2026-10-06
@@ -172,7 +172,7 @@ eval-only change and bench runs); an independent reviewer before anything ships.
 
 2026-10-06 — Landed and closed.
 
-- PR #496 merged on main as commit 060019a9, a squash of the reviewed and checked head, after an
+- PR #496 merged on main as commit 115de1c2, a squash of the reviewed and checked head, after an
   independent review (request changes, all fixed) and a follow-up review (approve with nits,
   applied), CI 14 of 14 including the DER regression gate, and a native check of that build (driven
   native core lane, background variant, the registered five-voice fixture, managed Soniox, launched

@@ -1,7 +1,7 @@
 # LUM-0322: A long talker shows as one speaker while the meeting runs
 
 **Status:** Done
-**Landed:** commit aa2f62ef2b55f601ac8e0809d61a2df79f13de2f (PR #510)
+**Landed:** commit 1255d60aa1926072e2354834c9941de8b8dc4f43 (PR #510)
 **Issue:** #509
 **Created:** 2026-10-07
 **Updated:** 2026-10-07
@@ -133,7 +133,7 @@ text.
 
 2026-10-07: Landed and closed.
 
-- PR #510 merged on main as commit aa2f62ef, a squash of the reviewed and checked head (its tree
+- PR #510 merged on main as commit 1255d60a, a squash of the reviewed and checked head (its tree
   is the head's tree), after an independent review (request changes, all small, all addressed),
   an approving delta review whose three wording fixes are in, CI 14 of 14 green including the DER
   regression gate, and a native check.

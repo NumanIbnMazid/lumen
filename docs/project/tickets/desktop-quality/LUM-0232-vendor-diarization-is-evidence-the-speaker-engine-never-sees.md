@@ -1,7 +1,7 @@
 # LUM-0232 — Vendor diarization is evidence the speaker engine never sees
 
 **Status:** In Progress
-**Landed:** <not merged — at commit 2bcd02a4 (the bridge) and commit f51fff45 (Soniox label shape covered) on `feat/phase1-app-hardening`; `main` is not a descendant, so the status guard keeps this In Progress>
+**Landed:** <not merged — at commit c76ee8c4 (the bridge) and commit 3d21f9d2 (Soniox label shape covered) on `feat/phase1-app-hardening`; `main` is not a descendant, so the status guard keeps this In Progress>
 **Track:** desktop-quality
 **Priority:** P0
 **Type:** bug
@@ -150,7 +150,7 @@ which is LUM-0230's traced-and-withdrawn idea wearing a vendor label as a disgui
 
 ### One real positive: the shipped bridge's guards are load-bearing
 
-The bridge already shipped in commit `2bcd02a4` scores **20/21 = 95.2%** on the 23 spans it
+The bridge already shipped in commit `c76ee8c4` scores **20/21 = 95.2%** on the 23 spans it
 attributes. Its two guards — donors must agree, and each donor's span must still be
 corroborated by the live local timeline — are what turn a 45.6% signal into a 95% rule.
 They claim 23 of the 59 unowned spans and decline the other 36. **Keep the bridge exactly as
