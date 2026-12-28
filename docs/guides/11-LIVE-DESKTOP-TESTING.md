@@ -1256,9 +1256,9 @@ can be toggled during a live session.
 
 1. On a disposable OS account, install an updater-enabled release and create a
    synthetic recording. Record the app version shown in Settings > About.
-2. Launch the app with a newer signed stable release available. For a private
-   GitHub release, use an account that already has GitHub CLI signed in with
-   read access to the repository. In Settings > About, check that Automatic
+2. Launch the app with a newer signed stable release available. The
+   repository is public, so no GitHub sign-in is needed. A private fork needs
+   GitHub CLI signed in with read access. In Settings > About, check that Automatic
    updates shows the download and then the version ready to install.
 3. Keep a fixture recording active and confirm the app stays open. Stop the
    recording, let it finish saving, and quit normally. Reopen the same app,
@@ -2102,6 +2102,13 @@ The simulator uses synthetic content and 12 synthetic speaker IDs. Use it for:
 - keyboard/focus and accessibility-tree checks;
 - partial-to-final rendering, speaker heal, scroll-follow, and empty/error UI;
 - daybreak and dark-theme screenshots.
+
+#### README and setup guide screenshots
+
+`node tests/e2e/scripts/capture-docs-screenshots.mjs` rebuilds the pictures in
+`docs/images/screens/` from this lane. It needs `cwebp` and Google Chrome, uses
+invented meetings and never opens a library. Pass names to rebuild only some,
+for example `recap transcript`. Look at every picture before committing it.
 
 #### Attributed speech reading and precise correction
 
