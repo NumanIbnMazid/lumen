@@ -1,6 +1,6 @@
 # Lumen ticket status board
 
-**Updated:** 2026-12-22
+**Updated:** 2026-12-28
 
 This board is a compact status index. Detailed scope, acceptance criteria, and verification evidence live in each ticket. Repository evidence must use registered public-labelled or fully synthetic fixtures; private runtime data and raw agent handoffs are prohibited.
 
@@ -10,7 +10,7 @@ This board is a compact status index. Detailed scope, acceptance criteria, and v
 
 | Ticket | Status | Priority | Outcome |
 | --- | --- | --- | --- |
-| [LUM-0359](./tickets/desktop-quality/LUM-0359-signed-updates-and-transcript-recovery.md) | In Progress | P1 | Deliver signed updates, macOS microphone entitlement and permission preflight, live Bengali text, and recap recovery. #593. |
+| [LUM-0359](./tickets/desktop-quality/LUM-0359-signed-updates-and-transcript-recovery.md) | In Progress | P1 | Deliver signed updates, macOS microphone entitlement and permission preflight, live Bengali text, recap recovery, and the public v1.0.3 release page, README and setup guide. #593. |
 
 ## Done
 

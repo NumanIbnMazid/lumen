@@ -3,7 +3,7 @@
 **Status:** In Progress
 **Issue:** #593
 **Created:** 2026-12-01
-**Updated:** 2026-12-22
+**Updated:** 2026-12-28
 **Owner:** Numan Ibn Mazid
 **Track:** desktop-quality
 **Priority:** P1
@@ -24,3 +24,5 @@ Fix excess speaker identities when reanalyzing saved recordings. Preserve manual
 Focused checks cover Bengali partial rendering in WebKit and Chromium, saved transcript reuse after a failed recap, and signed release selection with an optional prerelease channel. A disposable macOS app passed native update replacement with the release signing key. The saved-speaker regressions exercise local public audio with a decoy enrolled voice, short turns, stale automatic labels, and reader corrections. The installable candidate is tracked in PR #594.
 
 2026-12-22: Signed macOS builds enable Hardened Runtime, which requires `com.apple.security.device.audio-input` in bundled entitlements so CoreAudio does not deliver zeroed microphone buffers while ScreenCaptureKit continues capturing system audio. Add `apps/desktop/src-tauri/Entitlements.plist`, reference it from `tauri.conf.json`, preflight and prompt for `AVCaptureDevice` microphone authorization before opening `cpal` input streams on macOS, fail closed with `CAPTURE_PERMISSION` when microphone access is denied or restricted, and classify clean empty live-caption sessions without reporting an unknown failure. Selected `natural-writing` for owner-facing updates and an independent `research` subagent for code review.
+
+2026-12-28: The owner asked to publish the current installers as the latest release and to make the public pages complete. Scope added: publish v1.0.3 as the stable latest release, show download counts, replace the README and setup guide, and add screenshots of the real interface with invented data. The v1.0.3 packages were built on 2026-12-22 from commit 5980a12c. On 2026-12-28 every step of the repository gate passed on that commit: 3,320 TypeScript tests and 2,608 Rust tests. The macOS and Windows update signatures match the public key in the app. The four Linux packages have no update signature yet, so Linux needs a manual install until the owner signs them. Selected the browser design-QA lane for screenshots, because it uses synthetic data and never opens a library. Selected no delegated agents, because the work is sequential documentation and release checks.
