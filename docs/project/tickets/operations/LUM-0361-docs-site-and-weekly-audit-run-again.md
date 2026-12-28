@@ -26,13 +26,13 @@ GitHub Actions was turned on for v1.0.4, and two scheduled or automatic jobs fai
 
 ## Acceptance criteria
 
-- [ ] The published docs site loads signed out, with its styles, images and links.
+- [x] The published docs site loads signed out, with its styles, images and links.
 - [ ] A full Audit run passes, including the browser tests.
 
 ## Verification
 
-- [ ] Local docs build and link check
-- [ ] Local browser tests
+- [x] Local docs build and link check
+- [x] Local browser tests
 - [ ] PR Checks
 
 ## Risks / edge cases
@@ -43,3 +43,5 @@ GitHub Actions was turned on for v1.0.4, and two scheduled or automatic jobs fai
 ## Work log
 
 - 2026-12-28: The owner asked for both jobs to be fixed. Selected no extra skills or agents, because the changes are small.
+- 2026-12-28: PR #601 merged as commit 16fd7e26. GitHub Pages is on, and the docs site is published at https://numanibnmazid.github.io/lumen/. Signed out, all four pages and every internal link and image load.
+- 2026-12-28: With the browser installed again, 32 of 71 browser tests failed on GitHub. The app had changed since the tests last ran: speakers and the meetings list use newer commands, live rows use other field names, and two controls have new names. No app fault was found. The tests' fake backend now matches the current app. Locally 68 tests pass and none fail. The three accessibility tests still skip, because `@axe-core/playwright` isn't installed.

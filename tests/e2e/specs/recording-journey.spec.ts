@@ -41,6 +41,11 @@ import {
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
+/** The sidebar's record button. The home screen has a second one with the same name. */
+function startButton(page: Page) {
+  return page.getByRole('complementary').getByRole('button', { name: 'Start recording' });
+}
+
 /** Wait until the SparkButton shows the recording-live indicator. */
 async function waitForRecordingActive(page: Page, timeout = 10_000) {
   await expect(page.getByRole('button', { name: 'Open Pulse' }).first()).toBeVisible({ timeout });
@@ -74,7 +79,7 @@ test.describe('Recording Journey', () => {
     });
 
     test('renders the Record button in idle state', async ({ page }) => {
-      const btn = page.getByRole('button', { name: 'Start recording' });
+      const btn = startButton(page);
       await expect(btn).toBeVisible();
       await expect(btn).toBeEnabled();
     });
@@ -239,18 +244,18 @@ test.describe('Recording Journey', () => {
         };
       });
 
-      await page.getByRole('button', { name: 'Start recording' }).click();
+      await startButton(page).click();
       await page.waitForTimeout(300);
       expect(calls).toContain('start_recording');
     });
 
     test('SparkButton transitions to live indicator after start', async ({ page }) => {
-      await page.getByRole('button', { name: 'Start recording' }).click();
+      await startButton(page).click();
       await waitForRecordingActive(page);
     });
 
     test('recording timer increments', async ({ page }) => {
-      await page.getByRole('button', { name: 'Start recording' }).click();
+      await startButton(page).click();
       await waitForRecordingActive(page);
 
       // Read the button text (should contain MM:SS)
@@ -263,7 +268,7 @@ test.describe('Recording Journey', () => {
     });
 
     test('microphone and language selectors become disabled during recording', async ({ page }) => {
-      await page.getByRole('button', { name: 'Start recording' }).click();
+      await startButton(page).click();
       await waitForRecordingActive(page);
       await expect(page.getByRole('combobox', { name: 'Microphone input device' })).toBeDisabled();
       await expect(
@@ -272,7 +277,7 @@ test.describe('Recording Journey', () => {
     });
 
     test('system audio checkbox remains interactive during recording', async ({ page }) => {
-      await page.getByRole('button', { name: 'Start recording' }).click();
+      await startButton(page).click();
       await waitForRecordingActive(page);
       const checkbox = page.getByRole('checkbox', { name: /Capture system audio/i });
       await expect(checkbox).toBeEnabled();
@@ -380,7 +385,7 @@ test.describe('Recording Journey', () => {
       await page.goto(`/sessions/${MEETING_ID}/echo`);
       await page.waitForLoadState('networkidle');
 
-      await expect(page.getByLabel('Speakers')).toBeVisible({ timeout: 8_000 });
+      await expect(page.getByLabel('Speakers', { exact: true })).toBeVisible({ timeout: 8_000 });
       for (const spk of MOCK_SPEAKERS) {
         await expect(page.getByRole('button', { name: new RegExp(spk.name) }).first()).toBeVisible({
           timeout: 8_000,
@@ -444,7 +449,8 @@ test.describe('Recording Journey', () => {
 
       const closeBtn = page.getByRole('button', { name: /^Close$/i });
       if ((await closeBtn.count()) > 0) {
-        await closeBtn.click();
+        // The close layer covers the window and sits behind the menu, so click its corner.
+        await closeBtn.click({ position: { x: 5, y: 5 } });
         await expect(page.getByRole('menu')).not.toBeVisible({ timeout: 3_000 });
       } else {
         await page.keyboard.press('Escape');
@@ -460,7 +466,7 @@ test.describe('Recording Journey', () => {
     test('system audio can be toggled while recording is active', async ({ page }) => {
       await page.goto('/');
       await page.waitForLoadState('networkidle');
-      await page.getByRole('button', { name: 'Start recording' }).click();
+      await startButton(page).click();
       await waitForRecordingActive(page);
 
       const sysAudio = page.getByRole('checkbox', { name: /Capture system audio/i });
@@ -478,7 +484,7 @@ test.describe('Recording Journey', () => {
     test('stopping navigates to session detail', async ({ page }) => {
       await page.goto('/');
       await page.waitForLoadState('networkidle');
-      await page.getByRole('button', { name: 'Start recording' }).click();
+      await startButton(page).click();
       await waitForRecordingActive(page);
 
       // Stream a couple of segments so there's transcript content
@@ -637,23 +643,21 @@ test.describe('Recording Journey', () => {
     test('each sentence has a visible speaker label', async ({ page }) => {
       await expect(page.getByText(/Good morning everyone/i)).toBeVisible({ timeout: 10_000 });
       await expect(
-        page.getByRole('button', { name: /Tap to change who spoke this line/i }).first()
+        page.getByTitle(/Change speaker for (this line|all \d+ lines)/i).first()
       ).toBeVisible({ timeout: 5_000 });
       await expect(page.locator('.lumen-transcript-turn').first()).toBeVisible();
     });
 
     test('clicking a speaker label opens the speaker correction menu', async ({ page }) => {
       await page.waitForTimeout(500);
-      const firstLabel = page
-        .getByRole('button', { name: /Tap to change who spoke this line/i })
-        .first();
+      const firstLabel = page.getByTitle(/Change speaker for (this line|all \d+ lines)/i).first();
       test.skip(
         (await firstLabel.count()) === 0,
         'speaker label absent — mock transcript precondition unmet'
       );
       await firstLabel.click();
       await expect(page.getByRole('menu').first()).toBeVisible({ timeout: 5_000 });
-      await expect(page.getByText(/Who spoke this line/i)).toBeVisible();
+      await expect(page.getByText(/Who spoke (this line|these \d+ lines)/i)).toBeVisible();
     });
 
     test('transcript scrolls to top when top spacer is present', async ({ page }) => {
@@ -842,10 +846,10 @@ test.describe('Full end-to-end journey (smoke)', () => {
     // 1. Land on home
     await page.goto('/');
     await page.waitForLoadState('networkidle');
-    await expect(page.getByRole('button', { name: 'Start recording' })).toBeVisible();
+    await expect(startButton(page)).toBeVisible();
 
     // 2. Start recording
-    await page.getByRole('button', { name: 'Start recording' }).click();
+    await startButton(page).click();
     await waitForRecordingActive(page);
 
     // 3. Stream 4 transcript segments (≈ 1.2s each)
