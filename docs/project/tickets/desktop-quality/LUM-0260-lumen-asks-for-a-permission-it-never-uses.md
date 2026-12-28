@@ -1,13 +1,13 @@
 # LUM-0260 — Lumen asks for a permission it never uses
 
-**Status:** In Review
+**Status:** Done
 **Track:** desktop-quality
 **Priority:** P2
 **Type:** bug
 **Owner:** Numan Ibn Mazid
 **Created:** 2026-08-28
-**Updated:** 2026-08-28
-**Landed:** commit a4b0b758
+**Updated:** 2026-12-28
+**Landed:** commit 6380f0c0
 **Issue:** #327
 **Related:** LUM-0259
 
@@ -59,3 +59,7 @@ for capacity (LUM-0257) are all things a reader would want to know about while l
 and none of them send anything. This ticket deliberately wires one signal well rather than four
 badly; the rest should be argued for individually rather than added because the mechanism now
 exists.
+
+## Closed, 2026-12-28
+
+The owner asked for finished issues to be reviewed and closed. The eight recap notification tests pass in hosted CI. Other notifications were out of scope. PR Checks run 52356613213 passed on the PR #596 tree, which is identical to commit ff01fb5d on `main`.
